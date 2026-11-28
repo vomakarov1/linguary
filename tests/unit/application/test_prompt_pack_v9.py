@@ -101,6 +101,8 @@ _BOOK_SPECIFIC_FORBIDDEN_TOKENS = (
     "no boy with a scar",
     "not saying the spell isn’t brilliant",
     "португальский для Бразилии",
+    "Прайвет-драйв",
+    "said Harry",
 )
 
 
@@ -209,9 +211,23 @@ def test_wp1_validate_prompt_pack_version_rejects_invalid_values(bad_pack: objec
 
 def test_wp1_validate_prompt_pack_version_requires_v3_profile() -> None:
     assert validate_prompt_pack_version({}, effective_profile="legacy-v1") == 1
-    assert validate_prompt_pack_version({"prompt_pack_version": 2}, effective_profile="content-plan-v3") == 2
+    assert (
+        validate_prompt_pack_version(
+            {"prompt_pack_version": 2, "analysis_contract_version": 5},
+            effective_profile="content-plan-v3",
+        )
+        == 2
+    )
     with pytest.raises(ValueError, match="пакет промптов v2 требует план v3"):
-        validate_prompt_pack_version({"prompt_pack_version": 2}, effective_profile="legacy-v1")
+        validate_prompt_pack_version(
+            {"prompt_pack_version": 2, "analysis_contract_version": 5},
+            effective_profile="legacy-v1",
+        )
+    with pytest.raises(ValueError, match="пакет промптов v2 требует контракт анализа v5"):
+        validate_prompt_pack_version(
+            {"prompt_pack_version": 2},
+            effective_profile="content-plan-v3",
+        )
 
 
 @pytest.mark.parametrize("bad_pack", [3, True, "2"])
@@ -247,14 +263,15 @@ def test_wp1_context_builder_and_snapshot_reject_v2_on_legacy_b2() -> None:
         )
 
 
-def test_wp1_translation_compatibility_rejects_bad_prompt_pack_version() -> None:
+@pytest.mark.parametrize("bad_pack", [3, True, "2"])
+def test_wp1_translation_compatibility_rejects_bad_prompt_pack_version(bad_pack: object) -> None:
     templates = snapshot_prompt_templates(
         source_language="en",
         target_language="ru",
         reader_level="b2",
         profile="content-plan-v3",
     )
-    bad_templates = {**templates, "prompt_pack_version": 3}
+    bad_templates = {**templates, "prompt_pack_version": bad_pack}
     payload = {
         "schema_version": 1,
         "profile": "content-plan-v3",
@@ -437,6 +454,10 @@ def test_wp2_english_help_translation_isolation_for_v1_and_v2(pack_version: int,
     instr = ctx.request.instructions
     if pack_version == 2:
         assert len(instr) <= 4_000, f"EH {level} too large: {len(instr)}"
+        assert "Дисциплина словарных подсказок" not in instr
+        assert "Ермоловича" not in instr
+        assert "segments=[]" in instr
+        assert "(только для контекста, в blocks не возвращать)" in instr
     assert "Оформление русской прямой речи" not in instr
     assert "Ставь «ё»" not in instr
     assert "content_evidence" not in instr
@@ -558,6 +579,7 @@ def test_wp3_analysis_v9_budgets_and_invariants() -> None:
     ped_eh_a2 = pedagogical_english_help_prompt("en", "a2")
     ped_eh_b2 = pedagogical_english_help_prompt("en", "b2")
     mono_a2 = monolithic_v5_prompt("en", "ru", "a2", scope="chapter", name_policy=sound)
+    mono_a2_frag = monolithic_v5_prompt("en", "ru", "a2", scope="fragment", name_policy=sound)
     mono_eh = monolithic_v5_prompt("en", "ru", "a2", scope="fragment", english_help=True, name_policy=sound)
 
     assert len(narr) <= 9_800, f"Narrative too large: {len(narr)}"
@@ -567,7 +589,8 @@ def test_wp3_analysis_v9_budgets_and_invariants() -> None:
     assert len(ped_c1) <= 7_000, f"Pedagogical C1 too large: {len(ped_c1)}"
     assert len(ped_eh_a2) <= 3_800, f"Pedagogical EH A2 too large: {len(ped_eh_a2)}"
     assert len(ped_eh_b2) <= 3_800, f"Pedagogical EH B2 too large: {len(ped_eh_b2)}"
-    assert len(mono_a2) <= 15_000, f"Monolithic v5 A2 too large: {len(mono_a2)}"
+    assert len(mono_a2) <= 15_000, f"Monolithic v5 A2 chapter too large: {len(mono_a2)}"
+    assert len(mono_a2_frag) <= 15_000, f"Monolithic v5 A2 fragment too large: {len(mono_a2_frag)}"
 
     # No omitted strict properties or leaked rules in Pedagogical
     for ped in (ped_a2, ped_b1, ped_b2, ped_c1, ped_eh_a2, ped_eh_b2):
@@ -596,7 +619,7 @@ def test_wp3_analysis_v9_budgets_and_invariants() -> None:
     # Monolithic EH & fragment
     assert 'treatment="READ_AS_IS"' in mono_eh
     assert "Не добавляй русские объяснения" in mono_eh
-    assert "переданный последовательный фрагмент главы" in mono_eh
+    assert "переданный фрагмент главы" in mono_eh
 
 
 def test_wp3_analysis_v9_prefix_stability_across_fragments_and_sections() -> None:
@@ -748,7 +771,7 @@ def test_wp5_illustrations_stage_instructions_budget_universality_and_rules() ->
     total_chars = sum(len(text) for text in _STAGE_INSTRUCTIONS.values())
     assert total_chars <= 9_200, f"Total illustration instructions too large: {total_chars}"
     combined = "\n".join(_STAGE_INSTRUCTIONS.values())
-    for forbidden in ("Petunia", "Dursley", "no boy with a scar", "локализации"):
+    for forbidden in (*_BOOK_SPECIFIC_FORBIDDEN_TOKENS, "локализации"):
         assert forbidden not in combined
 
     assert "reveals_future_spoiler" in _STAGE_INSTRUCTIONS[IllustrationScopeStage.EXTRACT]
@@ -824,23 +847,28 @@ def test_wp1_book_runtime_and_illustration_source_reject_bad_prompt_pack_version
     with pytest.raises(ConditionsError, match="conditions_unavailable"):
         resolver.settings_for(legacy_cond)
 
-    # illustration_source fails closed with SOURCE_INCOMPATIBLE on bad prompt_pack_version
-    bad_ill_payload = conditions_payload(book, settings, 1, "content-plan-v3")
-    bad_ill_payload["staged_analysis"] = True
-    bad_ill_payload["source_sha256"] = "src-sha"
-    bad_ill_payload["prompt_templates"] = {**bad_ill_payload["prompt_templates"], "prompt_pack_version": 3}
-    bad_ill_payload["prompt_sha256"] = payload_digest(bad_ill_payload["prompt_templates"])
-    bad_ill_cond = BookConditions(
-        id=str(uuid4()), book_id="book-1", revision=1, payload=bad_ill_payload, created_at=datetime.now(UTC)
-    )
-    tx = SimpleNamespace(
-        books=SimpleNamespace(get=lambda bid: book),
-        work=SimpleNamespace(latest_conditions=lambda bid: bad_ill_cond),
-    )
+    # illustration_source fails closed with SOURCE_INCOMPATIBLE on bad prompt_pack_version or missing contract v5
     ill_source = IllustrationSource(
         language_detector=SimpleNamespace(),  # type: ignore[arg-type]
         source_digest_fn=lambda _path: "src-sha",
     )
-    snap = ill_source.snapshot(tx, "book-1")  # type: ignore[arg-type]
-    assert snap.compatible is False
-    assert snap.reason_code == IllustrationReasonCode.SOURCE_INCOMPATIBLE.value
+    for bad_templates_patch in (
+        {"prompt_pack_version": 3},
+        {"prompt_pack_version": True},
+        {"prompt_pack_version": "2"},
+    ):
+        bad_ill_payload = conditions_payload(book, settings, 1, "content-plan-v3")
+        bad_ill_payload["staged_analysis"] = True
+        bad_ill_payload["source_sha256"] = "src-sha"
+        bad_ill_payload["prompt_templates"] = {**bad_ill_payload["prompt_templates"], **bad_templates_patch}
+        bad_ill_payload["prompt_sha256"] = payload_digest(bad_ill_payload["prompt_templates"])
+        bad_ill_cond = BookConditions(
+            id=str(uuid4()), book_id="book-1", revision=1, payload=bad_ill_payload, created_at=datetime.now(UTC)
+        )
+        tx = SimpleNamespace(
+            books=SimpleNamespace(get=lambda bid: book),
+            work=SimpleNamespace(latest_conditions=lambda bid, c=bad_ill_cond: c),
+        )
+        snap = ill_source.snapshot(tx, "book-1")  # type: ignore[arg-type]
+        assert snap.compatible is False
+        assert snap.reason_code == IllustrationReasonCode.SOURCE_INCOMPATIBLE.value

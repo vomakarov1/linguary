@@ -98,7 +98,7 @@ def english_help_translation_prompt(
     return "\n".join(
         [
             f"Режим English Help (чтение на языке оригинала с точечной помощью, уровень: {level.upper()}).",
-            "Все целевые блоки обрабатываются как READ_AS_IS: в blocks[] возвращай translated_text=null, glossary_hints=[]; language_notes=[] всегда.",
+            "Все целевые блоки обрабатываются как READ_AS_IS: в blocks[] (кроме помеченных «(только для контекста, в blocks не возвращать)») возвращай translated_text=null, glossary_hints=[], segments=[]; language_notes=[] всегда.",
             "- Верни fragment_assistances {difficulty_id, point_ids, kind, text}: по одному элементу на каждую трудность плана, владелец которой входит в запрос (difficulty_id и полный набор point_ids копируй точно из плана; смещения не возвращай).",
             "- Выбор kind:",
             "  - lexical_hint — ТОЛЬКО если в плане у трудности help_kind=\"lexical_hint\" (короткое определение или простой синоним на английском);",

@@ -900,6 +900,9 @@ async def test_a2_and_continue_legacy_conditions_versions_preserve_backward_comp
             'schemas': 4,
             'prompts': 4,
         }
+        assert 'prompt_pack_version' not in legacy_help.payload['prompt_templates']
+        assert 'analysis_contract_version' not in legacy_help.payload['prompt_templates']
+        app_help.book_runtime.settings_for(legacy_help)
     finally:
         await app_help.aclose()
 
@@ -918,6 +921,7 @@ async def test_a2_and_continue_legacy_conditions_versions_preserve_backward_comp
         )
         assert legacy_a2.payload['profile'] == 'legacy-v1'
         assert legacy_a2.payload['versions'] == A2_CONTENT_PLAN_VERSIONS
+        assert 'prompt_pack_version' not in legacy_a2.payload['prompt_templates']
         assert effective_content_plan_profile(legacy_a2) == 'content-plan-v3'
         app_a2.book_runtime.settings_for(legacy_a2)
     finally:

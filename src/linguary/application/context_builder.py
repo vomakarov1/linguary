@@ -3801,7 +3801,11 @@ def snapshot_prompt_templates(
     prompt_pack_version: int | None = None,
 ):
     """Render immutable instruction templates without book text or secrets."""
-    if analysis_contract_version is None and profile == "content-plan-v3":
+    if (
+        analysis_contract_version is None
+        and profile == "content-plan-v3"
+        and not (prompt_pack_version == 1 and english_help)
+    ):
         analysis_contract_version = 5
     if analysis_contract_version is not None and (
         type(analysis_contract_version) is not int or analysis_contract_version != 5

@@ -21,6 +21,9 @@ def validate_prompt_pack_version(
         raise ValueError("неизвестная версия пакета промптов")
     if effective_profile != "content-plan-v3":
         raise ValueError("пакет промптов v2 требует план v3")
+    contract_marker = prompt_templates.get("analysis_contract_version")
+    if type(contract_marker) is not int or contract_marker != 5:
+        raise ValueError("пакет промптов v2 требует контракт анализа v5")
     return 2
 
 _ENGLISH_HELP_LEVEL_GUIDANCE: dict[str, str] = {
@@ -80,7 +83,7 @@ def name_policy_rules(
                 "  - opaque_name=true — только если всё имя непрозрачно и без смысловых корней («Thomas», «Clara» — true; «Blackwood», «Silverbridge» — false). В режиме «По смыслу» передача по звучанию пригодна без проверки только при opaque_name=true.",
                 "  - В режиме «По звучанию» applied_method=sound и eligible_without_review=true ставь только для прямой передачи звучания без перевода корней, лишних слогов, усечения окончаний и литературных адаптаций.",
                 "  - При eligible_without_review=true оставляй review_reasons=[]; при eligible_without_review=false укажи минимум одну причину в review_reasons.",
-                "  - Запрещены противоречивые сочетания: meaning + opaque_name=true; creative/uncertain + eligible_without_review=true; sound + creative_adaptation/personal_name_substitution; sound + opaque_name=true + wordplay/anagram.",
+                "  - Запрещены противоречивые сочетания: meaning + opaque_name=true; creative/uncertain + eligible_without_review=true; sound + creative_adaptation/personal_name_substitution; sound + opaque_name=true + wordplay/anagram; описательная фраза с артиклем + opaque_name=false + sound.",
             ]
         )
     return "\n".join(lines)

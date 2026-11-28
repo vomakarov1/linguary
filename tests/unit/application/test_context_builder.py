@@ -981,7 +981,7 @@ def test_a2_chapter_context_deduplicates_learner_quality_and_pronunciation_omits
     instructions = context.request.instructions
     assert instructions.count("might have been") == 1
     assert instructions.count("not saying ... isn’t ...") == 1
-    assert instructions.count("ровно 1 абзац без переносов строк") == 1
+    assert instructions.lower().count("ровно 1 абзац без переносов строк") == 1
     assert "Пересказ A2 верни ровно одним абзацем" not in instructions
 
     templates = snapshot_prompt_templates(
