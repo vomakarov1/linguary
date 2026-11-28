@@ -16,7 +16,7 @@ async def test_pending_task_after_settings_change_and_restart(tmp_path, monkeypa
     conditions = app.book_conditions.require('book-1')
     saved = conditions.payload['prompt_templates']['analysis']
     await app.aclose()
-    monkeypatch.setattr(context_builder, '_ANALYSIS_INSTRUCTIONS', 'CHANGED IN NEXT RELEASE')
+    monkeypatch.setattr(context_builder, 'monolithic_v5_prompt', lambda *a, **kw: 'CHANGED IN NEXT RELEASE')
     fake = FakeLLMClient([reply()])
     restarted = make_app(tmp_path, fake)
     candidate = replace(restarted.settings, reading=ReadingSettings(reader_level='c1'),

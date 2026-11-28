@@ -484,7 +484,7 @@ class IllustrationSource:
         confidence_threshold = float(checks.get("glossary_confidence_threshold", 0.75))
         default_sequential = bool(checks.get("sequential_analysis", True))
         default_seed = bool(checks.get("seed_first_chapter", False))
-        prompts_version = versions.get("prompts", 8)
+        prompts_version = versions.get("prompts", 9)
         max_fragment_blocks = narrative_max_fragment_blocks_for(llm_params)
         model_deps = _pass_model_dependencies(payload)
 

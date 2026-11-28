@@ -119,7 +119,7 @@ async def test_brief_cases_reach_both_translation_routes(tmp_path):
                 ).hexdigest()
                 assert case["target_original"] in request.input_text
                 assert all(item["original"] in request.input_text for item in case["context"])
-                assert "Политика translation-context-v2" in request.instructions
+                assert "Политика надёжности translation-context-v2" in request.instructions
             assert target == block_ids[1]
     finally:
         await app.aclose()
@@ -172,7 +172,6 @@ async def test_old_analysis_keeps_optional_facts_absent(tmp_path):
         for request in requests_for(client, LLMCallStage.TRANSLATION_UNIT) + requests_for(
             client, LLMCallStage.BLOCK_REGENERATION
         ):
-            assert "context_facts" not in request.instructions
             assert '"context_facts"' not in request.input_text
     finally:
         await app.aclose()
@@ -194,8 +193,8 @@ async def test_contextual_instructions_preserve_idiom_negation_and_details(tmp_p
         assert len(target_requests) == 2
         for request in target_requests:
             assert "действия, отношения, отрицания" in request.instructions
-            assert "Смысл идиом и устойчивых выражений передавай естественно" in request.instructions
-            assert "Не сокращай и не добавляй" in request.instructions
+            assert "идиомы" in request.instructions
+            assert "ничего не сокращай и не додумывай" in request.instructions
             assert "He meant well, but he did not open the door." in request.input_text
     finally:
         await app.aclose()

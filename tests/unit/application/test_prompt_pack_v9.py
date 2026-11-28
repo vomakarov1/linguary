@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime
-from hashlib import sha256
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -23,7 +22,6 @@ from linguary.adapters.llm.illustration_payloads import (
 from linguary.adapters.llm.json_schema import strict_json_schema
 from linguary.application.analysis_merge import ChapterFragment
 from linguary.application.book_conditions import (
-    A2_CONTENT_PLAN_V8_VERSIONS,
     A2_CONTENT_PLAN_V9_VERSIONS,
     payload_digest,
     supported_condition_versions,
@@ -33,7 +31,6 @@ from linguary.application.context_builder import (
     _GLOSSARY_ONLY_HINTS_RULE,
     _POEM_TRANSLATION_RULE,
     _SEGMENT_TRANSLATION_RULE,
-    _TRANSLATION_INSTRUCTIONS,
     ContextBuildError,
     ContextBuilder,
     FragmentFindings,
@@ -162,13 +159,6 @@ def _sample_analysis(section: DocumentSection, items: tuple[TreatmentPlanItem, .
 
 
 def test_wp1_v9_versions_and_supported_condition_versions() -> None:
-    assert A2_CONTENT_PLAN_V8_VERSIONS == {
-        "runtime": 1,
-        "context_builder": 6,
-        "validators": 4,
-        "schemas": 5,
-        "prompts": 8,
-    }
     assert A2_CONTENT_PLAN_V9_VERSIONS == {
         "runtime": 1,
         "context_builder": 7,
@@ -182,25 +172,25 @@ def test_wp1_v9_versions_and_supported_condition_versions() -> None:
         english_help=False,
         analysis_contract_version=5,
     )
-    assert len(v3_b2) == 5
-    assert v3_b2[-1] == {
-        "runtime": 1,
-        "context_builder": 7,
-        "validators": 3,
-        "schemas": 5,
-        "prompts": 9,
-    }
+    assert v3_b2 == (
+        {
+            "runtime": 1,
+            "context_builder": 7,
+            "validators": 3,
+            "schemas": 5,
+            "prompts": 9,
+        },
+    )
     legacy_a2 = supported_condition_versions(
         "legacy-v1",
         reader_level="a2",
         english_help=False,
         analysis_contract_version=5,
     )
-    assert A2_CONTENT_PLAN_V8_VERSIONS in legacy_a2
-    assert legacy_a2[-1] == A2_CONTENT_PLAN_V9_VERSIONS
+    assert legacy_a2 == (A2_CONTENT_PLAN_V9_VERSIONS,)
 
 
-@pytest.mark.parametrize("bad_pack", [3, True, False, "2", 0, -1, 1])
+@pytest.mark.parametrize("bad_pack", [None, 3, True, False, "2", 0, -1, 1])
 def test_wp1_validate_prompt_pack_version_rejects_invalid_values(bad_pack: object) -> None:
     with pytest.raises(ValueError, match="неизвестная версия пакета промптов"):
         validate_prompt_pack_version(
@@ -209,8 +199,8 @@ def test_wp1_validate_prompt_pack_version_rejects_invalid_values(bad_pack: objec
         )
 
 
-def test_wp1_validate_prompt_pack_version_requires_v3_profile() -> None:
-    assert validate_prompt_pack_version({}, effective_profile="legacy-v1") == 1
+def test_wp1_validate_prompt_pack_version_validates_contract_marker() -> None:
+    assert validate_prompt_pack_version({}, effective_profile="legacy-v1") == 2
     assert (
         validate_prompt_pack_version(
             {"prompt_pack_version": 2, "analysis_contract_version": 5},
@@ -218,19 +208,24 @@ def test_wp1_validate_prompt_pack_version_requires_v3_profile() -> None:
         )
         == 2
     )
-    with pytest.raises(ValueError, match="пакет промптов v2 требует план v3"):
+    with pytest.raises(ValueError, match="контракт анализа v5 требует план v3"):
         validate_prompt_pack_version(
             {"prompt_pack_version": 2, "analysis_contract_version": 5},
             effective_profile="legacy-v1",
         )
     with pytest.raises(ValueError, match="пакет промптов v2 требует контракт анализа v5"):
         validate_prompt_pack_version(
-            {"prompt_pack_version": 2},
+            {"prompt_pack_version": 2, "analysis_contract_version": 4},
+            effective_profile="content-plan-v3",
+        )
+    with pytest.raises(ValueError, match="пакет промптов v2 требует контракт анализа v5"):
+        validate_prompt_pack_version(
+            {"analysis_contract_version": 4},
             effective_profile="content-plan-v3",
         )
 
 
-@pytest.mark.parametrize("bad_pack", [3, True, "2"])
+@pytest.mark.parametrize("bad_pack", [1, 3, True, "2"])
 def test_wp1_context_builder_and_snapshot_fail_closed_on_bad_pack(bad_pack: object) -> None:
     with pytest.raises(ContextBuildError, match="неизвестная версия пакета промптов"):
         ContextBuilder(
@@ -244,22 +239,6 @@ def test_wp1_context_builder_and_snapshot_fail_closed_on_bad_pack(bad_pack: obje
             reader_level="b2",
             profile="content-plan-v3",
             prompt_pack_version=bad_pack,  # type: ignore[arg-type]
-        )
-
-
-def test_wp1_context_builder_and_snapshot_reject_v2_on_legacy_b2() -> None:
-    with pytest.raises(ContextBuildError, match="пакет промптов v2 требует план v3"):
-        ContextBuilder(
-            content_plan_profile="legacy-v1",
-            prompt_templates={"prompt_pack_version": 2},
-        )
-    with pytest.raises(ContextBuildError, match="пакет промптов v2 требует план v3"):
-        snapshot_prompt_templates(
-            source_language="en",
-            target_language="ru",
-            reader_level="b2",
-            profile="legacy-v1",
-            prompt_pack_version=2,
         )
 
 
@@ -331,28 +310,6 @@ def test_wp1_shared_name_policy_phonetics_and_language_parametrization() -> None
     assert "name_translation_assessment" not in de_rules
 
 
-def test_wp1_frozen_b2_baseline_sha256_preserved() -> None:
-    assert (
-        sha256(_TRANSLATION_INSTRUCTIONS.encode("utf-8")).hexdigest()
-        == "8c39d00a516d9db9a8a0079602c48bcfb6d9fc02714338d5d444be6304acbafa"
-    )
-    with_pron = snapshot_prompt_templates(
-        source_language="en",
-        target_language="ru",
-        reader_level="b2",
-        pronunciation_help_enabled=True,
-    )
-    without_pron = snapshot_prompt_templates(
-        source_language="en",
-        target_language="ru",
-        reader_level="b2",
-    )
-    assert "prompt_pack_version" not in with_pron
-    assert "prompt_pack_version" not in without_pron
-    assert payload_digest(with_pron) == "3bcf968fbeb3eea72bc191df4360d50ec62f005d45a670b54dbd738ef2fb069a"
-    assert payload_digest(without_pron) == "d6e4b0b6dfa1227f6ab86b34ce7d9cb05b465c4e2ba71a5f322dec1f9125d470"
-
-
 # ---------------------------------------------------------------------------
 # WP2: Translation v9 budgets, dedup, EH isolation, prefix stability, _LazyTranslationInput
 # ---------------------------------------------------------------------------
@@ -412,9 +369,8 @@ def test_wp2_translation_v9_budgets_and_single_occurrence() -> None:
         assert "[^1]" in instr
 
 
-@pytest.mark.parametrize("pack_version", [1, 2])
 @pytest.mark.parametrize("level", ["a2", "b2"])
-def test_wp2_english_help_translation_isolation_for_v1_and_v2(pack_version: int, level: str) -> None:
+def test_wp2_english_help_translation_isolation(level: str) -> None:
     sound = NameTranslationPolicy(version=1, strategy=NameTranslationStrategy.SOUND)
     doc, section = _sample_doc(
         texts=("First sentence. Second sentence.", "Roses are red\nViolets are blue"),
@@ -435,7 +391,7 @@ def test_wp2_english_help_translation_isolation_for_v1_and_v2(pack_version: int,
         english_help=True,
         name_translation_policy=sound,
         pronunciation_help_enabled=True,
-        prompt_pack_version=pack_version,
+        prompt_pack_version=2,
     )
     builder = ContextBuilder(
         content_plan_profile="content-plan-v3",
@@ -452,12 +408,11 @@ def test_wp2_english_help_translation_isolation_for_v1_and_v2(pack_version: int,
         policy_version=CURRENT_TRANSLATION_POLICY,
     )
     instr = ctx.request.instructions
-    if pack_version == 2:
-        assert len(instr) <= 4_000, f"EH {level} too large: {len(instr)}"
-        assert "Дисциплина словарных подсказок" not in instr
-        assert "Ермоловича" not in instr
-        assert "segments=[]" in instr
-        assert "(только для контекста, в blocks не возвращать)" in instr
+    assert len(instr) <= 4_000, f"EH {level} too large: {len(instr)}"
+    assert "Дисциплина словарных подсказок" not in instr
+    assert "Ермоловича" not in instr
+    assert "segments=[]" in instr
+    assert "(только для контекста, в blocks не возвращать)" in instr
     assert "Оформление русской прямой речи" not in instr
     assert "Ставь «ё»" not in instr
     assert "content_evidence" not in instr
@@ -723,43 +678,24 @@ def test_wp4_v9_snapshot_keys_and_universality_invariant() -> None:
                     )
 
 
-def test_wp4_frozen_v8_templates_reproduce_legacy_narrative_sha256() -> None:
+def test_wp4_v9_narrative_sha256_is_deterministic() -> None:
     sound = NameTranslationPolicy(version=1, strategy=NameTranslationStrategy.SOUND)
     doc, section = _sample_doc()
-    v8_snap = snapshot_prompt_templates(
+    snap = snapshot_prompt_templates(
         source_language="en",
         target_language="ru",
         reader_level="a2",
         profile="content-plan-v3",
         name_translation_policy=sound,
-        prompt_pack_version=1,
-    )
-    assert "prompt_pack_version" not in v8_snap
-    b_v8 = ContextBuilder(
-        content_plan_profile="content-plan-v3",
-        reader_level="a2",
-        prompt_templates=v8_snap,
-        name_translation_policy=sound,
+        prompt_pack_version=2,
     )
     b_v9 = ContextBuilder(
         content_plan_profile="content-plan-v3",
         reader_level="a2",
-        prompt_templates=snapshot_prompt_templates(
-            source_language="en",
-            target_language="ru",
-            reader_level="a2",
-            profile="content-plan-v3",
-            name_translation_policy=sound,
-            prompt_pack_version=2,
-        ),
+        prompt_templates=snap,
         name_translation_policy=sound,
     )
-    # v8 and v9 produce distinct deterministic hashes while v8 keeps legacy behavior
-    h_v8_a = b_v8.narrative_input_sha256(doc, section)
-    h_v8_b = b_v8.narrative_input_sha256(doc, section)
-    h_v9 = b_v9.narrative_input_sha256(doc, section)
-    assert h_v8_a == h_v8_b
-    assert h_v8_a != h_v9
+    assert b_v9.narrative_input_sha256(doc, section) == b_v9.narrative_input_sha256(doc, section)
 
 
 # ---------------------------------------------------------------------------
@@ -829,23 +765,13 @@ def test_wp1_book_runtime_and_illustration_source_reject_bad_prompt_pack_version
     runtime = SimpleNamespace(current=SimpleNamespace(settings=settings))
     resolver = BookRuntimeResolver(service=SimpleNamespace(uow=None), runtime=runtime, factory=lambda s, conditions=None: None)
 
-    for bad_pack in (3, True, "2"):
+    for bad_pack in (1, 3, True, "2"):
         payload = conditions_payload(book, settings, 1, "content-plan-v3")
         payload["prompt_templates"] = {**payload["prompt_templates"], "prompt_pack_version": bad_pack}
         payload["prompt_sha256"] = payload_digest(payload["prompt_templates"])
         cond = BookConditions(id=str(uuid4()), book_id="book-1", revision=1, payload=payload, created_at=datetime.now(UTC))
         with pytest.raises(ConditionsError, match="conditions_unavailable"):
             resolver.settings_for(cond)
-
-    # legacy-v1 B2 with prompt_pack_version=2 must fail closed
-    legacy_payload = conditions_payload(book, settings, 1, "legacy-v1")
-    legacy_payload["prompt_templates"] = {**legacy_payload["prompt_templates"], "prompt_pack_version": 2}
-    legacy_payload["prompt_sha256"] = payload_digest(legacy_payload["prompt_templates"])
-    legacy_cond = BookConditions(
-        id=str(uuid4()), book_id="book-1", revision=1, payload=legacy_payload, created_at=datetime.now(UTC)
-    )
-    with pytest.raises(ConditionsError, match="conditions_unavailable"):
-        resolver.settings_for(legacy_cond)
 
     # illustration_source fails closed with SOURCE_INCOMPATIBLE on bad prompt_pack_version or missing contract v5
     ill_source = IllustrationSource(

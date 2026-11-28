@@ -19,12 +19,8 @@ from linguary.adapters.db.unit_of_work import SqlAlchemyUnitOfWork
 from linguary.adapters.validation import Py3LangidDetector
 from linguary.application.analysis_pass_cache import encode_pass
 from linguary.composition.book_runtime import conditions_payload
-from linguary.application.context_builder import (
-    _CONTENT_PLAN_PROCESSING_V3,
-    _NARRATIVE_ANALYSIS_INSTRUCTIONS,
-    _TRANSLATION_CONTEXT_V2,
-    ContextBuilder,
-)
+from linguary.application.context_builder import ContextBuilder
+from linguary.application.prompts import narrative_prompt, translation_prompt
 from linguary.application.illustration_chapter import (
     IllustrationChapter,
     _dedupe_semicolon_parts,
@@ -930,18 +926,14 @@ async def test_alias_pair_payload_includes_alias_of_hint_and_glossary_concept_id
 
 
 def test_context_builder_prompt_additions_format_safely() -> None:
-    formatted = _NARRATIVE_ANALYSIS_INSTRUCTIONS.format(
-        source_language="en", target_language="ru"
-    )
+    formatted = narrative_prompt("en", "ru")
     assert 'type="person"' in formatted
     assert "5–25 блоков" in formatted
-    assert "Бейкер-стрит" in formatted
-    assert "Оквуд-лейн" in formatted
     assert "Прайвет-драйв" not in formatted
-    for tmpl in (_TRANSLATION_CONTEXT_V2, _CONTENT_PLAN_PROCESSING_V3):
-        assert "speech_style" in tmpl
-        assert 'help_kind="explanation"' in tmpl
-        assert "glossary_hints.original" in tmpl
+    tmpl = translation_prompt("en", "ru", "a2", scope="unit")
+    assert "speech_style" in tmpl
+    assert 'help_kind="explanation"' in tmpl
+    assert "glossary_hints" in tmpl
 
 
 # ── WP-6: compact_safe_detail ───────────────────────────────────────────────

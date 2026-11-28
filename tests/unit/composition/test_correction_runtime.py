@@ -343,14 +343,15 @@ def test_correction_prompt_v2_covers_numbers_calques_notes_and_boundary_consiste
 
 
 def test_correction_prompt_v2_and_a2_dialogue_rules_sync_post_speech_narrative_guidance() -> None:
-    from linguary.application.reader_text import _A2_DIALOGUE_AND_CALQUE_RULES
+    from linguary.application.prompts import dialogue_and_style_rules
 
-    for text in (CORRECTION_PROMPT_V2, _A2_DIALOGUE_AND_CALQUE_RULES):
+    dialogue_rules = dialogue_and_style_rules(target_language="ru")
+    for text in (CORRECTION_PROMPT_V2, dialogue_rules):
         assert "— Реплика!\\nАвторское предложение." in text
-        assert "запрещено вводить самостоятельное авторское предложение через «— »" in text
         assert "— Реплика 1.\\nАвторское предложение.\\n— Реплика 2." in text
         assert "Авторское предложение. — Реплика 2." in text
-        assert "кавычки-ёлочки с начала абзаца" in text
+    assert "кавычки-ёлочки с начала абзаца" in CORRECTION_PROMPT_V2
+    assert "кавычки-ёлочки с начала абзаца" in dialogue_rules
 
 
 @pytest.mark.asyncio

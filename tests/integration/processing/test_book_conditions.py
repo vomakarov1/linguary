@@ -808,16 +808,12 @@ async def test_continue_legacy_with_current_opt_in_keeps_single_pass(tmp_path, h
         await app.aclose()
 
 
-async def test_a2_and_continue_legacy_conditions_versions_preserve_backward_compatibility(tmp_path):
+async def test_a2_and_continue_legacy_conditions_versions(tmp_path):
     from linguary.application.book_conditions import (
         A2_CONTENT_PLAN_VERSIONS,
-        A2_CONTENT_PLAN_V5_VERSIONS,
-        A2_CONTENT_PLAN_V6_VERSIONS,
-        A2_CONTENT_PLAN_V7_VERSIONS,
-        A2_CONTENT_PLAN_V8_VERSIONS,
+        A2_CONTENT_PLAN_V9_VERSIONS,
     )
     from linguary.composition.book_runtime import effective_content_plan_profile
-    from linguary.domain.book_conditions import thaw
 
     app = make_app(tmp_path / 'main')
     try:
@@ -846,7 +842,6 @@ async def test_a2_and_continue_legacy_conditions_versions_preserve_backward_comp
         app.book_runtime.settings_for(b2_legacy)
 
         # A2 on legacy-v1 without english_help gets A2_CONTENT_PLAN_V9_VERSIONS
-        from linguary.application.book_conditions import A2_CONTENT_PLAN_V9_VERSIONS
         a2_v9 = choice(
             'book-1',
             action='reanalyze',
@@ -862,19 +857,6 @@ async def test_a2_and_continue_legacy_conditions_versions_preserve_backward_comp
         assert a2_v9.payload['prompt_templates']['prompt_pack_version'] == 2
         assert effective_content_plan_profile(a2_v9) == 'content-plan-v3'
         app.book_runtime.settings_for(a2_v9)
-
-        # Historical v8, v7, v6, and v5 A2 snapshots on legacy-v1 remain reproducible
-        for historical_versions in (
-            A2_CONTENT_PLAN_V8_VERSIONS,
-            A2_CONTENT_PLAN_V7_VERSIONS,
-            A2_CONTENT_PLAN_V6_VERSIONS,
-            A2_CONTENT_PLAN_V5_VERSIONS,
-        ):
-            hist_payload = thaw(a2_v9.payload)
-            hist_payload['versions'] = dict(historical_versions)
-            hist_cond = replace(a2_v9, payload=hist_payload)
-            assert effective_content_plan_profile(hist_cond) == 'content-plan-v3'
-            app.book_runtime.settings_for(hist_cond)
     finally:
         await app.aclose()
 
@@ -900,7 +882,7 @@ async def test_a2_and_continue_legacy_conditions_versions_preserve_backward_comp
             'schemas': 4,
             'prompts': 4,
         }
-        assert 'prompt_pack_version' not in legacy_help.payload['prompt_templates']
+        assert legacy_help.payload['prompt_templates']['prompt_pack_version'] == 2
         assert 'analysis_contract_version' not in legacy_help.payload['prompt_templates']
         app_help.book_runtime.settings_for(legacy_help)
     finally:
@@ -921,11 +903,45 @@ async def test_a2_and_continue_legacy_conditions_versions_preserve_backward_comp
         )
         assert legacy_a2.payload['profile'] == 'legacy-v1'
         assert legacy_a2.payload['versions'] == A2_CONTENT_PLAN_VERSIONS
-        assert 'prompt_pack_version' not in legacy_a2.payload['prompt_templates']
+        assert legacy_a2.payload['prompt_templates']['prompt_pack_version'] == 2
         assert effective_content_plan_profile(legacy_a2) == 'content-plan-v3'
         app_a2.book_runtime.settings_for(legacy_a2)
     finally:
         await app_a2.aclose()
+
+    # continue_legacy on content-plan-v3 stays resolvable for A2, explicit reader_level, and pronunciation_help
+    app_v3_legacy = build_application(
+        settings=AppSettings(
+            llm=LLMSettings(model='pinned-model', api_key='synthetic-secret', proxy_mode='direct'),
+            storage=StorageSettings(data_root=str(tmp_path / 'legacy_v3' / 'data')),
+        ),
+        llm_client=FakeLLMClient(),
+        content_plan_profile='content-plan-v3',
+    )
+    try:
+        store_imported(app_v3_legacy)
+        for kwargs in (
+            dict(reader_level='a2', pronunciation_help_enabled=False, pronunciation_variant=None),
+            dict(reader_level='b2', pronunciation_help_enabled=False, pronunciation_variant=None),
+            dict(reader_level='b1', pronunciation_help_enabled=True, pronunciation_variant='uk'),
+        ):
+            with app_v3_legacy.unit_of_work.transaction() as tx:
+                book = tx.books.get('book-1')
+                cond = app_v3_legacy.book_conditions.create(
+                    tx,
+                    book,
+                    0,
+                    continue_legacy=True,
+                    english_help=False,
+                    **kwargs,
+                )
+            assert cond.payload['profile'] == 'content-plan-v3'
+            assert 'analysis_contract_version' not in cond.payload['prompt_templates']
+            assert cond.payload['versions']['prompts'] == 3
+            assert effective_content_plan_profile(cond) == 'content-plan-v3'
+            app_v3_legacy.book_runtime.settings_for(cond)
+    finally:
+        await app_v3_legacy.aclose()
 
 
 async def test_book_conditions_sequential_analysis_default_override_and_overview_compat(tmp_path):
@@ -970,23 +986,12 @@ async def test_book_conditions_sequential_analysis_default_override_and_overview
         await app.aclose()
 
 
-def test_supported_condition_versions_v5_through_v8_and_fail_closed_checks():
+def test_supported_condition_versions_v9_and_fail_closed_checks():
     from linguary.application.book_conditions import (
-        A2_CONTENT_PLAN_V5_VERSIONS,
-        A2_CONTENT_PLAN_V6_VERSIONS,
-        A2_CONTENT_PLAN_V7_VERSIONS,
-        A2_CONTENT_PLAN_V8_VERSIONS,
         A2_CONTENT_PLAN_V9_VERSIONS,
         supported_condition_versions,
     )
 
-    assert A2_CONTENT_PLAN_V8_VERSIONS == {
-        'runtime': 1,
-        'context_builder': 6,
-        'validators': 4,
-        'schemas': 5,
-        'prompts': 8,
-    }
     assert A2_CONTENT_PLAN_V9_VERSIONS == {
         'runtime': 1,
         'context_builder': 7,
@@ -1002,10 +1007,6 @@ def test_supported_condition_versions_v5_through_v8_and_fail_closed_checks():
         analysis_contract_version=5,
     )
     assert v3_b2 == (
-        {'runtime': 1, 'context_builder': 3, 'validators': 3, 'schemas': 5, 'prompts': 5},
-        {'runtime': 1, 'context_builder': 4, 'validators': 3, 'schemas': 5, 'prompts': 6},
-        {'runtime': 1, 'context_builder': 5, 'validators': 3, 'schemas': 5, 'prompts': 7},
-        {'runtime': 1, 'context_builder': 6, 'validators': 3, 'schemas': 5, 'prompts': 8},
         {'runtime': 1, 'context_builder': 7, 'validators': 3, 'schemas': 5, 'prompts': 9},
     )
 
@@ -1015,8 +1016,7 @@ def test_supported_condition_versions_v5_through_v8_and_fail_closed_checks():
         english_help=True,
         analysis_contract_version=5,
     )
-    assert v3_a2_help[-1] == A2_CONTENT_PLAN_V9_VERSIONS
-    assert len(v3_a2_help) == 5
+    assert v3_a2_help == (A2_CONTENT_PLAN_V9_VERSIONS,)
 
     legacy_a2 = supported_condition_versions(
         'legacy-v1',
@@ -1024,13 +1024,7 @@ def test_supported_condition_versions_v5_through_v8_and_fail_closed_checks():
         english_help=False,
         analysis_contract_version=5,
     )
-    assert legacy_a2 == (
-        A2_CONTENT_PLAN_V5_VERSIONS,
-        A2_CONTENT_PLAN_V6_VERSIONS,
-        A2_CONTENT_PLAN_V7_VERSIONS,
-        A2_CONTENT_PLAN_V8_VERSIONS,
-        A2_CONTENT_PLAN_V9_VERSIONS,
-    )
+    assert legacy_a2 == (A2_CONTENT_PLAN_V9_VERSIONS,)
 
     # Rejects bool markers, unsupported contract markers, and english_help on non-v3 profiles.
     assert supported_condition_versions(

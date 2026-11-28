@@ -383,17 +383,15 @@ def test_translation_input_states_notes_budget() -> None:
 
 def test_translation_instructions_require_preserving_character_speech() -> None:
     instructions = build_context()[0].request.instructions
-    assert "ломаную грамматику" in instructions
-    assert "акцент" in instructions
-    assert "диалект" in instructions
-    assert "не выправляй" in instructions
-    assert "если перевод её не передаёт" in instructions
+    assert "диалектный регистр" in instructions
+    assert "speech_style" in instructions
+    assert "нестандартные формы оригинала" in instructions
 
 
 def test_translation_instructions_forbid_plot_retelling_notes() -> None:
     instructions = build_context()[0].request.instructions
-    assert "не пересказывает сюжет" in instructions
-    assert "уже переданы переводом" in instructions
+    assert "а не пересказывай сюжет" in instructions
+    assert "смысл неясен из готового перевода" in instructions
 
 
 def test_context_carries_blocks_under_aliases_with_their_treatment() -> None:
@@ -1216,13 +1214,11 @@ def test_notes_only_context_has_no_byr_entries() -> None:
 
 def test_note_with_new_language_fact_is_allowed() -> None:
     instructions = build_context()[0].request.instructions
-    assert "новый языковой или культурный факт того же отрывка допустим" in instructions
-    assert "made/make a grab at" in instructions
-    assert "sheath/armour" in instructions
+    assert "допустим только принципиально новый языковой факт" in instructions
 
 
 def test_mixed_cultural_note_cannot_retell_plot() -> None:
-    assert "культурная справка не оправдывает пересказ сюжета" in build_context()[0].request.instructions
+    assert "а не пересказывай сюжет" in build_context()[0].request.instructions
 
 
 def test_saved_speech_instruction_is_subordinate_to_natural_rendering() -> None:
@@ -1231,8 +1227,8 @@ def test_saved_speech_instruction_is_subordinate_to_natural_rendering() -> None:
     assert saved in text
     assert "сохранённые указания главы подчинены этому принципу" in text
     instructions = build_context()[0].request.instructions
-    assert "без искусственной имитации" in instructions
-    assert "не переноси приёмы одного персонажа на остальных" in instructions
+    assert "фольклорного лубка" in instructions
+    assert "современного сленга" in instructions
 
 
 @pytest.mark.parametrize("method", ["for_translation_unit", "for_block_regeneration"])
@@ -1244,15 +1240,13 @@ def test_regeneration_preserves_own_authorial_tail_and_line_count(method: str) -
     context = getattr(ContextBuilder(), method)(document=make_document(section), section=section,
         unit=unit, analysis=make_analysis(unit), glossary=make_snapshot())
     assert target.text in context.request.input_text
-    for requirement in ("ровно исходное число непустых строк", "весь собственный текст блока", "авторское окончание", "не удаляй окончание ради числа строк"):
+    for requirement in ("ровно исходное число непустых строк", "не выбрасывай авторское окончание ради числа строк"):
         assert requirement in context.request.instructions
 
 
 def test_note_claim_requires_observable_translation_feature() -> None:
     instructions = build_context()[0].request.instructions
-    assert "наблюдаемое основание в самом переводе" in instructions
-    assert "может описывать особенность оригинала" in instructions
-    assert "Гладкий перевод без этой особенности" in instructions
+    assert "не описывая приёмы перевода и не утверждая, что особенность речи сохранена в переводе" in instructions
 
 
 def test_v2_plan_requires_explicit_profile_and_owned_anchors():
@@ -1667,8 +1661,8 @@ def test_translation_instructions_preserve_escaped_newline_literal() -> None:
         translation_unit_instructions(source_language="en", target_language="ru"),
         block_regeneration_instructions(source_language="en", target_language="ru"),
     ):
-        assert r"перенос строки (\n) внутри translated_text допустим" in instructions
-        assert "перенос строки (\n) внутри translated_text допустим" not in instructions
+        assert r"— Реплика!\nАвторское предложение." in instructions
+        assert "— Реплика!\nАвторское предложение." not in instructions
 
 
 def test_translation_context_evaluates_input_without_neighbours_lazily(
@@ -2632,10 +2626,14 @@ def test_poem_instruction_requires_line_and_stanza_preservation() -> None:
     )
     translation_base = translation_unit_instructions(source_language="en", target_language="ru")
     regeneration_base = block_regeneration_instructions(source_language="en", target_language="ru")
-    assert translated.request.instructions == translation_base + "\n\n" + _POEM_TRANSLATION_RULE
-    assert regenerated.request.instructions == regeneration_base + "\n\n" + _POEM_TRANSLATION_RULE
+    assert translated.request.instructions == translation_base
+    assert regenerated.request.instructions == regeneration_base
+    assert _POEM_TRANSLATION_RULE in translated.request.input_text
+    assert _POEM_TRANSLATION_RULE in regenerated.request.input_text
     assert _SEGMENT_TRANSLATION_RULE not in translated.request.instructions
     assert _SEGMENT_TRANSLATION_RULE not in regenerated.request.instructions
+    assert _SEGMENT_TRANSLATION_RULE not in translated.request.input_text
+    assert _SEGMENT_TRANSLATION_RULE not in regenerated.request.input_text
     assert poem_text in translated.request.input_text
     assert "[b1.1]" not in translated.request.input_text
     assert poem_text in regenerated.request.input_text

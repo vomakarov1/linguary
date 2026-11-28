@@ -413,7 +413,7 @@ async def test_pronunciation_candidate_mode_pinned_to_conditions(tmp_path):
         await regenerate(app, document.sections[0].blocks[0].id)
         assert fake.scripted_requests[-1].pronunciation_candidates_version == 1
         assert conditions.payload['prompt_templates']['pronunciation_processing'] in fake.scripted_requests[-1].instructions
-        assert 'Уровень читателя: b2.' in fake.scripted_requests[-1].instructions
+        assert 'уровень читателя: b2' in fake.scripted_requests[-1].instructions
     finally:
         await app.aclose()
 

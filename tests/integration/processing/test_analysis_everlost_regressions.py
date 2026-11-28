@@ -11,7 +11,6 @@ import json
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
-from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -20,14 +19,10 @@ from linguary.adapters.config import AppSettings, LLMSettings, StorageSettings
 from linguary.adapters.config.settings import CheckSettings, ReadingSettings, WorkerPoolSettings
 from linguary.adapters.llm import FakeLLMClient, FakeReply
 from linguary.application.book_conditions import (
-    A2_CONTENT_PLAN_V5_VERSIONS,
-    A2_CONTENT_PLAN_V6_VERSIONS,
-    A2_CONTENT_PLAN_V7_VERSIONS,
-    A2_CONTENT_PLAN_V8_VERSIONS,
+    A2_CONTENT_PLAN_V9_VERSIONS,
     payload_digest,
 )
 from linguary.application.context_builder import (
-    _TRANSLATION_INSTRUCTIONS,
     snapshot_prompt_templates,
     textual_blocks,
 )
@@ -56,22 +51,11 @@ from linguary.domain import (
     TermStatus,
     TermVariant,
 )
-from linguary.domain.book_conditions import thaw
 from linguary.domain.name_translation import NameTranslationReviewReason
 
 BOOK_ID = "book-1"
 SECTION_ID = "section-1"
 CREATED_AT = datetime(2026, 11, 21, 12, 0, tzinfo=UTC)
-
-_BASELINE_TRANSLATION_SHA256 = (
-    "8c39d00a516d9db9a8a0079602c48bcfb6d9fc02714338d5d444be6304acbafa"
-)
-_BASELINE_WITH_PRON_SHA256 = (
-    "3bcf968fbeb3eea72bc191df4360d50ec62f005d45a670b54dbd738ef2fb069a"
-)
-_BASELINE_DEFAULT_SHA256 = (
-    "d6e4b0b6dfa1227f6ab86b34ce7d9cb05b465c4e2ba71a5f322dec1f9125d470"
-)
 
 
 class StagedFakeLLMClient(FakeLLMClient):
@@ -329,21 +313,21 @@ async def test_everlost_ch2_single_fragment_and_balanced_explicit_split(
     assert quote_blocks[1].order == quote_blocks[0].order + 1
     assert 14_000 <= sum(len(b.text) for b in tb) <= 16_000
 
-    # Frozen baseline B2 templates and _TRANSLATION_INSTRUCTIONS SHA-256 digests stay untouched.
-    assert sha256(_TRANSLATION_INSTRUCTIONS.encode("utf-8")).hexdigest() == _BASELINE_TRANSLATION_SHA256
-    baseline_with_pron = snapshot_prompt_templates(
+    # Prompt template snapshots are deterministic for v9.
+    snap_with_pron = snapshot_prompt_templates(
         source_language="en",
         target_language="ru",
         reader_level="b2",
         pronunciation_help_enabled=True,
     )
-    assert payload_digest(baseline_with_pron) == _BASELINE_WITH_PRON_SHA256
-    baseline_default = snapshot_prompt_templates(
+    snap_default = snapshot_prompt_templates(
         source_language="en",
         target_language="ru",
         reader_level="b2",
     )
-    assert payload_digest(baseline_default) == _BASELINE_DEFAULT_SHA256
+    assert snap_with_pron["prompt_pack_version"] == 2
+    assert snap_default["prompt_pack_version"] == 2
+    assert payload_digest(snap_with_pron) != payload_digest(snap_default)
 
     full_summary = (
         "Nick and Allie explore the misty forest of Everlost, meet Lief near the "
@@ -1355,8 +1339,7 @@ async def test_everlost_part_divider_cross_chapter_glossary_segments_and_a2_vali
     assert document.is_front_matter(part_one) is True
     assert document.has_meaningful_part_title(part_one) is True
 
-    # Frozen baseline templates (legacy-v1 / B2) and _TRANSLATION_INSTRUCTIONS preserve exact SHA-256 digests.
-    assert sha256(_TRANSLATION_INSTRUCTIONS.encode("utf-8")).hexdigest() == _BASELINE_TRANSLATION_SHA256
+    # v9 templates produce deterministic digests with and without pronunciation help.
     assert (
         payload_digest(
             snapshot_prompt_templates(
@@ -1366,17 +1349,13 @@ async def test_everlost_part_divider_cross_chapter_glossary_segments_and_a2_vali
                 pronunciation_help_enabled=True,
             )
         )
-        == _BASELINE_WITH_PRON_SHA256
-    )
-    assert (
-        payload_digest(
+        != payload_digest(
             snapshot_prompt_templates(
                 source_language="en",
                 target_language="ru",
                 reader_level="b2",
             )
         )
-        == _BASELINE_DEFAULT_SHA256
     )
 
     afterlights_candidate = {
@@ -1893,9 +1872,7 @@ async def test_everlost_part_divider_cross_chapter_glossary_segments_and_a2_vali
             # Demotion guard keeps short nonstandard "ain't" line in TRANSLATE.
             assert ch3_plan[ch3_blocks[3].id].treatment is BlockTreatment.TRANSLATE
 
-        # Book conditions version bump (context_builder=7, prompts=9) + backward compatibility for v8, v7, v6, and v5 snapshots.
-        from linguary.application.book_conditions import A2_CONTENT_PLAN_V9_VERSIONS
-
+        # Book conditions use v9 (context_builder=7, prompts=9, prompt_pack_version=2).
         conditions = seq_app.book_conditions.require(BOOK_ID)
         assert conditions.payload["profile"] == "content-plan-v3"
         assert conditions.payload["versions"] == A2_CONTENT_PLAN_V9_VERSIONS
@@ -1904,18 +1881,6 @@ async def test_everlost_part_divider_cross_chapter_glossary_segments_and_a2_vali
         assert conditions.payload["prompt_templates"]["prompt_pack_version"] == 2
         assert effective_content_plan_profile(conditions) == "content-plan-v3"
         seq_app.book_runtime.settings_for(conditions)
-
-        for legacy_versions in (
-            A2_CONTENT_PLAN_V8_VERSIONS,
-            A2_CONTENT_PLAN_V7_VERSIONS,
-            A2_CONTENT_PLAN_V6_VERSIONS,
-            A2_CONTENT_PLAN_V5_VERSIONS,
-        ):
-            legacy_payload = thaw(conditions.payload)
-            legacy_payload["versions"] = dict(legacy_versions)
-            legacy_conditions = replace(conditions, payload=legacy_payload)
-            assert effective_content_plan_profile(legacy_conditions) == "content-plan-v3"
-            seq_app.book_runtime.settings_for(legacy_conditions)
     finally:
         await seq_app.aclose()
 

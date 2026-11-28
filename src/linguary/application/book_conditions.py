@@ -18,10 +18,6 @@ from linguary.domain import BookStatus
 PRONUNCIATION_VERSIONS = {'selection_policy': 2, 'form_rules': 1,
     'source': 'ipa-dict@972cd67dd5f96bc5660e28070cde26e3928abcd7:parser-1'}
 A2_CONTENT_PLAN_VERSIONS = {'runtime': 1, 'context_builder': 3, 'validators': 4, 'schemas': 3, 'prompts': 3}
-A2_CONTENT_PLAN_V5_VERSIONS = {'runtime': 1, 'context_builder': 3, 'validators': 4, 'schemas': 5, 'prompts': 5}
-A2_CONTENT_PLAN_V6_VERSIONS = {'runtime': 1, 'context_builder': 4, 'validators': 4, 'schemas': 5, 'prompts': 6}
-A2_CONTENT_PLAN_V7_VERSIONS = {'runtime': 1, 'context_builder': 5, 'validators': 4, 'schemas': 5, 'prompts': 7}
-A2_CONTENT_PLAN_V8_VERSIONS = {'runtime': 1, 'context_builder': 6, 'validators': 4, 'schemas': 5, 'prompts': 8}
 A2_CONTENT_PLAN_V9_VERSIONS = {'runtime': 1, 'context_builder': 7, 'validators': 4, 'schemas': 5, 'prompts': 9}
 
 _PROFILE_SCHEMAS = {'legacy-v1': 1, 'content-plan-v2': 2, 'content-plan-v3': 3}
@@ -49,18 +45,10 @@ def supported_condition_versions(
         if profile == 'content-plan-v3':
             validators_version = 4 if reader_level == 'a2' else 3
             return (
-                {'runtime': 1, 'context_builder': 3, 'validators': validators_version, 'schemas': 5, 'prompts': 5},
-                {'runtime': 1, 'context_builder': 4, 'validators': validators_version, 'schemas': 5, 'prompts': 6},
-                {'runtime': 1, 'context_builder': 5, 'validators': validators_version, 'schemas': 5, 'prompts': 7},
-                {'runtime': 1, 'context_builder': 6, 'validators': validators_version, 'schemas': 5, 'prompts': 8},
                 {'runtime': 1, 'context_builder': 7, 'validators': validators_version, 'schemas': 5, 'prompts': 9},
             )
         if profile == 'legacy-v1' and reader_level == 'a2' and not english_help:
             return (
-                dict(A2_CONTENT_PLAN_V5_VERSIONS),
-                dict(A2_CONTENT_PLAN_V6_VERSIONS),
-                dict(A2_CONTENT_PLAN_V7_VERSIONS),
-                dict(A2_CONTENT_PLAN_V8_VERSIONS),
                 dict(A2_CONTENT_PLAN_V9_VERSIONS),
             )
         return ()
@@ -229,7 +217,7 @@ class BookConditionsService:
                 source_language=book.source_language, target_language=book.target_language,
                 reader_level=payload.get('reader_level', 'b1'), profile=payload.get('profile', 'legacy-v1'),
                 validators_version=payload.get('versions', {}).get('validators', 1),
-                prompt_pack_version=1,
+                analysis_contract_version=None,
             )
             payload['prompt_sha256'] = payload_digest(payload['prompt_templates'])
         if reader_level is not None and reader_level not in {'a2', 'b1', 'b2', 'c1'}:
@@ -263,9 +251,9 @@ class BookConditionsService:
                 payload['versions'] = dict(A2_CONTENT_PLAN_VERSIONS)
             elif profile == 'content-plan-v3':
                 contract_v5 = payload.get('prompt_templates', {}).get('analysis_contract_version') == 5
-                payload['versions'] = {'runtime': 1, 'context_builder': 3,
+                payload['versions'] = {'runtime': 1, 'context_builder': 7 if contract_v5 else 3,
                     'validators': 4 if payload['reader_level'] == 'a2' else 3,
-                    'schemas': 5 if contract_v5 else 3, 'prompts': 5 if contract_v5 else 3}
+                    'schemas': 5 if contract_v5 else 3, 'prompts': 9 if contract_v5 else 3}
         effective_v3 = (profile == 'content-plan-v3'
                         or (profile == 'legacy-v1' and payload['reader_level'] == 'a2'
                         and not english_help))
@@ -283,8 +271,7 @@ class BookConditionsService:
                 pronunciation_help_enabled=pronunciation_help_enabled,
                 validators_version=validators_version,
                 name_translation_policy=payload.get('name_translation_policy'),
-                analysis_contract_version=analysis_contract_version,
-                prompt_pack_version=1 if continue_legacy else None)
+                analysis_contract_version=analysis_contract_version)
             payload['prompt_sha256'] = payload_digest(payload['prompt_templates'])
         payload['source_sha256'] = self.source_digest(book) if source_sha256 is None else source_sha256
         conditions = BookConditions(str(uuid4()), book.id, 1 if previous is None else previous.revision + 1,

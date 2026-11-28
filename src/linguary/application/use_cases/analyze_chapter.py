@@ -677,7 +677,7 @@ class AnalyzeChapter:
             seq_active, par_batch, seed_active = self._loaded_run_mode.get()
             raw_versions = dependencies.get('versions') if isinstance(dependencies, Mapping) else None
             raw_prompts_v = raw_versions.get('prompts') if isinstance(raw_versions, Mapping) else None
-            prompts_version = raw_prompts_v if type(raw_prompts_v) is int else 8
+            prompts_version = raw_prompts_v if type(raw_prompts_v) is int else 9
             narrative_input_ctx = build_narrative_input_context(
                 sequential_analysis=seq_active,
                 parallel_batch=par_batch,

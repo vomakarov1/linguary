@@ -13,7 +13,7 @@ from linguary.domain.name_translation import NameTranslationPolicy
 def compact_treatment_guidance(reader_level: str, *, target_language: str = "ru") -> str:
     """Compact level-specific treatment selection matrix for v9 analysis prompts."""
     del target_language
-    level = reader_level.strip().lower()
+    level = (reader_level or "b2").strip().lower()
     if level == "a2":
         return "\n".join(
             [
@@ -139,7 +139,7 @@ def _treatment_plan_section(reader_level: str, *, target_language: str) -> str:
 
 
 def _standard_difficulties_bullets(reader_level: str) -> list[str]:
-    level = reader_level.strip().lower()
+    level = (reader_level or "b2").strip().lower()
     help_kind_rule = (
         "  - Для TRANSLATE и READ_AS_IS используй только help_kind=\"explanation\"; lexical_hint допустим только в GLOSSARY_ONLY."
         if level == "a2"
@@ -169,7 +169,7 @@ def _standard_difficulties_bullets(reader_level: str) -> list[str]:
 
 
 def _english_help_difficulties_bullets(reader_level: str) -> list[str]:
-    level = reader_level.strip().lower()
+    level = (reader_level or "b2").strip().lower()
     level_upper = level.upper()
     lines = [
         "- Поля каждой трудности: id, anchors [{block_id, quote, start, end}], owner_block_id, kind (vocabulary, grammar, idiom, cultural_reference, speech_style, false_friend, semantic_relation, wordplay, parody), priority (critical, useful), help_kind (explanation, lexical_hint), required_points [{id, description}].",
@@ -259,7 +259,7 @@ def pedagogical_english_help_prompt(
     target_language: str = "ru",
 ) -> str:
     """Build compact v9 Pedagogical pass instructions for English Help mode."""
-    level = reader_level.strip().lower()
+    level = (reader_level or "b2").strip().lower()
     sections = [
         f"Проход pedagogical-v1 в режиме English Help ({source_language}, уровень читателя: {level.upper()}).\n"
         "Принятые повествовательные факты и решения глоссария обязательны. "
@@ -303,7 +303,7 @@ def pedagogical_prompt(
             reader_level,
             target_language=target_language,
         )
-    level = reader_level.strip().lower()
+    level = (reader_level or "b2").strip().lower()
     byr_body = (
         "- Верни before_you_read: []. Все трудные места планируй для language_notes под абзацем."
         if level == "a2"
@@ -348,7 +348,7 @@ def monolithic_v5_prompt(
     name_policy: NameTranslationPolicy | None = None,
 ) -> str:
     """Build deduplicated v9 Monolithic CHAPTER_ANALYSIS v5 prompt (staged_analysis=False)."""
-    level = reader_level.strip().lower()
+    level = (reader_level or "b2").strip().lower()
     eh_suffix = ", режим English Help" if english_help else ""
     if scope == "fragment":
         scope_line = (

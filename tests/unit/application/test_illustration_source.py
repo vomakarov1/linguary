@@ -1074,108 +1074,108 @@ async def test_source_hash_matches_core_for_sequential_parallel_and_seed(
         assert snap.ready is True
 
 
-def test_v6_vs_v7_enforces_name_policy_and_gender_subject(tmp_path: Path) -> None:
-    # Build a narrative response whose candidate violates V7 meaning policy (transparent=True with chosen_method='sound').
-    for prompts_ver, expect_ready in ((6, True), (7, False)):
-        sub = tmp_path / f"v{prompts_ver}"
-        sub.mkdir()
-        uow = _make_uow(sub)
-        _, doc, cond, _ = _seed_book_and_conditions(
-            uow,
-            sub,
-            name_strategy="meaning",
-            prompts_version=prompts_ver,
-            doc=_make_doc("book-1", sections=(_make_doc("book-1").ordered_sections[0],)),
-        )
-        payload = cond.payload
-        policy = NameTranslationPolicy(**payload["name_translation_policy"])
-        ctx_builder = ContextBuilder(
-            content_plan_profile=payload["profile"],
-            prompt_templates=payload["prompt_templates"],
-            name_translation_policy=policy,
-            reader_level=payload["reader_level"],
-            language_notes_per_chapter=payload["checks"]["language_notes_per_chapter"],
-        )
-        sec = doc.ordered_sections[0]
-        blk = sec.ordered_blocks[0]
-        resp = NarrativeAnalysisResponse(
-            translation_instructions="Сохранять спокойный ритм.",
-            chapter_summary="Alice steps into the quiet stone hall with a lantern at dusk.",
-            glossary_candidates=(
-                GlossaryCandidateResponse(
-                    source_text="Silverbrook",
-                    type=ConceptType.PLACE,
-                    suggested_translation="Силвербрук",
-                    confidence=0.9,
-                    model_flagged_review=False,
-                    note="",
-                    name_translation_assessment=NameTranslationAssessment(
-                        applied_method=NameTranslationMethod.SOUND,
-                        eligible_without_review=True,
-                        review_reasons=(),
-                        rationale="Transliterated despite transparent meaning.",
-                        opaque_name=False,
-                    ),
+def test_v9_enforces_name_policy_and_gender_subject(tmp_path: Path) -> None:
+    # Build a narrative response whose candidate violates name policy (transparent with chosen_method='sound').
+    prompts_ver = 9
+    sub = tmp_path / f"v{prompts_ver}"
+    sub.mkdir()
+    uow = _make_uow(sub)
+    _, doc, cond, _ = _seed_book_and_conditions(
+        uow,
+        sub,
+        name_strategy="meaning",
+        prompts_version=prompts_ver,
+        doc=_make_doc("book-1", sections=(_make_doc("book-1").ordered_sections[0],)),
+    )
+    payload = cond.payload
+    policy = NameTranslationPolicy(**payload["name_translation_policy"])
+    ctx_builder = ContextBuilder(
+        content_plan_profile=payload["profile"],
+        prompt_templates=payload["prompt_templates"],
+        name_translation_policy=policy,
+        reader_level=payload["reader_level"],
+        language_notes_per_chapter=payload["checks"]["language_notes_per_chapter"],
+    )
+    sec = doc.ordered_sections[0]
+    blk = sec.ordered_blocks[0]
+    resp = NarrativeAnalysisResponse(
+        translation_instructions="Сохранять спокойный ритм.",
+        chapter_summary="Alice steps into the quiet stone hall with a lantern at dusk.",
+        glossary_candidates=(
+            GlossaryCandidateResponse(
+                source_text="Silverbrook",
+                type=ConceptType.PLACE,
+                suggested_translation="Силвербрук",
+                confidence=0.9,
+                model_flagged_review=False,
+                note="",
+                name_translation_assessment=NameTranslationAssessment(
+                    applied_method=NameTranslationMethod.SOUND,
+                    eligible_without_review=True,
+                    review_reasons=(),
+                    rationale="Transliterated despite transparent meaning.",
+                    opaque_name=False,
                 ),
             ),
-            scenes=(
-                QuotedSceneResponse(
-                    start_block_id=blk.id,
-                    end_block_id=blk.id,
-                    summary="Алиса проходит по каменному залу при свете фонаря.",
-                    location="Каменный зал",
-                    participants=("Алиса",),
-                    visual_facts=(
-                        QuotedSceneVisualFactResponse(
-                            subject="Алиса",
-                            detail="держит бледный фонарь в руке",
-                            anchor=QuotedSourceAnchorResponse(
-                                block_id=blk.id, quote=blk.text[:15], start=0, end=15
-                            ),
+        ),
+        scenes=(
+            QuotedSceneResponse(
+                start_block_id=blk.id,
+                end_block_id=blk.id,
+                summary="Алиса проходит по каменному залу при свете фонаря.",
+                location="Каменный зал",
+                participants=("Алиса",),
+                visual_facts=(
+                    QuotedSceneVisualFactResponse(
+                        subject="Алиса",
+                        detail="держит бледный фонарь в руке",
+                        anchor=QuotedSourceAnchorResponse(
+                            block_id=blk.id, quote=blk.text[:15], start=0, end=15
                         ),
                     ),
                 ),
             ),
-        )
-        encoded = encode_pass(resp)
-        encoded["input_suggestions"] = []
-        encoded["input_context"] = {
-            "schema_version": 1,
-            "sequential_analysis": True,
-            "parallel_batch": False,
-            "seed_active": False,
-            "user_decisions": [],
-            "nonbinding_suggestions": [],
-            "prompts_version": prompts_ver,
-        }
-        input_sha = ctx_builder.narrative_input_sha256(
-            doc,
-            sec,
-            (),
-            (),
-            (),
-            model_dependencies=_pass_model_dependencies(payload, AnalysisPassKind.NARRATIVE),
-            max_fragment_blocks=narrative_max_fragment_blocks_for(payload["llm_parameters"]),
-        )
-        with uow.transaction() as tx:
-            tx.analyses.save_pass(
-                AnalysisPassResult(
-                    id=f"p-v{prompts_ver}",
-                    book_id="book-1",
-                    section_id="sec-1",
-                    pass_kind=AnalysisPassKind.NARRATIVE,
-                    scope_key="",
-                    input_sha256=input_sha,
-                    output_sha256=canonical_sha(encoded),
-                    conditions_id=cond.id,
-                    attempt_id=None,
-                    payload=encoded,
-                )
+        ),
+    )
+    encoded = encode_pass(resp)
+    encoded["input_suggestions"] = []
+    encoded["input_context"] = {
+        "schema_version": 1,
+        "sequential_analysis": True,
+        "parallel_batch": False,
+        "seed_active": False,
+        "user_decisions": [],
+        "nonbinding_suggestions": [],
+        "prompts_version": prompts_ver,
+    }
+    input_sha = ctx_builder.narrative_input_sha256(
+        doc,
+        sec,
+        (),
+        (),
+        (),
+        model_dependencies=_pass_model_dependencies(payload, AnalysisPassKind.NARRATIVE),
+        max_fragment_blocks=narrative_max_fragment_blocks_for(payload["llm_parameters"]),
+    )
+    with uow.transaction() as tx:
+        tx.analyses.save_pass(
+            AnalysisPassResult(
+                id=f"p-v{prompts_ver}",
+                book_id="book-1",
+                section_id="sec-1",
+                pass_kind=AnalysisPassKind.NARRATIVE,
+                scope_key="",
+                input_sha256=input_sha,
+                output_sha256=canonical_sha(encoded),
+                conditions_id=cond.id,
+                attempt_id=None,
+                payload=encoded,
             )
-        source = _make_source()
-        with uow.read_transaction() as tx:
-            snap = source.snapshot(tx, "book-1")
-            assert snap.ready is expect_ready
+        )
+    source = _make_source()
+    with uow.read_transaction() as tx:
+        snap = source.snapshot(tx, "book-1")
+        assert snap.ready is False
 
 
 async def test_replaced_narrative_revokes_sealed_generation(tmp_path: Path) -> None:

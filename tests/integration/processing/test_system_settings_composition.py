@@ -196,7 +196,6 @@ async def test_owned_client_is_prepared_without_network_and_closed(tmp_path):
 
 
 async def test_runtime_rebuild_preserves_content_plan_profile(tmp_path):
-    from linguary.application.context_builder import CONTENT_PLAN_PROMPT_VERSION
     from linguary.domain import BookMetadata, CanonicalDocument, DocumentSection, DocumentBlock, BlockType, SupportStatus, SourceReference
     app = build_application(settings=settings(tmp_path), llm_client=FakeLLMClient(), content_plan_profile='content-plan-v2')
     try:
@@ -206,6 +205,6 @@ async def test_runtime_rebuild_preserves_content_plan_profile(tmp_path):
         app.runtime_settings.publish(app.runtime_settings.prepare(candidate_settings(app.settings, SystemSettingsUpdate(**overrides()))), 1)
         context = app.runtime_settings.current.analysis._analyze_chapter._context_builder.for_chapter_analysis(document=document, section=section)
         assert context.request.contract_version == 2
-        assert CONTENT_PLAN_PROMPT_VERSION in context.request.instructions
+        assert "treatment_plan" in context.request.instructions
     finally:
         await app.aclose()

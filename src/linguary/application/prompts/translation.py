@@ -33,7 +33,7 @@ def translation_prompt(
     name_policy: NameTranslationPolicy | None = None,
 ) -> str:
     """Build deduplicated v9 translation/regeneration system instructions."""
-    level = reader_level.strip().lower()
+    level = (reader_level or "b2").strip().lower()
     tgt_is_ru = base_language_code(target_language) == "ru"
     scope_text = _REGENERATION_SCOPE_V9 if scope == "regeneration" else _UNIT_SCOPE_V9
     segment_dash_rule = (
@@ -94,7 +94,7 @@ def english_help_translation_prompt(
     target_language: str = "ru",
 ) -> str:
     """Build compact v9 system instructions for English Help block processing."""
-    level = reader_level.strip().lower()
+    level = (reader_level or "b2").strip().lower()
     return "\n".join(
         [
             f"Режим English Help (чтение на языке оригинала с точечной помощью, уровень: {level.upper()}).",

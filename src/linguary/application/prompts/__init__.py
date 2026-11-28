@@ -1,4 +1,4 @@
-"""Modular prompt builders (v9 / prompt_pack_version=2) and frozen legacy-v1 constants."""
+"""Modular prompt builders (v9 / prompt_pack_version=2)."""
 
 from __future__ import annotations
 
@@ -12,21 +12,6 @@ from linguary.application.prompts.analysis import (
     pedagogical_prompt,
 )
 from linguary.application.prompts.illustrations import _STAGE_INSTRUCTIONS
-from linguary.application.prompts.legacy_frozen import (
-    _ANALYSIS_INSTRUCTIONS,
-    _BEFORE_YOU_READ_GUIDANCE,
-    _CONTENT_PLAN_ANALYSIS,
-    _CONTENT_PLAN_PROCESSING,
-    _FRAGMENT_SCOPE,
-    _FRAGMENT_SUMMARY,
-    _LEGACY_B2_TREATMENT_GUIDANCE,
-    _REGENERATION_SCOPE,
-    _TRANSLATION_INSTRUCTIONS,
-    _UNIT_SCOPE,
-    _WHOLE_CHAPTER_SCOPE,
-    _WHOLE_CHAPTER_SUMMARY,
-    legacy_pronunciation_processing,
-)
 from linguary.application.prompts.shared import (
     base_language_code,
     dialogue_and_style_rules,
@@ -46,6 +31,9 @@ from linguary.application.prompts.translation import (
 from linguary.domain.name_translation import NameTranslationPolicy
 
 
+_UNSET: Any = object()
+
+
 def build_v9_prompt_templates(
     *,
     source_language: str,
@@ -54,13 +42,13 @@ def build_v9_prompt_templates(
     english_help: bool = False,
     name_policy: NameTranslationPolicy | None = None,
     pronunciation_help_enabled: bool = False,
-    pronunciation_level: str | None = None,
+    pronunciation_level: Any = _UNSET,
+    analysis_contract_version: int | None = 5,
 ) -> dict[str, Any]:
     """Build the immutable prompt_templates snapshot for v9 (`prompt_pack_version=2`)."""
     level = (reader_level or "b2").strip().lower()
     result: dict[str, Any] = {
         "prompt_pack_version": 2,
-        "analysis_contract_version": 5,
         "narrative_analysis": narrative_prompt(
             source_language,
             target_language,
@@ -103,6 +91,8 @@ def build_v9_prompt_templates(
             name_policy=name_policy,
         ),
     }
+    if analysis_contract_version is not None:
+        result["analysis_contract_version"] = analysis_contract_version
     if english_help:
         result["english_help"] = f"enabled for {level.upper()}"
         result["english_help_processing"] = english_help_translation_prompt(
@@ -117,25 +107,13 @@ def build_v9_prompt_templates(
     if pronunciation_help_enabled:
         result["pronunciation_candidates_version"] = 1
         result["pronunciation_processing"] = pronunciation_candidates_rule(
-            pronunciation_level if pronunciation_level is not None else reader_level
+            reader_level if pronunciation_level is _UNSET else pronunciation_level
         )
     return result
 
 
 __all__ = [
-    "_ANALYSIS_INSTRUCTIONS",
-    "_BEFORE_YOU_READ_GUIDANCE",
-    "_CONTENT_PLAN_ANALYSIS",
-    "_CONTENT_PLAN_PROCESSING",
-    "_FRAGMENT_SCOPE",
-    "_FRAGMENT_SUMMARY",
-    "_LEGACY_B2_TREATMENT_GUIDANCE",
-    "_REGENERATION_SCOPE",
     "_STAGE_INSTRUCTIONS",
-    "_TRANSLATION_INSTRUCTIONS",
-    "_UNIT_SCOPE",
-    "_WHOLE_CHAPTER_SCOPE",
-    "_WHOLE_CHAPTER_SUMMARY",
     "base_language_code",
     "build_v9_prompt_templates",
     "compact_treatment_guidance",
@@ -143,7 +121,6 @@ __all__ = [
     "english_help_level_guidance",
     "english_help_reliability_v2",
     "english_help_translation_prompt",
-    "legacy_pronunciation_processing",
     "monolithic_v5_prompt",
     "name_policy_rules",
     "narrative_prompt",

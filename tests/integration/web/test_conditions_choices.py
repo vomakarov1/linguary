@@ -268,9 +268,9 @@ def test_pronunciation_form_keeps_existing_conditions(configured_client, configu
 
 
 def test_c1_reader_level_supported_in_conditions_and_english_help(configured_client, configured_application):
-    from linguary.application.reader_text import learner_instructions
+    from linguary.application.prompts import compact_treatment_guidance
 
-    assert "C1" in learner_instructions("c1")
+    assert "C1" in compact_treatment_guidance("c1")
 
     scenario = legacy_book(configured_application)
     form = reanalyze_form(configured_client, scenario)

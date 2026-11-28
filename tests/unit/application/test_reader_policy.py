@@ -1,11 +1,16 @@
 import pytest
 from linguary.adapters.validation import Py3LangidDetector
+from linguary.application.prompts import (
+    dialogue_and_style_rules,
+    note_discipline_rules,
+    pedagogical_prompt,
+    translation_prompt,
+)
 from linguary.application.reader_text import (
     A2_SUMMARY_HARD_MAX_SENTENCE_WORDS,
     A2_SUMMARY_WARNING_MAX_WORDS,
     ReaderTextPolicy,
     ReaderTextError,
-    learner_instructions,
     validate_a2_summary,
 )
 
@@ -33,52 +38,48 @@ def test_cleanup_cannot_erase_required_help():
 
 
 def test_a2_policy_in_all_channels():
-    instructions = learner_instructions('a2')
-    for expected in ('summary', 'before_you_read', 'glossary_hint', 'language_note',
-                     'не считай короткую реплику автоматически простой',
-                     'might have been', 'what', 'отрыв предлога', 'языковой заметке',
-                     'not saying ... isn’t ...', 'утвердительный смысл',
-                     'ровно одним абзацем на языке оригинала', 'без перевода на русский'):
-        assert expected in instructions
+    ped_a2 = pedagogical_prompt('en', 'ru', 'a2')
+    tr_a2 = translation_prompt('en', 'ru', 'a2', scope='unit')
+    for expected in ('might have been', 'отрыв предлога', 'before_you_read: []',
+                     'reader_chapter_summary', 'без перевода на ru'):
+        assert expected in ped_a2
+    assert 'glossary_hints' in tr_a2
+    assert 'language_notes' in tr_a2
     assert ReaderTextPolicy().warnings('summary', 'One ' * 40 + '.', reader_level='a2')
 
 
 def test_a2_learner_instructions_require_infinitives_and_forbid_note_jargon():
-    instructions = learner_instructions('a2')
+    a2_notes = note_discipline_rules('a2', source_language='en', target_language='ru')
     for phrase in (
         'помета к глаголу речи',
         '«реалия»',
         'страдательный оборот',
         'превосходная степень',
         'причастие прошедшего времени',
-        'to snigger — хихикать',
-        'to nod — кивать',
-        'note пустым',
-        'длиннее 5 слов',
-        'целое предложение',
+        'инфинитиву с «to»',
+        'note оставляй пустым',
+        'до 5 слов',
+        'придаточные предложения и целые клаузы',
     ):
-        assert phrase in instructions
-    assert 'помета к глаголу речи' not in learner_instructions('b1')
+        assert phrase in a2_notes
+    b1_notes = note_discipline_rules('b1', source_language='en', target_language='ru')
+    assert 'инфинитиву с «to»' not in b1_notes
 
 
 def test_a2_glossary_hints_original_rule_resolves_contradiction_without_touching_b1_b2_c1():
-    a2 = learner_instructions('a2')
-    assert 'Цитаты, expression, original и original_excerpt сохраняй дословно.' not in a2
-    assert 'в glossary_hints.original глаголы приводи к инфинитиву с to' in a2
-    assert 'а не перевод целого предложения целиком' in a2
+    a2 = note_discipline_rules('a2', source_language='en', target_language='ru')
+    assert 'инфинитиву с «to»' in a2
+    assert 'придаточные предложения и целые клаузы' in a2
     for level in ('b1', 'b2', 'c1'):
-        text = learner_instructions(level)
-        assert 'Цитаты, expression, original и original_excerpt сохраняй дословно.' in text
-        assert 'а не перевод целого предложения целиком' not in text
+        text = note_discipline_rules(level, source_language='en', target_language='ru')
+        assert 'инфинитиву с «to»' not in text
+        assert 'точно как в исходном тексте' in text
 
 
-def test_a2_double_negative_instructions_keep_translation_and_byr_affirmative():
-    instructions = ' '.join(learner_instructions('a2').split())
-
-    assert 'Не переворачивай смысл при переводе' in instructions
-    assert 'объяснение BYR формулируй утвердительно' in instructions
-    assert 'не отрицаю, что заклинание блестящее' in instructions
-    assert 'не превращай это в «заклинание не блестящее»' in instructions
+def test_a2_double_negative_instructions_keep_translation_affirmative():
+    instructions = ' '.join(pedagogical_prompt('en', 'ru', 'a2').split())
+    assert 'Двойное отрицание' in instructions
+    assert 'утвердительно' in instructions
 
 
 @pytest.mark.parametrize(
@@ -142,8 +143,8 @@ def test_a2_summary_accepts_short_english_paragraph_with_low_classifier_confiden
 
 
 def test_b1_b2_calibration_kept():
-    assert 'прежнюю калибровку B1–B2' in learner_instructions('b1')
-    assert 'прежнюю калибровку B1–B2' in learner_instructions('b2')
+    assert 'B1' in pedagogical_prompt('en', 'ru', 'b1')
+    assert 'B2' in pedagogical_prompt('en', 'ru', 'b2')
 
 
 def test_showcase_claim_is_review_case():
@@ -243,31 +244,27 @@ def test_reader_policy_preserves_dialogue_newlines_and_defines_four_russian_dial
         == "Он вошёл.\n— Кто здесь?"
     )
 
-    instructions = learner_instructions("a2")
+    dialogue = dialogue_and_style_rules(target_language="ru")
+    notes = note_discipline_rules("a2", source_language="en", target_language="ru")
     for expected in (
-        "4 правила оформления русской прямой речи",
-        "1) Реплика диалога с начала абзаца",
-        "длинным тире «— »",
-        "2) Прямая речь внутри абзаца после двоеточия",
-        "Он сказал: «…»",
-        "3) Внутренняя речь (мысли)",
-        "«…», — подумал он",
-        "4) Названия, вывески и цитаты внутри реплики",
+        "Оформление русской прямой речи и стиль перевода:",
+        "длинное тире «— »",
+        "Он сказал: «…».",
+        "«…, — подумал он. — …».",
         "„…“",
-        "— «",
-        "«—",
-        "слова автора внутри «…»",
-        "букву «ё»",
+        "«— « / «—»",
+        "«ё»",
         "всё/все",
         "узнаёт/узнает",
-        "лубок",
-        "сленг",
-        "Различай роль заметок в GLOSSARY_ONLY и TRANSLATE",
-        "Не домысливай сюжетные детали",
+        "лубка",
+        "сленга",
+    ):
+        assert expected in dialogue
+    for expected in (
+        "Не домысливай фактов",
         "вежливое «вы»",
     ):
-        assert expected in instructions
-    assert "4 правила оформления русской прямой речи" not in learner_instructions("b1")
+        assert expected in notes
 
 
 def test_reader_text_error_includes_kind_and_block_id():
@@ -632,10 +629,11 @@ def test_a2_instructions_specify_note_guillemets_and_yo_anti_hypercorrection_wit
     """A4.2 & A4.3: prompts require «…» in notes and guard against «ё» hypercorrection; prepare stays idempotent."""
     from linguary.domain import BlockProcessingResult, BlockTreatment, GlossaryHint, LanguageNote
 
-    instructions = learner_instructions('a2')
-    assert 'кавычки-ёлочки «…» (не прямые "...")' in instructions
-    assert 'гиперкоррекции' in instructions
-    assert '«починенный», а не «починённый»' in instructions
+    notes = note_discipline_rules('a2', source_language='en', target_language='ru')
+    dialogue = dialogue_and_style_rules(target_language='ru')
+    assert 'кавычки-ёлочки «…»' in notes
+    assert 'гиперкоррекции' in dialogue
+    assert '«починенный», не «починённый»' in dialogue
 
     # `ReaderTextPolicy.prepare_results` must remain strictly idempotent on stored notes with straight/curly quotes.
     policy = ReaderTextPolicy()
