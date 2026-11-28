@@ -10,7 +10,7 @@ import re
 from typing import overload
 
 from linguary.application.llm_dto import BlockResultResponse, TranslationResultResponse
-from linguary.application.validators.quotes import _outer_unclosed_open
+from linguary.application.validators.quotes import _outer_unclosed_open, has_direct_speech_quotes
 from linguary.application.validators.treatment import (
     joined_segment_translation,
     planned_segment_modes,
@@ -62,7 +62,7 @@ def _post_speech_narrative_stats(source_text: str) -> tuple[int, bool]:
         rest = source_text[after_pos:].lstrip()
         if rest and rest[0].isupper():
             count += 1
-            if any(ch in _OPENING_QUOTE_CHARS for ch in rest):
+            if has_direct_speech_quotes(rest):
                 has_resumed_quote = True
     for pattern in (_COMMA_REMARK_CLOSE_RE, _LOWERCASE_REMARK_CLOSE_RE):
         for match in pattern.finditer(source_text):
@@ -87,7 +87,7 @@ def _post_speech_narrative_stats(source_text: str) -> tuple[int, bool]:
                     rest = source_text[idx + 1 :].lstrip()
                     if rest and rest[0].isupper():
                         count += 1
-                        if any(q in _OPENING_QUOTE_CHARS for q in rest):
+                        if has_direct_speech_quotes(rest):
                             has_resumed_quote = True
                     break
                 idx += 1
@@ -132,15 +132,16 @@ def _check_paragraphs(
                 ]
                 embedded_narrative = sum(
                     _count_embedded_post_speech_narratives(line)
-                    for line in translated_lines[:source_count]
+                    for line in translated_lines
                 )
+                first_source = source_lines[0].lstrip()
                 leading_narrative = (
                     source_count == 1
                     and has_resumed_quote
-                    and not source_lines[0].lstrip().startswith(
-                        (*_OPENING_QUOTE_CHARS, *_DIALOGUE_DASHES)
-                    )
+                    and not first_source.startswith((*_OPENING_QUOTE_CHARS, *_DIALOGUE_DASHES))
+                    and _outer_unclosed_open(first_source, 1) is None
                     and not translated_lines[0].lstrip().startswith(_DIALOGUE_DASHES)
+                    and translated_lines[1].lstrip().startswith(_DIALOGUE_DASHES)
                 )
                 max_extra = post_count + 1 + (1 if leading_narrative else 0)
                 if (

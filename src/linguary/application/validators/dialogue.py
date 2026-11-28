@@ -377,6 +377,26 @@ def _has_block_inline_dialogue_dash(
     return _has_inline_dialogue_dash(text, source_text=source_text)
 
 
+def _is_allowed_interrupted_guillemet_dash(
+    line: str,
+    span_start: int,
+    match_start: int,
+    *,
+    source_text: str | None,
+) -> bool:
+    """Whether `[.!?…] — [А-ЯЁ]` inside line-initial `«…»` resumes an interrupted thought/quote after lowercase attribution."""
+    if source_text is None or span_start != 0 or match_start <= span_start:
+        return False
+    if not _source_has_multiple_separated_quotes(source_text):
+        return False
+    prefix = line[span_start + 1 : match_start + 1]
+    prev_upper = None
+    for prev in _STRAY_INLINE_DASH.finditer(prefix[:-1]):
+        prev_upper = prev
+    segment = prefix[prev_upper.end() :] if prev_upper is not None else prefix
+    return _LOWERCASE_AUTHOR_DASH.search(segment) is not None
+
+
 def _has_inline_dialogue_dash(text: str, *, source_text: str | None) -> bool:
     """Under strict v3: detects non-leading inline dialogue dash `[.!?…]\\s+[—–]\\s+[А-ЯЁ]`."""
     if source_text is None or not has_direct_speech_quotes(source_text):
@@ -385,12 +405,11 @@ def _has_inline_dialogue_dash(text: str, *, source_text: str | None) -> bool:
         line = raw_line.strip()
         if not line or line.startswith(("—", "–")):
             continue
+        guillemet_spans = [(span.start(), span.end()) for span in _GUILLEMET_SPAN.finditer(line)]
         allowed_spans = [
-            (span.start(), span.end())
-            for span in _GUILLEMET_SPAN.finditer(line)
-            if _is_allowed_embedded_quote_span(
-                line, span.start(), span.end(), source_text=source_text
-            )
+            (start, end)
+            for start, end in guillemet_spans
+            if _is_allowed_embedded_quote_span(line, start, end, source_text=source_text)
         ]
         for match in _STRAY_INLINE_DASH.finditer(line):
             if (
@@ -399,6 +418,15 @@ def _has_inline_dialogue_dash(text: str, *, source_text: str | None) -> bool:
             ):
                 continue
             if any(start < match.start() and match.end() < end for start, end in allowed_spans):
+                continue
+            if any(
+                start < match.start()
+                and match.end() < end
+                and _is_allowed_interrupted_guillemet_dash(
+                    line, start, match.start(), source_text=source_text
+                )
+                for start, end in guillemet_spans
+            ):
                 continue
             return True
     return False

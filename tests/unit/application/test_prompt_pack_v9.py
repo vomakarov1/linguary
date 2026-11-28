@@ -898,3 +898,13 @@ def test_v9_ab_finding_safeguards_present_in_prompts() -> None:
     assert "без открытых дилемм" in narr
     assert "сквозные предметы и реалии сеттинга главы" in narr
 
+    # Non-Russian target language must not receive Russian-specific punctuation/title rules
+    narr_de = narrative_prompt("en", "de", sound)
+    tr_de = translation_prompt("en", "de", "a2", scope="unit", name_policy=sound)
+    assert "Титулы перед именем пиши со строчной" not in narr_de
+    assert "мистера" not in narr_de
+    assert "ЗА закрывающей кавычкой" not in tr_de
+    assert "типографское многоточие" not in tr_de
+    assert "не закрывай кавычки перед ремаркой" not in tr_de
+
+
