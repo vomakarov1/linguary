@@ -872,3 +872,39 @@ def test_wp1_book_runtime_and_illustration_source_reject_bad_prompt_pack_version
         snap = ill_source.snapshot(tx, "book-1")  # type: ignore[arg-type]
         assert snap.compatible is False
         assert snap.reason_code == IllustrationReasonCode.SOURCE_INCOMPATIBLE.value
+
+
+def test_v9_ab_finding_safeguards_present_in_prompts() -> None:
+    from linguary.application.prompts.shared import pronunciation_candidates_rule
+
+    sound = NameTranslationPolicy(version=1, strategy=NameTranslationStrategy.SOUND)
+    tr_a2 = translation_prompt("en", "ru", "a2", scope="unit", name_policy=sound)
+    narr = narrative_prompt("en", "ru", sound)
+    pron = pronunciation_candidates_rule("a2")
+
+    # Russian quote punctuation, broken thoughts, ellipsis, lowercase continuation
+    assert "ЗА закрывающей кавычкой" in tr_a2
+    assert "типографское многоточие" in tr_a2
+    assert "не закрывай кавычки перед ремаркой" in tr_a2
+    assert "продолжение авторского текста со строчной буквы" in tr_a2
+    # A2 glossary_hints to-infinitive & no clauses
+    assert "придаточные предложения и целые клаузы" in tr_a2
+    assert "ровно одно точное контекстное значение" in tr_a2
+    # A1 pronunciation spam exclusion & restraint
+    assert "базовую высокочастотную лексику уровня A1" in pron
+    assert "0–3 действительно трудных слова на абзац" in pron
+    # Analysis glossary lowercase titles, no open dilemmas, setting details
+    assert "Титулы перед именем пиши со строчной" in narr
+    assert "без открытых дилемм" in narr
+    assert "сквозные предметы и реалии сеттинга главы" in narr
+
+    # Non-Russian target language must not receive Russian-specific punctuation/title rules
+    narr_de = narrative_prompt("en", "de", sound)
+    tr_de = translation_prompt("en", "de", "a2", scope="unit", name_policy=sound)
+    assert "Титулы перед именем пиши со строчной" not in narr_de
+    assert "мистера" not in narr_de
+    assert "ЗА закрывающей кавычкой" not in tr_de
+    assert "типографское многоточие" not in tr_de
+    assert "не закрывай кавычки перед ремаркой" not in tr_de
+
+

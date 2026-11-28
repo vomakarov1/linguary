@@ -3872,3 +3872,167 @@ def test_post_speech_narrative_paragraph_allows_1_line_and_3_line_and_rejects_ab
     assert paragraph_violation("b1", source_text=mid_attr_source, translated_text=mid_attr_absorbed) is not None
 
 
+def test_leading_narrative_four_line_dialogue_passes_and_rejects_absorbed_lines() -> None:
+    """Leading narrative + speech + post-speech narrative + resumed speech passes in 4 lines; absorbed lines fail."""
+    from linguary.application.validators.paragraphs import paragraph_violation
+
+    source_four = (
+        'The freckled kid came between them. "C’mon, you two—we’re wasting time!" '
+        "He started bouncing up and down, like a puppy waiting for a stick. "
+        '"We got stuff to do!"'
+    )
+    valid_four_line = (
+        "Веснушчатый паренёк вклинился между ними.\n"
+        "— Да ладно вам, мы же время теряем!\n"
+        "Он запрыгал на месте, точно щенок, ждущий палку.\n"
+        "— У нас дел полно!"
+    )
+    absorbed_prose = valid_four_line + "\nЭлли нахмурилась."
+    absorbed_dash = valid_four_line + "\n— Отстань!"
+
+    block = make_block(order=0, text=source_four)
+    unit = make_unit((block,))
+    assert paragraph_violation("b1", source_text=source_four, translated_text=valid_four_line) is None
+    assert (
+        validate(
+            make_response((make_block_result(block, translated_text=valid_four_line),)),
+            unit=unit,
+            validation_policy="v3",
+        )[0].translated_text
+        == valid_four_line
+    )
+    assert paragraph_violation("b1", source_text=source_four, translated_text=absorbed_prose) is not None
+    assert paragraph_violation("b1", source_text=source_four, translated_text=absorbed_dash) is not None
+
+    # Single-quote leading-narrative block has no resumed speech: a 4th dash line is rejected.
+    source_no_resume = 'The kid stopped. "Wait!" He looked back.'
+    fake_fourth_dash = "Паренёк остановился.\n— Стой!\nОн оглянулся.\n— Кто здесь?"
+    assert paragraph_violation("b1", source_text=source_no_resume, translated_text=fake_fourth_dash) is not None
+
+    # Lowercase post-speech continuation stays on the dash line; splitting it onto a 3rd line fails.
+    source_lower = 'Clara crossed her arms. "I am staying!" and then she remembered everything.'
+    valid_two_line = "Клара скрестила руки.\n— Я остаюсь! — и тут она всё вспомнила."
+    bad_three_line = "Клара скрестила руки.\n— Я остаюсь!\nИ тут она всё вспомнила."
+    lower_block = make_block(order=0, text=source_lower)
+    lower_unit = make_unit((lower_block,))
+    assert paragraph_violation("b1", source_text=source_lower, translated_text=valid_two_line) is None
+    assert (
+        validate(
+            make_response((make_block_result(lower_block, translated_text=valid_two_line),)),
+            unit=lower_unit,
+            validation_policy="v3",
+        )[0].translated_text
+        == valid_two_line
+    )
+    assert paragraph_violation("b1", source_text=source_lower, translated_text=bad_three_line) is not None
+
+    # First quote embedded via colon + absorbed 4th dash line must fail (line 2 is not a dash replica).
+    absorbed_colon_fourth = (
+        "Паренёк подошёл и крикнул: «Стой!»\n"
+        "Он запрыгал на месте.\n"
+        "— Пошли!\n"
+        "— Отстань!"
+    )
+    assert paragraph_violation("b1", source_text=source_four, translated_text=absorbed_colon_fourth) is not None
+
+    # Embedded narrative on line 2 + absorbed prose paragraph on line 3 must fail.
+    embedded_line2_absorbed = (
+        "Паренёк подошёл.\n"
+        "— Стой! — Он запрыгал на месте. — Пошли!\n"
+        "Чужой абзац."
+    )
+    assert paragraph_violation("b1", source_text=source_four, translated_text=embedded_line2_absorbed) is not None
+
+    # British single quotes and straight single quotes in 4-line layout, plus apostrophes in rest.
+    source_british_four = (
+        "The kid came over. ‘Wait!’ He didn’t hesitate at all. ‘Let’s go!’"
+    )
+    source_straight_four = (
+        "The kid came over. 'Wait!' He didn't hesitate at all. 'Let's go!'"
+    )
+    valid_short_four = (
+        "Паренёк подошёл.\n"
+        "— Подожди!\n"
+        "Он ни секунды не колебался.\n"
+        "— Пошли!"
+    )
+    assert paragraph_violation("b1", source_text=source_british_four, translated_text=valid_short_four) is None
+    assert paragraph_violation("b1", source_text=source_straight_four, translated_text=valid_short_four) is None
+
+    # Apostrophes alone in rest do not create a resumed quote.
+    source_apostrophe_no_resume = "The kid stopped. 'Wait!' He didn't move an inch."
+    assert paragraph_violation("b1", source_text=source_apostrophe_no_resume, translated_text=fake_fourth_dash) is not None
+
+    # Straight quote-initial block must NOT get leading_narrative bonus.
+    source_straight_quote_initial = "'Wait!' He looked back. \"Go!\""
+    assert paragraph_violation("b1", source_text=source_straight_quote_initial, translated_text=fake_fourth_dash) is not None
+
+    # Attribution remark before post-speech narrative in 4-line layout passes.
+    source_attr_four = (
+        'The kid stepped forward. "C’mon," he said. He jumped up eagerly. "We have work to do!"'
+    )
+    valid_attr_four = (
+        "Паренёк шагнул вперёд.\n"
+        "— Давай, — сказал он.\n"
+        "Он нетерпеливо подпрыгнул.\n"
+        "— У нас есть дела!"
+    )
+    assert paragraph_violation("b1", source_text=source_attr_four, translated_text=valid_attr_four) is None
+
+
+def test_interrupted_thought_and_quote_guillemets_pass_v3_and_reject_spoken_or_stray_dash() -> None:
+    """Line-initial `«…, — подумал он. — …».` and interrupted quotes pass v3; spoken verbs and stray dashes fail."""
+    cases_pass = (
+        (
+            "“Is it true,” he thought. “I must check.”",
+            "«Неужели это правда, — подумал он. — Надо проверить».",
+        ),
+        (
+            "“What a mess!” he thought. “I should leave.”",
+            "«Ну и бардак! — подумал он. — Пора уходить».",
+        ),
+        (
+            "“Keep the key safe,” the note read. “Never open the door.”",
+            "«Береги ключ, — гласила записка. — Никогда не открывай дверь».",
+        ),
+    )
+    for src, tr in cases_pass:
+        blk = make_block(order=0, text=src)
+        u = make_unit((blk,))
+        assert (
+            validate(
+                make_response((make_block_result(blk, translated_text=tr),)),
+                unit=u,
+                validation_policy="v3",
+            )[0].translated_text
+            == tr
+        )
+
+    cases_fail = (
+        (
+            "“Hello,” he said. “Goodbye.”",
+            "«Привет, — сказал он. — Пока».",
+        ),
+        (
+            "“Hello,” he thought. “Goodbye.”",
+            "«Привет. — Пока».",
+        ),
+        (
+            "“Hello,” he thought. “Goodbye.”",
+            "«Привет, — подумал он. — Пока. — Ещё фраза».",
+        ),
+    )
+    for src, tr in cases_fail:
+        blk = make_block(order=0, text=src)
+        u = make_unit((blk,))
+        err = rejection(
+            make_response((make_block_result(blk, translated_text=tr),)),
+            unit=u,
+            validation_policy="v3",
+        )
+        assert err.violation is not None
+        assert err.violation.rule_code == "dialogue_punctuation"
+
+
+
+

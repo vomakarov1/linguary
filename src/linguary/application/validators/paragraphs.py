@@ -10,7 +10,7 @@ import re
 from typing import overload
 
 from linguary.application.llm_dto import BlockResultResponse, TranslationResultResponse
-from linguary.application.validators.quotes import _outer_unclosed_open
+from linguary.application.validators.quotes import _outer_unclosed_open, has_direct_speech_quotes
 from linguary.application.validators.treatment import (
     joined_segment_translation,
     planned_segment_modes,
@@ -51,14 +51,10 @@ def _count_embedded_post_speech_narratives(line: str) -> int:
     return embedded
 
 
-def _count_post_speech_narrative_sentences(source_text: str) -> int:
-    """Count closing speech quotes followed outside quotes by a capitalized authorial sentence.
-
-    Supports both direct terminal-punctuation closes (`‘Wait!’ He ran.`) and
-    attribution-remark closes (`‘Hello,’ he said. Then he ran.` / `‘Hello!’ he cried. Then he ran.`),
-    while ignoring abbreviations/titles (`Mr.`, `Dr.`, initials) and subsequent opening quotes.
-    """
+def _post_speech_narrative_stats(source_text: str) -> tuple[int, bool]:
+    """Count post-speech capitalized authorial sentences and whether speech resumes after one."""
     count = 0
+    has_resumed_quote = False
     for match in _POST_SPEECH_CLOSE_RE.finditer(source_text):
         after_pos = match.end()
         if _outer_unclosed_open(source_text, after_pos) is not None:
@@ -66,6 +62,8 @@ def _count_post_speech_narrative_sentences(source_text: str) -> int:
         rest = source_text[after_pos:].lstrip()
         if rest and rest[0].isupper():
             count += 1
+            if has_direct_speech_quotes(rest):
+                has_resumed_quote = True
     for pattern in (_COMMA_REMARK_CLOSE_RE, _LOWERCASE_REMARK_CLOSE_RE):
         for match in pattern.finditer(source_text):
             after_pos = match.end()
@@ -89,9 +87,21 @@ def _count_post_speech_narrative_sentences(source_text: str) -> int:
                     rest = source_text[idx + 1 :].lstrip()
                     if rest and rest[0].isupper():
                         count += 1
+                        if has_direct_speech_quotes(rest):
+                            has_resumed_quote = True
                     break
                 idx += 1
-    return count
+    return count, has_resumed_quote
+
+
+def _count_post_speech_narrative_sentences(source_text: str) -> int:
+    """Count closing speech quotes followed outside quotes by a capitalized authorial sentence.
+
+    Supports both direct terminal-punctuation closes (`‘Wait!’ He ran.`) and
+    attribution-remark closes (`‘Hello,’ he said. Then he ran.` / `‘Hello!’ he cried. Then he ran.`),
+    while ignoring abbreviations/titles (`Mr.`, `Dr.`, initials) and subsequent opening quotes.
+    """
+    return _post_speech_narrative_stats(source_text)[0]
 
 
 def _check_paragraphs(
@@ -111,7 +121,7 @@ def _check_paragraphs(
         if has_speech and extra_lines:
             if all(line.lstrip().startswith(_DIALOGUE_DASHES) for line in extra_lines):
                 return None
-            post_count = _count_post_speech_narrative_sentences(source_text)
+            post_count, has_resumed_quote = _post_speech_narrative_stats(source_text)
             if post_count > 0 and any(
                 line.lstrip().startswith(_DIALOGUE_DASHES) for line in translated_lines
             ):
@@ -122,11 +132,21 @@ def _check_paragraphs(
                 ]
                 embedded_narrative = sum(
                     _count_embedded_post_speech_narratives(line)
-                    for line in translated_lines[:source_count]
+                    for line in translated_lines
                 )
+                first_source = source_lines[0].lstrip()
+                leading_narrative = (
+                    source_count == 1
+                    and has_resumed_quote
+                    and not first_source.startswith((*_OPENING_QUOTE_CHARS, *_DIALOGUE_DASHES))
+                    and _outer_unclosed_open(first_source, 1) is None
+                    and not translated_lines[0].lstrip().startswith(_DIALOGUE_DASHES)
+                    and translated_lines[1].lstrip().startswith(_DIALOGUE_DASHES)
+                )
+                max_extra = post_count + 1 + (1 if leading_narrative else 0)
                 if (
                     len(non_dash_extra) + embedded_narrative <= min(post_count, 2)
-                    and len(extra_lines) <= post_count + 1
+                    and len(extra_lines) <= max_extra
                     and all(line[0].isupper() for line in non_dash_extra)
                 ):
                     return None
