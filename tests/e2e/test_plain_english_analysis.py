@@ -50,7 +50,7 @@ def test_english_lexical_analysis_processes_and_stores_without_byr(tmp_path, lev
         analysis_instructions = client.requests[0].instructions
         assert 'пять-десять ключевых понятий' not in analysis_instructions
         assert '65–80% блоков главы' not in analysis_instructions
-        assert 'before_you_read' in analysis_instructions and 'всегда пустой список' in analysis_instructions
+        assert 'before_you_read' in analysis_instructions and 'before_you_read: []' in analysis_instructions
         with app.unit_of_work.transaction() as tx:
             analysis = tx.analyses.get_for_section(BOOK, section.id)
         assert analysis.before_you_read == ()

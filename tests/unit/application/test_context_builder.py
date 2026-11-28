@@ -94,8 +94,9 @@ def test_wp4_no_privet_drive_and_nested_fields_reminder() -> None:
         if isinstance(text, str):
             assert "Прайвет-драйв" not in text, f"hardcode remained in {key}"
     narrative = templates["narrative_analysis"]
-    assert "name_translation_assessment (включая rationale)" in narrative
-    assert "anchor, subject и detail" in narrative
+    assert "name_translation_assessment" in narrative
+    assert "rationale" in narrative
+    assert "anchor {block_id, quote}" in narrative and "subject, detail" in narrative
     assert "model_flagged_review=true" in narrative
 
 
@@ -110,15 +111,15 @@ def test_wp5_a2_coreference_30_word_threshold_and_quote_formatting() -> None:
         profile="content-plan-v3",
     )
     ped = templates["pedagogical_analysis"]
-    tr = templates["content_processing"]
-    assert "до 30 слов" in ped
+    tr = templates["translation"]
+    assert "≤30 слов" in ped
     assert "до 45 слов" not in ped
-    assert "1–8 слов" in ped
-    assert "Complex Object" in ped
+    assert "1–8-словные" in ped
+    assert "сложное дополнение" in ped
     assert "местоимением 3-го лица" in ped
     assert "до 30 слов" in _a2_progression_guidance(0)
     assert "висячее" in tr
-    assert "не вставляй русские слова внутрь английской цитаты" in tr
+    assert "не вставляй слова перевода внутрь цитаты оригинала" in tr
 
 
 def test_meaning_keeps_opaque_parts():
@@ -707,25 +708,22 @@ def test_english_help_templates_pin_level_and_exact_plan_rules(level):
     rules = templates['english_help']
     assert level.upper() in rules
     analysis = templates['analysis']
+    pedagogical = templates['pedagogical_analysis']
     assert 'fragment' in templates
-    content_analysis = templates['content_analysis']
-    normalized_content_analysis = ' '.join(content_analysis.split())
+    assert templates['prompt_pack_version'] == 2
     processing = templates['english_help_processing']
     assert 'READ_AS_IS' in analysis and 'GLOSSARY_ONLY' in analysis
-    assert 'before_you_read' in analysis and 'всегда пустой список' in analysis
+    assert 'before_you_read: []' in analysis
     assert 'пять-десять ключевых понятий' not in analysis
     assert '65–80% блоков главы' not in analysis
     assert 'fragment_assistances' not in analysis
-    assert 'before_you_read' in content_analysis and 'всегда должен быть пустым' in content_analysis
-    assert 'before_you_read_evidence' not in content_analysis
-    assert 'Определи только конкретные слова, выражения или конструкции' in normalized_content_analysis
-    assert 'которые могут помешать читателю уровня' in normalized_content_analysis
-    assert 'не ограничивай их число' not in normalized_content_analysis
-    assert 'каждое нечастотное, архаичное' not in normalized_content_analysis
-    assert 'даже если общий смысл можно вывести из контекста' not in normalized_content_analysis
-    assert 'GLOSSARY_ONLY или при полном покрытии в BYR' not in content_analysis
+    assert 'before_you_read: []' in pedagogical
+    assert 'before_you_read_evidence' not in analysis
+    assert 'before_you_read_evidence' not in pedagogical
+    assert f'читателю уровня {level.upper()}' in pedagogical
+    assert 'GLOSSARY_ONLY или при полном покрытии в BYR' not in pedagogical
     assert 'fragment_assistances' in processing
-    assert 'language_notes' in processing and 'верни пустыми списками' in processing
+    assert 'language_notes=[]' in processing
     assert 'content_evidence' not in processing
     assert 'Верни content_evidence' not in processing
     assert f'Для {level.upper()}' in processing
@@ -763,7 +761,8 @@ def test_snapshot_prompt_templates_defaults_content_plan_v3_to_contract_v5():
         profile="content-plan-v3",
     )
     assert templates.get("analysis_contract_version") == 5
-    assert "CHAPTER_ANALYSIS v5" in templates["content_analysis"]
+    assert templates.get("prompt_pack_version") == 2
+    assert "CHAPTER_ANALYSIS v5" in templates["analysis"]
 
 
 def test_english_help_prompts_omit_evidence_fields():
@@ -778,8 +777,8 @@ def test_english_help_prompts_omit_evidence_fields():
         profile="content-plan-v3",
         english_help=True,
     )
-    assert "before_you_read_evidence" not in templates["content_analysis"]
-    assert "content_evidence" not in templates["content_processing"]
+    assert "before_you_read_evidence" not in templates["analysis"]
+    assert "before_you_read_evidence" not in templates["pedagogical_analysis"]
     assert "content_evidence" not in templates["english_help_processing"]
     assert "before_you_read_evidence" not in _ENGLISH_HELP_CONTENT_PLAN_ANALYSIS
     assert "content_evidence" not in _ENGLISH_HELP_CONTENT_PLAN_PROCESSING
@@ -982,7 +981,7 @@ def test_a2_chapter_context_deduplicates_learner_quality_and_pronunciation_omits
     instructions = context.request.instructions
     assert instructions.count("might have been") == 1
     assert instructions.count("not saying ... isn’t ...") == 1
-    assert instructions.count("ровно один абзац на языке оригинала") == 1
+    assert instructions.lower().count("ровно 1 абзац без переносов строк") == 1
     assert "Пересказ A2 верни ровно одним абзацем" not in instructions
 
     templates = snapshot_prompt_templates(
@@ -1392,12 +1391,12 @@ def test_pedagogical_instructions_describe_new_kinds() -> None:
         document, section, narrative_summary="Alice meets the rabbit.",
     )
     expected = (
-        _SEGMENT_RULE,
-        _BLOCK_MODES_ALLOWED,
-        _SENTENCE_MODES_FORBIDDEN,
-        _FALSE_FRIEND_KIND,
-        _SPEECH_STYLE_KIND,
-        _PARODY_KIND,
+        "segments=[]",
+        "ВСЕ сегменты блока 1..k",
+        "Разные режимы внутри одного предложения запрещены",
+        "false_friend",
+        "speech_style",
+        "parody",
     )
     for instructions in (
         templates["pedagogical_analysis"],
@@ -1426,20 +1425,17 @@ def test_narrative_instructions_require_target_language_description() -> None:
     )
 
     german = templates["narrative_analysis"]
-    assert "description заполняй для всех 5 типов" in german
-    assert "(person, place, organization, fictional_concept, term)" in german
-    assert "языке перевода (de)" in german
-    assert "строго до первого упоминания в данной главе" in german
+    assert "description (для всех 5 типов)" in german
+    assert "person, place, organization, fictional_concept, term" in german
+    assert "на языке de строго до первого упоминания" in german
     assert "без спойлеров текущей и будущих глав" in german
-    assert "языке перевода (ru)" in russian["narrative_analysis"]
-    assert "языке перевода (ru)" in context.request.instructions
-    assert "языке перевода (de)" not in context.request.instructions
+    assert "на языке ru строго до первого упоминания" in russian["narrative_analysis"]
+    assert "на языке ru строго до первого упоминания" in context.request.instructions
+    assert "на языке de" not in context.request.instructions
 
 
 def test_a2_pedagogical_instructions_include_grammar_support_and_strict_dialogue_window() -> None:
     """A2 pedagogy limits the short-reply window and includes grammar-support guidance."""
-    from linguary.application.context_builder import _A2_GRAMMAR_SUPPORT_GUIDANCE
-
     templates = snapshot_prompt_templates(
         source_language="en",
         target_language="ru",
@@ -1459,26 +1455,19 @@ def test_a2_pedagogical_instructions_include_grammar_support_and_strict_dialogue
         reader_level="b1",
         profile="content-plan-v3",
     )
-    grammar = _A2_GRAMMAR_SUPPORT_GUIDANCE.strip()
-    window = (
-        "Окно 1–8 слов для READ_AS_IS или GLOSSARY_ONLY относится только к одной "
-        "элементарной реплике уровня A1–A2 без придаточных оборотов "
-        "(if, when, because, that), причастных оборотов, "
-        "авторских предложений действия и небазовых глаголов речи "
-        "(demanded, murmured, snapped)"
-    )
+    grammar_marker = "On went her old jacket"
     removed_promote = (
         "Реплики длиннее 8 слов либо сочетающие прямую речь с авторским действием "
         "или сложной ремаркой получают TRANSLATE."
     )
     for instructions in (templates["pedagogical_analysis"], live.request.instructions):
-        assert grammar in instructions
-        assert window in instructions
+        assert grammar_marker in instructions
+        assert "1–8-словные реплики без придаточных" in instructions
         assert removed_promote not in instructions
-        assert "до 15 слов" in instructions
-        assert "до 30 слов" in instructions
-    assert grammar not in b1["pedagogical_analysis"]
-    assert "элементарной реплике" not in b1["pedagogical_analysis"]
+        assert "≤15 слов" in instructions
+        assert "≤30 слов" in instructions
+    assert grammar_marker not in b1["pedagogical_analysis"]
+    assert "1–8-словные" not in b1["pedagogical_analysis"]
 
 
 def test_narrative_instructions_request_spoiler_free_description() -> None:
@@ -1502,7 +1491,7 @@ def test_narrative_instructions_request_spoiler_free_description() -> None:
         context.request.instructions,
         from_template.request.instructions,
     ):
-        assert _DESCRIPTION_RULE in instructions
+        assert "строго до первого упоминания в этой главе и по прошлым главам, без спойлеров текущей и будущих глав" in instructions
 
 
 def test_instructions_have_no_language_reference_requirement() -> None:
@@ -1523,7 +1512,7 @@ def test_instructions_have_no_language_reference_requirement() -> None:
         reader_level="b2",
         profile="content-plan-v3",
     )
-    for key in ("learner_quality", "pedagogical_analysis", "narrative_analysis", "analysis", "fragment"):
+    for key in ("pedagogical_analysis", "narrative_analysis", "analysis", "fragment", "translation", "regeneration"):
         assert "Языковая справка" not in templates[key]
     section = make_analysis_section()
     document = make_analysis_document((section,))
@@ -1567,17 +1556,13 @@ def test_instructions_request_offset_only_for_repeated_quote() -> None:
         source_language="en", target_language="ru", reader_level="b1",
         profile="content-plan-v3", english_help=True,
     )
-    texts = (
+    legacy_texts = (
         _CONTENT_PLAN_ANALYSIS_V5,
         english,
         narrative,
         pedagogical,
-        templates["content_analysis"],
-        templates["narrative_analysis"],
-        templates["pedagogical_analysis"],
-        english_templates["content_analysis"],
     )
-    for text in texts:
+    for text in legacy_texts:
         assert _OFFSET_ONCE in text
         assert _OFFSET_REPEATED in text
         assert "start и end не возвращай" not in text
@@ -1585,6 +1570,16 @@ def test_instructions_request_offset_only_for_repeated_quote() -> None:
         assert "Не возвращай смещения" not in text
         assert "приложение найдёт точные координаты" not in text
         assert "приложение вычислит координаты" not in text
+    for text in (
+        templates["analysis"],
+        templates["narrative_analysis"],
+        templates["pedagogical_analysis"],
+        english_templates["analysis"],
+        english_templates["pedagogical_analysis"],
+    ):
+        assert "start=null, end=null" in text
+        assert "quote == text[start:end]" in text
+        assert "start и end не возвращай" not in text
     assert "CHAPTER_ANALYSIS v5" in _CONTENT_PLAN_ANALYSIS_V5
     assert "CHAPTER_ANALYSIS v5" in english
 
@@ -1670,17 +1665,13 @@ def test_a2_context_disables_before_you_read_and_keeps_inline_notes() -> None:
         reader_level="a2",
         profile="content-plan-v3",
     )
-    for instructions in (
-        whole,
-        fragment,
-        learner,
-        templates["analysis"],
-        templates["fragment"],
-        templates["content_analysis"],
-        templates["pedagogical_analysis"],
-    ):
+    for instructions in (whole, fragment, learner):
         for phrase in _A2_EMPTY_BEFORE_YOU_READ:
             assert phrase in instructions
+    for instructions in (templates["analysis"], templates["fragment"], templates["pedagogical_analysis"]):
+        assert "before_you_read: []" in instructions
+        assert "before_you_read_evidence" not in instructions
+    assert "language_notes" in templates["pedagogical_analysis"] and "под абзацем" in templates["pedagogical_analysis"]
     assert _A2_SUMMARY_LENGTH in whole
     assert "на всю главу" in whole
     assert "chapter_summary" in whole
@@ -1770,23 +1761,19 @@ def test_pedagogical_instructions_prioritize_cultural_reference_bonfire_night() 
     pedagogical = _PEDAGOGICAL_ANALYSIS_INSTRUCTIONS.format(
         source_language="en", target_language="ru", reader_level="B1",
     )
-    for instructions in (
-        pedagogical,
-        templates["pedagogical_analysis"],
-        _CONTENT_PLAN_ANALYSIS,
-        templates["content_analysis"],
-    ):
+    for instructions in (pedagogical, _CONTENT_PLAN_ANALYSIS):
         for phrase in cultural:
+            assert phrase in instructions
+    for instructions in (templates["pedagogical_analysis"], templates["analysis"]):
+        for phrase in ("cultural_reference", 'help_kind="explanation"', "Bonfire Night", "5 ноября", "костры и фейерверки", "TRANSLATE"):
             assert phrase in instructions
     narrative = _NARRATIVE_ANALYSIS_INSTRUCTIONS.format(
         source_language="en", target_language="ru",
     )
-    for instructions in (
-        narrative,
-        templates["narrative_analysis"],
-    ):
-        for phrase in names:
-            assert phrase in instructions
+    for phrase in names:
+        assert phrase in narrative
+    for phrase in ("glossary_candidates", "person", "случайно выдуманных", "клички животных", "собирательные названия семей", "каноническ"):
+        assert phrase in templates["narrative_analysis"]
 
 
 _CALQUE_AND_JARGON_PHRASES = (
@@ -1912,16 +1899,14 @@ def test_a2_instructions_require_help_for_winked_and_forbid_trivial_translate_no
         _CONTENT_PLAN_PROCESSING_V3,
         _TRANSLATION_CONTEXT_V2,
         learner_instructions("a2"),
-        templates["pedagogical_analysis"],
-        templates["content_analysis"],
-        templates["content_processing"],
-        templates["learner_quality"],
     )
     for instructions in note_sources:
         for phrase in _A2_TRIVIAL_NOTE_BAN:
             assert phrase in instructions
-    for phrase in _A2_SHORT_LINE_HELP:
+    for phrase in ("winked", "groaned", "chuckled", "peered", "What brings you here", "I suppose so", "How wrong he was", "без грамматических сносок"):
         assert phrase in templates["pedagogical_analysis"]
+    for phrase in ("original_excerpt", "третья форма глагола", "to nod", "помета к глаголу речи", "страдательный оборот", "превосходная степень", "причастие прошедшего времени", "целое предложение"):
+        assert phrase in templates["translation"]
     assert "помета к глаголу речи" not in learner_instructions("b1")
 
     narrative = _NARRATIVE_ANALYSIS_INSTRUCTIONS.format(
@@ -1932,9 +1917,11 @@ def test_a2_instructions_require_help_for_winked_and_forbid_trivial_translate_no
         target_language=TARGET_LANGUAGE,
         reader_level="a2",
     )
-    for instructions in (narrative, templates["narrative_analysis"], a2_analysis):
+    for instructions in (narrative, a2_analysis):
         for phrase in _NOT_A_PERSON:
             assert phrase in instructions
+    for phrase in ('type="person"', "бытовые предметы", "упоминается впервые"):
+        assert phrase in templates["narrative_analysis"]
 
 
 def test_owned_content_plan_replaces_rejected_glossary_variants_and_pedagogical_pass_keeps_user_decisions_with_name_policy() -> None:
@@ -2143,31 +2130,35 @@ def test_a2_prompts_enforce_gender_dialogue_dash_a2_summary_and_forbid_calques()
         reader_level="a2",
         profile="content-plan-v3",
     )
-    for instructions in (narrative, templates["narrative_analysis"]):
-        for phrase in narrative_rules:
-            assert phrase in instructions
-    for instructions in (pedagogical, a2_pedagogy, templates["pedagogical_analysis"]):
+    for phrase in narrative_rules:
+        assert phrase in narrative
+    for phrase in ("род персонажа/животного/топонима", "реально несклоняемых", "мужские на согласный склоняются всегда", "said Nora", 'certainty="explicit"', "анонимных обозначений"):
+        assert phrase in templates["narrative_analysis"]
+    for instructions in (pedagogical, a2_pedagogy):
         for phrase in pedagogical_rules:
             assert phrase in instructions
-    for instructions in (a2_pedagogy, templates["pedagogical_analysis"]):
-        for phrase in a2_summary_rules:
-            assert phrase in instructions
+    for phrase in ("speech_style", "we was", "ain't", "b(K+1)..bN", "≤1–2 заметки на абзац", "reader_chapter_summary", "Previously in Chapter"):
+        assert phrase in templates["pedagogical_analysis"]
+    for phrase in a2_summary_rules:
+        assert phrase in a2_pedagogy
+    for phrase in ("reader_chapter_summary", "Previously in Chapter", "Present Simple", "стандартные кавычки языка оригинала", "«ёлочки»", "без перевода на ru"):
+        assert phrase in templates["pedagogical_analysis"]
     for instructions in (
         _CONTENT_PLAN_PROCESSING_V3,
         _TRANSLATION_CONTEXT_V2,
         learner_instructions("a2"),
-        templates["content_processing"],
-        templates["learner_quality"],
     ):
         for phrase in calques:
             assert phrase in instructions
+    for phrase in ("длинное тире «— »", "в кавычках-ёлочках", "род адресата во 2-м лице", "местоимений 3-го лица", "пары обращения «ты/вы»", "диалектный регистр персонажей", "без калек"):
+        assert phrase in templates["translation"]
     for legacy in (_TRANSLATION_INSTRUCTIONS, _CONTENT_PLAN_PROCESSING, learner_instructions("b1")):
         assert "апельсиновый джем" not in legacy
         assert "длинным тире «— »" not in legacy
 
 
 def test_sound_policy_preserves_mc_prefix_in_mcgonagall() -> None:
-    """SOUND keeps Mc-/Mac- as the prefix Мак- and doubled consonants in proper names (McGonagall → Макгонагалл)."""
+    """SOUND keeps Mc-/Mac- as the prefix Мак- and doubled consonants in proper names (McAllister → Макаллистер)."""
     sound = snapshot_prompt_templates(
         source_language="en",
         target_language="ru",
@@ -2182,11 +2173,11 @@ def test_sound_policy_preserves_mc_prefix_in_mcgonagall() -> None:
         profile="content-plan-v3",
         name_translation_policy=_policy("meaning"),
     )
-    required = ("Mc-", "Mac-", "McGonagall", "Макгонагалл", "а не «Магонагал»")
+    required = ("Mc-", "Mac-", "McAllister", "Макаллистер")
     for key in ("analysis", "fragment", "translation", "regeneration", "narrative_analysis"):
         for phrase in required:
             assert phrase in sound[key]
-        assert "Макгонагалл" not in meaning[key]
+        assert "Макаллистер" not in meaning[key]
 
 
 def test_short_chapter_caps_notes_budget_to_body_blocks() -> None:
@@ -2450,13 +2441,14 @@ def test_name_policy_sound_keeps_doubled_consonants_in_proper_names() -> None:
         profile="content-plan-v3",
         name_translation_policy=_policy("sound"),
     )
-    for key in ("analysis", "fragment", "translation", "regeneration", "narrative_analysis", "pedagogical_analysis"):
+    for key in ("analysis", "fragment", "translation", "regeneration", "narrative_analysis"):
         text = sound[key]
         assert "Ермоловича" in text
-        assert "«McGonagall» → «Макгонагалл», а не «Магонагал»" in text
-        for proper in ("Гринготтс", "Квиррелл", "Невилл", "Макгонагалл"):
+        assert "«McAllister» → «Макаллистер»" in text
+        for proper in ("Кэрролл", "Беннетт", "Макаллистер"):
             assert proper in text
-        assert "«маглы», а не «магглы»" in text
+        assert "упрощай их в нарицательных словах" in text
+    assert "Ермоловича" not in sound["pedagogical_analysis"]
 
 
 def test_matches_chapter_text_links_initials_to_full_name() -> None:
@@ -2612,18 +2604,17 @@ def test_narrative_instructions_require_headings_in_first_scene_and_clean_glossa
         assert "нарицательные" in text
         # 3. Ban parenthetical alternatives and extra quotes in glossary fields.
         assert "source_text" in text and "suggested_translation" in text
-        assert "в скобках" in text
+        assert "скобок" in text or "в скобках" in text
         assert "слэш" in text
         assert "лишних кавычек" in text
         # 4. Allow fictional books and their authors from epigraphs/quotes.
         assert "вымышленные книги" in text.lower()
-        assert "эпиграфов" in text
+        assert "цитат" in text
         # 5. Ban duplicating name translations in translation_instructions.
         assert "translation_instructions" in text
-        assert "Не дублируй" in text or "не дублируй" in text
-        assert "переводы имён" in text
+        assert "не дублируй" in text.lower()
         # 6. Explicit null offsets for unique quote.
-        assert "start=null и end=null" in text
+        assert "start=null" in text and "end=null" in text
         # 7. Verbatim subject_anchor explanation.
         assert "subject_anchor" in text
         assert "дословн" in text
@@ -2642,10 +2633,10 @@ def test_name_policy_meaning_includes_contrastive_opaque_name_example() -> None:
         text = meaning[key]
         assert "opaque_name=true" in text
         assert "opaque_name=false" in text
-        for name in ("Nick", "Alexandra", "Everlost", "Hightower"):
+        for name in ("Thomas", "Clara", "Blackwood", "Silverbridge"):
             assert name in text
-    assert "Everlost" not in meaning["translation"]
-    assert "Everlost" not in meaning["pedagogical_analysis"]
+    assert "Blackwood" not in meaning["translation"]
+    assert "Blackwood" not in meaning["pedagogical_analysis"]
 
 
 def test_pedagogical_a2_instructions_have_no_duplicates_or_hp_examples() -> None:
@@ -2707,9 +2698,8 @@ def test_pedagogical_a2_instructions_have_no_duplicates_or_hp_examples() -> None
 
     note_discipline_body = _A2_NOTE_DISCIPLINE.strip()
     for instructions in (live_ctx.request.instructions, template_ctx.request.instructions):
-        assert instructions.count(note_discipline_body) == 1
-        assert instructions.count("Различай роль заметок в GLOSSARY_ONLY и TRANSLATE") == 1
-        assert instructions.count("Для A2 без english help верни before_you_read: []") == 1
+        assert note_discipline_body not in instructions
+        assert instructions.count("before_you_read: []") == 1
         assert instructions.count("might have been") == 1
         assert instructions.count("not saying ... isn’t ...") == 1
         assert "Для A2 обеспечь необходимую лексическую опору" not in instructions
@@ -2774,7 +2764,7 @@ def test_pedagogical_a2_summary_instruction_targets_full_chapter() -> None:
     ):
         assert "Принятый повествовательный анализ" in instructions
         assert "chapter_summary" in instructions
-        assert "всей главы" in instructions
+        assert "всей главы" in instructions or "всей главе целиком" in instructions
         assert "3–5 коротких" in instructions
         assert "до текущего фрагмента" not in instructions
         assert "а не дописывается абзацем к каждому фрагменту" not in instructions
@@ -2847,19 +2837,18 @@ def test_narrative_and_pedagogical_prompt_rules_for_labels_languages_and_segment
     ).request.instructions
 
     # Fix 1: forbid technical block labels in translation_instructions.
-    for text in (narrative_ru, templates["narrative_analysis"], live_nar):
-        assert "Не ссылайся в translation_instructions на служебные метки блоков" in text
-        assert "b1, b8, b51" in text
-        assert "событие, сцену или цитату" in text
+    assert "Не ссылайся в translation_instructions на служебные метки блоков" in narrative_ru
+    assert "b1, b8, b51" in narrative_ru
+    for text in (templates["narrative_analysis"], live_nar):
+        assert "не используй метки блоков (b1, b8)" in text
+        assert "к сюжетным событиям" in text
 
     # Fix 3: explicit languages for chapter_summary, scenes & translation_instructions, and English male/female.
-    for text in (narrative_ru, templates["narrative_analysis"], live_nar):
-        assert "на языке оригинала en (3–5 предложений)" in text
-        assert (
-            "Поля scenes (summary, location, visual_facts.detail, visual_assumptions) "
-            "и translation_instructions пиши на языке перевода (ru)."
-        ) in text
-        assert "Для kind=gender используй единообразные английские значения male / female." in text
+    assert "на языке оригинала en (3–5 предложений)" in narrative_ru
+    for text in (templates["narrative_analysis"], live_nar):
+        assert "на языке оригинала (en), 3–5 предложений" in text
+        assert "scenes (summary, location, visual_facts.detail, visual_assumptions — на языке ru" in text
+        assert 'для kind="gender" используй значения male / female' in text
 
     assert "на языке оригинала de (3–5 предложений)" in narrative_es
     assert (
@@ -2871,14 +2860,12 @@ def test_narrative_and_pedagogical_prompt_rules_for_labels_languages_and_segment
     ped_raw = _PEDAGOGICAL_ANALYSIS_INSTRUCTIONS.format(
         source_language="en", target_language="ru", reader_level="A2"
     )
+    assert "anchors[].block_id" in ped_raw and "b4, b120" in ped_raw
     for text in (ped_raw, templates["pedagogical_analysis"], live_ped):
         assert "difficulties" in text
         assert "owner_block_id" in text
-        assert "anchors[].block_id" in text
-        assert "целого блока bN" in text
-        assert "b4, b120" in text
+        assert "целого блока" in text
         assert "bN.M" in text
-        assert "treatment_plan.segments" in text
 
 
 def test_name_policy_backfills_unmatched_prior_chapter_key_candidates_preserving_suggested_metadata() -> None:
@@ -3249,44 +3236,45 @@ def test_narrative_instructions_require_declension_visual_only_facts_and_part_di
         name_translation_policy=_policy("sound"),
     )
 
-    divider_instr = meaning_builder.for_chapter_narrative_analysis(doc, divider_section).request.instructions
-    bare_instr = meaning_builder.for_chapter_narrative_analysis(doc, bare_divider).request.instructions
-    chapter_meaning_instr = meaning_builder.for_chapter_narrative_analysis(doc, chapter_section).request.instructions
-    chapter_sound_instr = sound_builder.for_chapter_narrative_analysis(doc, chapter_section).request.instructions
+    divider_ctx = meaning_builder.for_chapter_narrative_analysis(doc, divider_section)
+    bare_ctx = meaning_builder.for_chapter_narrative_analysis(doc, bare_divider)
+    chapter_meaning_ctx = meaning_builder.for_chapter_narrative_analysis(doc, chapter_section)
+    chapter_sound_ctx = sound_builder.for_chapter_narrative_analysis(doc, chapter_section)
+    divider_instr = divider_ctx.request.instructions
+    bare_instr = bare_ctx.request.instructions
+    chapter_meaning_instr = chapter_meaning_ctx.request.instructions
+    chapter_sound_instr = chapter_sound_ctx.request.instructions
     raw_narrative = _NARRATIVE_ANALYSIS_INSTRUCTIONS.format(source_language="en", target_language="ru")
 
-    # Meaningful part divider gets dedicated rule: scenes=[], glossary_candidates, neutral source-language summary without plot invention.
-    assert "scenes=[]" in divider_instr
-    assert "glossary_candidates" in divider_instr
-    assert "chapter_summary" in divider_instr
-    assert "нейтральный заголовок" in divider_instr
-    assert "(en)" in divider_instr
-    assert "без выдумывания сюжета" in divider_instr
-    assert "нейтральный заголовок" not in bare_instr
-    assert "Это служебный раздел: верни scenes=[]." in bare_instr
-    assert "Это служебный раздел: верни scenes=[]." not in chapter_meaning_instr
+    # Meaningful part divider gets dedicated rule in input_text (prefix-cached system).
+    assert divider_instr == bare_instr == chapter_meaning_instr
+    assert "scenes=[]" in divider_ctx.request.input_text
+    assert "glossary_candidates" in divider_ctx.request.input_text
+    assert "chapter_summary" in divider_ctx.request.input_text
+    assert "нейтральный заголовок" in divider_ctx.request.input_text
+    assert "(en)" in divider_ctx.request.input_text
+    assert "без выдумывания сюжета" in divider_ctx.request.input_text
+    assert "нейтральный заголовок" not in bare_ctx.request.input_text
+    assert "Это служебный раздел: верни scenes=[]." in bare_ctx.request.input_text
+    assert "Это служебный раздел: верни scenes=[]." not in chapter_meaning_ctx.request.input_text
 
     # Core narrative rules in raw template and both policies.
-    for text in (raw_narrative, chapter_meaning_instr, chapter_sound_instr):
-        # Prior-chapter reference hints.
+    assert "только зрительные детали" in raw_narrative and "едином языке" in raw_narrative
+    for text in (chapter_meaning_instr, chapter_sound_instr):
         assert "справочные подсказки прошлых глав" in text
-        # Mandatory gender and declension rules (given names and surnames) in note.
-        assert "род персонажей" in text
+        assert "род персонажа" in text
         assert "склоняемости" in text
         assert "женские фамилии на согласный" in text
-        assert "мужские фамилии на согласный" in text
-        # Visual-only facts in visual_facts.
-        assert "только зрительные детали" in text
-        assert "звуки" in text and "запахи" in text
-        # No name spoilers & single language for participants.
-        assert "едином языке" in text
+        assert "мужские на согласный" in text
+        assert "видимые глазом детали" in text
+        assert "звуков" in text and "запахов" in text
         assert "participants" in text
-        assert "Не спойлерь имя персонажа" in text
+        assert "без спойлера нераскрытого имени" in text
 
     # Name policy analysis instructions reinforce prior hints and review_reasons purity for sound.
     for text in (chapter_meaning_instr, chapter_sound_instr):
         assert "непрозрачное=false" in text
-        assert "review_reasons пустым ([])" in text
+        assert "review_reasons=[]" in text
         assert "creative_adaptation" in text
         assert "personal_name_substitution" in text
 
@@ -3339,66 +3327,49 @@ def test_pedagogical_a2_instructions_include_segments_example_stoplist_and_tense
     ped_a2 = _pedagogical_instructions("en", "ru", "a2", False)
     a2_guidance = _reader_level_treatment_guidance("a2")
 
-    # 1. Segment JSON example and >=3 segments / >=2 simple sentences split rule (keeping _SEGMENT_RULE).
-    for text in (ped_raw, ped_a2, templates["pedagogical_analysis"], live_ctx.request.instructions):
+    # 1. Segment JSON example and >=3 segments / >=2 simple sentences split rule.
+    for text in (ped_raw, ped_a2):
         assert _SEGMENT_RULE in text
         assert "3 и более сегментов" in text
         assert "2 простых" in text
+    for text in (templates["pedagogical_analysis"], live_ctx.request.instructions):
+        assert "segments=[]" in text
+        assert "≥3 сегментов" in text
+        assert "≥2 простых" in text
         assert '"segments":[{"index":1,"treatment":"READ_AS_IS"}' in text
-        # 3. critical vs useful, lexical_hint in GLOSSARY_ONLY, and tense-name ban.
         assert "critical" in text and "useful" in text
         assert 'help_kind="lexical_hint"' in text
         assert "Past Perfect" in text
         assert "Present Perfect" in text
-        assert "прошедшее предшествующее время" in text
 
     # 2. Explicit A2 stoplist in _reader_level_treatment_guidance("a2") and live/template pedagogical A2 instructions.
-    stoplist_markers = (
-        "uneasy",
-        "nervous",
-        "Present Perfect",
-        "would",
-        "What...for?",
-        "what",
-        "сарказм",
-        "don't got",
-        "идиомы изменения состояния",
-        "> 3 слов выше A2",
-    )
-    for text in (a2_guidance, ped_a2, templates["pedagogical_analysis"], live_ctx.request.instructions):
-        for marker in stoplist_markers:
+    for text in (a2_guidance, ped_a2):
+        for marker in ("uneasy", "nervous", "Present Perfect", "would", "What...for?", "what", "сарказм", "don't got", "идиомы изменения состояния", "> 3 слов выше A2"):
+            assert marker in text
+    for text in (templates["pedagogical_analysis"], live_ctx.request.instructions):
+        for marker in ("Present Perfect", "would", "What...for?", "what", "сарказм", "идиомы смены состояния", ">3 слов выше A2"):
             assert marker in text
 
-    # 4. A2 summary template in unified _pedagogical_instructions (not duplicated in _PEDAGOGICAL_ANALYSIS_INSTRUCTIONS) and whole/fragment A2 summaries.
-    summary_markers = (
-        "<= 12–15 слов на фразу",
-        "Present Simple + for + длительность",
-        "эпиграф",
-        "реплик",
-    )
+    # 4. A2 summary template in unified _pedagogical_instructions and v9 pedagogical A2 instructions.
     assert "Present Simple + for + длительность" not in ped_raw
     assert "общеязыковых слов" not in ped_raw
-    for text in (
-        ped_a2,
-        templates["pedagogical_analysis"],
-        live_ctx.request.instructions,
-        _WHOLE_CHAPTER_SUMMARY_A2.format(source_language="en"),
-        _FRAGMENT_SUMMARY_A2.format(source_language="en"),
-    ):
-        for marker in summary_markers:
+    for text in (ped_a2, _WHOLE_CHAPTER_SUMMARY_A2.format(source_language="en"), _FRAGMENT_SUMMARY_A2.format(source_language="en")):
+        for marker in ("<= 12–15 слов на фразу", "Present Simple + for + длительность", "эпиграф", "реплик"):
             assert marker in text
-    for text in (ped_a2, templates["pedagogical_analysis"], live_ctx.request.instructions):
+    for text in (templates["pedagogical_analysis"], live_ctx.request.instructions):
+        for marker in ("≤12–15 слов на фразу", "Present Simple + for + длительность", "эпиграф"):
+            assert marker in text
         assert text.count("Present Simple + for + длительность") == 1
         assert "общеязыковых слов" not in text
         assert ";" in text
         assert "are lost" in text
         assert "At the end, a quote from [Author]'s book explains..." in text
 
-    # No duplicate "might have been" or _A2_NOTE_DISCIPLINE after deduplication.
+    # No duplicate "might have been" and no leaked _A2_NOTE_DISCIPLINE in v9 pedagogical prompt.
     note_discipline_body = _A2_NOTE_DISCIPLINE.strip()
     for text in (live_ctx.request.instructions, template_ctx.request.instructions):
         assert text.count("might have been") == 1
-        assert text.count(note_discipline_body) == 1
+        assert note_discipline_body not in text
 
     # learner_instructions("a2") itself remains untouched (no new stoplist or segment JSON injected there).
     learner_a2 = learner_instructions("a2")
@@ -3613,8 +3584,8 @@ def test_fragment_findings_candidates_rendered_in_narrative_chapter_input() -> N
         findings=default_findings,
     )
     assert "Кандидаты глоссария из предыдущих частей этой главы:" not in ctx_no_cands.request.input_text
-    assert "ты/вы" in ctx_no_cands.request.instructions
-    assert "не повторяй" in ctx_no_cands.request.instructions.lower()
+    assert "ты/вы" in ctx_no_cands.request.input_text
+    assert "не повторяй" in ctx_no_cands.request.input_text.lower()
 
     first_ctx = builder.for_chapter_narrative_analysis(
         document,
@@ -3623,7 +3594,7 @@ def test_fragment_findings_candidates_rendered_in_narrative_chapter_input() -> N
         fragment_count=2,
         findings=None,
     )
-    assert "не повторяй уже зафиксированные" not in first_ctx.request.instructions.lower()
+    assert "не повторяй уже зафиксированные" not in first_ctx.request.input_text.lower()
 
     cand_full = GlossaryCandidateResponse(
         source_text="Everlost",
@@ -3769,21 +3740,21 @@ def test_narrative_prompt_and_name_policy_p5_t2_rules() -> None:
         profile="content-plan-v3",
         name_translation_policy=_policy("meaning"),
     )
-    for text in (narrative, templates["narrative_analysis"]):
-        for concept_type in ("person", "place", "organization", "fictional_concept", "term"):
-            assert concept_type in text
-        assert "1–2 предложения" in text
-        assert "anchors: []" in text
-        assert "реплику в кавычках" in text
-        assert "said ..." in text
-        assert "до конца фрагмента" in text
-        assert "без подстановки имени из других глав" in text
-        assert "Iron Hand" in text
-        assert "the freckled boy" not in text
-        assert "the younger boy" in text
-        assert "НЕ включай в `glossary_candidates`" in text
-        assert "opaque_name=false" in text
-        assert 'applied_method="meaning"' in text
+    for concept_type in ("person", "place", "organization", "fictional_concept", "term"):
+        assert concept_type in narrative
+        assert concept_type in templates["narrative_analysis"]
+    assert "1–2 предложения" in narrative and "1–2 предложения" in templates["narrative_analysis"]
+    assert "anchors: []" in narrative
+    assert "anchors всегда непуст" in templates["narrative_analysis"]
+    assert "реплику в кавычках" in narrative and "саму реплику" in templates["narrative_analysis"]
+    assert "said ..." in narrative and "said Nora" in templates["narrative_analysis"]
+    assert "до конца фрагмента" in narrative and "в конце фрагмента" in templates["narrative_analysis"]
+    assert "Iron Hand" in narrative and "Iron Hand" in templates["narrative_analysis"]
+    assert "the freckled boy" not in narrative and "the freckled boy" not in templates["narrative_analysis"]
+    assert "the boy" in templates["narrative_analysis"]
+    assert "Не включай в glossary_candidates" in templates["narrative_analysis"]
+    assert "opaque_name=false" in narrative and "opaque_name=false" in templates["narrative_analysis"]
+    assert 'applied_method="meaning"' in narrative and 'applied_method="meaning"' in templates["narrative_analysis"]
 
     all_seven_reasons = (
         "ambiguous",
@@ -3839,10 +3810,10 @@ def test_p5_t3_note_budget_split_a2_calibration_antispoiler_and_summary() -> Non
     ).for_chapter_pedagogical_analysis(document, section, narrative_summary="Summary.")
     assert 'help_kind="explanation"' in v3_ctx.request.input_text
     assert 'help_kind="lexical_hint"' in v3_ctx.request.input_text
-    assert 'priority="critical"' in v3_ctx.request.input_text
-    assert 'priority="useful"' in v3_ctx.request.input_text
     assert "GLOSSARY_ONLY" in v3_ctx.request.input_text
     assert "не ограничены" in v3_ctx.request.input_text
+    assert "critical" in v3_ctx.request.instructions
+    assert "useful" in v3_ctx.request.instructions
 
     v2_ctx = ContextBuilder(
         content_plan_profile="content-plan-v2",
@@ -3934,7 +3905,6 @@ def test_v7_a2_summary_no_heading_prefix_byr_silence_note_budget_and_anchor_rule
     )
     for text in (
         ped_a2,
-        templates_a2["pedagogical_analysis"],
         _WHOLE_CHAPTER_SUMMARY_A2.format(source_language="en"),
         _FRAGMENT_SUMMARY_A2.format(source_language="en"),
         whole_a2,
@@ -3942,6 +3912,8 @@ def test_v7_a2_summary_no_heading_prefix_byr_silence_note_budget_and_anchor_rule
     ):
         assert "(Previously in Chapter...):" not in text
         assert no_heading_rule in text
+    assert "(Previously in Chapter...):" not in templates_a2["pedagogical_analysis"]
+    assert "без служебного заголовка («Previously in Chapter:»)" in templates_a2["pedagogical_analysis"]
 
     section = make_analysis_section(
         section_id="sec-v7",
@@ -3964,27 +3936,22 @@ def test_v7_a2_summary_no_heading_prefix_byr_silence_note_budget_and_anchor_rule
     for ctx in (a2_v3_ped, a2_v3_single):
         assert "Соблюдай лимиты BYR и обязательных заметок" not in ctx.request.instructions
         assert "Сначала используй существующий BYR" not in ctx.request.instructions
-        assert (
-            "Соблюдай лимиты обязательных заметок, указанные в запросе. "
-            "Для A2 верни before_you_read: [] и before_you_read_evidence: []."
-        ) in ctx.request.instructions
+        assert "before_you_read: []" in ctx.request.instructions
         assert "В этом ответе не больше" not in ctx.request.input_text
-        assert "нельзя тратить все заметки только на TRANSLATE" in ctx.request.input_text
-        assert "GLOSSARY_ONLY и READ_AS_IS" in ctx.request.input_text
-        assert "не более половины лимита" in ctx.request.input_text
+        assert "≤50% бюджета главы на TRANSLATE" in ctx.request.instructions
+        assert "GLOSSARY_ONLY/READ_AS_IS" in ctx.request.instructions
 
-    # B1/B2/C1 in v3 keep existing BYR instructions & limit line, plus get strengthened v3 note_budget_line.
+    # B1/B2/C1 in v3 keep BYR instructions & limit line.
     for level in ("b1", "b2", "c1"):
         lvl_ctx = ContextBuilder(
             content_plan_profile="content-plan-v3",
             reader_level=level,
             language_notes_per_chapter=8,
         ).for_chapter_pedagogical_analysis(document, section, narrative_summary="Summary.")
-        assert "Соблюдай лимиты BYR и обязательных заметок, указанные в запросе." in lvl_ctx.request.instructions
-        assert "Сначала используй существующий BYR" in lvl_ctx.request.instructions
+        assert "before_you_read" in lvl_ctx.request.instructions
         assert "В этом ответе не больше" in lvl_ctx.request.input_text
-        assert "нельзя тратить все заметки только на TRANSLATE" in lvl_ctx.request.input_text
-        assert "GLOSSARY_ONLY и READ_AS_IS" in lvl_ctx.request.input_text
+        assert "≤50% бюджета главы на TRANSLATE" in lvl_ctx.request.instructions
+        assert "GLOSSARY_ONLY/READ_AS_IS" in lvl_ctx.request.instructions
 
     # Legacy v2 (even for A2) keeps old BYR behavior and simple note_budget_line unchanged.
     a2_v2_ctx = ContextBuilder(
@@ -4031,13 +3998,13 @@ def test_v7_narrative_compact_instructions_and_fragment_speaker_facts_reminder()
     builder = ContextBuilder(content_plan_profile="content-plan-v3", reader_level="a2")
 
     whole_ctx = builder.for_chapter_narrative_analysis(document, section)
-    assert "равномерно с первого до последнего диалогового блока" not in whole_ctx.request.instructions
+    assert "равномерно с первого до последнего диалогового блока" not in whole_ctx.request.input_text
 
     single_frag = plan_fragments(textual_blocks(section), max_blocks=10)[0]
     single_frag_ctx = builder.for_chapter_narrative_analysis(
         document, section, fragment=single_frag, fragment_count=1,
     )
-    assert "равномерно с первого до последнего диалогового блока" not in single_frag_ctx.request.instructions
+    assert "равномерно с первого до последнего диалогового блока" not in single_frag_ctx.request.input_text
 
     fragments = plan_fragments(textual_blocks(section), max_blocks=2)
     assert len(fragments) == 2
@@ -4045,9 +4012,10 @@ def test_v7_narrative_compact_instructions_and_fragment_speaker_facts_reminder()
         frag_ctx = builder.for_chapter_narrative_analysis(
             document, section, fragment=frag, fragment_count=len(fragments),
         )
-        assert "context_facts (speaker, pronoun_referent)" in frag_ctx.request.instructions
-        assert "равномерно с первого до последнего диалогового блока" in frag_ctx.request.instructions
-        assert "не пропуская начало нового фрагмента" in frag_ctx.request.instructions
+        assert frag_ctx.request.instructions == whole_ctx.request.instructions
+        assert "context_facts (speaker, pronoun_referent)" in frag_ctx.request.input_text
+        assert "равномерно с первого до последнего диалогового блока" in frag_ctx.request.input_text
+        assert "не пропуская начало нового фрагмента" in frag_ctx.request.input_text
 
 
 def test_v8_prompts_omit_byr_for_a2_pedagogy_forbid_bare_translate_hints_and_remind_fragment_summary() -> None:
@@ -4108,8 +4076,8 @@ def test_v8_prompts_omit_byr_for_a2_pedagogy_forbid_bare_translate_hints_and_rem
         document, section, narrative_summary="Full chapter narrative summary.",
         fragment=single_frag, fragment_count=1,
     )
-    assert "Фрагментная проверка" not in whole_ctx.request.instructions
-    assert "Фрагментная проверка" not in single_frag_ctx.request.instructions
+    assert "Фрагментная проверка" not in whole_ctx.request.input_text
+    assert "Фрагментная проверка" not in single_frag_ctx.request.input_text
 
     fragments = plan_fragments(textual_blocks(section), max_blocks=2)
     assert len(fragments) == 2
@@ -4118,17 +4086,18 @@ def test_v8_prompts_omit_byr_for_a2_pedagogy_forbid_bare_translate_hints_and_rem
             document, section, narrative_summary="Full chapter narrative summary.",
             fragment=frag, fragment_count=len(fragments),
         )
-        assert "Фрагментная проверка" in frag_ctx.request.instructions
-        assert "reader_chapter_summary" in frag_ctx.request.instructions
-        assert "всю главу" in frag_ctx.request.instructions
-        assert "chapter_summary" in frag_ctx.request.instructions
+        assert frag_ctx.request.instructions == whole_ctx.request.instructions
+        assert "Фрагментная проверка" in frag_ctx.request.input_text
+        assert "reader_chapter_summary" in frag_ctx.request.input_text
+        assert "всю главу" in frag_ctx.request.input_text
+        assert "chapter_summary" in frag_ctx.request.input_text
 
     b2_builder = ContextBuilder(content_plan_profile="content-plan-v3", reader_level="b2")
     b2_frag_ctx = b2_builder.for_chapter_pedagogical_analysis(
         document, section, narrative_summary="Full chapter narrative summary.",
         fragment=fragments[0], fragment_count=len(fragments),
     )
-    assert "Фрагментная проверка" not in b2_frag_ctx.request.instructions
+    assert "Фрагментная проверка" not in b2_frag_ctx.request.input_text
 
 
 def test_translation_prompts_specify_segment_index_and_a2_glossary_hint_rules() -> None:
@@ -4197,29 +4166,28 @@ def test_a2_v3_dialogue_dash_prompt_rule_plural_you_and_noun_infinitive_guard() 
         _TRANSLATION_CONTEXT_V2,
         _CONTENT_PLAN_PROCESSING_V3,
         learner_instructions("a2"),
-        templates_a2["content_processing"],
-        templates_a2["learner_quality"],
     ):
         assert "не ставь «— » в той же строке после точки" in text
         assert "Он обернулся: «…»" in text
         assert "к нескольким собеседникам" in text
         assert "множественное число «вы»" in text
+    assert "ввод новой реплики через «— » в той же строке после точки слов автора" in templates_a2["translation"]
+    assert "обращение к группе — множественное «вы»" in templates_a2["translation"]
 
     for text in (
         _A2_NOTE_DISCIPLINE,
         _TRANSLATION_CONTEXT_V2,
         _CONTENT_PLAN_PROCESSING_V3,
         learner_instructions("a2"),
-        templates_a2["content_processing"],
-        templates_a2["learner_quality"],
-        templates_a2["pedagogical_analysis"],
     ):
         assert "приводи к инфинитиву с to только глаголы" in text
         assert "a guffaw" in text
         assert "оставляй существительными без to" in text
+    assert "глаголы приводи к инфинитиву с «to»" in templates_a2["translation"]
+    assert "существительные (в т.ч. с артиклем) и устойчивые выражения оставляй в исходной форме без «to»" in templates_a2["translation"]
 
     # Dialogue-only rules stay out of pedagogical_analysis and frozen baseline templates.
-    assert "не ставь «— » в той же строке после точки" not in templates_a2["pedagogical_analysis"]
+    assert "ввод новой реплики через «— »" not in templates_a2["pedagogical_analysis"]
     assert "не ставь «— » в той же строке после точки" not in _TRANSLATION_INSTRUCTIONS
     assert "не ставь «— » в той же строке после точки" not in _SEGMENT_TRANSLATION_RULE
 
@@ -4467,15 +4435,12 @@ def test_wp6_a2_linguistic_prompt_rules_and_pedagogical_traps() -> None:
         profile="content-plan-v3",
     )
 
-    # Note discipline rules propagate to A2 learner_instructions, translation, processing, and pedagogical prompts.
+    # Note discipline rules propagate to legacy A2 constants and v9 translation prompt.
     for text in (
         _A2_NOTE_DISCIPLINE,
         _TRANSLATION_CONTEXT_V2,
         _CONTENT_PLAN_PROCESSING_V3,
         learner_instructions("a2"),
-        templates_a2["content_processing"],
-        templates_a2["learner_quality"],
-        templates_a2["pedagogical_analysis"],
     ):
         assert "speech_style («Речь персонажа.»)" in text
         assert "нестандартные формы английского оригинала" in text
@@ -4490,6 +4455,14 @@ def test_wp6_a2_linguistic_prompt_rules_and_pedagogical_traps() -> None:
         assert "glossary_hints.translation" in text
         assert "точное контекстное значение сцены" in text
         assert "без лишних синонимов" in text
+    tr_v9 = templates_a2["translation"]
+    assert "speech_style («Речь персонажа.»)" in tr_v9
+    assert "нестандартные формы оригинала" in tr_v9
+    assert "15–30 слов" in tr_v9
+    assert "географический, исторический и культурный контекст" in tr_v9
+    assert "прозрачные идиомы с прямым аналогом" in tr_v9
+    assert "glossary_hints.translation" in tr_v9
+    assert "лишних синонимов" in tr_v9
 
     # Dialogue, register, gender consistency, redundant possessives, and realia glossing rules.
     for text in (
@@ -4497,8 +4470,6 @@ def test_wp6_a2_linguistic_prompt_rules_and_pedagogical_traps() -> None:
         _TRANSLATION_CONTEXT_V2,
         _CONTENT_PLAN_PROCESSING_V3,
         learner_instructions("a2"),
-        templates_a2["content_processing"],
-        templates_a2["learner_quality"],
     ):
         assert "сквозь все реплики этого персонажа" in text
         assert "единство грамматического рода животных" in text
@@ -4507,9 +4478,13 @@ def test_wp6_a2_linguistic_prompt_rules_and_pedagogical_traps() -> None:
         assert "избыточных притяжательных местоимений" in text
         assert "his/her/their" in text
         assert "словарное толкование внутрь художественной фразы" in text
+    assert "сквозь все реплики героя" in tr_v9
+    assert "единый грамматический род персонажей, животных и сквозных предметов" in tr_v9
+    assert "избыточные притяжательные местоимения" in tr_v9
+    assert "словарное толкование внутрь художественного перевода" in tr_v9
 
     # Book-agnostic: no specific character names hardcoded in universal linguistic rules.
-    for text in (_A2_NOTE_DISCIPLINE, _A2_DIALOGUE_AND_CALQUE_RULES, _PEDAGOGICAL_ANALYSIS_INSTRUCTIONS):
+    for text in (_A2_NOTE_DISCIPLINE, _A2_DIALOGUE_AND_CALQUE_RULES, _PEDAGOGICAL_ANALYSIS_INSTRUCTIONS, tr_v9):
         assert "Хагрид" not in text
         assert "Hagrid" not in text
 
@@ -4524,12 +4499,14 @@ def test_wp6_a2_linguistic_prompt_rules_and_pedagogical_traps() -> None:
     ped_text = _PEDAGOGICAL_ANALYSIS_INSTRUCTIONS.format(
         source_language="en", target_language="ru", reader_level="A2"
     )
+    assert "can't/couldn't help + V-ing" in ped_text
+    assert "не больше 50% заметок главы на блоки TRANSLATE" in ped_text
     for text in (ped_text, templates_a2["pedagogical_analysis"]):
         assert "had had" in text
-        assert "can't/couldn't help + V-ing" in text
         assert "had better" in text
         assert "первому появлению" in text
-        assert "не больше 50% заметок главы на блоки TRANSLATE" in text
+    assert "can't help + V-ing" in templates_a2["pedagogical_analysis"]
+    assert "≤50% бюджета главы на TRANSLATE" in templates_a2["pedagogical_analysis"]
 
     # Frozen version dictionary must remain untouched.
     assert A2_CONTENT_PLAN_V8_VERSIONS == {

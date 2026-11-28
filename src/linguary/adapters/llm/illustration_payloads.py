@@ -238,24 +238,21 @@ class IllustrationCandidateEventSchema(_IllustrationStrictBase):
     quote_anchors: list[IllustrationQuoteAnchorSchema] = Field(
         min_length=1,
         max_length=_MAX_ANCHORS,
-        description=(
-            "Обязательно непустой список (минимум 1 элемент) дословных цитат "
-            "{block_id, quote} из переданных блоков."
-        ),
+        description="Непустой список (≥1) дословных цитат {block_id, quote} из переданных блоков.",
     )
     insert_after_block_id: str | None = Field(default=None, max_length=200)
     participant_names: list[str] = Field(
         max_length=_MAX_LIST,
         description=(
-            "Только персонажи, физически видимые или изображаемые в кадре, на языке оригинала книги "
-            "(используй точные имена из known_characters; не включай отсутствующих)."
+            "Только персонажи, видимые в кадре, на языке оригинала "
+            "(при совпадении — точные имена из known_characters)."
         ),
     )
     location_names: list[str] = Field(
         max_length=_MAX_LIST,
         description=(
-            "Место действия сцены на языке оригинала книги "
-            "(используй точные имена из known_locations, если место подходит; не переводи)."
+            "Место действия на языке оригинала "
+            "(при совпадении — точные имена из known_locations, без перевода)."
         ),
     )
 
@@ -316,23 +313,23 @@ class IllustrationSelectionReasonSchema(_IllustrationStrictBase):
 class IllustrationSelectionSchema(_VersionedIllustrationBase):
     selected_candidate_ids: list[str] = Field(
         max_length=_MAX_LIST,
-        description="Список выбранных candidate_id из переданных candidates (без повторов, не более group_cap).",
+        description="Уникальные candidate_id из candidates, не более group_cap.",
     )
     selection_reasons_ru: list[IllustrationSelectionReasonSchema] = Field(
         max_length=_MAX_LIST,
         description=(
-            "Обязательно: по одной записи {candidate_id, reason_ru} на русском для КАЖДОГО элемента "
-            "из selected_candidate_ids; [] если selected_candidate_ids пуст."
+            "По одному {candidate_id, reason_ru} для каждого элемента "
+            "selected_candidate_ids; [] если selected_candidate_ids пуст."
         ),
     )
     rejected_reasons_ru: list[IllustrationSelectionReasonSchema] = Field(
         max_length=_MAX_LIST,
-        description="Краткие причины отклонения невыбранных кандидатов на русском языке.",
+        description="Краткие причины отклонения невыбранных кандидатов {candidate_id, reason_ru} на русском.",
     )
     zero_reason_ru: str | None = Field(
         default=None,
         max_length=_MAX_STR,
-        description="Обязательная причина на русском, если selected_candidate_ids пуст; иначе null.",
+        description="Причина на русском, если selected_candidate_ids пуст; иначе null.",
     )
 
     @field_validator("selected_candidate_ids")
@@ -364,8 +361,8 @@ class IllustrationPromptSchema(_VersionedIllustrationBase):
     depicted_entity_ids: list[str] = Field(
         max_length=_MAX_LIST,
         description=(
-            "Список entity_id из переданных characters и locations, которые реально физически изображены "
-            "в scene_composition_en (без дублей; все владельцы used_fact_ids и used_design_keys должны входить сюда)."
+            "Уникальные entity_id из characters и locations, изображённые в scene_composition_en "
+            "(включая всех владельцев used_fact_ids и used_design_keys)."
         ),
     )
     used_fact_ids: list[str] = Field(max_length=_MAX_PROMPT_USED_FACT_IDS)

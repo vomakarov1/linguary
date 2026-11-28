@@ -1,8 +1,15 @@
 """Classify historical operations only from verifiable persisted execution evidence."""
 from dataclasses import asdict
+from typing import NoReturn
 from uuid import uuid4
 
-from linguary.application.book_conditions import payload_digest, supported_condition_versions
+from linguary.application.book_conditions import (
+    ConditionsError,
+    effective_content_plan_profile,
+    payload_digest,
+    supported_condition_versions,
+    validate_prompt_pack_version,
+)
 from linguary.application.recovery import NOTES_POLICY, RecoveryError, RecoveryPolicy, root_manifest
 from linguary.application.translation_policy import LEGACY_TRANSLATION_POLICY, require_policy
 from linguary.domain import TaskStatus, TaskType
@@ -11,7 +18,7 @@ from linguary.domain.errors import UnknownBlockError
 from linguary.domain.recovery import RecoveryRoot, RecoveryScope
 
 
-def _unavailable(root_id=None):
+def _unavailable(root_id=None) -> NoReturn:
     raise RecoveryError('conditions_unavailable', root_id)
 
 
@@ -41,7 +48,13 @@ def _verify_conditions(transaction, task, conditions):
     if (not isinstance(versions, dict)
             or any(type(value) is not int for value in versions.values())
             or versions not in supported_versions
+            or not isinstance(template_values, dict)
             or not templates or payload_digest(templates) != payload.get('prompt_sha256')):
+        _unavailable()
+    try:
+        eff_profile = effective_content_plan_profile(conditions)
+        validate_prompt_pack_version(template_values, effective_profile=eff_profile)
+    except (ConditionsError, ValueError):
         _unavailable()
     return binding
 

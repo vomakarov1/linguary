@@ -622,12 +622,13 @@ def test_new_conditions_increment_context_and_prompts_versions_keeping_legacy_v5
     v3_payload = conditions_payload(book, settings, 1, "content-plan-v3")
     assert v3_payload["versions"] == {
         "runtime": 1,
-        "context_builder": 6,
+        "context_builder": 7,
         "validators": 3,
         "schemas": 5,
-        "prompts": 8,
+        "prompts": 9,
     }
     assert v3_payload["prompt_templates"]["analysis_contract_version"] == 5
+    assert v3_payload["prompt_templates"]["prompt_pack_version"] == 2
 
     legacy_b2_payload = conditions_payload(book, settings, 1, "legacy-v1")
     assert legacy_b2_payload["versions"] == {

@@ -57,6 +57,31 @@ from linguary.application.chapter_instructions import (
     replace_rejected_glossary_variants,
 )
 from linguary.application.errors import ApplicationError
+from linguary.application.prompts import (
+    _ANALYSIS_INSTRUCTIONS,
+    _BEFORE_YOU_READ_GUIDANCE,
+    _CONTENT_PLAN_ANALYSIS,
+    _CONTENT_PLAN_PROCESSING,
+    _FRAGMENT_SCOPE,
+    _FRAGMENT_SUMMARY,
+    _LEGACY_B2_TREATMENT_GUIDANCE,
+    _REGENERATION_SCOPE,
+    _TRANSLATION_INSTRUCTIONS,
+    _UNIT_SCOPE,
+    _WHOLE_CHAPTER_SCOPE,
+    _WHOLE_CHAPTER_SUMMARY,
+    build_v9_prompt_templates,
+    english_help_reliability_v2,
+    english_help_translation_prompt,
+    legacy_pronunciation_processing,
+    monolithic_v5_prompt,
+    narrative_prompt,
+    pedagogical_prompt,
+    pronunciation_candidates_rule,
+    translation_prompt,
+    translation_reliability_v2_core,
+    validate_prompt_pack_version,
+)
 from linguary.application.reader_text import (
     _A2_DIALOGUE_AND_CALQUE_RULES,
     _A2_NOTE_DISCIPLINE,
@@ -167,26 +192,6 @@ English Help, помощь и произношение, если они вклю
 
 
 CONTENT_PLAN_PROMPT_VERSION = "content-plan-v2.1"
-_CONTENT_PLAN_ANALYSIS = """
-Профиль content-plan-v2, инструкция content-plan-v2.1.
-Сначала ищи игру слов, смысловые и логические связи, непрозрачную грамматику;
-обычная лексика не должна вытеснять эти трудности. Выбирай минимальную помощь.
-Верни content_plan с version=2, profile=content-plan-v2 и difficulties (пустой список обязателен, если трудностей нет).
-Каждая трудность: id, anchors [{block_id, start, end, quote}], owner_block_id,
-kind, priority, help_kind, required_points [{id, description}]. Смещения — Unicode
-кодовые точки точного исходного текста, end исключён; quote=text[start:end].
-Копируй quote ДОСЛОВНО из текста блока, не раскрывай и не меняй сокращения (например, she’s нельзя заменять на she is).
-Владелец один, из anchors. Ссылайся только на видимые блоки по b1..bN.
-Все включённые аспекты обязательны; не навязывай перевод вопреки глоссарию.
-lexical_hint допустим ТОЛЬКО для блоков GLOSSARY_ONLY или при полном покрытии в BYR.
-Для блоков TRANSLATE и READ_AS_IS используй help_kind=explanation.
-explanation требует объясняющего BYR, языковой заметки либо содержательного glossary_hint.note.
-Перевод, цитата и пересказ не заменяют объяснение. Не повышай квоты.
-Если BYR уже покрывает аспект, не требуй лишней заметки.
-Не выдумывай связи с невидимыми частями. Пустой план допустим.
-Если уровень читателя A2 и режим не english help, верни before_you_read: [] и before_you_read_evidence: []. Трудные места объясняй в language_notes под абзацем.
-cultural_reference — приоритетная трудность с help_kind="explanation", в том числе внутри блоков TRANSLATE. Пример: Bonfire Night — «Ночь костров», 5 ноября, костры и фейерверки.
-"""
 
 _NARRATIVE_ANALYSIS_INSTRUCTIONS = """\
 Проход narrative-v1. Анализируй только исходные блоки этой главы или фрагмента.
@@ -256,15 +261,6 @@ source_block_id, artifact_index (с нуля), body_excerpt — точная ч�
 Соблюдай квоты запроса, пределы заметок по блокам и группам. Не повышай бюджеты.
 Не возвращай glossary_candidates, translation_instructions, context_facts или scenes.
 """ + _A2_NOTE_DISCIPLINE
-_CONTENT_PLAN_PROCESSING = """
-Профиль content-plan-v2, инструкция content-plan-v2.1.
-Выполни все required_points назначенных владельцам трудностей минимальной помощью
-в пределах прежних режимов и бюджета. Решения глоссария выше формулировок помощи;
-объясни смысл, сохраняя согласованный перевод. Не повторяй уже покрытый BYR аспект.
-Перевод и пересказ не считаются объяснением. Соседние anchors служат
-контекстом, не требуют результата.
-Запрещены кальки и несочетаемые союзы («хотя зато», «больше того», «не одобрял воображения», «пострел» вместо «сорванец / негодник»), пропуск конечного обстоятельства tonight, термины «окказиональный», «окказиональное прилагательное/сложение», «дериват», «инверсия», «эллипсис», пометы «вариант стоит проверить» и «в переводе передано как...», шаблон «не X, а Y» (кроме false_friend) и пустые пересказы в glossary_hints.note.
-"""
 
 
 _CONTENT_PLAN_ANALYSIS_V3 = _CONTENT_PLAN_ANALYSIS.replace('content-plan-v2.1', 'learner-quality-v3.1').replace('content-plan-v2', 'content-plan-v3').replace('version=2', 'version=3') + """
@@ -554,6 +550,7 @@ class _LazyTranslationInput:
     regeneration: bool = False
     segment_lines: bool = True
     explained_block: str | None = None
+    shape_instructions: str = ""
 
     def __call__(self) -> str:
         return self.builder._translation_input(
@@ -570,6 +567,7 @@ class _LazyTranslationInput:
             regeneration=self.regeneration,
             segment_lines=self.segment_lines,
             explained_block=self.explained_block,
+            shape_instructions=self.shape_instructions,
         )
 
     def _fields_tuple(self) -> tuple[object, ...]:
@@ -587,6 +585,7 @@ class _LazyTranslationInput:
             self.regeneration,
             self.segment_lines,
             self.explained_block,
+            self.shape_instructions,
         )
 
     def __eq__(self, other: object) -> bool:
@@ -980,7 +979,7 @@ class ContextBuilder:
         content_plan_profile: str = "legacy-v1",
         max_unit_source_chars: int = 8000,
         reader_level: str = "b2",
-        prompt_templates: Mapping[str, str] | None = None,
+        prompt_templates: Mapping[str, Any] | None = None,
         user_decisions: Iterable[TermConcept] = (),
         nonbinding_suggestions: Iterable[TermConcept | GlossaryCandidate] = (),
         name_translation_policy: NameTranslationPolicy | Mapping[str, object] | None = None,
@@ -993,6 +992,16 @@ class ContextBuilder:
         self._content_plan_profile = content_plan_profile
         self._reader_level = reader_level.strip().lower()
         self._prompt_templates = MappingProxyType(dict(prompt_templates or {}))
+        if prompt_templates is not None:
+            try:
+                self._prompt_pack_version = validate_prompt_pack_version(
+                    self._prompt_templates,
+                    effective_profile=content_plan_profile,
+                )
+            except ValueError as exc:
+                raise ContextBuildError(str(exc)) from None
+        else:
+            self._prompt_pack_version = 2 if content_plan_profile == "content-plan-v3" else 1
         contract_marker = self._prompt_templates.get('analysis_contract_version')
         if contract_marker is not None and (type(contract_marker) is not int or contract_marker != 5):
             raise ContextBuildError('неизвестная версия контракта анализа')
@@ -1051,28 +1060,55 @@ class ContextBuilder:
             raise ContextBuildError(f"глава {section.id} не содержит текстовых блоков")
         aliases = {_alias(i): b.id for i, b in enumerate(blocks, 1)}
         visible = {a: source_text_for_model(b) for a, b in zip(aliases, blocks, strict=True)}
-        instructions = self._prompt_templates.get('narrative_analysis') or _with_name_policy(
-            _NARRATIVE_ANALYSIS_INSTRUCTIONS.format(source_language=document.source_language,
-                target_language=document.target_language), self._name_translation_policy, analysis=True)
-        if has_meaningful_part_title(section):
-            instructions += (
-                '\nЭто разделитель части с содержательным подзаголовком: верни scenes=[], '
-                'вынеси ключевые неологизмы, термины и имена из заголовка в glossary_candidates, '
-                f'а в chapter_summary верни нейтральный заголовок части на языке оригинала '
-                f'({document.source_language}) без выдумывания сюжета.'
+        dynamic_notes: list[str] = []
+        if self._prompt_pack_version == 2:
+            instructions = self._prompt_templates.get('narrative_analysis') or narrative_prompt(
+                document.source_language,
+                document.target_language,
+                self._name_translation_policy,
             )
-        elif document.is_front_matter(section) or section.is_notes_only:
-            instructions += '\nЭто служебный раздел: верни scenes=[].'
-        if fragment is not None and fragment_count > 1:
-            instructions += (
-                '\nЗаполняй context_facts (speaker, pronoun_referent) равномерно с первого '
-                'до последнего диалогового блока текущего фрагмента, не пропуская начало нового фрагмента.'
-            )
-        if fragment is not None and findings is not None:
-            instructions += (
-                '\nВ translation_instructions этого фрагмента добавляй только новые указания: '
-                'не повторяй уже зафиксированные в предыдущих частях пары обращения «ты/вы» и общий тон.'
-            )
+            if has_meaningful_part_title(section):
+                dynamic_notes.append(
+                    'Это разделитель части с содержательным подзаголовком: верни scenes=[], '
+                    'вынеси ключевые неологизмы, термины и имена из заголовка в glossary_candidates, '
+                    f'а в chapter_summary верни нейтральный заголовок части на языке оригинала '
+                    f'({document.source_language}) без выдумывания сюжета.'
+                )
+            elif document.is_front_matter(section) or section.is_notes_only:
+                dynamic_notes.append('Это служебный раздел: верни scenes=[].')
+            if fragment is not None and fragment_count > 1:
+                dynamic_notes.append(
+                    'Заполняй context_facts (speaker, pronoun_referent) равномерно с первого '
+                    'до последнего диалогового блока текущего фрагмента, не пропуская начало нового фрагмента.'
+                )
+            if fragment is not None and findings is not None:
+                dynamic_notes.append(
+                    'В translation_instructions этого фрагмента добавляй только новые указания: '
+                    'не повторяй уже зафиксированные в предыдущих частях пары обращения «ты/вы» и общий тон.'
+                )
+        else:
+            instructions = self._prompt_templates.get('narrative_analysis') or _with_name_policy(
+                _NARRATIVE_ANALYSIS_INSTRUCTIONS.format(source_language=document.source_language,
+                    target_language=document.target_language), self._name_translation_policy, analysis=True)
+            if has_meaningful_part_title(section):
+                instructions += (
+                    '\nЭто разделитель части с содержательным подзаголовком: верни scenes=[], '
+                    'вынеси ключевые неологизмы, термины и имена из заголовка в glossary_candidates, '
+                    f'а в chapter_summary верни нейтральный заголовок части на языке оригинала '
+                    f'({document.source_language}) без выдумывания сюжета.'
+                )
+            elif document.is_front_matter(section) or section.is_notes_only:
+                instructions += '\nЭто служебный раздел: верни scenes=[].'
+            if fragment is not None and fragment_count > 1:
+                instructions += (
+                    '\nЗаполняй context_facts (speaker, pronoun_referent) равномерно с первого '
+                    'до последнего диалогового блока текущего фрагмента, не пропуская начало нового фрагмента.'
+                )
+            if fragment is not None and findings is not None:
+                instructions += (
+                    '\nВ translation_instructions этого фрагмента добавляй только новые указания: '
+                    'не повторяй уже зафиксированные в предыдущих частях пары обращения «ты/вы» и общий тон.'
+                )
         return ChapterAnalysisContext(section_id=section.id,
             request=LLMRequest(kind=LLMResponseKind.CHAPTER_ANALYSIS_NARRATIVE,
                 instructions=instructions, input_text=self._chapter_input(
@@ -1080,7 +1116,8 @@ class ContextBuilder:
                     accumulated_candidates=accumulated_candidates, user_decisions=user_decisions,
                     nonbinding_suggestions=nonbinding_suggestions,
                     fragment_label=_fragment_label(fragment.order, fragment_count) if fragment else None,
-                    findings=findings, visible_texts_by_alias=visible),
+                    findings=findings, visible_texts_by_alias=visible,
+                    dynamic_notes=dynamic_notes),
                 name_translation_policy_version=self._name_translation_policy.version if self._name_translation_policy else None),
             block_ids_by_alias=aliases, visible_texts_by_alias=visible,
             expectation=ResultExpectation(target_language=document.target_language,
@@ -1105,19 +1142,28 @@ class ContextBuilder:
         if fragment_count < 1 or (fragment is not None and fragment.order >= fragment_count):
             raise ContextBuildError('фрагмент не входит в указанное число частей главы')
         order = fragment.order if fragment else 0
-        instructions = self._prompt_templates.get('pedagogical_analysis') or _with_name_policy(
-            _pedagogical_instructions(
-                document.source_language, document.target_language, self._reader_level, self._english_help
-            ),
-            self._name_translation_policy,
+        fragment_a2_summary_check = (
+            'Фрагментная проверка: даже если ниже показана только часть блоков, '
+            'reader_chapter_summary обязан пересказывать всю главу целиком строго по '
+            'chapter_summary из раздела «Принятый повествовательный анализ» '
+            '(а не только события этого фрагмента).'
         )
-        if fragment is not None and fragment_count > 1 and self._reader_level == 'a2':
-            instructions += (
-                '\nФрагментная проверка: даже если ниже показана только часть блоков, '
-                'reader_chapter_summary обязан пересказывать всю главу целиком строго по '
-                'chapter_summary из раздела «Принятый повествовательный анализ» '
-                '(а не только события этого фрагмента).'
+        if self._prompt_pack_version == 2:
+            instructions = self._prompt_templates.get('pedagogical_analysis') or pedagogical_prompt(
+                document.source_language,
+                document.target_language,
+                self._reader_level,
+                english_help=self._english_help,
             )
+        else:
+            instructions = self._prompt_templates.get('pedagogical_analysis') or _with_name_policy(
+                _pedagogical_instructions(
+                    document.source_language, document.target_language, self._reader_level, self._english_help
+                ),
+                self._name_translation_policy,
+            )
+            if fragment is not None and fragment_count > 1 and self._reader_level == 'a2':
+                instructions += '\n' + fragment_a2_summary_check
         raw_decisions = tuple(self._user_decisions if user_decisions is None else user_decisions)
         chapter_candidates = _pedagogical_glossary_candidates(
             glossary_candidates,
@@ -1149,6 +1195,13 @@ class ContextBuilder:
         if cleaned_narrative_instructions:
             accepted += f'\nУказания переводчику:\n{cleaned_narrative_instructions}'
         extra_sections = [accepted]
+        if (
+            self._prompt_pack_version == 2
+            and fragment is not None
+            and fragment_count > 1
+            and self._reader_level == 'a2'
+        ):
+            extra_sections.append('\n\n' + fragment_a2_summary_check)
         if self._reader_level == 'a2' and not self._english_help:
             extra_sections.append('\n\n' + _a2_progression_guidance(cumulative_words_before))
         cleaned_chapter_topics = tuple(
@@ -1239,16 +1292,27 @@ class ContextBuilder:
             raise ContextBuildError(
                 f"глава {section.id} не содержит текстовых блоков: анализировать нечего"
             )
+        if self._prompt_pack_version == 2:
+            instructions = self._prompt_templates.get("analysis") or monolithic_v5_prompt(
+                document.source_language,
+                document.target_language,
+                self._reader_level,
+                scope="chapter",
+                english_help=self._english_help,
+                name_policy=self._name_translation_policy,
+            )
+        else:
+            instructions = self._prompt_templates.get("analysis") or _with_name_policy(chapter_analysis_instructions(
+                source_language=document.source_language,
+                target_language=document.target_language,
+                reader_level=self._reader_level,
+            ), self._name_translation_policy, analysis=True)
         return self._chapter_context(
             document=document,
             section=section,
             blocks=blocks,
             accumulated_candidates=accumulated_candidates,
-            instructions=self._prompt_templates.get("analysis") or _with_name_policy(chapter_analysis_instructions(
-                source_language=document.source_language,
-                target_language=document.target_language,
-                reader_level=self._reader_level,
-            ), self._name_translation_policy, analysis=True),
+            instructions=instructions,
             user_decisions=user_decisions,
             nonbinding_suggestions=nonbinding_suggestions,
             fragment_label=None,
@@ -1279,16 +1343,27 @@ class ContextBuilder:
                 f"из {fragment_count} фрагментов"
             )
         effective_notes = chapter_note_limit(section, self._language_notes_per_chapter)
+        if self._prompt_pack_version == 2:
+            instructions = self._prompt_templates.get("fragment") or monolithic_v5_prompt(
+                document.source_language,
+                document.target_language,
+                self._reader_level,
+                scope="fragment",
+                english_help=self._english_help,
+                name_policy=self._name_translation_policy,
+            )
+        else:
+            instructions = self._prompt_templates.get("fragment") or _with_name_policy(chapter_fragment_instructions(
+                source_language=document.source_language,
+                target_language=document.target_language,
+                reader_level=self._reader_level,
+            ), self._name_translation_policy, analysis=True)
         return self._chapter_context(
             document=document,
             section=section,
             blocks=fragment.blocks,
             accumulated_candidates=accumulated_candidates,
-            instructions=self._prompt_templates.get("fragment") or _with_name_policy(chapter_fragment_instructions(
-                source_language=document.source_language,
-                target_language=document.target_language,
-                reader_level=self._reader_level,
-            ), self._name_translation_policy, analysis=True),
+            instructions=instructions,
             user_decisions=user_decisions,
             nonbinding_suggestions=nonbinding_suggestions,
             before_you_read_limit=10 // fragment_count + (fragment.order < 10 % fragment_count),
@@ -1321,6 +1396,19 @@ class ContextBuilder:
         from them, so instructions referencing such variants are omitted.
         """
         policy = require_policy(policy_version)
+        if self._prompt_pack_version == 2:
+            instructions = self._prompt_templates.get("translation") or translation_prompt(
+                source_language=document.source_language,
+                target_language=document.target_language,
+                reader_level=self._reader_level,
+                scope="unit",
+                name_policy=self._name_translation_policy,
+            )
+        else:
+            instructions = self._prompt_templates.get("translation") or _with_name_policy(translation_unit_instructions(
+                source_language=document.source_language,
+                target_language=document.target_language,
+            ), self._name_translation_policy)
         return self._translation_context(
             document=document,
             section=section,
@@ -1328,10 +1416,7 @@ class ContextBuilder:
             analysis=analysis,
             glossary=glossary,
             book_candidates=book_candidates,
-            instructions=self._prompt_templates.get("translation") or _with_name_policy(translation_unit_instructions(
-                source_language=document.source_language,
-                target_language=document.target_language,
-            ), self._name_translation_policy),
+            instructions=instructions,
             neighbours=(
                 () if policy.version == LEGACY_TRANSLATION_POLICY
                 else self._neighbours(section, unit, policy_version=policy.version, document=document)
@@ -1364,6 +1449,19 @@ class ContextBuilder:
                 f"повторная генерация выполняется по одному блоку, а группа {unit.id} "
                 f"содержит {len(unit.items)}"
             )
+        if self._prompt_pack_version == 2:
+            instructions = self._prompt_templates.get("regeneration") or translation_prompt(
+                source_language=document.source_language,
+                target_language=document.target_language,
+                reader_level=self._reader_level,
+                scope="regeneration",
+                name_policy=self._name_translation_policy,
+            )
+        else:
+            instructions = self._prompt_templates.get("regeneration") or _with_name_policy(block_regeneration_instructions(
+                source_language=document.source_language,
+                target_language=document.target_language,
+            ), self._name_translation_policy)
         return self._translation_context(
             document=document,
             section=section,
@@ -1371,10 +1469,7 @@ class ContextBuilder:
             analysis=analysis,
             glossary=glossary,
             book_candidates=book_candidates,
-            instructions=self._prompt_templates.get("regeneration") or _with_name_policy(block_regeneration_instructions(
-                source_language=document.source_language,
-                target_language=document.target_language,
-            ), self._name_translation_policy),
+            instructions=instructions,
             neighbours=self._neighbours(section, unit, policy_version=policy.version, document=document),
             policy_version=policy.version,
             regeneration=True,
@@ -1399,21 +1494,45 @@ class ContextBuilder:
         if analysis.content_plan is not None and self._content_plan_profile != analysis.content_plan.profile:
             raise ContextBuildError("сохранённый план требует соответствующий явный профиль")
         version = analysis.content_plan.version if analysis.content_plan is not None else 1
-        if version in (2, 3) and not self._english_help:
-            default = _CONTENT_PLAN_PROCESSING_V3 if version == 3 else _CONTENT_PLAN_PROCESSING
-            instructions += "\n" + self._prompt_templates.get("content_processing", default)
-        if version == 3 and not self._english_help:
-            instructions += "\n" + self._prompt_templates.get('learner_quality', learner_instructions(self._reader_level))
-        if self._english_help:
-            instructions = _with_name_policy(
-                self._prompt_templates["english_help_processing"],
-                self._name_translation_policy,
-            )
         pronunciation_version = self._pronunciation_version if document.source_language == 'en' else None
-        if pronunciation_version is not None:
-            instructions += '\n' + self._prompt_templates['pronunciation_processing']
-        if policy_version != LEGACY_TRANSLATION_POLICY:
-            instructions += "\n" + _TRANSLATION_CONTEXT_V2
+        if self._english_help:
+            if self._prompt_pack_version == 2:
+                instructions = self._prompt_templates.get("english_help_processing") or english_help_translation_prompt(
+                    self._reader_level,
+                    target_language=document.target_language,
+                )
+            else:
+                instructions = _with_name_policy(
+                    self._prompt_templates["english_help_processing"],
+                    self._name_translation_policy,
+                )
+            if pronunciation_version is not None:
+                pron_rule = (
+                    self._prompt_templates.get("pronunciation_processing")
+                    or pronunciation_candidates_rule(self._reader_level)
+                )
+                instructions += ("\n\n" if self._prompt_pack_version == 2 else "\n") + pron_rule
+            if policy_version != LEGACY_TRANSLATION_POLICY:
+                instructions += "\n\n" + english_help_reliability_v2()
+        elif self._prompt_pack_version == 2:
+            if pronunciation_version is not None:
+                pron_rule = (
+                    self._prompt_templates.get("pronunciation_processing")
+                    or pronunciation_candidates_rule(self._reader_level)
+                )
+                instructions += "\n\n" + pron_rule
+            if policy_version != LEGACY_TRANSLATION_POLICY:
+                instructions += "\n\n" + translation_reliability_v2_core()
+        else:
+            if version in (2, 3):
+                default = _CONTENT_PLAN_PROCESSING_V3 if version == 3 else _CONTENT_PLAN_PROCESSING
+                instructions += "\n" + self._prompt_templates.get("content_processing", default)
+            if version == 3:
+                instructions += "\n" + self._prompt_templates.get('learner_quality', learner_instructions(self._reader_level))
+            if pronunciation_version is not None:
+                instructions += '\n' + self._prompt_templates['pronunciation_processing']
+            if policy_version != LEGACY_TRANSLATION_POLICY:
+                instructions += "\n" + _TRANSLATION_CONTEXT_V2
         # Контракт 1: нет плана и нет english_help. Строгая схема v1 не принимает segments.
         contract_version = 4 if self._english_help else version
         segment_lines = contract_version != 1
@@ -1426,13 +1545,20 @@ class ContextBuilder:
                 for verse_block in run
             )
         )
-        shape = _shape_instructions(
-            unit,
-            segment_lines=segment_lines,
-            english_help=self._english_help,
-            verse_block_ids=verse_block_ids,
+        shape = (
+            ""
+            if self._english_help
+            else _shape_instructions(
+                unit,
+                segment_lines=segment_lines,
+                english_help=False,
+                verse_block_ids=verse_block_ids,
+            )
         )
-        if shape:
+        input_shape_instructions = ""
+        if self._prompt_pack_version == 2:
+            input_shape_instructions = shape
+        elif shape:
             instructions = instructions.rstrip() + "\n\n" + shape
         if unit.section_id != section.id:
             raise ContextBuildError(
@@ -1487,6 +1613,7 @@ class ContextBuilder:
             segment_lines=segment_lines,
             explained_block=explained_block,
             neighbours=neighbours,
+            shape_instructions=input_shape_instructions,
         )
         mandatory_input = (
             _LazyTranslationInput(
@@ -1503,6 +1630,7 @@ class ContextBuilder:
                 regeneration=regeneration,
                 segment_lines=segment_lines,
                 explained_block=explained_block,
+                shape_instructions=input_shape_instructions,
             )
             if neighbours and policy_version != LEGACY_TRANSLATION_POLICY
             else None
@@ -1563,6 +1691,7 @@ class ContextBuilder:
         regeneration: bool = False,
         segment_lines: bool = True,
         explained_block: str | None = None,
+        shape_instructions: str = "",
     ) -> str:
         """Processing request prompt text: header, chapter digest, glossary, and blocks.
 
@@ -1637,6 +1766,11 @@ class ContextBuilder:
                 target_language=document.target_language,
             ),
             _neighbour_context(neighbours),
+            (
+                f"Требования к форме блоков этого запроса:\n{shape_instructions}"
+                if shape_instructions
+                else ""
+            ),
             _unit_blocks(
                 unit,
                 pure_read_as_is_aliases=pure_read_as_is_aliases,
@@ -1774,7 +1908,28 @@ class ContextBuilder:
         if candidate and section.is_notes_only:
             before_you_read_limit = 0
         limit_lines = ()
-        if candidate:
+        if candidate and self._prompt_pack_version == 2:
+            if not self._english_help:
+                a2_no_byr = (
+                    version == 3
+                    and self._reader_level.strip().lower() == "a2"
+                    and not self._english_help
+                )
+                note_budget_line = (
+                    f'Бюджет обязательных заметок (help_kind="explanation") этого анализа: не более {note_limit} '
+                    '(словарные подсказки help_kind="lexical_hint" в GLOSSARY_ONLY не ограничены этим бюджетом).'
+                )
+                group_limits_line = "Пределы обязательных заметок по группам обработки: " + json.dumps([dict(blocks=[alias for alias, block_id in aliases.items() if block_id in ids], limit=limit) for ids, limit in note_groups], ensure_ascii=False, separators=(",", ":"))
+                limit_lines = (
+                    (note_budget_line, group_limits_line)
+                    if a2_no_byr
+                    else (
+                        f"В этом ответе не больше {before_you_read_limit} BYR.",
+                        note_budget_line,
+                        group_limits_line,
+                    )
+                )
+        elif candidate:
             default_analysis = (_CONTENT_PLAN_ANALYSIS_V5 if self._analysis_contract_version == 5
                                 else _CONTENT_PLAN_ANALYSIS_V3) if version == 3 else _CONTENT_PLAN_ANALYSIS
             if not pedagogical:
@@ -1917,6 +2072,7 @@ class ContextBuilder:
         extra_match_text: str = "",
         label_segments: bool = False,
         pedagogical: bool = False,
+        dynamic_notes: Sequence[str] = (),
     ) -> str:
         """Prompt text: chapter header, accepted book decisions, and aliased blocks."""
         blocks_text = " ".join(block.text for block in blocks)
@@ -1926,6 +2082,10 @@ class ContextBuilder:
         normalized_blocks_text = glossary_key(blocks_text)
 
         parts = [_chapter_header(document=document, section=section, fragment_label=fragment_label)]
+        if dynamic_notes:
+            parts.append(
+                "Особенности этого раздела/фрагмента:\n" + "\n".join(dynamic_notes)
+            )
         already_shown_keys: set[str] = set()
         if self._name_translation_policy is None:
             selected_known = self._selected_candidates(
@@ -2298,53 +2458,7 @@ sounding relieved, looking tired) \
 Длина блока не определяет режим. Если сомневаешься между режимами, выбирай более лёгкую помощь (READ_AS_IS). \
 Перед ответом в этом же запросе проверь план: ориентиры TRANSLATE — не больше 25% блоков; READ_AS_IS — не меньше 65% блоков.\
 """
-    return """\
-Читатель владеет изучаемым языком на уровне B1–B2. Выбирай помощь по тому, сможет ли \
-он понять смысл блока в оригинале, а не по желанию перевести красивый текст.
-
-Верни ровно один элемент на каждый блок, который тебе дали: с тем же идентификатором \
-и в том же порядке. Не пропускай блоки, не добавляй чужих, не объединяй и не дели их.
-
-- TRANSLATE — выбирай, когда без полного перевода читатель потеряет смысл из-за \
-непрозрачного синтаксиса или смысловых связей, которые подсказки не прояснят. \
-Это может быть сюжетный абзац, сложный диалог или важное описание.
-- GLOSSARY_ONLY — выбирай, когда общий смысл и грамматика доступны, но одно-три \
-трудных слова или выражения требуют подсказки: идиома, реалия, редкое слово. Например, \
-длинный абзац с ясным ходом мысли и двумя незнакомыми словами читается с подсказками.
-- READ_AS_IS — выбирай, когда лексика и грамматика прозрачны для B1–B2 и смысл \
-понятен без помощи. Например, длинный абзац с привычными словами и простыми связями \
-оставь в оригинале: перевод помешает тренировке чтения.
-
-Длина блока не определяет режим. Если сомневаешься между режимами, выбирай более лёгкую \
-помощь. Полный перевод обычно нужен примерно половине блоков главы; это мягкий ориентир, \
-а не квота, и решение по каждому блоку зависит от его реальной трудности.
-
-При понятных связях число незнакомых слов само по себе не требует TRANSLATE: \
-три уже найденных слова покрываются GLOSSARY_ONLY. Если предложение распадается на \
-понятные цепочки «кто сделал что где», не переводи весь абзац, даже если в нём встретились \
-два-три редких слова. Например, длинный сюжетный абзац \
-«He entered the courtyard, put down his valise and waited by the portcullis» имеет \
-ясную последовательность действий; courtyard, valise, portcullis достаточно объяснить \
-подсказками. Развёрнутое описание обстановки или пейзажа с простым синтаксисом и редкими \
-словами (например: «The oak-panelled parlour was lit by a single sconce, and a cold \
-draught stirred the faded damask curtains») тоже оставляй GLOSSARY_ONLY с подсказками \
-к sconce, damask: ход мысли и связи слов прозрачны, полный перевод здесь избыточен. \
-Длинный доступный диалог «We will meet at the station at six. Bring \
-your valise and wait near the carriage. If I am late, ask the porter to keep your \
-bag. The train will take us home before dark» тоже может остаться GLOSSARY_ONLY \
-с подсказками valise, carriage, porter: намерения и условия ясны. Такой диалог без \
-незнакомых слов — READ_AS_IS. Напротив, \
-короткий диалог с непрозрачной смысловой связью «Were it not for what he left unsaid, \
-I should never have suspected her» требует TRANSLATE: отдельные слова не объясняют \
-условность и причину подозрения.
-
-Перед ответом в этом же запросе проверь план: ориентиры TRANSLATE — не больше \
-60% блоков и 70% объёма исходного текста; GLOSSARY_ONLY — не меньше 15% блоков. \
-При большом охвате пересмотри сомнительные решения по смыслу и синтаксису: \
-не переключай самые длинные блоки ради процентов и не лишай помощи сложные блоки. \
-Это самопроверка, а не жёсткие квоты: длина и порог 200 символов не определяют режим, \
-дополнительного запроса для достижения долей не требуется.\
-"""
+    return _LEGACY_B2_TREATMENT_GUIDANCE
 
 
 def _instructions(
@@ -2385,33 +2499,6 @@ def _instructions(
     return instructions
 
 
-#: What the model sees in the request: the whole chapter or a sequential fragment.
-_WHOLE_CHAPTER_SCOPE = """\
-Тебе дают одну главу, разбитую на пронумерованные текстовые блоки. Анализируй только эту \
-главу: соседних глав ты не видишь и догадок о них не строишь."""
-
-_FRAGMENT_SCOPE = """\
-Тебе дают часть одной главы — последовательный фрагмент её текста, разбитый на \
-пронумерованные текстовые блоки. Анализируй только этот фрагмент: ни остальной главы, \
-ни соседних глав ты не видишь и догадок о них не строишь."""
-
-#: What `chapter_summary` describes. For a fragment — events from chapter start up to it.
-_WHOLE_CHAPTER_SUMMARY = """\
-5. chapter_summary — что произошло в этой главе.
-
-Пиши на языке оригинала книги ({source_language}), три-шесть предложений. Только события \
-самой этой главы: что случилось, с кем, что изменилось. Предыдущие главы не пересказывай, \
-о будущих не рассуждай, текст не оценивай. Этот пересказ увидит читатель перед следующей \
-главой, чтобы вспомнить, на чём остановился."""
-
-_FRAGMENT_SUMMARY = """\
-5. chapter_summary — что произошло в главе от начала до конца этого фрагмента.
-
-Пиши на языке оригинала книги ({source_language}), три-шесть предложений. Верни сводку \
-всей главы от начала до конца своего фрагмента, включая уже найденное в предыдущих \
-частях. Не рассуждай о том, что будет после. Текст не оценивай. Указания переводчику \
-и выражения before_you_read возвращай только новые, не повторяя предыдущие части."""
-
 _WHOLE_CHAPTER_SUMMARY_A2 = """\
 5. chapter_summary — что произошло в этой главе.
 
@@ -2448,211 +2535,6 @@ _A2_BEFORE_YOU_READ_GUIDANCE = """\
 4. before_you_read — верни before_you_read: [] и before_you_read_evidence: [].
 Трудные места объясняй в language_notes под абзацем. Отдельный список выражений до чтения не составляй.
 """
-
-
-#: Chapter analysis instructions. A single request covers treatment plan, glossary candidates,
-#: translation instructions, Before You Read, and chapter summary (PRD § 14): no separate
-#: preliminary model calls are made.
-_BEFORE_YOU_READ_GUIDANCE = """\
-4. before_you_read — пять-десять ключевых понятий и выражений главы, которые критически
-важны для понимания происходящего перед началом чтения главы (advance organizer):
-- Тематические и смысловые опоры главы (thematic / setting anchors) — специфическая терминология, ключевые предметные
-понятия или историко-бытовые реалии, которые задают сцену, действие или конфликт и
-повторяются в главе.
-- Семантические ловушки и непрозрачные смыслы (semantic traps) — идиомы, непрозрачные фразовые глаголы, устойчивые сочетания,
-необычные контекстуальные или архаичные значения знакомых слов, где буквальный перевод
-вводит читателя в заблуждение.
-
-Имена персонажей и уникальные географические названия сюда не попадают: их место —
-glossary_candidates. Банальные общеупотребительные слова не включай.
-Поле expression — слово или выражение так, как оно стоит в тексте главы; explanation —
-короткое и ёмкое объяснение на языке {target_language}. Это предварительная опора перед
-чтением, а не пересказ. Сюжет и спойлеры здесь не раскрывай. Меньше пяти выражений —
-нормально, если больше в главе нет; добирать список ради количества не нужно.
-"""
-
-_ANALYSIS_INSTRUCTIONS = """\
-Ты готовишь учебное издание художественной книги. Издание помогает читателю, который \
-владеет языком {target_language} и учит язык {source_language}, читать эту книгу \
-в оригинале.
-
-{scope} Переводить текст сейчас не \
-нужно — перевод блоков выполняется отдельными запросами позже.
-
-1. treatment_plan — режим обработки каждого блока.
-
-{treatment_guidance}
-
-2. glossary_candidates — переводческие решения, которые обязаны совпадать во всей книге.
-
-Это имена персонажей, названия мест, организации, важные вымышленные понятия и \
-повторяющиеся специальные термины — но лишь там, где перевод нужно выбирать: \
-вымышленные названия, малоизвестные топонимы, всё, что можно передать по-разному. \
-Реальное место или учреждение с единственной устоявшейся формой на языке \
-{target_language} решения не требует и в кандидаты не идёт; имена действующих лиц \
-нужны всегда, даже очевидные. Обычную лексику, не требующую единообразия, не добавляй.
-
-Очевидные альтернативные имена одной сущности объединяй только тогда, когда это \
-бесспорно; неоднозначные случаи оставляй отдельными кандидатами.
-Не клади в glossary_candidates (person) угаданные имена Howard, Harvey, Harold, \
-ведущих Jim McGuffin и Ted, клички Tibbles, Snowy, Mr Paws, Tufty и семьи the Potters, \
-the Dursleys. Требуй одну каноническую запись на персонажа: не плоди отдельно Petunia \
-и Mrs Dursley, Lily Potter и Mrs Potter.
-
-- type — person, place, organization, fictional_concept или term; person — только \
-тот, кто действует в сюжете. Народы, племена, сословия и исторические имена из справок \
-и отступлений — term; блюда, сладости, напитки, предметы и марки, названные в честь \
-людей, — тоже term, а не person, и указание рода им не нужно;
-- suggested_translation — перевод именно этой формы, как она стоит в source_text, ровно \
-один вариант на языке {target_language}, без пояснений в скобках и без вторых вариантов \
-через слэш: этот текст подставляется в перевод как есть. Если в тексте стоит только имя \
-или только фамилия, переводи их, не подставляй полное имя из других упоминаний;
-- confidence — твоя уверенность в этом варианте от 0 до 1;
-- model_flagged_review — true, если решение спорное, зависит от дальнейших глав или \
-требует человека;
-- note — короткое переводческое указание на языке {target_language}, если одного \
-варианта перевода мало, иначе пустая строка.
-
-Указание нужно там, где выбор придётся повторять в каждом предложении, а сам вариант \
-перевода его не несёт. Главный случай — грамматический род персонажа: если язык \
-{source_language} рода не показывает, а {target_language} требует его в глаголах и \
-определениях, назови род прямо («женский род») — иначе одна глава сделает персонажа \
-мужчиной, другая женщиной. Так же указывай несклоняемость названия, обращение на «ты» \
-или «вы», устойчивый регистр речи. Общих слов о стиле в указании не пиши.
-
-Если такое решение по персонажу или названию уже принято в предыдущих главах, повтори \
-его указание дословно и своего не выдумывай.
-
-Если термин уже есть в принятых решениях книги, повтори принятый перевод и нового \
-варианта не предлагай. Это касается той же формы термина: если в решениях есть полное \
-имя, а в главе встречается его часть, переведи эту часть и не подставляй полное имя.
-
-3. translation_instructions — короткие указания переводчику этой главы на языке \
-{target_language}: голос рассказчика, речевые особенности персонажей, что обязательно \
-сохранить (иронию, архаику, диалект, игру слов), где легко ошибиться. Пиши только то, \
-что видно в этой главе, три-восемь пунктов. Переводы имён и терминов здесь не назначай: \
-их выбирает глоссарий — при необходимости просто сошлись на него. Общие слова \
-о качественном художественном переводе не нужны.
-
-Авторские особенности речи сохраняй естественными понятными средствами целевого \
-языка, без искусственной имитации: опирайся на наблюдаемую речь конкретного персонажа, \
-не предписывай всем героям приёмы одного персонажа или одной книги.
-
-В указаниях и сводке не ссылайся на блоки по идентификаторам (например, b1).
-
-{before_you_read_guidance}
-
-{summary}
-
-Отвечай строго по схеме структурированного ответа, без пояснений вне её полей."""
-
-
-#: What the model processes: a group of consecutive blocks or a single selected block
-#: where regeneration provides neighbouring paragraphs as scene context (PRD § 13, § 21.5).
-_UNIT_SCOPE = """\
-Тебе дают несколько идущих подряд текстовых блоков одной главы. У каждого блока указан \
-режим обработки: он выбран заранее, и менять его нельзя. Соседних глав и результатов \
-по другим блокам ты не видишь."""
-
-_REGENERATION_SCOPE = """\
-Тебе дают один текстовый блок одной главы и несколько соседних абзацев как контекст \
-сцены. Обработать нужно только этот блок: соседние абзацы даны для понимания \
-происходящего, переводить их и возвращать в ответе не нужно. У блока указан режим \
-обработки: он выбран заранее, и менять его нельзя. Соседних глав и результатов \
-по другим блокам ты не видишь."""
-
-
-#: Block processing instructions. A single request produces translation, glossary hints,
-#: and language notes (PRD § 14, § 19.3): no separate pass is needed for notes because the model
-#: already sees the original, the block mode, and its output.
-_TRANSLATION_INSTRUCTIONS = """\
-Ты готовишь учебное издание художественной книги. Издание помогает читателю, который \
-владеет языком {target_language} и учит язык {source_language}, читать эту книгу \
-в оригинале.
-
-{scope}
-
-1. blocks — результат по каждому блоку.
-
-Верни ровно один элемент на каждый блок, который тебе дали (кроме блоков с пометкой \
-«(только для контекста, в blocks не возвращать)» — их в массив blocks не включай): с тем же идентификатором \
-и в том же порядке. Не пропускай блоки, не добавляй чужих, не объединяй и не дели их. \
-Поле treatment повторяет режим блока из запроса — это подтверждение, а не твой выбор: \
-другой режим отклоняет весь ответ.
-
-- TRANSLATE — верни в translated_text полный литературный перевод блока на язык \
-{target_language}. Список glossary_hints для такого блока обычно пуст: перевод уже дан.
-- GLOSSARY_ONLY — полного перевода не давай, translated_text оставь пустым. Верни \
-в glossary_hints одно-три слова или выражения этого блока, без которых его трудно \
-читать в оригинале: original — как в тексте, translation — на языке {target_language}, \
-note — короткое пояснение, если оно нужно.
-- READ_AS_IS — блок читается в оригинале без помощи: ни перевода, ни словарных \
-подсказок. Оставь translated_text пустым, а glossary_hints — пустым списком.
-
-Перевод пиши целиком на языке {target_language} и доводи до конца: оборванная фраза, \
-незакрытая кавычка или скобка отклоняют весь ответ. Абзац переводи как одно целое — \
-не дели его и не склеивай с соседним. Обязательные переводческие решения книги соблюдай \
-дословно; менять допустимо только грамматическую форму. Эти решения принял пользователь: \
-они сильнее указаний переводчику главы, и при расхождении действует решение.
-
-В каждом переводе сохрани ровно исходное число непустых строк: строка здесь — текст \
-между переносами, содержащий хотя бы один непробельный символ. Передай весь собственный текст блока, \
-включая слова рассказчика после реплики и авторское окончание. Не добавляй соседей \
-и не удаляй окончание ради числа строк; перенос строки (\\n) внутри translated_text допустим \
-только перед тире новой реплики диалога, в остальных случаях новые переносы не вводи.
-
-Особенности речи персонажа, названные в указаниях главы, передавай средствами языка \
-{target_language}: ломаную грамматику, акцент и диалект не выправляй автоматически \
-в гладкую речь. Сохраняй авторскую особенность естественными понятными средствами, \
-без искусственной имитации; не переноси приёмы одного персонажа на остальных. \
-Не утверждай в заметке, что особенность речи сохранена, если перевод её не передаёт.
-Заметка может описывать особенность оригинала. Для заявления о её сохранении нужно \
-наблюдаемое основание в самом переводе: назови конкретную переданную конструкцию \
-или речевой приём. Гладкий перевод без этой особенности не даёт такого основания; \
-наличие указания главы или обещания сохранить речь тоже ничего не доказывает.
-
-Метка вида [^1] в тексте блока — ссылка на сноску книги. Перенеси каждую такую метку \
-в translated_text без изменений, в то место перевода, к которому она относится. Цифрой \
-или словом её не заменяй, в словарные подсказки и языковые заметки не включай.
-
-2. language_notes — языковые заметки для читателя (PRD: учебный материал).
-
-Заметка объясняет то, что реально помогает читать оригинал или понять переводческое \
-решение: идиому, сленг, игру слов, нестандартную грамматику, диалект, культурную \
-особенность, необычное употребление.
-
-Заметка не пересказывает сюжет и не объясняет обычные слова блока TRANSLATE, которые \
-уже переданы переводом. Исключение — идиома, игра слов или само переводческое решение, \
-если их невозможно понять по готовому переводу.
-
-Заметка отвечает на вопрос «как устроен язык здесь», а не «какое здесь настроение». \
-Разбор образа, тона, символики и авторского замысла — это литературоведение, и \
-читателю оригинала оно не помогает: такие заметки не пиши. «Сравнение создаёт \
-тревожное ощущение» — не заметка; «have no business + Ving — идиома со значением \
-„не положено, незачем“» — заметка.
-
-Одно и то же место объясняется читателю один раз. Не повторяй заметкой то, что уже \
-сказано словарной подсказкой этого блока или подготовкой к чтению этой главы: если \
-подсказка выражение уже перевела, заметка добавляет к ней новое или её не будет.
-
-Перед включением заметки сравни все её объясняющие утверждения с полными объяснениями \
-Before You Read и подсказкой своего блока. Полный смысловой повтор запрещён даже \
-при другой форме выражения или перефразировании: made/make a grab at с объяснением \
-«попытаться схватить» и sheath/armour с объяснением «ножны скрывают, броня защищает» \
-не объясняй повторно. Но новый языковой или культурный факт того же отрывка допустим: \
-например, нестандартное without to, эллипсис или игра слов, которых в прежнем \
-объяснении не было. Не давай словарный пересказ готового перевода. В смешанной \
-заметке культурная справка не оправдывает пересказ сюжета: убери описание действий \
-персонажей и оставь только новое объяснение языка или реалии.
-
-Каждая заметка привязана ровно к одному блоку из этого запроса: source_block_id — его \
-идентификатор, original_excerpt — фрагмент оригинала, translated_excerpt — его перевод, \
-если он уместен, note — объяснение на языке {target_language}. Заметки допустимы при \
-любом режиме, включая READ_AS_IS. Соблюдай бюджет заметок, указанный в запросе; \
-если объяснять нечего, верни пустой список.
-
-Служебных сообщений, извинений и рассуждений о самой задаче в ответе быть не должно. \
-Отвечай строго по схеме структурированного ответа, без пояснений вне её полей."""
 
 
 def _difficulty_segment_treatments(
@@ -3098,6 +2980,8 @@ def _shape_instructions(
 
     Контракт 1 не показывает строки сегментов и не просит поле segments.
     """
+    if english_help:
+        return ""
     parts: list[str] = []
     if (
         segment_lines
@@ -3903,9 +3787,25 @@ def _pedagogical_instructions(source_language: str, target_language: str, reader
     return instructions
 
 
-def snapshot_prompt_templates(*, source_language, target_language, reader_level, profile="legacy-v1", english_help=False, name_translation_policy=None, pronunciation_help_enabled=False, validators_version=1, analysis_contract_version=None):
+def snapshot_prompt_templates(
+    *,
+    source_language,
+    target_language,
+    reader_level,
+    profile="legacy-v1",
+    english_help=False,
+    name_translation_policy=None,
+    pronunciation_help_enabled=False,
+    validators_version=1,
+    analysis_contract_version=None,
+    prompt_pack_version: int | None = None,
+):
     """Render immutable instruction templates without book text or secrets."""
-    if analysis_contract_version is None and profile == "content-plan-v3":
+    if (
+        analysis_contract_version is None
+        and profile == "content-plan-v3"
+        and not (prompt_pack_version == 1 and english_help)
+    ):
         analysis_contract_version = 5
     if analysis_contract_version is not None and (
         type(analysis_contract_version) is not int or analysis_contract_version != 5
@@ -3913,8 +3813,29 @@ def snapshot_prompt_templates(*, source_language, target_language, reader_level,
                 (profile == 'legacy-v1' and reader_level == 'a2' and validators_version == 4 and not english_help))
     ):
         raise ContextBuildError('неизвестная версия контракта анализа')
+    if prompt_pack_version is not None:
+        if type(prompt_pack_version) is not int or prompt_pack_version not in (1, 2):
+            raise ContextBuildError('неизвестная версия пакета промптов')
+        if prompt_pack_version == 2 and profile != 'content-plan-v3' and analysis_contract_version != 5:
+            raise ContextBuildError('пакет промптов v2 требует план v3')
+        effective_pack = prompt_pack_version
+    else:
+        effective_pack = 2 if (profile == 'content-plan-v3' or analysis_contract_version == 5) else 1
     pronunciation_level = reader_level
     reader_level = reader_level or 'b2'
+    policy = _name_policy(name_translation_policy)
+    if effective_pack == 2:
+        if pronunciation_help_enabled and source_language != 'en':
+            raise ContextBuildError('произношение требует английского оригинала')
+        return build_v9_prompt_templates(
+            source_language=source_language,
+            target_language=target_language,
+            reader_level=reader_level,
+            english_help=english_help,
+            name_policy=policy,
+            pronunciation_help_enabled=pronunciation_help_enabled,
+            pronunciation_level=pronunciation_level,
+        )
     languages = dict(source_language=source_language, target_language=target_language)
     result: dict[str, Any] = {
         'analysis': chapter_analysis_instructions(**languages, reader_level=reader_level, english_help=english_help, validators_version=validators_version),
@@ -3949,23 +3870,10 @@ def snapshot_prompt_templates(*, source_language, target_language, reader_level,
     if pronunciation_help_enabled:
         if source_language != 'en':
             raise ContextBuildError('произношение требует английского оригинала')
-        result.update(pronunciation_candidates_version=1, pronunciation_processing=f'''\
-Независимый канал произношения pronunciation-candidates-v1. Уровень читателя: {pronunciation_level or 'не задан'}.
-Верни pronunciation_candidates, допустим пустой список. Выбирай слова с риском
-ошибочного чтения, учитывая уровень и контекст оригинала; длина и редкость сами
-по себе не служат причиной. Кандидаты допустимы в TRANSLATE, GLOSSARY_ONLY и READ_AS_IS,
-даже если смысл понятен и перевод или смысловая помощь не нужны.
-Каждый кандидат: anchor {{block_id, quote}}, context
-{{meaning_in_context, part_of_speech, grammatical_form, is_proper_name}}, selection_reason.
-anchor.block_id — псевдоним целевого блока b1..bN; quote копируй дословно; не выбирай соседние блоки.
-meaning_in_context — значение на языке оригинала; grammatical_form включает время/число.
-Неизвестные текстовые признаки — null; is_proper_name — логическое значение.
-selection_reason: unpredictable_spelling, unpredictable_stress или context_dependent.
-Предлагай только признаки из оригинала. Не создавай IPA, транскрипцию, фонетическое
-ударение или окончания. Не добавляй словарные записи, идентификаторы источника,
-атрибуцию, URL, hint_id или вариант UK/US: всё подтверждается локально.
-''')
-    policy = _name_policy(name_translation_policy)
+        result.update(
+            pronunciation_candidates_version=1,
+            pronunciation_processing=legacy_pronunciation_processing(pronunciation_level),
+        )
     if policy is not None:
         result['name_translation_policy'] = {'version': policy.version, 'strategy': policy.strategy.value}
         for key in ('analysis', 'fragment', 'translation', 'regeneration'):
