@@ -3872,3 +3872,49 @@ def test_post_speech_narrative_paragraph_allows_1_line_and_3_line_and_rejects_ab
     assert paragraph_violation("b1", source_text=mid_attr_source, translated_text=mid_attr_absorbed) is not None
 
 
+def test_leading_narrative_four_line_dialogue_passes_and_rejects_absorbed_lines() -> None:
+    """Leading narrative + speech + post-speech narrative + resumed speech passes in 4 lines; absorbed lines fail."""
+    from linguary.application.validators.paragraphs import paragraph_violation
+
+    source_four = (
+        'The freckled kid came between them. "C’mon, you two—we’re wasting time!" '
+        "He started bouncing up and down, like a puppy waiting for a stick. "
+        '"We got stuff to do!"'
+    )
+    valid_four_line = (
+        "Веснушчатый паренёк вклинился между ними.\n"
+        "— Да ладно вам, мы же время теряем!\n"
+        "Он запрыгал на месте, точно щенок, ждущий палку.\n"
+        "— У нас дел полно!"
+    )
+    absorbed_prose = valid_four_line + "\nЭлли нахмурилась."
+    absorbed_dash = valid_four_line + "\n— Отстань!"
+
+    block = make_block(order=0, text=source_four)
+    unit = make_unit((block,))
+    assert paragraph_violation("b1", source_text=source_four, translated_text=valid_four_line) is None
+    assert (
+        validate(
+            make_response((make_block_result(block, translated_text=valid_four_line),)),
+            unit=unit,
+            validation_policy="v3",
+        )[0].translated_text
+        == valid_four_line
+    )
+    assert paragraph_violation("b1", source_text=source_four, translated_text=absorbed_prose) is not None
+    assert paragraph_violation("b1", source_text=source_four, translated_text=absorbed_dash) is not None
+
+    # Single-quote leading-narrative block has no resumed speech: a 4th dash line is rejected.
+    source_no_resume = 'The kid stopped. "Wait!" He looked back.'
+    fake_fourth_dash = "Паренёк остановился.\n— Стой!\nОн оглянулся.\n— Кто здесь?"
+    assert paragraph_violation("b1", source_text=source_no_resume, translated_text=fake_fourth_dash) is not None
+
+    # Lowercase post-speech continuation stays on the dash line; splitting it onto a 3rd line fails.
+    source_lower = 'Clara crossed her arms. "I am staying!" and then she remembered everything.'
+    valid_two_line = "Клара скрестила руки.\n— Я остаюсь! — и тут она всё вспомнила."
+    bad_three_line = "Клара скрестила руки.\n— Я остаюсь!\nИ тут она всё вспомнила."
+    assert paragraph_violation("b1", source_text=source_lower, translated_text=valid_two_line) is None
+    assert paragraph_violation("b1", source_text=source_lower, translated_text=bad_three_line) is not None
+
+
+
