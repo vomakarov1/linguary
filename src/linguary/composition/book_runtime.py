@@ -16,6 +16,7 @@ from linguary.application.book_conditions import (
     effective_content_plan_profile as effective_content_plan_profile,
     payload_digest,
     supported_condition_versions,
+    validate_prompt_pack_version,
 )
 from linguary.application.context_builder import snapshot_prompt_templates
 from linguary.application.diagnostics import diagnostics_for
@@ -127,10 +128,10 @@ def conditions_payload(book, settings, revision, profile):
         'processing': settings.llm.effective_processing_model}, 'route': route_snapshot(settings.llm),
         'llm_parameters': llm, 'checks': asdict(settings.checks), 'profile': profile,
         'recovery_policy': asdict(settings.recovery),
-        'versions': {'runtime': 1, 'context_builder': 6 if profile == 'content-plan-v3' else 1,
+        'versions': {'runtime': 1, 'context_builder': 7 if profile == 'content-plan-v3' else 1,
                      'validators': 3 if profile == 'content-plan-v3' else 1,
                      'schemas': {'legacy-v1': 1, 'content-plan-v2': 2, 'content-plan-v3': 5}[profile],
-                     'prompts': 8 if profile == 'content-plan-v3' else 1}, 'prompt_templates': templates,
+                     'prompts': 9 if profile == 'content-plan-v3' else 1}, 'prompt_templates': templates,
         'prompt_sha256': payload_digest(templates), 'settings_revision': revision}
 
 
@@ -533,8 +534,14 @@ class BookRuntimeResolver:
         versions = thaw(payload.get('versions', {}))
         if (payload.get('profile') not in self.supported or not isinstance(versions, dict)
                 or any(type(value) is not int for value in versions.values())
-                or versions not in supported_versions):
+                or versions not in supported_versions
+                or not isinstance(template_values, dict)):
             raise ConditionsError('conditions_unavailable')
+        eff_profile = effective_content_plan_profile(conditions)
+        try:
+            validate_prompt_pack_version(template_values, effective_profile=eff_profile)
+        except ValueError:
+            raise ConditionsError('conditions_unavailable') from None
         if payload_digest(payload['prompt_templates']) != payload['prompt_sha256']:
             raise ConditionsError('conditions_unavailable')
         current = self.runtime.current.settings

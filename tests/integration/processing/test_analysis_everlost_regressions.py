@@ -33,7 +33,6 @@ from linguary.application.context_builder import (
 )
 from linguary.application.ports.llm import LLMRequest, LLMResponse, LLMPayload
 from linguary.application.ports.persistence import BookRecord
-from linguary.application.reader_text import _A2_NOTE_DISCIPLINE
 from linguary.application.use_cases.analyze_chapter import AnalyzeChapterCommand
 from linguary.composition import Application, build_application, drain_tasks
 from linguary.composition.book_runtime import effective_content_plan_profile
@@ -484,24 +483,22 @@ async def test_everlost_ch2_single_fragment_and_balanced_explicit_split(
             assert "b1" in nar_text and "b2" in nar_text
             assert "первую сцену" in nar_text and "заголовки" in nar_text
             assert "торговые марки" in nar_text and "бытовые предметы" in nar_text
-            assert "в скобках" in nar_text and "слэш" in nar_text and "лишних кавычек" in nar_text
-            assert "вымышленные книги" in nar_text.lower() and "эпиграфов" in nar_text
-            assert "Не дублируй" in nar_text and "переводы имён" in nar_text
-            assert "start=null и end=null" in nar_text
+            assert "без скобок" in nar_text and "слэш" in nar_text and "лишних кавычек" in nar_text
+            assert "вымышленные книги" in nar_text.lower() and "цитат" in nar_text
+            assert "не дублируй" in nar_text.lower() and "переводы из глоссария" in nar_text
+            assert "start=null, end=null" in nar_text
             assert "subject_anchor" in nar_text and "дословн" in nar_text
             assert "opaque_name=true" in nar_text and "opaque_name=false" in nar_text
-            for name in ("Nick", "Alexandra", "Everlost", "Hightower"):
+            for name in ("Thomas", "Clara", "Blackwood", "Silverbridge"):
                 assert name in nar_text
 
         # Verify pedagogical A2 prompt has no duplicates, no HP examples, and targets full chapter summary.
-        note_discipline = _A2_NOTE_DISCIPLINE.strip()
-        assert ped_req.instructions.count(note_discipline) == 1
-        assert ped_req.instructions.count("Различай роль заметок в GLOSSARY_ONLY и TRANSLATE") == 1
-        assert ped_req.instructions.count("Для A2 без english help верни before_you_read: []") == 1
+        assert "Дисциплина словарных подсказок" not in ped_req.instructions
+        assert ped_req.instructions.count("before_you_read: []") == 1
         assert ped_req.instructions.count("might have been") == 1
         for ped_text in (ped_req.instructions, frozen_templates["pedagogical_analysis"]):
             assert "Принятый повествовательный анализ" in ped_text
-            assert "всей главы" in ped_text and "3–5 коротких" in ped_text
+            assert "всей главе целиком" in ped_text and "3–5 коротких" in ped_text
             for hp_phrase in (
                 "The Boy Who Lived",
                 "The Vanishing Glass",
@@ -1782,8 +1779,8 @@ async def test_everlost_part_divider_cross_chapter_glossary_segments_and_a2_vali
         ch3_nar_req = seq_client.requests[8]
         ch3_ped_req1, ch3_ped_req2 = seq_client.requests[9], seq_client.requests[10]
 
-        # PART ONE divider receives dedicated part-divider instructions.
-        assert "разделитель части с содержательным подзаголовком" in part1_nar_req.instructions
+        # PART ONE divider receives dedicated part-divider instructions in input_text (prefix-cached system).
+        assert "разделитель части с содержательным подзаголовком" in part1_nar_req.input_text
 
         # Ch. 1 receives unconfirmed Afterlights extracted from PART ONE even though absent in Ch. 1 text.
         assert "Afterlights" in ch1_nar_req1.input_text
@@ -1896,16 +1893,20 @@ async def test_everlost_part_divider_cross_chapter_glossary_segments_and_a2_vali
             # Demotion guard keeps short nonstandard "ain't" line in TRANSLATE.
             assert ch3_plan[ch3_blocks[3].id].treatment is BlockTreatment.TRANSLATE
 
-        # Book conditions version bump (context_builder=6, prompts=8) + backward compatibility for v7, v6, and v5 snapshots.
+        # Book conditions version bump (context_builder=7, prompts=9) + backward compatibility for v8, v7, v6, and v5 snapshots.
+        from linguary.application.book_conditions import A2_CONTENT_PLAN_V9_VERSIONS
+
         conditions = seq_app.book_conditions.require(BOOK_ID)
         assert conditions.payload["profile"] == "content-plan-v3"
-        assert conditions.payload["versions"] == A2_CONTENT_PLAN_V8_VERSIONS
-        assert conditions.payload["versions"]["context_builder"] == 6
-        assert conditions.payload["versions"]["prompts"] == 8
+        assert conditions.payload["versions"] == A2_CONTENT_PLAN_V9_VERSIONS
+        assert conditions.payload["versions"]["context_builder"] == 7
+        assert conditions.payload["versions"]["prompts"] == 9
+        assert conditions.payload["prompt_templates"]["prompt_pack_version"] == 2
         assert effective_content_plan_profile(conditions) == "content-plan-v3"
         seq_app.book_runtime.settings_for(conditions)
 
         for legacy_versions in (
+            A2_CONTENT_PLAN_V8_VERSIONS,
             A2_CONTENT_PLAN_V7_VERSIONS,
             A2_CONTENT_PLAN_V6_VERSIONS,
             A2_CONTENT_PLAN_V5_VERSIONS,

@@ -1985,8 +1985,8 @@ def test_english_help_multi_block_unit_marks_tail_blocks_context_only_and_uses_e
         glossary=make_snapshot(),
     )
 
-    assert "Режим чтения на английском с помощью к трудным местам." in context.request.instructions
-    assert "непрозрачные части передавай по звучанию" in context.request.instructions
+    assert "Режим English Help" in context.request.instructions
+    assert "обязательного глоссария" in context.request.instructions
     assert "TRANSLATE — верни в translated_text полный литературный перевод" not in context.request.instructions
     assert context.pure_read_as_is_aliases == frozenset({"b2", "b3"})
     assert "[b1] режим READ_AS_IS\n" in context.request.input_text
@@ -2446,10 +2446,12 @@ def test_instructions_require_segments_for_segmented_block() -> None:
     plain = build_context()[0]
 
     assert segmented.request.contract_version == 3
-    assert segmented.request.instructions.endswith("\n\n" + _SEGMENT_TRANSLATION_RULE)
-    assert _POEM_TRANSLATION_RULE not in segmented.request.instructions
+    assert _SEGMENT_TRANSLATION_RULE in segmented.request.input_text
+    assert _SEGMENT_TRANSLATION_RULE not in segmented.request.instructions
+    assert _POEM_TRANSLATION_RULE not in segmented.request.input_text
     assert plain.request.instructions == base
     assert _SEGMENT_TRANSLATION_RULE not in plain.request.instructions
+    assert _SEGMENT_TRANSLATION_RULE not in plain.request.input_text
 
 
 def test_contract_v1_accepts_whole_translation_of_long_paragraph() -> None:
@@ -2541,7 +2543,8 @@ def test_contract_v1_accepts_whole_translation_of_long_paragraph() -> None:
 
     planned = _processing_context(unit, contract=3)
     assert planned.request.contract_version == 3
-    assert _SEGMENT_TRANSLATION_RULE in planned.request.instructions
+    assert _SEGMENT_TRANSLATION_RULE in planned.request.input_text
+    assert _SEGMENT_TRANSLATION_RULE not in planned.request.instructions
     assert "[b1.1]" in planned.request.input_text
     assert planned.expectation.blocks[0].whole_translation_allowed is False
     assert planned.expectation.blocks[0].segment_treatments == (
@@ -2661,9 +2664,9 @@ def test_poem_instruction_requires_line_and_stanza_preservation() -> None:
         glossary=glossary,
     )
     assert segmented_regen.request.contract_version == 3
-    assert segmented_regen.request.instructions.endswith(
-        _SEGMENT_TRANSLATION_RULE + "\n\n" + _POEM_TRANSLATION_RULE
-    )
+    assert (_SEGMENT_TRANSLATION_RULE + "\n\n" + _POEM_TRANSLATION_RULE) in segmented_regen.request.input_text
+    assert _SEGMENT_TRANSLATION_RULE not in segmented_regen.request.instructions
+    assert _POEM_TRANSLATION_RULE not in segmented_regen.request.instructions
     assert "[b1.1] режим TRANSLATE\nRoses are red\n\n" in segmented_regen.request.input_text
     assert "[b1.2] режим TRANSLATE\nViolets are blue" in segmented_regen.request.input_text
 
@@ -2735,8 +2738,9 @@ def test_regeneration_input_lists_segments() -> None:
     assert "Before the scene." in regenerated.request.input_text
     assert "After the scene stays whole." in regenerated.request.input_text
     assert "[b2]" not in regenerated.request.input_text
-    assert _SEGMENT_TRANSLATION_RULE in regenerated.request.instructions
-    assert _POEM_TRANSLATION_RULE not in regenerated.request.instructions
+    assert _SEGMENT_TRANSLATION_RULE in regenerated.request.input_text
+    assert _SEGMENT_TRANSLATION_RULE not in regenerated.request.instructions
+    assert _POEM_TRANSLATION_RULE not in regenerated.request.input_text
     assert regenerated.request.block_aliases == tuple(regenerated.block_ids_by_alias.items())
     assert translated.request.block_aliases == tuple(translated.block_ids_by_alias.items())
 
@@ -2777,11 +2781,12 @@ def test_shape_instructions_verse_paragraphs_across_chapter_and_glossary_only_re
         analysis=replace(make_analysis(single_verse_unit), content_plan=v3_plan),
         glossary=glossary,
     )
-    assert _VERSE_PARAGRAPH_TRANSLATION_RULE in verse_ctx.request.instructions
-    assert _POEM_TRANSLATION_RULE not in verse_ctx.request.instructions
-    assert _GLOSSARY_ONLY_HINTS_RULE not in verse_ctx.request.instructions
+    assert _VERSE_PARAGRAPH_TRANSLATION_RULE in verse_ctx.request.input_text
+    assert _VERSE_PARAGRAPH_TRANSLATION_RULE not in verse_ctx.request.instructions
+    assert _POEM_TRANSLATION_RULE not in verse_ctx.request.input_text
+    assert _GLOSSARY_ONLY_HINTS_RULE not in verse_ctx.request.input_text
 
-    # Mixed unit with GLOSSARY_ONLY + segmented block places GLOSSARY_ONLY rule BEFORE segment rule.
+    # Mixed unit with GLOSSARY_ONLY + segmented block places GLOSSARY_ONLY rule BEFORE segment rule in input_text.
     mixed_unit = TranslationUnit.of_blocks(
         id="unit-mixed-wp7",
         blocks=(glossary_block, segmented_block),
@@ -2805,11 +2810,12 @@ def test_shape_instructions_verse_paragraphs_across_chapter_and_glossary_only_re
         analysis=replace(make_analysis(mixed_unit), content_plan=v3_plan),
         glossary=glossary,
     )
-    assert _GLOSSARY_ONLY_HINTS_RULE in mixed_ctx.request.instructions
-    assert mixed_ctx.request.instructions.endswith("\n\n" + _SEGMENT_TRANSLATION_RULE)
+    assert mixed_ctx.request.instructions == verse_ctx.request.instructions
+    assert _GLOSSARY_ONLY_HINTS_RULE in mixed_ctx.request.input_text
+    assert _SEGMENT_TRANSLATION_RULE in mixed_ctx.request.input_text
     assert (
-        mixed_ctx.request.instructions.index(_GLOSSARY_ONLY_HINTS_RULE)
-        < mixed_ctx.request.instructions.index(_SEGMENT_TRANSLATION_RULE)
+        mixed_ctx.request.input_text.index(_GLOSSARY_ONLY_HINTS_RULE)
+        < mixed_ctx.request.input_text.index(_SEGMENT_TRANSLATION_RULE)
     )
     assert "[b1] режим GLOSSARY_ONLY\n" in mixed_ctx.request.input_text
 

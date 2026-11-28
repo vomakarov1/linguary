@@ -66,7 +66,10 @@ async def test_v3_pinned_runtime_clean_bodies_and_evidence_survive_restart(tmp_p
         completed = await drain_tasks(restarted)
         assert all(task.status == TaskStatus.SUCCEEDED for task in completed), [task.last_error for task in completed]
         assert [request.contract_version for request in fake.scripted_requests] == [5, 3]
-        assert all('learner-quality-v3.1' in request.instructions and 'Для A2' in request.instructions for request in fake.scripted_requests)
+        assert all(
+            'уровень читателя: A2' in request.instructions and 'для a2' in request.instructions.lower()
+            for request in fake.scripted_requests
+        )
         assert 'context_facts' in fake.requests[-1].input_text
         with restarted.unit_of_work.transaction() as transaction:
             result, = transaction.results.list_for_run(run.id)

@@ -994,7 +994,7 @@ def test_a2_review_fixes_prompt_and_speaker_rules(harry_regression: _Case) -> No
     assert "source_text" in narrative
     assert "inferred" in narrative and "explicit" in narrative
     assert "glossary_candidates" in narrative
-    assert "It winked." in pedagogical
+    assert "winked" in pedagogical
     assert "READ_AS_IS" in pedagogical
 
     section = harry_regression.document.section(harry_regression.section_ids["ch1"])
@@ -1006,8 +1006,8 @@ def test_a2_review_fixes_prompt_and_speaker_rules(harry_regression: _Case) -> No
             strategy=NameTranslationStrategy.SOUND,
         ),
     ).for_chapter_narrative_analysis(harry_regression.document, section)
-    assert "маглы" in sound_context.request.instructions
-    assert "Поз" in sound_context.request.instructions
+    assert "упрощай их в нарицательных словах" in sound_context.request.instructions
+    assert "«Dawson» → «Досон»" in sound_context.request.instructions
 
 
 def test_harry_potter_epub_has_russian_inferred_speakers_only_on_opening_dialogues(
@@ -1559,14 +1559,14 @@ def test_sixteen_epub_feedback_fixes_end_to_end(tmp_path: Path) -> None:
     prompts = "\n".join(value for value in templates.values() if isinstance(value, str))
     for phrase in (
         "Bonfire Night",
-        "Ночь костров",
+        "5 ноября",
         "cultural_reference",
         "хотя зато",
-        "буквальные кальки",
+        "без калек",
         "окказиональный",
     ):
         assert phrase in prompts
-    assert "(3–5 предложений)" in templates["narrative_analysis"]
+    assert "3–5 предложений" in templates["narrative_analysis"]
     assert "3–5" in templates["analysis"]
     assert "3–5" in templates["fragment"]
 
@@ -2073,7 +2073,7 @@ def test_fifteen_ux_polish_and_a2_reader_fixes_end_to_end(tmp_path: Path) -> Non
             strategy=NameTranslationStrategy.SOUND,
         ),
     ).for_chapter_narrative_analysis(document, section)
-    assert "«McGonagall» → «Макгонагалл»" in sound.request.instructions
+    assert "«McAllister» → «Макаллистер»" in sound.request.instructions
 
 
 def _span_end(text: str, surface: str) -> int:
@@ -2602,47 +2602,43 @@ def test_a2_student_linguist_and_teacher_review_fixes_end_to_end(tmp_path: Path)
         profile="content-plan-v3",
     )
     narrative_rules = (
-        "грамматический род топонимов и животных",
-        "действительно несклоняемых",
-        "мужские фамилии на согласный в русском склоняются всегда",
-        "не копируй в заметки читателю",
-        "said Harry",
-        "certainty=explicit",
+        "род персонажа/животного/топонима",
+        "реально несклоняемых",
+        "мужские на согласный склоняются всегда",
+        "said Nora",
+        'certainty="explicit"',
         "анонимных обозначений",
     )
     pedagogical_rules = (
-        "speech_style — диалект, акцент, особенности речи; только первое появление особенности персонажа.",
-        "«Речь персонажа.»",
+        "speech_style — диалект/акцент/ненормативная грамматика",
         "we was",
-        "you was",
-        "don' need",
-        "them as",
+        "ain't",
+        "don't know nothin'",
+        "goin'",
         "b(K+1)..bN",
-        "не больше N",
-        "не больше 1–2 заметок на абзац",
+        "≤1–2 заметки на абзац",
         "reader_chapter_summary",
         "Previously in Chapter",
         "Present Simple",
-        "стандартные английские кавычки",
-        "«ёлочек»",
-        "без перевода на русский",
+        "стандартные кавычки языка оригинала",
+        "«ёлочки»",
+        "без перевода на ru",
     )
     calques = (
-        "длинным тире «— »",
-        "кавычками-ёлочками",
+        "длинное тире «— »",
+        "в кавычках-ёлочках",
         "род адресата во 2-м лице",
         "местоимений 3-го лица",
-        "регистр обращения «ты/вы»",
-        "разговорность в русском переводе",
-        "без буквальных калек",
+        "пары обращения «ты/вы»",
+        "диалектный регистр персонажей",
+        "без калек",
     )
     for phrase in narrative_rules:
         assert phrase in templates["narrative_analysis"]
     for phrase in pedagogical_rules:
         assert phrase in templates["pedagogical_analysis"]
-    for key in ("content_processing", "learner_quality"):
-        for phrase in calques:
-            assert phrase in templates[key]
+    for phrase in calques:
+        assert phrase in templates["translation"]
 
 
 def test_a2_ch1_ch7_reading_quality_fixes_end_to_end(tmp_path: Path) -> None:
@@ -3390,7 +3386,7 @@ def test_a2_ch1_ch7_reading_quality_fixes_end_to_end(tmp_path: Path) -> None:
     a2_templates = snapshot_prompt_templates(
         source_language="en", target_language="ru", reader_level="a2", profile="content-plan-v3"
     )
-    assert "букву «ё»" in a2_templates["content_processing"]
+    assert "Ставь «ё» последовательно" in a2_templates["translation"]
     cb = ContextBuilder(
         content_plan_profile="content-plan-v3",
         reader_level="a2",
@@ -3420,8 +3416,8 @@ def test_a2_ch1_ch7_reading_quality_fixes_end_to_end(tmp_path: Path) -> None:
     )
     assert sha_early != sha_late
     narr_ctx = cb.for_chapter_narrative_analysis(document, sections[0])
-    assert "«McGonagall» → «Макгонагалл»" in narr_ctx.request.instructions
-    assert "маглы" in narr_ctx.request.instructions
+    assert "«McAllister» → «Макаллистер»" in narr_ctx.request.instructions
+    assert "упрощай их в нарицательных словах" in narr_ctx.request.instructions
     assert (
         _matches_chapter_text(
             "Harry Potter",

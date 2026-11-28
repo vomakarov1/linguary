@@ -159,12 +159,13 @@ async def test_explicit_english_help_conditions_are_revision_pinned(tmp_path, le
         assert conditions.payload['reader_level'] == level
         assert conditions.payload['versions'] == {
             'runtime': 1,
-            'context_builder': 6,
+            'context_builder': 7,
             'validators': 4 if level == 'a2' else 3,
             'schemas': 5,
-            'prompts': 8,
+            'prompts': 9,
         }
         assert conditions.payload['prompt_templates']['analysis_contract_version'] == 5
+        assert conditions.payload['prompt_templates']['prompt_pack_version'] == 2
         app.book_runtime.settings_for(conditions)
         with pytest.raises(ConditionsError, match='conditions_revision_conflict'):
             choice('book-1', action='reanalyze', expected_revision=0, settings_revision=0, confirmed=True, english_help=False)
@@ -844,8 +845,9 @@ async def test_a2_and_continue_legacy_conditions_versions_preserve_backward_comp
         assert effective_content_plan_profile(b2_legacy) == 'legacy-v1'
         app.book_runtime.settings_for(b2_legacy)
 
-        # A2 on legacy-v1 without english_help gets A2_CONTENT_PLAN_V8_VERSIONS
-        a2_v8 = choice(
+        # A2 on legacy-v1 without english_help gets A2_CONTENT_PLAN_V9_VERSIONS
+        from linguary.application.book_conditions import A2_CONTENT_PLAN_V9_VERSIONS
+        a2_v9 = choice(
             'book-1',
             action='reanalyze',
             expected_revision=1,
@@ -854,21 +856,23 @@ async def test_a2_and_continue_legacy_conditions_versions_preserve_backward_comp
             reader_level='a2',
             english_help=False,
         )
-        assert a2_v8.payload['profile'] == 'legacy-v1'
-        assert a2_v8.payload['versions'] == A2_CONTENT_PLAN_V8_VERSIONS
-        assert a2_v8.payload['prompt_templates']['analysis_contract_version'] == 5
-        assert effective_content_plan_profile(a2_v8) == 'content-plan-v3'
-        app.book_runtime.settings_for(a2_v8)
+        assert a2_v9.payload['profile'] == 'legacy-v1'
+        assert a2_v9.payload['versions'] == A2_CONTENT_PLAN_V9_VERSIONS
+        assert a2_v9.payload['prompt_templates']['analysis_contract_version'] == 5
+        assert a2_v9.payload['prompt_templates']['prompt_pack_version'] == 2
+        assert effective_content_plan_profile(a2_v9) == 'content-plan-v3'
+        app.book_runtime.settings_for(a2_v9)
 
-        # Historical v7, v6, and v5 A2 snapshots on legacy-v1 remain reproducible
+        # Historical v8, v7, v6, and v5 A2 snapshots on legacy-v1 remain reproducible
         for historical_versions in (
+            A2_CONTENT_PLAN_V8_VERSIONS,
             A2_CONTENT_PLAN_V7_VERSIONS,
             A2_CONTENT_PLAN_V6_VERSIONS,
             A2_CONTENT_PLAN_V5_VERSIONS,
         ):
-            hist_payload = thaw(a2_v8.payload)
+            hist_payload = thaw(a2_v9.payload)
             hist_payload['versions'] = dict(historical_versions)
-            hist_cond = replace(a2_v8, payload=hist_payload)
+            hist_cond = replace(a2_v9, payload=hist_payload)
             assert effective_content_plan_profile(hist_cond) == 'content-plan-v3'
             app.book_runtime.settings_for(hist_cond)
     finally:
@@ -968,6 +972,7 @@ def test_supported_condition_versions_v5_through_v8_and_fail_closed_checks():
         A2_CONTENT_PLAN_V6_VERSIONS,
         A2_CONTENT_PLAN_V7_VERSIONS,
         A2_CONTENT_PLAN_V8_VERSIONS,
+        A2_CONTENT_PLAN_V9_VERSIONS,
         supported_condition_versions,
     )
 
@@ -977,6 +982,13 @@ def test_supported_condition_versions_v5_through_v8_and_fail_closed_checks():
         'validators': 4,
         'schemas': 5,
         'prompts': 8,
+    }
+    assert A2_CONTENT_PLAN_V9_VERSIONS == {
+        'runtime': 1,
+        'context_builder': 7,
+        'validators': 4,
+        'schemas': 5,
+        'prompts': 9,
     }
 
     v3_b2 = supported_condition_versions(
@@ -990,6 +1002,7 @@ def test_supported_condition_versions_v5_through_v8_and_fail_closed_checks():
         {'runtime': 1, 'context_builder': 4, 'validators': 3, 'schemas': 5, 'prompts': 6},
         {'runtime': 1, 'context_builder': 5, 'validators': 3, 'schemas': 5, 'prompts': 7},
         {'runtime': 1, 'context_builder': 6, 'validators': 3, 'schemas': 5, 'prompts': 8},
+        {'runtime': 1, 'context_builder': 7, 'validators': 3, 'schemas': 5, 'prompts': 9},
     )
 
     v3_a2_help = supported_condition_versions(
@@ -998,8 +1011,8 @@ def test_supported_condition_versions_v5_through_v8_and_fail_closed_checks():
         english_help=True,
         analysis_contract_version=5,
     )
-    assert v3_a2_help[-1] == A2_CONTENT_PLAN_V8_VERSIONS
-    assert len(v3_a2_help) == 4
+    assert v3_a2_help[-1] == A2_CONTENT_PLAN_V9_VERSIONS
+    assert len(v3_a2_help) == 5
 
     legacy_a2 = supported_condition_versions(
         'legacy-v1',
@@ -1012,6 +1025,7 @@ def test_supported_condition_versions_v5_through_v8_and_fail_closed_checks():
         A2_CONTENT_PLAN_V6_VERSIONS,
         A2_CONTENT_PLAN_V7_VERSIONS,
         A2_CONTENT_PLAN_V8_VERSIONS,
+        A2_CONTENT_PLAN_V9_VERSIONS,
     )
 
     # Rejects bool markers, unsupported contract markers, and english_help on non-v3 profiles.

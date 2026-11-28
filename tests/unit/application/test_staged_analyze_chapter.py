@@ -272,7 +272,7 @@ async def test_notes_only_sections_require_empty_scenes(stored_book):
     result = await scenario(uow, client, attempts=2)(COMMAND)
     assert result.analysis.scenes == ()
     assert [r.stage for r in client.requests] == [NARRATIVE, NARRATIVE, PEDAGOGICAL]
-    assert 'служебный раздел' in client.requests[0].instructions
+    assert 'служебный раздел' in client.requests[0].input_text
 
 
 async def test_front_matter_remains_read_as_is_without_llm(stored_book):
@@ -289,7 +289,7 @@ async def test_front_matter_remains_read_as_is_without_llm(stored_book):
     assert result.analysis.scenes == ()
     assert result.analysis.content_plan.version == 3
     context = builder().for_chapter_narrative_analysis(document, section)
-    assert 'служебный раздел' in context.request.instructions
+    assert 'служебный раздел' in context.request.input_text
 
 
 def install_conditions(uow, *, revision=1, narrative_model='narrative-model', pedagogical_model='teaching-model',
@@ -1158,7 +1158,7 @@ async def test_pedagogical_pass_receives_current_chapter_narrative_glossary_and_
     ped_requests = [r for r in client.requests if r.stage == PEDAGOGICAL]
     assert len(ped_requests) == 2
     for req in ped_requests:
-        assert 'Передавай имена и названия по звучанию' in req.instructions
+        assert 'Политика имён' not in req.instructions
         assert 'name_translation_assessment' not in req.instructions
         assert '- Baker Street [place] -> Бейкер-стрит (Улица в Лондоне.)' in req.input_text
 

@@ -28,6 +28,7 @@ from linguary.application.book_conditions import (
     effective_content_plan_profile,
     payload_digest,
     supported_condition_versions,
+    validate_prompt_pack_version,
 )
 from linguary.application.context_builder import (
     ContextBuilder,
@@ -420,6 +421,16 @@ class IllustrationSource:
             or any(type(v) is not int for v in versions.values())
             or versions not in supported
         ):
+            return self._incompatible(
+                book_id,
+                reason_code=IllustrationReasonCode.SOURCE_INCOMPATIBLE.value,
+                source_sha256=actual_source_sha,
+                conditions_id=conditions.id,
+                conditions_revision=conditions.revision,
+            )
+        try:
+            validate_prompt_pack_version(template_values, effective_profile=eff_profile)
+        except ValueError:
             return self._incompatible(
                 book_id,
                 reason_code=IllustrationReasonCode.SOURCE_INCOMPATIBLE.value,
