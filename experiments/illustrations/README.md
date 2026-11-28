@@ -1,9 +1,12 @@
-# Оценка канала подготовки иллюстраций (`P5.T1`)
+# Illustration pipeline evaluation
 
-Скрипт `experiments/illustrations/evaluate.py` воспроизводимо проверяет инварианты,
-ограничения по размеру запросов и числу вызовов, а также защиту от враждебных ответов модели.
+The `experiments/illustrations/evaluate.py` script checks pipeline invariants,
+request size and call count limits, and rejection of adversarial model responses.
+Run it from the repository root.
 
-## Запуск в детерминированном fake-режиме (без сети и расходов)
+## Deterministic fake mode
+
+Fake mode runs without network calls or LLM costs:
 
 ```sh
 uv run python experiments/illustrations/evaluate.py \
@@ -12,17 +15,26 @@ uv run python experiments/illustrations/evaluate.py \
   --output ./eval-out
 ```
 
-Артефакты (`report.json` и `summary.md`) содержат:
-- контрольные суммы `source_sha256`, `manifest_sha256`, `registry_sha256`;
-- измеренные ограничения (`max_input_bytes_observed`, `calls_sent`, число областей);
-- результаты проверки враждебных сценариев (чужой `block_id`, битая цитата, будущий спойлер, дубликат сцены, ID-only промт);
-- редакционную рубрику для отдельной живой оценки.
+The generated `report.json` and `summary.md` provide evaluation results, including:
 
-## Платный live-режим
+- Source, manifest, and registry checksums (`source_sha256`, `manifest_sha256`,
+  `registry_sha256`).
+- Observed request size, call count, and scope count (`max_input_bytes_observed`,
+  `calls_sent`, `total_scopes`).
+- Adversarial checks for foreign `block_id` values, invalid quotations, future
+  spoilers, duplicate scenes, and prompts containing only entity IDs.
+- An editorial rubric for a separate evaluation of real model output.
 
-Режим `--mode live` требует явного флага `--allow-paid-calls` и настроенного провайдера LLM.
-Без `--allow-paid-calls` скрипт завершает работу с ненулевым кодом до создания HTTP-клиента.
+Fake mode verifies pipeline mechanics, limits, and data integrity. It does not
+establish the editorial quality of a real model.
 
-> **Важно:** прогон в `fake`-режиме доказывает механику, границы и сохранность данных,
-> но не редакционное качество реальной модели. Живая оценка выполняется отдельно после
-> согласования контрольных глав (ADR §9).
+## Live mode
+
+Live evaluation is not implemented in this script. `--mode live` always exits
+with a nonzero status and makes no LLM calls. It checks for `--allow-paid-calls`
+and configured LLM credentials before reporting that a separate live evaluation
+is required.
+
+To assess real model quality, select control chapters and agree on editorial
+acceptance criteria before running them through the application with a configured
+LLM provider.
