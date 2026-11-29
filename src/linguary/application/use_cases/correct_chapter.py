@@ -124,6 +124,7 @@ def _clean_glossary_entry(entry: Any) -> Any:
         for k, v in entry.items()
         if k not in _STRIPPED_GLOSSARY_KEYS
         and not (k == 'note' and (v is None or (isinstance(v, str) and not v.strip())))
+        and not (k == 'aliases' and not v)
     }
 
 
@@ -1702,6 +1703,9 @@ class CorrectChapter:
         mandatory_glossary = (
             () if run_glossary is None else run_glossary.mandatory_entries
         )
+        covering_glossary = (
+            () if run_glossary is None else run_glossary.entries
+        )
         source_texts = {b.id: b.text for b in inputs.section.ordered_blocks}
         section_quote_fragments = None
         validation_policy = (
@@ -1740,6 +1744,7 @@ class CorrectChapter:
                 note_id_factory=notes,
                 expectation=effective_expectation,
                 mandatory_glossary=mandatory_glossary,
+                covering_glossary=covering_glossary,
                 validation_policy=validation_policy,
                 protected_quotes=section_quote_fragments,
                 excluded_service_texts={block.block_id: unchanged_reader_texts(previous)},

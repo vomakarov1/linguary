@@ -265,6 +265,18 @@ def _calque_initial_warnings(
     return warnings
 
 
+def _person_alias_expected_translation(expected_translation: str) -> str:
+    """Surname expectation when a PERSON entry is matched via a shorter/titled alias."""
+    cleaned = _PARENS.sub(" ", expected_translation)
+    alternatives = [part.strip() for part in cleaned.split("/") if part.strip()]
+    surnames: list[str] = []
+    for alternative in alternatives:
+        words = _TERM_WORD.findall(alternative)
+        if words:
+            surnames.append(words[-1])
+    return " / ".join(dict.fromkeys(surnames)) if surnames else expected_translation
+
+
 def _glossary_mismatch_warnings(
     *,
     block_id: str,
@@ -286,20 +298,27 @@ def _glossary_mismatch_warnings(
         key = (entry.source_text.strip(), entry.translation, entry.type, entry.status)
         if key not in mandatory_keys:
             tagged_entries.append((entry, False))
-    ordered_entries = sorted(
-        tagged_entries,
+    term_candidates: list[tuple[str, GlossarySnapshotEntry, bool, bool]] = []
+    for entry, is_mandatory in tagged_entries:
+        primary = entry.source_text.strip()
+        if primary:
+            term_candidates.append((primary, entry, is_mandatory, False))
+        for raw_alias in getattr(entry, "aliases", ()) or ():
+            alias = raw_alias.strip()
+            if alias and alias != primary:
+                term_candidates.append((alias, entry, is_mandatory, True))
+    ordered_terms = sorted(
+        term_candidates,
         key=lambda item: (
-            -len(item[0].source_text.strip()),
-            not item[1],
-            not item[0].status.is_user_decision,
-            item[0].source_text,
+            -len(item[0]),
+            not item[2],
+            item[3],
+            not item[1].status.is_user_decision,
+            item[0],
         ),
     )
     covered_spans: list[tuple[int, int]] = []
-    for entry, is_mandatory in ordered_entries:
-        source_term = entry.source_text.strip()
-        if not source_term:
-            continue
+    for source_term, entry, is_mandatory, is_alias in ordered_terms:
         spans = _source_term_spans(source_text, source_term, entry_type=entry.type)
         uncovered = [
             span
@@ -314,7 +333,12 @@ def _glossary_mismatch_warnings(
         covered_spans.extend(uncovered)
         if not is_mandatory:
             continue
-        if not _translation_contains_term(translated_text, entry.translation):
+        expected = (
+            _person_alias_expected_translation(entry.translation)
+            if is_alias and entry.type is ConceptType.PERSON
+            else entry.translation
+        )
+        if not _translation_contains_term(translated_text, expected):
             glossary_kind = (
                 "обязательным глоссарием"
                 if entry.status.is_user_decision

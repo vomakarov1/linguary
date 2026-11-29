@@ -350,6 +350,7 @@ class GlossarySnapshotEntry:
     type: ConceptType
     status: TermStatus
     note: str = ""
+    aliases: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.source_text.strip():

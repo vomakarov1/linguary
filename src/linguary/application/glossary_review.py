@@ -26,6 +26,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
+import re
 
 from linguary.application.chapter_instructions import note_respecting_glossary
 from linguary.application.errors import ApplicationError
@@ -67,6 +68,43 @@ _AUTO_MANDATORY_TYPES: frozenset[ConceptType] = frozenset(
         ConceptType.FICTIONAL_CONCEPT,
     }
 )
+
+_PERSON_TITLES: frozenset[str] = frozenset(
+    {
+        "mr",
+        "mrs",
+        "ms",
+        "miss",
+        "dr",
+        "professor",
+        "sir",
+        "lord",
+        "lady",
+        "uncle",
+        "aunt",
+        "madam",
+        "madame",
+        "captain",
+        "master",
+    }
+)
+_MALE_TITLES: frozenset[str] = frozenset({"mr", "sir", "lord", "uncle", "master"})
+_FEMALE_TITLES: frozenset[str] = frozenset(
+    {"mrs", "ms", "miss", "lady", "aunt", "madam", "madame"}
+)
+_PERSON_NAME_STOPWORDS: frozenset[str] = frozenset(
+    {"the", "a", "an", "of", "and", "or", "in", "on", "at", "for", "from", "to", "with"}
+)
+_PERSON_TOKEN_RE = re.compile(r"^[a-z\u00c0-\u024fа-яё]+(?:['-][a-z\u00c0-\u024fа-яё]+)*$")
+_TRANSLATION_WORD_RE = re.compile(r"[a-z\u00c0-\u024fа-яё]+(?:-[a-z\u00c0-\u024fа-яё]+)*")
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedPersonKey:
+    kind: int  # 0: First Last, 1: Title First Last, 2: Title Last, 3: Short (Last)
+    title: str | None
+    first: str | None
+    surname: str
 
 
 class GlossaryReviewError(ApplicationError):
@@ -201,8 +239,18 @@ class GlossaryReview:
     def item_for(self, source_text: str) -> GlossaryReviewItem | None:
         """Review item for any of its spellings, or `None` if not present in the book."""
         key = glossary_key(source_text)
-        return next(
+        exact = next(
             (item for item in self.items if glossary_key(item.source_text) == key), None
+        )
+        if exact is not None:
+            return exact
+        return next(
+            (
+                item
+                for item in self.items
+                if any(glossary_key(spelling) == key for spelling in item.spellings)
+            ),
+            None,
         )
 
     def item_for_concept(self, concept_id: str) -> GlossaryReviewItem | None:
@@ -262,6 +310,7 @@ def build_glossary_review(
     decided: dict[str, list[TermConcept]] = {}
     for concept in decisions:
         decided.setdefault(glossary_key(concept.canonical_source_text), []).append(concept)
+    merged_keys = _merge_person_alias_groups(grouped, decided)
     items = (
         _review_item(
             group,
@@ -273,10 +322,124 @@ def build_glossary_review(
             total_chapters=total_chapters,
             name_translation_policy=name_translation_policy,
             conditions_id=conditions_id,
+            canonical_key=key if key in merged_keys else None,
         )
         for key, group in grouped.items()
     )
     return GlossaryReview(book_id=book_id, items=tuple(sorted(items, key=_display_order)))
+
+
+def _group_concept_type(
+    group: Sequence[GlossaryCandidate],
+    decisions: Sequence[TermConcept],
+) -> ConceptType:
+    if decisions:
+        decision, _ = _chosen_decision(decisions, shown=group[0].source_text.strip())
+        if decision is not None:
+            return decision.type
+    leading = max(group, key=lambda candidate: candidate.confidence)
+    return next(
+        (
+            candidate.type
+            for candidate in group
+            if candidate.type.always_requires_review
+        ),
+        leading.type,
+    )
+
+
+def _parse_person_key(key: str) -> _ParsedPersonKey | None:
+    tokens = key.split()
+    if not tokens:
+        return None
+    for token in tokens:
+        if token.endswith("'s") or token in _PERSON_NAME_STOPWORDS:
+            return None
+        if _PERSON_TOKEN_RE.fullmatch(token) is None:
+            return None
+    if len(tokens) == 1:
+        token = tokens[0]
+        if token in _PERSON_TITLES or len(token) < 2:
+            return None
+        return _ParsedPersonKey(kind=3, title=None, first=None, surname=token)
+    if len(tokens) == 2:
+        first, second = tokens
+        if second in _PERSON_TITLES or len(second) < 2:
+            return None
+        if first in _PERSON_TITLES:
+            return _ParsedPersonKey(kind=2, title=first, first=None, surname=second)
+        if len(first) < 2:
+            return None
+        return _ParsedPersonKey(kind=0, title=None, first=first, surname=second)
+    # 3+ tokens: e.g. "professor severus snape" or "albus percival dumbledore"
+    surname = tokens[-1]
+    if surname in _PERSON_TITLES or len(surname) < 2:
+        return None
+    if tokens[0] in _PERSON_TITLES:
+        first = tokens[1]
+        if first in _PERSON_TITLES or len(first) < 2:
+            return None
+        return _ParsedPersonKey(kind=1, title=tokens[0], first=first, surname=surname)
+    if len(tokens[0]) < 2:
+        return None
+    return _ParsedPersonKey(kind=0, title=None, first=tokens[0], surname=surname)
+
+
+def _merge_person_alias_groups(
+    grouped: dict[str, list[GlossaryCandidate]],
+    decided: dict[str, list[TermConcept]],
+) -> set[str]:
+    """Conservatively merge PERSON alias groups (`Title Last` / `Short` with `First Last`)."""
+    key_order = {key: idx for idx, key in enumerate(grouped)}
+    by_surname: dict[str, list[tuple[str, _ParsedPersonKey]]] = {}
+    for key, group in grouped.items():
+        if _group_concept_type(group, decided.get(key, ())) is not ConceptType.PERSON:
+            continue
+        parsed = _parse_person_key(key)
+        if parsed is None:
+            continue
+        by_surname.setdefault(parsed.surname, []).append((key, parsed))
+
+    merged_canonical_keys: set[str] = set()
+    for entries in by_surname.values():
+        if len(entries) < 2:
+            continue
+        first_names = {parsed.first for _, parsed in entries if parsed.first is not None}
+        if len(first_names) > 1:
+            continue
+        titles = {parsed.title for _, parsed in entries if parsed.title is not None}
+        if (titles & _MALE_TITLES) and (titles & _FEMALE_TITLES):
+            continue
+        groups_with_decisions = [
+            (key, decided[key]) for key, _ in entries if decided.get(key)
+        ]
+        if len(groups_with_decisions) > 1:
+            signatures = {
+                _decision_signature(concept)
+                for _, concepts in groups_with_decisions
+                for concept in concepts
+            }
+            if len(signatures) > 1:
+                continue
+
+        canonical_key, _ = min(
+            entries,
+            key=lambda pair: (
+                pair[1].kind,
+                -len(grouped[pair[0]]),
+                -max(c.confidence for c in grouped[pair[0]]),
+                key_order[pair[0]],
+            ),
+        )
+        for other_key, _ in entries:
+            if other_key == canonical_key:
+                continue
+            grouped[canonical_key].extend(grouped.pop(other_key))
+            other_decisions = decided.pop(other_key, None)
+            if other_decisions:
+                decided.setdefault(canonical_key, []).extend(other_decisions)
+        merged_canonical_keys.add(canonical_key)
+    return merged_canonical_keys
 
 
 def glossary_snapshot(
@@ -396,6 +559,7 @@ def _review_item(
     total_chapters: int | None = None,
     name_translation_policy: NameTranslationPolicy | None = None,
     conditions_id: str | None = None,
+    canonical_key: str | None = None,
 ) -> GlossaryReviewItem:
     """Review item constructed from mentions of a source text across chapters.
 
@@ -404,12 +568,25 @@ def _review_item(
     are evaluated alongside mention frequency. Stored candidates from multiple chapters
     are unified here.
     """
-    leading = max(group, key=lambda candidate: candidate.confidence)
+    primary_group = (
+        [c for c in group if glossary_key(c.source_text) == canonical_key]
+        if canonical_key is not None
+        else list(group)
+    )
+    if not primary_group:
+        primary_group = list(group)
+    leading = max(primary_group, key=lambda candidate: candidate.confidence)
     candidates_with_translation = [
         candidate
-        for candidate in group
+        for candidate in primary_group
         if candidate.suggested_translation and candidate.suggested_translation.strip()
     ]
+    if not candidates_with_translation and primary_group is not group:
+        candidates_with_translation = [
+            candidate
+            for candidate in group
+            if candidate.suggested_translation and candidate.suggested_translation.strip()
+        ]
     if candidates_with_translation:
         translation_counts = Counter(
             _comparable_translation(candidate.suggested_translation)
@@ -425,9 +602,21 @@ def _review_item(
         )[1]
     else:
         best_candidate = leading
-    spellings = spellings_by_preference(
-        (candidate.source_text, candidate.confidence) for candidate in group
-    )
+    if canonical_key is not None:
+        primary_spellings = spellings_by_preference(
+            (candidate.source_text, candidate.confidence) for candidate in primary_group
+        )
+        other_candidates = [
+            candidate for candidate in group if glossary_key(candidate.source_text) != canonical_key
+        ]
+        other_spellings = spellings_by_preference(
+            (candidate.source_text, candidate.confidence) for candidate in other_candidates
+        )
+        spellings = tuple(dict.fromkeys((*primary_spellings, *other_spellings)))
+    else:
+        spellings = spellings_by_preference(
+            (candidate.source_text, candidate.confidence) for candidate in group
+        )
     effective_min_chapters = (
         min(min_chapters, max(1, total_chapters // 2))
         if total_chapters is not None
@@ -457,17 +646,20 @@ def _review_item(
     )
     if name_translation_policy is None:
         confidence = leading.confidence
-        conflict = translations_conflict(
-            candidate.suggested_translation for candidate in group
+        conflict = _group_translations_conflict(
+            group, primary_group=primary_group, merged_alias_group=canonical_key is not None
         )
         eligible = False
     else:
         confidence = min(candidate.confidence for candidate in group)
         if observations:
             confidence = min(confidence, *(item.confidence for item in observations))
-        proposals = [candidate.suggested_translation for candidate in group]
-        proposals.extend(observation.suggested_translation for observation in observations)
-        conflict = translations_conflict(proposals)
+        conflict = _group_translations_conflict(
+            group,
+            primary_group=primary_group,
+            merged_alias_group=canonical_key is not None,
+            extra_proposals=tuple(observation.suggested_translation for observation in observations),
+        )
         model_flagged = model_flagged or any(
             item.model_flagged_review
             or (item.assessment is not None and bool(item.assessment.review_reasons))
@@ -588,11 +780,64 @@ def _display_order(item: GlossaryReviewItem) -> tuple[bool, bool, bool, int, str
     )
 
 
+def _translation_surname(text: str) -> str:
+    words = _TRANSLATION_WORD_RE.findall(_comparable_translation(text))
+    return words[-1] if words else ""
+
+
+def _group_translations_conflict(
+    group: Sequence[GlossaryCandidate],
+    *,
+    primary_group: Sequence[GlossaryCandidate],
+    merged_alias_group: bool,
+    extra_proposals: Sequence[str] = (),
+) -> bool:
+    if not merged_alias_group:
+        proposals = [candidate.suggested_translation for candidate in group]
+        proposals.extend(extra_proposals)
+        return translations_conflict(proposals)
+    if translations_conflict(candidate.suggested_translation for candidate in primary_group):
+        return True
+    surnames = {
+        surname
+        for candidate in group
+        if (surname := _translation_surname(candidate.suggested_translation))
+    }
+    if len(surnames) > 1:
+        return True
+    if extra_proposals:
+        extra_surnames = {
+            surname for proposal in extra_proposals if (surname := _translation_surname(proposal))
+        }
+        if len(surnames | extra_surnames) > 1:
+            return True
+    return False
+
+
+def _snapshot_aliases(item: GlossaryReviewItem, *, source_text: str) -> tuple[str, ...]:
+    """Distinct alias spellings of `item` excluding `source_text`, preserving order."""
+    source_clean = source_text.strip()
+    source_key = glossary_key(source_clean)
+    aliases: list[str] = []
+    seen_keys: set[str] = {source_key}
+    for spelling in item.spellings:
+        cleaned = spelling.strip()
+        if not cleaned or cleaned == source_clean:
+            continue
+        key = glossary_key(cleaned)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        aliases.append(cleaned)
+    return tuple(aliases)
+
+
 def _snapshot_entry(
     item: GlossaryReviewItem, *, language: str, promote_exempt: bool = True
 ) -> GlossarySnapshotEntry | None:
     """Snapshot entry for a single item, or `None` if there is nothing to enforce on the model."""
     if item.decision is None:
+        aliases = _snapshot_aliases(item, source_text=item.source_text)
         if promote_exempt and item.is_auto_mandatory:
             return GlossarySnapshotEntry(
                 source_text=item.source_text,
@@ -600,6 +845,7 @@ def _snapshot_entry(
                 type=item.type,
                 status=TermStatus.APPROVED,
                 note="",
+                aliases=aliases,
             )
         return GlossarySnapshotEntry(
             source_text=item.source_text,
@@ -607,16 +853,19 @@ def _snapshot_entry(
             type=item.type,
             status=TermStatus.SUGGESTED,
             note=item.note,
+            aliases=aliases,
         )
     variant = item.decision.variant_for(language)
     if variant is None:
         return None
+    canonical = item.decision.canonical_source_text
     return GlossarySnapshotEntry(
-        source_text=item.decision.canonical_source_text,
+        source_text=canonical,
         translation=variant.text,
         type=item.decision.type,
         status=item.decision.status,
         note=item.note,
+        aliases=_snapshot_aliases(item, source_text=canonical),
     )
 
 

@@ -2096,6 +2096,48 @@ def _collapse(drafts: Sequence[_Draft], plan: ContentPlan | None) -> list[Layout
     return notes
 
 
+def _strip_duplicate_kind_prefixes(
+    body: tuple[str, ...],
+    labels: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Remove leading `KIND_LABELS` prefix duplicated inside note body (`Речь персонажа: ...`)."""
+    if not body or not labels:
+        return body
+    stems = tuple(
+        dict.fromkeys(
+            label.strip().rstrip(".:").casefold()
+            for label in labels
+            if label and label.strip()
+        )
+    )
+    if not stems:
+        return body
+    cleaned_pieces: list[str] = []
+    for index, raw in enumerate(body):
+        text = raw
+        if index == 0:
+            changed = True
+            while changed:
+                changed = False
+                stripped = text.lstrip()
+                folded = stripped.casefold()
+                for stem in stems:
+                    for sep in (":", "."):
+                        prefix = f"{stem}{sep}"
+                        if folded.startswith(prefix):
+                            rest = stripped[len(prefix) :].lstrip()
+                            if rest:
+                                if "а" <= rest[0] <= "я" or rest[0] == "ё":
+                                    rest = rest[0].upper() + rest[1:]
+                                text = rest
+                                changed = True
+                                break
+                    if changed:
+                        break
+        cleaned_pieces.append(text)
+    return tuple(cleaned_pieces)
+
+
 def _note_from(drafts: Sequence[_Draft], plan: ContentPlan | None) -> LayoutNote:
     """One note. Labels follow plan order; body pieces keep source order."""
     label_ids = [item_id for draft in drafts for item_id in draft.label_ids]
@@ -2109,12 +2151,14 @@ def _note_from(drafts: Sequence[_Draft], plan: ContentPlan | None) -> LayoutNote
             if label not in labels
         )
     )
+    all_labels = (*labels, *extra_labels)
+    raw_body = tuple(piece for draft in drafts for piece in draft.body)
     return LayoutNote(
-        labels=(*labels, *extra_labels),
+        labels=all_labels,
         term=_first(draft.term for draft in drafts),
         ipa=_first(draft.ipa for draft in drafts),
         variant=_first(draft.variant for draft in drafts),
-        body=tuple(piece for draft in drafts for piece in draft.body),
+        body=_strip_duplicate_kind_prefixes(raw_body, all_labels),
         marker_end=_earliest(drafts),
         origin=drafts[0].origin,
         difficulty_kinds=kinds,
@@ -2141,7 +2185,7 @@ def _project(
         if difficulty.id not in labeled:
             continue
         label = KIND_LABELS.get(difficulty.kind)
-        if label is not None:
+        if label is not None and label not in labels:
             labels.append(label)
     return tuple(labels), tuple(difficulty_kinds)
 

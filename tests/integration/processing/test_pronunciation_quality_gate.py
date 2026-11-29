@@ -155,7 +155,7 @@ async def test_pronunciation_repeat_and_export_regression(tmp_path, monkeypatch)
             stored = {item.block_id: item for item in tx.results.list_for_run('synthetic-run')}
         assert stored == results
         projected = project_pronunciations(blocks, stored)
-        assert [p.ipa for p in projected] == ['zɔːp', 'zɔːp', 'zɛp']
+        assert [p.ipa for p in projected] == ['/zɔːp/', '/zɔːp/', '/zɛp/']
         assert [p.is_primary for p in projected] == [True, False, True]
         assert projected[0].hint_id == projected[1].hint_id != projected[2].hint_id
         assert all(texts[p.block_id][p.start:p.end] == p.quote == 'zorp' for p in projected)
@@ -179,8 +179,9 @@ async def test_pronunciation_repeat_and_export_regression(tmp_path, monkeypatch)
             assert verify_exported_epub(target) == ()
             notes = pronunciation_nodes(target, 'span', 'lg-ipa')
             references = pronunciation_nodes(target, 'a', 'lg-ref')
-            assert len(notes) == 3 and len(references) == 3
-            assert [node.text for _, node in notes] == [f'/{ipa}/' for ipa in ('zɔːp', 'zɔːp', 'zɛp')]
+            # Book-wide standalone IPA lemma deduplication keeps the first primary occurrence of `zorp`.
+            assert len(notes) == 1 and len(references) == 1
+            assert [node.text for _, node in notes] == ['/zɔːp/']
             assert all(node.get('href', '').startswith('#') for _, node in references)
             assert all('UK' in (node.tail or '') for _, node in notes)
             epub_type = '{http://www.idpf.org/2007/ops}type'

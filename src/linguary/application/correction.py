@@ -169,6 +169,23 @@ def matches_glossary_entry_in_text(
     return False
 
 
+def _glossary_snapshot_payload(glossary: Any) -> dict[str, Any]:
+    """Serialize glossary snapshot preserving legacy JSON byte-identity when `aliases` is empty."""
+    return {
+        "entries": [
+            {
+                "source_text": entry.source_text,
+                "translation": entry.translation,
+                "type": entry.type,
+                "status": entry.status,
+                "note": entry.note,
+                **({"aliases": entry.aliases} if entry.aliases else {}),
+            }
+            for entry in glossary.entries
+        ]
+    }
+
+
 def _encoded_json_bytes(value) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
 
@@ -247,7 +264,7 @@ class CorrectionInputs:
             section_id=self.section.id,
             chapter_blocks=chapter_blocks,
             chapter_analysis=None if self.analysis is None else asdict(self.analysis),
-            run_glossary=asdict(filtered_glossary),
+            run_glossary=_glossary_snapshot_payload(filtered_glossary),
         )
 
         context_bytes = _encoded_json_bytes(context)

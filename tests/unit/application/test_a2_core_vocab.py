@@ -708,3 +708,17 @@ def test_wp5_a1_trivial_hint_expansion_and_two_word_noun_compounds() -> None:
     ):
         assert is_trivial_a1_hint(non_trivial) is False, f"unexpected trivial A1 hint: {non_trivial}"
 
+
+def test_wp6_a2_vocab_includes_quickly_never_mind_keeps_magic_unique_and_excludes_com() -> None:
+    """WP6: `quickly` and `never mind` are trivial A1 hints; `magic` stays present; `com` is never added."""
+    from linguary.application.a2_core_vocab import A1_TRIVIAL_HINT_WORDS, is_trivial_a1_hint
+
+    assert is_core_a2_word("quickly") is True
+    assert is_trivial_a1_hint("quickly") is True
+    assert is_trivial_a1_hint("never mind") is True
+    assert "magic" in A1_TRIVIAL_HINT_WORDS
+    assert "com" not in A2_CORE_VOCABULARY
+    assert "com" not in A1_TRIVIAL_HINT_WORDS
+    assert is_core_a2_word("com") is False
+    assert is_trivial_a1_hint("com") is False
+

@@ -569,17 +569,18 @@ _ADVERBS: frozenset[str] = _words("""
 abroad again ago ahead almost alone already also always angrily anymore anyway anywhere
 apart around aside away
 back backward backwards before behind below beside besides best better between
-downstairs early else elsewhere enough especially even ever everywhere
+carefully
+downstairs early easily else elsewhere enough especially even ever everywhere
 far fast finally forever forward forwards
-here however
+happily here however
 indoors inside instead just
-lately later least less
+lately later least less loudly
 mainly maybe more
 near nearby nearly never next now nowhere
 off often once online only out outdoors outside over overnight overseas
-partly perhaps pretty probably quite
+partly perhaps pretty probably quickly quietly quite
 rarely rather really right
-since somehow sometimes somewhere soon south still straight
+since slowly somehow sometimes somewhere soon south still straight suddenly
 then there today together tomorrow tonight too truly twice
 upstairs upward upwards usually
 very
@@ -787,9 +788,9 @@ ugly unusual useful
 violet warm weak wet white whole wide wild wrong
 yellow young
 again ago almost already also always angrily away
-down enough even ever far here just later much
-nearly now often only perhaps probably quite really
-sometimes soon still then there together too usually very well yet
+carefully down easily enough even ever far happily here just later loudly much
+nearly now often only perhaps probably quickly quietly quite really
+slowly sometimes soon still suddenly then there together too usually very well yet
 """)
 
 _A1_INTERNATIONALISMS: frozenset[str] = _words("""
@@ -960,9 +961,9 @@ _A1_ARTICLE_NOUN_ROOTS: frozenset[str] = (
 )
 _A1_COMPOUND_ADVERBS: frozenset[str] = _words("""
 again ago almost already also always angrily away
-down enough even ever far here just later much
-nearly now often only perhaps probably quite really
-sometimes soon still then there together too usually very well yet
+carefully down easily enough even ever far happily here just later loudly much
+nearly now often only perhaps probably quickly quietly quite really
+slowly sometimes soon still suddenly then there together too usually very well yet
 """)
 _A1_COMPOUND_MODIFIER_ROOTS: frozenset[str] = (
     (_A1_NOUNS | _A1_INTERNATIONALISMS | _A1_ADJECTIVES_AND_ADVERBS)
@@ -1146,6 +1147,20 @@ def is_core_a2_word(word: str) -> bool:
 
 
 _LEADING_ARTICLES: frozenset[str] = frozenset({"a", "an", "the"})
+_A1_TRIVIAL_PHRASES: frozenset[str] = frozenset(
+    {
+        "never mind",
+        "all right",
+        "of course",
+        "good morning",
+        "good afternoon",
+        "good evening",
+        "good night",
+        "thank you",
+        "excuse me",
+        "no problem",
+    }
+)
 
 
 def is_trivial_a1_hint(original: str) -> bool:
@@ -1163,6 +1178,10 @@ def is_trivial_a1_hint(original: str) -> bool:
             has_article_prefix = True
     if not cleaned:
         return False
+    if not has_to_prefix and not has_article_prefix:
+        normalized_phrase = " ".join(cleaned.split())
+        if normalized_phrase in _A1_TRIVIAL_PHRASES:
+            return True
     if any(ch.isspace() for ch in cleaned):
         if has_to_prefix:
             return False

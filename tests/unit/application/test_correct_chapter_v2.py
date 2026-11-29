@@ -4370,5 +4370,97 @@ async def test_review_group_auto_rejects_unsupported_error_with_rejected_check()
         monkeypatch.undo()
 
 
+def test_validate_response_forwards_covering_glossary_suppressing_subterm_warning() -> None:
+    """WP3+WP5 wiring: `_validate_response` passes `covering_glossary` so a longer suggested term covers a shorter mandatory one."""
+    from linguary.application.correction_dto import ChapterCorrectionResponse, CorrectedBlockResponse
+    from linguary.domain import ConceptType, GlossarySnapshotEntry, TermStatus
+
+    section = make_analysis_section(texts=("Hagrid is the Keeper of the Keys at Hogwarts.",))
+    doc = make_analysis_document((section,))
+    (b1,) = section.blocks
+    plan = TreatmentPlan.of_treatments(section.id, ((b1.id, BlockTreatment.TRANSLATE),))
+    analysis = ChapterAnalysis.create(
+        id="analysis-cov",
+        section_id=section.id,
+        treatment_plan=plan,
+        translation_instructions="",
+        chapter_summary="",
+        expected_block_ids=(b1.id,),
+    )
+    prev = BlockProcessingResult(
+        block_id=b1.id,
+        treatment=BlockTreatment.TRANSLATE,
+        translated_text="Хагрид — хранитель ключей в Хогвартсе.",
+    )
+    keeper = GlossarySnapshotEntry(
+        source_text="Keeper",
+        translation="Вратарь",
+        type=ConceptType.TERM,
+        status=TermStatus.APPROVED,
+    )
+    keeper_of_keys = GlossarySnapshotEntry(
+        source_text="Keeper of the Keys",
+        translation="Хранитель ключей",
+        type=ConceptType.TERM,
+        status=TermStatus.SUGGESTED,
+    )
+    snapshot = CorrectionSnapshotV2(
+        model="gpt-test",
+        route={"provider": "openai_compatible", "base_url": "https://example.test/v1", "proxy": "", "route_id": "r1"},
+        parameters={
+            "temperature": 0.0,
+            "max_output_tokens": 1000,
+            "timeout_seconds": 30,
+            "max_attempts": 1,
+            "max_unit_source_chars": 8000,
+            "input_price_per_mtok": 0,
+            "output_price_per_mtok": 0,
+        },
+        prompt="Propose.",
+        review_prompt="Review.",
+        versions=CORRECTION_VERSIONS_V2,
+    )
+    inputs = CorrectionInputs(
+        document=doc,
+        section=section,
+        analysis=analysis,
+        run=SimpleNamespace(
+            id="run-cov",
+            glossary_snapshot=GlossarySnapshot(entries=(keeper, keeper_of_keys)),
+        ),
+        conditions=SimpleNamespace(
+            id="cond-cov",
+            payload={"schema_version": 1, "versions": {"validators": 3}, "reader_level": "a2"},
+        ),
+        snapshot=snapshot,
+        blocks=section.blocks,
+        results={b1.id: prev},
+        bindings={b1.id: None},
+    )
+    handler = CorrectChapterV2(
+        unit_of_work=SimpleNamespace(transaction=lambda: nullcontext(None)),
+        llm_client=SimpleNamespace(),
+        snapshot=snapshot,
+        validator=make_validator(),
+    )
+    response = ChapterCorrectionResponse(
+        blocks=(
+            CorrectedBlockResponse(
+                block_id=b1.id,
+                translated_text="Хагрид — хранитель ключей в Хогвартсе.",
+                glossary_hints=(),
+                language_notes=(),
+            ),
+        )
+    )
+    fake_tx = SimpleNamespace(
+        work=SimpleNamespace(list_correction_candidates=lambda *a, **kw: ()),
+    )
+    candidates = handler._candidates(fake_tx, inputs, response, allocate_from_db=False)
+    assert len(candidates) == 1
+    assert candidates[0].warnings == ()
+
+
+
 
 

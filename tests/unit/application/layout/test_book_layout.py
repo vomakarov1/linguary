@@ -1283,6 +1283,8 @@ def test_features_collected_for_legend() -> None:
         has_speakers=False,
         sections=frozenset({"previously", "before_you_read"}),
         fades_translation=False,
+        ipa_variants=frozenset({"uk"}),
+        has_standalone_ipa=True,
     )
     assert "previously" in layout.features.sections
     assert "review" not in layout.features.sections
@@ -1872,14 +1874,14 @@ def test_book_layout_three_stage_vocabulary_deduplication_and_11_grammar_caps() 
     ch7_blocks = [_block("c7", 0, "Quiet chapter seven.")]
     ch8_blocks = [_block("c8", 0, "The cloak appeared again after a long break.")]
 
-    # Attach grammar language notes across chapters 1, 2, 3, 5, 7 to test all 11 closed regex keys.
+    # Attach grammar language notes across chapters 1, 2, 3, 5, 7 to test closed regex keys
+    # (cap-2 keys: used_to, had_better, cant_help_ing, would_rather; cap-3 keys: unified modal_perfect and others).
     grammar_cases = (
         ("used_to", "used to live", "Конструкция used to обозначает привычку в прошлом."),
-        ("modal_must_have", "must have been", "Модальный глагол must have + V3: наверняка был."),
-        ("modal_would_have", "would have done", "would have + V3: сделал бы в прошлом."),
-        ("modal_could_have", "could have sworn", "could have + V3: мог бы поклясться."),
-        ("modal_should_have", "should have known", "should have + V3: следовало знать."),
-        ("modal_might_have", "might have heard", "might have + V3: возможно, слышал."),
+        ("had_better", "had better leave", "Конструкция had better: лучше бы уйти."),
+        ("cant_help_ing", "couldn't help smiling", "Конструкция couldn't help + -ing: не мог не улыбнуться."),
+        ("would_rather", "would rather stay", "Конструкция would rather: предпочёл бы остаться."),
+        ("modal_perfect", "must have been", "Модальный глагол must have + V3: наверняка был."),
         ("past_perfect", "had already left", "Past Perfect: действие случилось раньше в прошлом."),
         ("wish_past", "I wish I were", "После wish используется прошедшее время were."),
         ("passive_infinitive", "to be seen", "Пассивный инфинитив to be + V3: быть увиденным."),
@@ -2048,18 +2050,20 @@ def test_book_layout_three_stage_vocabulary_deduplication_and_11_grammar_caps() 
     assert results[c2_gl_block.id].glossary_hints == (cloak_hint_2_gl,)
     assert results[ch2_blocks[0].id].glossary_hints == (cloak_hint_2_tr,)
 
-    # --- 11 Grammar keys assertions ---
+    # --- Grammar keys assertions ---
     # Same-chapter duplicate of used_to is suppressed.
     assert _notes(layout, same_ch_used_to.id) == ()
-    # used_to: cap 2, min gap 2 -> shown in ch1 (1), suppressed ch2, shown ch3 (2), suppressed ch5 & ch7.
-    assert len(_notes(layout, grammar_blocks[(1, "used_to")].id)) == 1
-    assert len(_notes(layout, grammar_blocks[(2, "used_to")].id)) == 0
-    assert len(_notes(layout, grammar_blocks[(3, "used_to")].id)) == 1
-    assert len(_notes(layout, grammar_blocks[(5, "used_to")].id)) == 0
-    assert len(_notes(layout, grammar_blocks[(7, "used_to")].id)) == 0
-    # All other 10 keys (including 5 distinct modal perfects): cap 3, min gap 2 ->
+    # Cap-2 keys (used_to, had_better, cant_help_ing, would_rather): min gap 2 ->
+    # shown in ch1 (1), suppressed ch2, shown ch3 (2), suppressed ch5 & ch7.
+    for g_key, _, _ in grammar_cases[:4]:
+        assert len(_notes(layout, grammar_blocks[(1, g_key)].id)) == 1, g_key
+        assert len(_notes(layout, grammar_blocks[(2, g_key)].id)) == 0, g_key
+        assert len(_notes(layout, grammar_blocks[(3, g_key)].id)) == 1, g_key
+        assert len(_notes(layout, grammar_blocks[(5, g_key)].id)) == 0, g_key
+        assert len(_notes(layout, grammar_blocks[(7, g_key)].id)) == 0, g_key
+    # Cap-3 keys (unified modal_perfect and remaining 5 keys): min gap 2 ->
     # shown in ch1 (1), suppressed ch2 (gap 1), shown ch3 (2), shown ch5 (3), suppressed ch7 (cap 3).
-    for g_key, _, _ in grammar_cases[1:]:
+    for g_key, _, _ in grammar_cases[4:]:
         assert len(_notes(layout, grammar_blocks[(1, g_key)].id)) == 1, g_key
         assert len(_notes(layout, grammar_blocks[(2, g_key)].id)) == 0, g_key
         assert len(_notes(layout, grammar_blocks[(3, g_key)].id)) == 1, g_key
@@ -2437,13 +2441,107 @@ def test_fades_translation_threshold_by_content_word_count() -> None:
     ch2_small = _section("ch2", 3, "Chapter 2", (_block("ch2", 0, ten_words),))
     assert _build((front, ch1_small, notes, ch2_small)).features.fades_translation is False
 
-    # Exactly 25_000 words across ch1 + ch2 before ch3 (last) -> True for A2 without english_help
+    # Exactly 25_000 words across ch1 + ch2 before ch3 (last) -> True when translation fades
     ch1_15k = _section("ch1", 0, "Chapter 1", (_block("ch1", 0, big_block_15k),))
     ch2_10k = _section("ch2", 1, "Chapter 2", (_block("ch2", 0, big_block_10k),))
     ch3_last = _section("ch3", 2, "Chapter 3", (_block("ch3", 0, ten_words),))
     assert _build((ch1_15k, ch2_10k, ch3_last)).features.fades_translation is True
     assert _build((ch1_15k, ch2_10k, ch3_last), reader_level="b2").features.fades_translation is False
     assert _build((ch1_15k, ch2_10k, ch3_last), english_help=True).features.fades_translation is False
+
+    # Uniform 100% translation across early and late chapters -> False (honest legend!)
+    uniform_results = {
+        sec.ordered_blocks[0].id: BlockProcessingResult(
+            sec.ordered_blocks[0].id, BlockTreatment.TRANSLATE, translated_text="слово"
+        )
+        for sec in (ch1_15k, ch2_10k, ch3_last)
+    }
+    uniform_layout = build_book_layout(
+        _inputs(_document((ch1_15k, ch2_10k, ch3_last)), uniform_results, reader_level="a2")
+    )
+    assert uniform_layout.features.fades_translation is False
+
+
+def test_wp6_strip_duplicate_kind_label_dangling_dash_and_unified_modal_perfect() -> None:
+    """WP6: strips duplicated KIND_LABELS prefix, converts trailing dangling dash to ellipsis, and unifies modal_perfect."""
+    from linguary.domain import LanguageNote
+    from linguary.domain.content_plan import ContentEvidence, HelpEvidence, artifact_key
+
+    b_speech = _block("c1", 0, "‘Yeh’re a wizard, Harry.’")
+    b_dash = _block("c1", 1, "‘Wait, I was going to—’")
+    b_modal_1 = _block("c1", 2, "He must have known about the stone.")
+    b_modal_2 = _block("c1", 3, "She could have told him earlier.")
+    d_speech = _difficulty(b_speech, "Yeh’re", "speech_style", "d-speech")
+    plan = _plan(d_speech)
+    ln_speech = LanguageNote(
+        "ln-speech",
+        b_speech.id,
+        "Yeh’re",
+        "Речь персонажа: разговорное сокращение от «you are».",
+    )
+    ev = ContentEvidence(
+        plan.sha256,
+        (
+            HelpEvidence(
+                d_speech.id,
+                d_speech.required_points[0].id,
+                "language_note.note",
+                b_speech.id,
+                artifact_key(
+                    "language_note.note",
+                    b_speech.id,
+                    {
+                        "original_excerpt": ln_speech.original_excerpt,
+                        "note": ln_speech.note,
+                        "translated_excerpt": ln_speech.translated_excerpt,
+                    },
+                ),
+                ln_speech.note,
+            ),
+        ),
+    )
+    results = {
+        b_speech.id: BlockProcessingResult(
+            b_speech.id,
+            BlockTreatment.READ_AS_IS,
+            language_notes=(ln_speech,),
+            content_evidence=ev,
+        ),
+        b_dash.id: BlockProcessingResult(
+            b_dash.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="— Подожди, я хотел сказать —",
+        ),
+        b_modal_1.id: BlockProcessingResult(
+            b_modal_1.id,
+            BlockTreatment.READ_AS_IS,
+            language_notes=(
+                LanguageNote("ln-m1", b_modal_1.id, "must have known", "must have + V3: наверняка знал."),
+            ),
+        ),
+        b_modal_2.id: BlockProcessingResult(
+            b_modal_2.id,
+            BlockTreatment.READ_AS_IS,
+            language_notes=(
+                LanguageNote("ln-m2", b_modal_2.id, "could have told", "could have + V3: могла бы сказать."),
+            ),
+        ),
+    }
+    sec = _section("c1", 0, "Chapter 1", (b_speech, b_dash, b_modal_1, b_modal_2))
+    layout = build_book_layout(
+        _inputs(_document((sec,)), results, (_analysis("a1", "c1", plan=plan),), reader_level="a2")
+    )
+
+    speech_note = _notes(layout, b_speech.id)[0]
+    assert speech_note.labels == ("Речь персонажа.",)
+    assert speech_note.body == ("Разговорное сокращение от «you are».",)
+
+    dash_unit = layout.chapters[sec.id].units[b_dash.id][0]
+    assert dash_unit.translation == "— Подожди, я хотел сказать…"
+
+    # Unified modal_perfect: second modal perfect in the same chapter is suppressed.
+    assert len(_notes(layout, b_modal_1.id)) == 1
+    assert _notes(layout, b_modal_2.id) == ()
 
 
 def test_a2_dedup_filters_trivial_a1_hints_per_segment_with_fallbacks_and_protections() -> None:

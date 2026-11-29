@@ -673,22 +673,15 @@ def _matches_initials_in_text(
     return False
 
 
-def _matches_chapter_text(
+def _matches_single_term_in_text(
     term_source: str,
     blocks_text: str,
     word_stems: set[str],
-    *,
-    normalized_blocks_text: str | None = None,
+    haystack: str,
 ) -> bool:
-    """Checks whether a glossary term or candidate appears in the chapter text (P2.T2, AC-006)."""
     key = glossary_key(term_source)
     if not key:
         return False
-    haystack = (
-        glossary_key(blocks_text)
-        if normalized_blocks_text is None
-        else normalized_blocks_text
-    )
     if key in haystack:
         return True
     term_words = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", term_source.casefold())
@@ -701,6 +694,28 @@ def _matches_chapter_text(
     ):
         return True
     return _matches_initials_in_text(significant_words, blocks_text, word_stems)
+
+
+def _matches_chapter_text(
+    term_source: str,
+    blocks_text: str,
+    word_stems: set[str],
+    *,
+    normalized_blocks_text: str | None = None,
+    aliases: Sequence[str] = (),
+) -> bool:
+    """Checks whether a glossary term (or any of its aliases) appears in the chapter text (P2.T2, AC-006)."""
+    haystack = (
+        glossary_key(blocks_text)
+        if normalized_blocks_text is None
+        else normalized_blocks_text
+    )
+    if _matches_single_term_in_text(term_source, blocks_text, word_stems, haystack):
+        return True
+    return any(
+        _matches_single_term_in_text(alias, blocks_text, word_stems, haystack)
+        for alias in aliases
+    )
 
 
 class ContextBuilder:
@@ -1391,6 +1406,7 @@ class ContextBuilder:
                 target_text,
                 word_stems,
                 normalized_blocks_text=normalized_target_text,
+                aliases=entry.aliases,
             )
         )
         filtered_suggested = self._suggested_entries(
@@ -1536,6 +1552,7 @@ class ContextBuilder:
                     blocks_text,
                     word_stems,
                     normalized_blocks_text=normalized_blocks_text,
+                    aliases=entry.aliases,
                 )
             )
         return suggested[: self._max_accumulated_candidates]

@@ -2929,7 +2929,7 @@ def test_pedagogical_a2_instructions_include_segments_example_stoplist_and_tense
         assert "общеязыковых слов" not in text
         assert ";" in text
         assert "are lost" in text
-        assert "At the end, a quote from [Author]'s book explains..." in text
+        assert "At the end, a quote from [Author]'s book explained..." in text
         assert text.count("might have been") == 1
         assert "Дисциплина словарных подсказок" not in text
 
@@ -3388,7 +3388,7 @@ def test_p5_t3_note_budget_split_a2_calibration_antispoiler_and_summary() -> Non
     assert "спойлерить" in ped_a2
     assert "точки с запятой «;»" in ped_a2
     assert "are lost" in ped_a2
-    assert "At the end, a quote from [Author]'s book explains..." in ped_a2
+    assert "At the end, a quote from [Author]'s book explained..." in ped_a2
     assert "общеязыковых слов" not in ped_a2
     assert ped_a2.count("Present Simple + for + длительность") == 1
 
@@ -3407,7 +3407,7 @@ def test_non_staged_a2_summary_prompts_align_with_validate_a2_summary_rules() ->
     for text in (whole, fragment):
         assert "«;»" in text
         assert "are lost" in text
-        assert "At the end, a quote from [Author]'s book explains..." in text
+        assert "At the end, a quote from [Author]'s book explained..." in text
 
 
 def test_v7_a2_summary_no_heading_prefix_byr_silence_note_budget_and_anchor_rules() -> None:
@@ -3628,12 +3628,21 @@ def test_a2_v3_dialogue_dash_prompt_rule_plural_you_and_noun_infinitive_guard() 
 
 
 def test_narrative_prompt_forbids_rhymed_verse_and_schema_describes_glossary_hints() -> None:
-    """Narrative instructions ban rhymed verse requests; BlockResultSchema.glossary_hints has description without minItems."""
+    """Narrative and translation instructions encode rhythmic verse with line count / \\n\\n, possessive 's, wordplay, and Past Simple."""
     from linguary.adapters.llm.schemas import BlockResultSchema
-    from linguary.application.prompts import narrative_prompt
+    from linguary.application.prompts import narrative_prompt, translation_prompt
 
     narrative = narrative_prompt("en", "ru")
-    assert "подстрочник без рифмы" in narrative
+    assert "естественную ритмичную передачу" in narrative
+    assert "числа строк" in narrative
+    assert "Bertie Bott's" in narrative or "Притяжательное «'s»" in narrative
+
+    tr = translation_prompt("en", "ru", "a2", scope="unit")
+    assert "живым естественным ритмичным языком" in tr
+    assert "тем же числом строк" in tr
+    assert "\\n\\n" in tr
+    assert "Игра слов." in tr
+    assert "канцелярита" in tr
 
     schema = BlockResultSchema.model_json_schema()
     hints_prop = schema["properties"]["glossary_hints"]

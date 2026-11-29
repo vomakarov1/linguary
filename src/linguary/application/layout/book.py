@@ -285,32 +285,33 @@ _GRAMMAR_PATTERN_RULES: tuple[tuple[str, re.Pattern[str], int, int], ...] = (
         _GRAMMAR_MIN_CHAPTER_GAP,
     ),
     (
-        "modal_must_have",
-        re.compile(r"\bmust(?:\s+not|n't)?(?:\s+have|'ve)\b", re.IGNORECASE),
-        3,
+        "had_better",
+        re.compile(r"\b(?:had|'d)\s+better\b", re.IGNORECASE),
+        2,
         _GRAMMAR_MIN_CHAPTER_GAP,
     ),
     (
-        "modal_would_have",
-        re.compile(r"\bwould(?:\s+not|n't)?(?:\s+have|'ve)\b", re.IGNORECASE),
-        3,
+        "cant_help_ing",
+        re.compile(
+            r"\b(?:can't|cannot|can\s+not|couldn't|could\s+not)\s+help\b"
+            r"(?:\s*\+\s*(?:v-?ing|-?ing|герунд)|\s+[a-z]{2,}ing\b)",
+            re.IGNORECASE,
+        ),
+        2,
         _GRAMMAR_MIN_CHAPTER_GAP,
     ),
     (
-        "modal_could_have",
-        re.compile(r"\bcould(?:\s+not|n't)?(?:\s+have|'ve)\b", re.IGNORECASE),
-        3,
+        "would_rather",
+        re.compile(r"\b(?:would|'d)\s+rather\b", re.IGNORECASE),
+        2,
         _GRAMMAR_MIN_CHAPTER_GAP,
     ),
     (
-        "modal_should_have",
-        re.compile(r"\bshould(?:\s+not|n't)?(?:\s+have|'ve)\b", re.IGNORECASE),
-        3,
-        _GRAMMAR_MIN_CHAPTER_GAP,
-    ),
-    (
-        "modal_might_have",
-        re.compile(r"\bmight(?:\s+not|n't)?(?:\s+have|'ve)\b", re.IGNORECASE),
+        "modal_perfect",
+        re.compile(
+            r"\b(?:must|would|could|should|might|may)(?:\s+not|n't)?(?:\s+have|'ve)\b",
+            re.IGNORECASE,
+        ),
         3,
         _GRAMMAR_MIN_CHAPTER_GAP,
     ),
@@ -2388,10 +2389,44 @@ def _features(
         if is_a2_translation_book and len(content_sections) >= 2
         else 0
     )
-    fades_translation = (
+    def _chapter_translation_share(chapter_group: Sequence[ChapterLayout]) -> tuple[int, int]:
+        section_by_id = {section.id: section for section in document.ordered_sections}
+        translated_words = 0
+        total_words = 0
+        for chapter in chapter_group:
+            section = section_by_id.get(chapter.section_id)
+            if section is None:
+                continue
+            block_by_id = {block.id: block for block in section.ordered_blocks}
+            for block_id, grouped_units in chapter.units.items():
+                block = block_by_id.get(block_id)
+                if block is None:
+                    continue
+                for unit in grouped_units:
+                    words = len(_WORD_TOKEN_RE.findall(block.text[unit.start : unit.end]))
+                    total_words += words
+                    if unit.translation and unit.translation.strip():
+                        translated_words += words
+        return translated_words, total_words
+
+    fades_translation = False
+    if (
         is_a2_translation_book
-        and len(content_sections) >= 2
+        and len(ordered_content) >= 2
         and words_before_last >= _FADING_PROGRESSION_WORDS_THRESHOLD
+    ):
+        split = len(ordered_content) // 2
+        early_tr, early_total = _chapter_translation_share(ordered_content[:split])
+        late_tr, late_total = _chapter_translation_share(ordered_content[split:])
+        if early_total > 0 and late_total > 0:
+            early_ratio = early_tr / early_total
+            late_ratio = late_tr / late_total
+            fades_translation = early_ratio > 0 and (early_ratio - late_ratio) >= 0.10
+
+    ipa_variants = frozenset(
+        note.variant.strip().lower()
+        for note in notes
+        if note.ipa and note.variant and note.variant.strip()
     )
     return LayoutFeatures(
         has_translation=any(unit.translation for unit in units),
@@ -2409,6 +2444,8 @@ def _features(
         ),
         sections=frozenset(sections),
         fades_translation=fades_translation,
+        ipa_variants=ipa_variants,
+        has_standalone_ipa=any(note.is_standalone_ipa for note in notes),
     )
 
 

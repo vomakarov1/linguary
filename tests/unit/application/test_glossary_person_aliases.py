@@ -1,0 +1,337 @@
+"""Tests for GlossarySnapshotEntry.aliases, mapping round-trip, conservative PERSON merging, and alias matching."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from linguary.adapters.db.mapping import to_run, to_run_row
+from linguary.application.context_builder import (
+    ContextBuilder,
+    _extract_word_stems,
+    _matches_chapter_text,
+)
+from linguary.application.correction import matches_glossary_entry_in_text
+from linguary.application.glossary_review import build_glossary_review, glossary_snapshot
+from linguary.application.validators.language import translation_quality_warnings
+from linguary.domain import (
+    BlockTreatment,
+    BlockType,
+    CanonicalDocument,
+    ChapterAnalysis,
+    ConceptType,
+    CoverageStatus,
+    DocumentBlock,
+    DocumentSection,
+    GlossaryCandidate,
+    GlossarySnapshot,
+    GlossarySnapshotEntry,
+    LLMSettingsSnapshot,
+    ProcessingRun,
+    ProcessingRunStatus,
+    SourceReference,
+    TermConcept,
+    TermStatus,
+    TermVariant,
+    TranslationUnit,
+    TreatmentPlan,
+)
+from linguary.domain.glossary import glossary_key
+
+
+def _candidate(
+    cid: str,
+    analysis_id: str,
+    source_text: str,
+    translation: str,
+    *,
+    concept_type: ConceptType = ConceptType.PERSON,
+    confidence: float = 0.95,
+) -> GlossaryCandidate:
+    return GlossaryCandidate(
+        id=cid,
+        analysis_id=analysis_id,
+        source_text=source_text,
+        type=concept_type,
+        suggested_translation=translation,
+        confidence=confidence,
+        model_flagged_review=False,
+        requires_review=True,
+    )
+
+
+def _analysis(aid: str, section_id: str, *candidates: GlossaryCandidate) -> ChapterAnalysis:
+    return ChapterAnalysis(
+        id=aid,
+        section_id=section_id,
+        coverage_status=CoverageStatus.COMPLETE,
+        treatment_plan=TreatmentPlan(section_id=section_id),
+        translation_instructions="",
+        chapter_summary="Summary.",
+        glossary_candidates=candidates,
+    )
+
+
+def _decision(
+    concept_id: str,
+    source_text: str,
+    translation: str,
+    *,
+    status: TermStatus = TermStatus.APPROVED,
+    concept_type: ConceptType = ConceptType.PERSON,
+    note: str = "",
+) -> TermConcept:
+    return TermConcept(
+        id=concept_id,
+        book_id="book-1",
+        type=concept_type,
+        canonical_source_text=source_text,
+        status=status,
+        variants=(TermVariant(concept_id=concept_id, language="ru", text=translation, status=status),),
+        note=note,
+    )
+
+
+def test_glossary_snapshot_entry_aliases_db_round_trip_and_backward_compat() -> None:
+    """Empty aliases keep legacy JSON shape; non-empty aliases survive mapping round-trip."""
+    plain = GlossarySnapshotEntry(
+        source_text="Hogwarts",
+        translation="Хогвартс",
+        type=ConceptType.PLACE,
+        status=TermStatus.APPROVED,
+    )
+    aliased = GlossarySnapshotEntry(
+        source_text="Severus Snape",
+        translation="Северус Снегг",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        aliases=("Professor Snape", "Snape"),
+    )
+    run = ProcessingRun(
+        id="run-1",
+        book_id="book-1",
+        status=ProcessingRunStatus.ACTIVE,
+        glossary_snapshot=GlossarySnapshot(entries=(plain, aliased)),
+        llm_settings_snapshot=LLMSettingsSnapshot(provider="openai", model="gpt-test"),
+    )
+
+    row = to_run_row(run, datetime(2026, 11, 29, tzinfo=UTC))
+    assert "aliases" not in row.glossary_snapshot_json[0]
+    assert row.glossary_snapshot_json[1]["aliases"] == ["Professor Snape", "Snape"]
+
+    restored = to_run(row)
+    assert restored.glossary_snapshot.entries[0].aliases == ()
+    assert restored.glossary_snapshot.entries[1].aliases == ("Professor Snape", "Snape")
+
+
+def test_person_alias_merge_combines_title_and_full_name_and_preserves_aliases() -> None:
+    """Professor Snape + Severus Snape merge cleanly with Professor Snape stored in aliases."""
+    a1 = _analysis(
+        "a1",
+        "sec-1",
+        _candidate("c1", "a1", "Professor Snape", "профессор Снегг"),
+    )
+    a2 = _analysis(
+        "a2",
+        "sec-2",
+        _candidate("c2", "a2", "Severus Snape", "Северус Снегг"),
+        _candidate("c3", "a2", "Snape", "Снегг"),
+    )
+
+    review = build_glossary_review(
+        book_id="book-1",
+        analyses=(a1, a2),
+        confidence_threshold=0.8,
+    )
+    assert len(review.items) == 1
+    item = review.items[0]
+    assert item.source_text == "Severus Snape"
+    assert item.suggested_translation == "Северус Снегг"
+    assert item.chapter_count == 2
+    assert set(item.spellings) == {"Severus Snape", "Professor Snape", "Snape"}
+    assert review.item_for("Professor Snape") == item
+
+    snapshot = glossary_snapshot(review, language="ru")
+    assert len(snapshot.entries) == 1
+    entry = snapshot.entries[0]
+    assert entry.source_text == "Severus Snape"
+    assert set(entry.aliases) == {"Professor Snape", "Snape"}
+    assert "Severus Snape" not in entry.aliases
+
+
+def test_person_alias_merge_blocked_on_two_first_names_for_same_surname() -> None:
+    """Harry Potter + James Potter + Potter must NOT merge because surname has 2 distinct first names."""
+    a1 = _analysis(
+        "a1",
+        "sec-1",
+        _candidate("c1", "a1", "Harry Potter", "Гарри Поттер"),
+        _candidate("c2", "a1", "James Potter", "Джеймс Поттер"),
+        _candidate("c3", "a1", "Potter", "Поттер"),
+    )
+    review = build_glossary_review(book_id="book-1", analyses=(a1,), confidence_threshold=0.8)
+    assert {item.source_text for item in review.items} == {
+        "Harry Potter",
+        "James Potter",
+        "Potter",
+    }
+
+
+def test_person_alias_merge_blocked_on_conflicting_title_genders() -> None:
+    """Mr Dursley + Mrs Dursley must NOT merge because male and female titles conflict."""
+    a1 = _analysis(
+        "a1",
+        "sec-1",
+        _candidate("c1", "a1", "Mr Dursley", "мистер Дурсль"),
+        _candidate("c2", "a1", "Mrs Dursley", "миссис Дурсль"),
+    )
+    review = build_glossary_review(book_id="book-1", analyses=(a1,), confidence_threshold=0.8)
+    assert {item.source_text for item in review.items} == {"Mr Dursley", "Mrs Dursley"}
+
+
+def test_person_alias_merge_respects_manual_term_concepts() -> None:
+    """Single manual TermConcept transfers to merged group; conflicting TermConcepts block merge."""
+    a1 = _analysis(
+        "a1",
+        "sec-1",
+        _candidate("c1", "a1", "Professor Snape", "профессор Снегг"),
+        _candidate("c2", "a1", "Severus Snape", "Северус Снегг"),
+    )
+
+    # Single manual decision on Professor Snape -> transferred to merged item.
+    single_decision = _decision("tc-1", "Professor Snape", "Северус Снегг", note="мужской род")
+    review_single = build_glossary_review(
+        book_id="book-1",
+        analyses=(a1,),
+        confidence_threshold=0.8,
+        decisions=(single_decision,),
+    )
+    assert len(review_single.items) == 1
+    assert review_single.items[0].decision == single_decision
+    snap_single = glossary_snapshot(review_single, language="ru")
+    assert snap_single.entries[0].source_text == "Professor Snape"
+    assert snap_single.entries[0].aliases == ("Severus Snape",)
+
+    # Conflicting manual decisions on Professor Snape vs Severus Snape -> merge blocked!
+    d1 = _decision("tc-1", "Professor Snape", "профессор Снегг")
+    d2 = _decision("tc-2", "Severus Snape", "Северус Снейп")
+    review_conflict = build_glossary_review(
+        book_id="book-1",
+        analyses=(a1,),
+        confidence_threshold=0.8,
+        decisions=(d1, d2),
+    )
+    assert {item.source_text for item in review_conflict.items} == {
+        "Professor Snape",
+        "Severus Snape",
+    }
+
+
+def test_alias_matching_in_context_builder_correction_and_language_validator() -> None:
+    """Merged entry matches chapters mentioning only its alias across context, correction, and validator."""
+    entry = GlossarySnapshotEntry(
+        source_text="Severus Snape",
+        translation="Северус Снегг",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        aliases=("Professor Snape",),
+    )
+    chapter_text = "Professor Snape swept into the dungeon."
+    stems = _extract_word_stems(chapter_text)
+    norm = glossary_key(chapter_text)
+
+    assert _matches_chapter_text(
+        entry.source_text,
+        chapter_text,
+        stems,
+        normalized_blocks_text=norm,
+        aliases=entry.aliases,
+    )
+    assert matches_glossary_entry_in_text(entry, chapter_text, stems, normalized_text=norm)
+
+    block = DocumentBlock(
+        id="b1",
+        section_id="sec-1",
+        order=0,
+        type=BlockType.PARAGRAPH,
+        text=chapter_text,
+        source_reference=SourceReference("ch1.xhtml", "/html/body/p[1]"),
+    )
+    section = DocumentSection(
+        id="sec-1",
+        document_id="book-1",
+        order=0,
+        title="Chapter 1",
+        source_resource_path="ch1.xhtml",
+        blocks=(block,),
+    )
+    from linguary.domain import BookMetadata, TreatmentPlanItem
+
+    document = CanonicalDocument(
+        id="book-1",
+        metadata=BookMetadata(title="Test"),
+        source_language="en",
+        target_language="ru",
+        sections=(section,),
+    )
+
+    plan = TreatmentPlan(
+        section_id="sec-1",
+        items=(TreatmentPlanItem(block_id="b1", treatment=BlockTreatment.TRANSLATE),),
+    )
+    analysis = ChapterAnalysis(
+        id="a1",
+        section_id="sec-1",
+        coverage_status=CoverageStatus.COMPLETE,
+        treatment_plan=plan,
+        translation_instructions="",
+        chapter_summary="Snape arrives.",
+    )
+    unit = TranslationUnit.of_blocks(
+        id="u1",
+        blocks=(block,),
+        plan=plan,
+    )
+    context = ContextBuilder().for_translation_unit(
+        document=document,
+        section=section,
+        unit=unit,
+        analysis=analysis,
+        glossary=GlossarySnapshot(entries=(entry,)),
+    )
+    assert "Severus Snape" in context.request.input_text
+
+    # Validator: alias match accepts surname translation, rejects wrong surname.
+    from linguary.application.llm_dto import BlockResultResponse, TranslationResultResponse
+
+    ok_payload = TranslationResultResponse(
+        blocks=(
+            BlockResultResponse(
+                source_block_id="b1",
+                treatment=BlockTreatment.TRANSLATE,
+                translated_text="Профессор Снегг ворвался в подземелье.",
+            ),
+        ),
+    )
+    bad_payload = TranslationResultResponse(
+        blocks=(
+            BlockResultResponse(
+                source_block_id="b1",
+                treatment=BlockTreatment.TRANSLATE,
+                translated_text="Профессор Снейп ворвался в подземелье.",
+            ),
+        ),
+    )
+    ok_warnings = translation_quality_warnings(
+        ok_payload,
+        unit=unit,
+        target_language="ru",
+        mandatory_glossary=(entry,),
+    )
+    assert ok_warnings == ()
+    bad_warnings = translation_quality_warnings(
+        bad_payload,
+        unit=unit,
+        target_language="ru",
+        mandatory_glossary=(entry,),
+    )
+    assert len(bad_warnings) == 1
+    assert "Снегг" in bad_warnings[0]

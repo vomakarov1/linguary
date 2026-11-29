@@ -29,7 +29,7 @@ _IPA = (
     "UK и US — британское и американское произношение. Ключ к знакам — на следующей странице."
 )
 _SPEAKERS = "В примечании «Говорит …» — кто произносит реплику, если она дана без перевода."
-_POEM = "Перевод стихов в книге — подстрочный, без рифмы: он передаёт смысл каждой строки."
+_POEM = "Стихи и песни в книге переведены цельными строками с сохранением смысла и живого ритма оригинала."
 _LABELS = (
     "Игра слов.",
     "Ложный друг.",
@@ -297,3 +297,42 @@ def test_legend_label_punctuation_section_period_and_fades_translation() -> None
     assert "Старайтесь сначала прочитать абзац оригинала целиком" in lines[1]
     assert legend_lines(_features(fades_translation=True)) == ()
     assert legend_lines(_features(fades_translation=False)) == ()
+
+
+def test_legend_honest_ipa_variants_and_standalone_ipa_description() -> None:
+    """Legend reports only actual IPA variants (UK/US) and explains standalone `Произношение.` notes."""
+    uk_only = legend_lines(
+        LayoutFeatures(
+            has_translation=False,
+            has_notes=False,
+            labels=frozenset(),
+            has_ipa=True,
+            has_poems=False,
+            has_speakers=False,
+            sections=frozenset(),
+            ipa_variants=frozenset({"uk"}),
+            has_standalone_ipa=True,
+        )
+    )
+    assert len(uk_only) == 2
+    assert "UK — британское произношение." in uk_only[1]
+    assert "US" not in uk_only[1]
+    assert "Произношение." in uk_only[1]
+    assert "Ключ к знакам — на следующей странице." in uk_only[1]
+
+    us_only = legend_lines(
+        LayoutFeatures(
+            has_translation=False,
+            has_notes=False,
+            labels=frozenset(),
+            has_ipa=True,
+            has_poems=False,
+            has_speakers=False,
+            sections=frozenset(),
+            ipa_variants=frozenset({"us"}),
+            has_standalone_ipa=False,
+        )
+    )
+    assert "US — американское произношение." in us_only[1]
+    assert "UK" not in us_only[1]
+    assert "Произношение." not in us_only[1]

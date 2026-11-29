@@ -57,6 +57,7 @@ from linguary.application.ports.epub import (
     ExportWarning,
     ExportWarningKind,
 )
+from linguary.application.verse import detect_verse_stanza_runs
 from linguary.domain import (
     BlockType,
     CanonicalDocument,
@@ -1362,6 +1363,60 @@ class _ChapterRenderer:
                 if identifier:
                     state.used_ids.add(identifier)
 
+    def _verse_stanza_map(
+        self,
+        blocks: Sequence[DocumentBlock],
+        *,
+        children: Mapping[str, list[DocumentBlock]],
+        state: _SectionState,
+        parent_type: BlockType | None,
+        source_only: bool,
+    ) -> dict[str, tuple[DocumentBlock, ...]]:
+        """Map the leading block id of each renderable verse stanza run to its blocks."""
+        if len(blocks) < 2:
+            return {}
+        stanza_starts: dict[str, tuple[DocumentBlock, ...]] = {}
+        segment: list[DocumentBlock] = []
+        segment_wrapper: str | None = None
+
+        def flush_segment() -> None:
+            if len(segment) < 2:
+                return
+            for run in detect_verse_stanza_runs(segment):
+                if len(run) < 2:
+                    continue
+                if all(
+                    len(self._units_for(item, state=state, source_only=source_only)) == 1
+                    for item in run
+                ):
+                    stanza_starts[run[0].id] = run
+
+        for block in blocks:
+            nested = children.get(block.id)
+            wrapper = (
+                None
+                if block.type is BlockType.QUOTE and parent_type is BlockType.QUOTE
+                else _GROUPING_TAGS.get(block.type)
+            )
+            eligible = (
+                block.support_status is not SupportStatus.PRESERVE_OPAQUE
+                and not nested
+                and _renders_units(block, nested=False)
+                and block.type not in {BlockType.LIST_ITEM, BlockType.FOOTNOTE}
+                and wrapper is None
+            )
+            if not eligible or (segment and wrapper != segment_wrapper):
+                flush_segment()
+                segment = []
+                segment_wrapper = None
+                if not eligible:
+                    continue
+            if not segment:
+                segment_wrapper = wrapper
+            segment.append(block)
+        flush_segment()
+        return stanza_starts
+
     def _append_siblings(
         self,
         parent: etree._Element,
@@ -1373,9 +1428,39 @@ class _ChapterRenderer:
         source_only: bool = False,
     ) -> None:
         """Sibling blocks. Consecutive list items and quotes share one wrapper."""
+        from linguary.adapters.epub.layout_render import render_verse_stanza
+
+        stanza_starts = self._verse_stanza_map(
+            blocks,
+            children=children,
+            state=state,
+            parent_type=parent_type,
+            source_only=source_only,
+        )
         group: etree._Element | None = None
         grouped: BlockType | None = None
-        for block in blocks:
+        index = 0
+        while index < len(blocks):
+            block = blocks[index]
+            stanza_run = stanza_starts.get(block.id)
+            if stanza_run is not None:
+                group, grouped = None, None
+                pairs = tuple(
+                    (
+                        item,
+                        self._units_for(item, state=state, source_only=source_only)[0],
+                    )
+                    for item in stanza_run
+                )
+                render_verse_stanza(
+                    parent,
+                    pairs,
+                    state=state,
+                    source_language=self._document.source_language,
+                    target_language=self._document.target_language,
+                )
+                index += len(stanza_run)
+                continue
             wrapper = (
                 None
                 if block.type is BlockType.QUOTE and parent_type is BlockType.QUOTE
@@ -1394,6 +1479,7 @@ class _ChapterRenderer:
                 parent_type=parent_type,
                 source_only=source_only,
             )
+            index += 1
 
     def _append_block(
         self,
