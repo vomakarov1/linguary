@@ -173,6 +173,9 @@ def test_covering_glossary_masks_shorter_mandatory_term_without_warning_on_sugge
         pytest.param("башня", "башен", id="bashnya-bashen"),
         pytest.param("метла", "мётел", id="metla-myotel"),
         pytest.param("волшебный", "волшебен", id="volshebnyi-volsheben"),
+        pytest.param("выдающиеся", "выдающихся", id="reflexive-participle-genitive"),
+        pytest.param("выдающиеся", "выдающимся", id="reflexive-participle-dative"),
+        pytest.param("улыбавшийся", "улыбавшегося", id="past-reflexive-participle"),
     ],
 )
 def test_word_stem_pattern_matches_fleeting_vowels(

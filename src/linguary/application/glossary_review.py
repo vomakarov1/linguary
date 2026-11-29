@@ -385,43 +385,69 @@ def _parse_person_key(key: str) -> _ParsedPersonKey | None:
     return _ParsedPersonKey(kind=0, title=None, first=tokens[0], surname=surname)
 
 
+def _title_gender(title: str | None) -> str | None:
+    if title is None:
+        return None
+    if title in _MALE_TITLES:
+        return "male"
+    if title in _FEMALE_TITLES:
+        return "female"
+    return None
+
+
+def _can_merge_decisions(
+    keys: Sequence[str],
+    decided: dict[str, list[TermConcept]],
+) -> bool:
+    groups_with_decisions = [(key, decided[key]) for key in keys if decided.get(key)]
+    if len(groups_with_decisions) <= 1:
+        return True
+    signatures = {
+        _decision_signature(concept)
+        for _, concepts in groups_with_decisions
+        for concept in concepts
+    }
+    return len(signatures) <= 1
+
+
+def _absorb_alias_keys(
+    canonical_key: str,
+    other_keys: Sequence[str],
+    grouped: dict[str, list[GlossaryCandidate]],
+    decided: dict[str, list[TermConcept]],
+    merged_canonical_keys: set[str],
+) -> None:
+    absorbed = False
+    for other_key in other_keys:
+        if other_key == canonical_key or other_key not in grouped:
+            continue
+        grouped[canonical_key].extend(grouped.pop(other_key))
+        other_decisions = decided.pop(other_key, None)
+        if other_decisions:
+            decided.setdefault(canonical_key, []).extend(other_decisions)
+        absorbed = True
+    if absorbed:
+        merged_canonical_keys.add(canonical_key)
+
+
 def _merge_person_alias_groups(
     grouped: dict[str, list[GlossaryCandidate]],
     decided: dict[str, list[TermConcept]],
 ) -> set[str]:
-    """Conservatively merge PERSON alias groups (`Title Last` / `Short` with `First Last`)."""
+    """Conservatively merge PERSON alias groups (`Title Last` / `Title First` / `Short` with `First Last`)."""
     key_order = {key: idx for idx, key in enumerate(grouped)}
-    by_surname: dict[str, list[tuple[str, _ParsedPersonKey]]] = {}
-    for key, group in grouped.items():
-        if _group_concept_type(group, decided.get(key, ())) is not ConceptType.PERSON:
-            continue
-        parsed = _parse_person_key(key)
-        if parsed is None:
-            continue
-        by_surname.setdefault(parsed.surname, []).append((key, parsed))
 
-    merged_canonical_keys: set[str] = set()
-    for entries in by_surname.values():
-        if len(entries) < 2:
-            continue
-        first_names = {parsed.first for _, parsed in entries if parsed.first is not None}
-        if len(first_names) > 1:
-            continue
-        titles = {parsed.title for _, parsed in entries if parsed.title is not None}
-        if (titles & _MALE_TITLES) and (titles & _FEMALE_TITLES):
-            continue
-        groups_with_decisions = [
-            (key, decided[key]) for key, _ in entries if decided.get(key)
-        ]
-        if len(groups_with_decisions) > 1:
-            signatures = {
-                _decision_signature(concept)
-                for _, concepts in groups_with_decisions
-                for concept in concepts
-            }
-            if len(signatures) > 1:
+    def _collect_parsed() -> dict[str, _ParsedPersonKey]:
+        parsed_map: dict[str, _ParsedPersonKey] = {}
+        for key, group in grouped.items():
+            if _group_concept_type(group, decided.get(key, ())) is not ConceptType.PERSON:
                 continue
+            parsed = _parse_person_key(key)
+            if parsed is not None:
+                parsed_map[key] = parsed
+        return parsed_map
 
+    def _pick_canonical(entries: Sequence[tuple[str, _ParsedPersonKey]]) -> str:
         canonical_key, _ = min(
             entries,
             key=lambda pair: (
@@ -431,14 +457,132 @@ def _merge_person_alias_groups(
                 key_order[pair[0]],
             ),
         )
-        for other_key, _ in entries:
-            if other_key == canonical_key:
+        return canonical_key
+
+    merged_canonical_keys: set[str] = set()
+    inferred_gender: dict[str, str] = {}
+
+    # Pass 1: Surname-based merging (single first name per surname, or exact (first, surname) pairs).
+    parsed_map = _collect_parsed()
+    by_surname: dict[str, list[tuple[str, _ParsedPersonKey]]] = {}
+    for key, parsed in parsed_map.items():
+        by_surname.setdefault(parsed.surname, []).append((key, parsed))
+
+    for entries in by_surname.values():
+        if len(entries) < 2:
+            continue
+        first_names = {parsed.first for _, parsed in entries if parsed.first is not None}
+        if len(first_names) <= 1:
+            titles = {parsed.title for _, parsed in entries if parsed.title is not None}
+            if (titles & _MALE_TITLES) and (titles & _FEMALE_TITLES):
                 continue
-            grouped[canonical_key].extend(grouped.pop(other_key))
-            other_decisions = decided.pop(other_key, None)
-            if other_decisions:
-                decided.setdefault(canonical_key, []).extend(other_decisions)
-        merged_canonical_keys.add(canonical_key)
+            if not _can_merge_decisions([k for k, _ in entries], decided):
+                continue
+            canonical_key = _pick_canonical(entries)
+            _absorb_alias_keys(
+                canonical_key,
+                [k for k, _ in entries if k != canonical_key],
+                grouped,
+                decided,
+                merged_canonical_keys,
+            )
+            genders = {g for _, p in entries if (g := _title_gender(p.title)) is not None}
+            if len(genders) == 1:
+                inferred_gender[canonical_key] = next(iter(genders))
+        else:
+            # Multi-first-name surname (e.g. Harry/James Potter, Vernon/Petunia Dursley):
+            # merge exact (first, surname) variants like "Professor Severus Snape" + "Severus Snape".
+            by_first_in_family: dict[str, list[tuple[str, _ParsedPersonKey]]] = {}
+            for key, parsed in entries:
+                if parsed.first is not None:
+                    by_first_in_family.setdefault(parsed.first, []).append((key, parsed))
+            for same_person in by_first_in_family.values():
+                if len(same_person) < 2:
+                    continue
+                titles = {parsed.title for _, parsed in same_person if parsed.title is not None}
+                if (titles & _MALE_TITLES) and (titles & _FEMALE_TITLES):
+                    continue
+                if not _can_merge_decisions([k for k, _ in same_person], decided):
+                    continue
+                canonical_key = _pick_canonical(same_person)
+                _absorb_alias_keys(
+                    canonical_key,
+                    [k for k, _ in same_person if k != canonical_key],
+                    grouped,
+                    decided,
+                    merged_canonical_keys,
+                )
+                genders = {g for _, p in same_person if (g := _title_gender(p.title)) is not None}
+                if len(genders) == 1:
+                    inferred_gender[canonical_key] = next(iter(genders))
+
+    # Pass 2: Unique first-name aliases (`Neville` -> `Neville Longbottom`, `Uncle Vernon` -> `Vernon Dursley`).
+    parsed_map = _collect_parsed()
+    for key, parsed in parsed_map.items():
+        g = _title_gender(parsed.title)
+        if g is not None and key not in inferred_gender:
+            inferred_gender[key] = g
+
+    multi_by_first: dict[str, list[tuple[str, _ParsedPersonKey]]] = {}
+    multi_surnames: set[str] = set()
+    for key, parsed in parsed_map.items():
+        if parsed.first is not None:
+            multi_by_first.setdefault(parsed.first, []).append((key, parsed))
+            multi_surnames.add(parsed.surname)
+
+    for key, parsed in list(parsed_map.items()):
+        if key not in grouped or parsed.kind not in (2, 3):
+            continue
+        token = parsed.surname
+        if token in multi_surnames:
+            continue
+        targets = multi_by_first.get(token, ())
+        if len(targets) != 1:
+            continue
+        target_key, target_parsed = targets[0]
+        if target_key == key or target_key not in grouped:
+            continue
+        alias_gender = _title_gender(parsed.title)
+        target_gender = inferred_gender.get(target_key) or _title_gender(target_parsed.title)
+        if alias_gender is not None and target_gender is not None and alias_gender != target_gender:
+            continue
+        if not _can_merge_decisions([target_key, key], decided):
+            continue
+        _absorb_alias_keys(target_key, [key], grouped, decided, merged_canonical_keys)
+        if alias_gender is not None:
+            inferred_gender[target_key] = alias_gender
+
+    # Pass 3: Gender-disambiguated `Title Last` inside multi-first-name surnames
+    # (e.g. `Mr Dursley` -> `Vernon Dursley` ONLY when every `First Last` of that surname
+    # has a known title-inferred gender and exactly one matches the title's gender).
+    parsed_map = _collect_parsed()
+    by_surname = {}
+    for key, parsed in parsed_map.items():
+        by_surname.setdefault(parsed.surname, []).append((key, parsed))
+
+    for entries in by_surname.values():
+        full_entries = [(k, p) for k, p in entries if p.first is not None]
+        if len(full_entries) < 2:
+            continue
+        if any(inferred_gender.get(k) is None for k, _ in full_entries):
+            continue
+        by_gender: dict[str, list[str]] = {}
+        for k, _ in full_entries:
+            by_gender.setdefault(inferred_gender[k], []).append(k)
+        for key, parsed in entries:
+            if key not in grouped or parsed.kind != 2:
+                continue
+            g = _title_gender(parsed.title)
+            if g is None:
+                continue
+            gender_targets = by_gender.get(g, ())
+            if len(gender_targets) != 1:
+                continue
+            target_key = gender_targets[0]
+            if not _can_merge_decisions([target_key, key], decided):
+                continue
+            _absorb_alias_keys(target_key, [key], grouped, decided, merged_canonical_keys)
+
     return merged_canonical_keys
 
 

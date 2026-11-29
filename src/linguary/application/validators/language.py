@@ -407,6 +407,11 @@ def _translation_contains_term(translated_text: str, expected_translation: str) 
     return False
 
 
+_REFLEXIVE_PARTICIPLE_RE = re.compile(
+    r"(?<=щ|ш)(?:ийся|аяся|ееся|иеся|егося|ейся|емуся|уюся|имся|емся|ихся|имися)$"
+)
+
+
 def _word_stem_pattern(word: str) -> str:
     """Inflection-tolerant Russian/Latin regex pattern for a single glossary word."""
     lower = word.casefold()
@@ -417,7 +422,10 @@ def _word_stem_pattern(word: str) -> str:
         return re.escape(lower)
 
     stem = lower
-    if len(stem) >= 5 and stem.endswith(_ADJ_ENDINGS):
+    reflexive_match = _REFLEXIVE_PARTICIPLE_RE.search(stem)
+    if reflexive_match is not None and reflexive_match.start() >= 4:
+        stem = stem[: reflexive_match.start()]
+    elif len(stem) >= 5 and stem.endswith(_ADJ_ENDINGS):
         stem = stem[:-2]
     elif len(stem) >= 4 and stem[-1] in "аяоеыиуюьй":
         stem = stem[:-1]

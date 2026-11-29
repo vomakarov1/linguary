@@ -335,3 +335,74 @@ def test_alias_matching_in_context_builder_correction_and_language_validator() -
     )
     assert len(bad_warnings) == 1
     assert "Снегг" in bad_warnings[0]
+
+
+def test_person_alias_merge_unique_first_name_and_blocks_ambiguous_first_name() -> None:
+    """Single-word first name (`Neville`) merges into unique `Neville Longbottom`; ambiguous `Tom` stays separate."""
+    a1 = _analysis(
+        "a1",
+        "sec-1",
+        _candidate("c1", "a1", "Neville", "Невилл"),
+        _candidate("c2", "a1", "Neville Longbottom", "Невилл Долгопупс"),
+        _candidate("c3", "a1", "Tom", "Том"),
+        _candidate("c4", "a1", "Tom Riddle", "Том Реддл"),
+        _candidate("c5", "a1", "Tom Smith", "Том Смит"),
+    )
+    review = build_glossary_review(book_id="book-1", analyses=(a1,), confidence_threshold=0.8)
+    by_source = {item.source_text: item for item in review.items}
+    assert "Neville Longbottom" in by_source
+    assert "Neville" not in by_source
+    assert set(by_source["Neville Longbottom"].spellings) == {"Neville Longbottom", "Neville"}
+    assert {"Tom", "Tom Riddle", "Tom Smith"} <= set(by_source)
+
+
+def test_person_alias_merge_title_first_and_gender_disambiguated_title_last() -> None:
+    """`Uncle Vernon`/`Mr Dursley` merge into `Vernon Dursley`, and `Aunt Petunia`/`Mrs Dursley` into `Petunia Dursley`."""
+    a1 = _analysis(
+        "a1",
+        "sec-1",
+        _candidate("c1", "a1", "Vernon Dursley", "Вернон Дёрсли"),
+        _candidate("c2", "a1", "Uncle Vernon", "дядя Вернон"),
+        _candidate("c3", "a1", "Mr Dursley", "мистер Дёрсли"),
+        _candidate("c4", "a1", "Petunia Dursley", "Петуния Дёрсли"),
+        _candidate("c5", "a1", "Aunt Petunia", "тётя Петуния"),
+        _candidate("c6", "a1", "Mrs Dursley", "миссис Дёрсли"),
+    )
+    review = build_glossary_review(book_id="book-1", analyses=(a1,), confidence_threshold=0.8)
+    by_source = {item.source_text: item for item in review.items}
+    assert set(by_source) == {"Vernon Dursley", "Petunia Dursley"}
+    assert set(by_source["Vernon Dursley"].spellings) == {
+        "Vernon Dursley",
+        "Uncle Vernon",
+        "Mr Dursley",
+    }
+    assert set(by_source["Petunia Dursley"].spellings) == {
+        "Petunia Dursley",
+        "Aunt Petunia",
+        "Mrs Dursley",
+    }
+
+    # With an untitled third family member (`Dudley Dursley`), `Uncle Vernon`/`Aunt Petunia` still merge
+    # safely by unique first name, while `Mr Dursley` stays conservatively separate (unknown gender of Dudley).
+    a2 = _analysis(
+        "a2",
+        "sec-1",
+        _candidate("d1", "a2", "Vernon Dursley", "Вернон Дёрсли"),
+        _candidate("d2", "a2", "Uncle Vernon", "дядя Вернон"),
+        _candidate("d3", "a2", "Mr Dursley", "мистер Дёрсли"),
+        _candidate("d4", "a2", "Petunia Dursley", "Петуния Дёрсли"),
+        _candidate("d5", "a2", "Aunt Petunia", "тётя Петуния"),
+        _candidate("d6", "a2", "Dudley Dursley", "Дадли Дёрсли"),
+    )
+    review_with_dudley = build_glossary_review(
+        book_id="book-1", analyses=(a2,), confidence_threshold=0.8
+    )
+    by_source_dudley = {item.source_text: item for item in review_with_dudley.items}
+    assert set(by_source_dudley) == {
+        "Vernon Dursley",
+        "Petunia Dursley",
+        "Dudley Dursley",
+        "Mr Dursley",
+    }
+    assert set(by_source_dudley["Vernon Dursley"].spellings) == {"Vernon Dursley", "Uncle Vernon"}
+    assert set(by_source_dudley["Petunia Dursley"].spellings) == {"Petunia Dursley", "Aunt Petunia"}

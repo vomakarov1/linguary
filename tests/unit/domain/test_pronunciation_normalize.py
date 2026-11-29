@@ -121,3 +121,24 @@ def test_normalize_display_ipa_multi_word_and_without_form() -> None:
 )
 def test_pronunciation_lemma_key(form: str, expected: str) -> None:
     assert pronunciation_lemma_key(form) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw_ipa", "variant", "form", "expected"),
+    [
+        pytest.param("/tɹˈaɪʌmfz/", "uk", "triumphs", "/ˈtraɪʌmfs/", id="uk-triumphs"),
+        pytest.param("/lˈɑːfz/", "uk", "laughs", "/lɑːfs/", id="uk-laughs"),
+        pytest.param("/kˈɒfz/", "uk", "coughs", "/kɒfs/", id="uk-coughs"),
+        pytest.param("/ˈeɪkz/", "uk", "aches", "/eɪks/", id="uk-aches"),
+        pytest.param("/tʃˈɛkz/", "uk", "cheques", "/tʃɛks/", id="uk-cheques"),
+        pytest.param("/ˈpoʊpz/", "us", "popes", "/poʊps/", id="us-popes"),
+        pytest.param("/ˈbɑbˌkætz/", "us", "bobcats", "/ˈbɑbˌkæts/", id="us-bobcats"),
+        pytest.param("/ˈfaɪtz/", "us", "fight's", "/faɪts/", id="us-possessive-fights"),
+        pytest.param("/dˈɒɡz/", "uk", "dogs", "/dɒɡz/", id="voiced-dogs-unchanged"),
+        pytest.param("/bˈʌz/", "uk", "buzz", "/bʌz/", id="non-s-buzz-unchanged"),
+    ],
+)
+def test_normalize_display_ipa_fixes_voiceless_s_suffix(
+    raw_ipa: str, variant: str, form: str, expected: str
+) -> None:
+    assert normalize_display_ipa(raw_ipa, variant=variant, form=form) == expected
