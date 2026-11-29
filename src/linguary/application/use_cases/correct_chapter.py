@@ -1,6 +1,7 @@
 """Correction of complete persisted block groups, with atomic stale-safe acceptance."""
 
 import asyncio
+from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 import copy
 from dataclasses import asdict, dataclass, replace
@@ -19,19 +20,27 @@ from linguary.application.block_processing import (
     note_id_factory,
     run_note_numbering,
 )
-from linguary.application.context_builder import _extract_word_stems, _matches_chapter_text
+from linguary.application.chapter_instructions import instructions_respecting_glossary
+from linguary.application.context_builder import _extract_word_stems
 from linguary.application.correction import (
     correction_inputs, reconcile_corrections, task_matches_inputs, unchecked_blocks,
     current_correction_candidates, candidate_is_current, model_correction_blocks,
-    correction_input_fingerprint, merge_corrected_segments, segments_for_correction_request,
-    translation_covers_anchor,
+    correction_input_fingerprint, matches_glossary_entry_in_text, merge_corrected_segments,
+    segments_for_correction_request, translation_covers_anchor,
 )
 from linguary.application.correction_dto import (
     ChapterCorrectionResponse, CorrectedBlockResponse, ChapterCorrectionV2Response,
     ChapterCorrectionReviewResponse, CorrectionSnapshotV2, ProposedBlockResponse,
     proposed_block_from_payload, unchanged_reader_texts,
 )
-from linguary.application.llm_dto import BlockResultResponse, LLMPayloadError, TranslationResultResponse
+from linguary.application.llm_dto import (
+    BlockResultResponse,
+    GlossaryHintResponse,
+    LanguageNoteResponse,
+    LLMPayloadError,
+    SegmentTranslationResponse,
+    TranslationResultResponse,
+)
 from linguary.application.llm_rejections import finalize_response, record_rejection
 from linguary.application.ports.llm import LLMContextCapacityError, LLMRequest, LLMResponseFormatError
 from linguary.application.reader_text import ReaderTextPolicy, source_quote_fragments
@@ -130,46 +139,18 @@ def _llm_run_glossary(glossary: Any) -> Any:
     return raw
 
 
-def _entry_candidate_terms(entry: Mapping[str, Any]) -> list[str]:
-    terms: list[str] = []
-    for key in ('source_text', 'canonical_source_text', 'term', 'original'):
-        value = entry.get(key)
-        if isinstance(value, str) and value.strip():
-            terms.append(value.strip())
-    for list_key in ('surface_forms', 'source_variants', 'variants', 'spellings', 'aliases'):
-        values = entry.get(list_key)
-        if isinstance(values, (list, tuple)):
-            for item in values:
-                if isinstance(item, str) and item.strip():
-                    terms.append(item.strip())
-                elif isinstance(item, Mapping):
-                    for subkey in ('source_text', 'text', 'form'):
-                        subval = item.get(subkey)
-                        if isinstance(subval, str) and subval.strip():
-                            terms.append(subval.strip())
-    return terms
-
-
 def _filter_llm_run_glossary(glossary: Any, window_text: str) -> Any:
-    window_folded = window_text.casefold()
     word_stems = _extract_word_stems(window_text)
     normalized_window = glossary_key(window_text)
 
     def _matches(entry: Any) -> bool:
         if not isinstance(entry, Mapping):
             return True
-        terms = _entry_candidate_terms(entry)
-        if not terms:
-            return True
-        return any(
-            term.casefold() in window_folded
-            or _matches_chapter_text(
-                term,
-                window_text,
-                word_stems,
-                normalized_blocks_text=normalized_window,
-            )
-            for term in terms
+        return matches_glossary_entry_in_text(
+            entry,
+            window_text,
+            word_stems,
+            normalized_text=normalized_window,
         )
 
     if isinstance(glossary, Mapping):
@@ -272,11 +253,26 @@ def _filtered_chapter_context(
         block_order: dict[str, int] = {
             b.id: idx for idx, b in enumerate(ordered_blocks) if hasattr(b, 'id')
         }
+        run = getattr(inputs, 'run', None)
+        run_glossary = getattr(run, 'glossary_snapshot', None) if run is not None else None
+        mandatory_glossary = (
+            tuple(getattr(run_glossary, 'mandatory_entries', ()) or ())
+            if run_glossary is not None
+            else ()
+        )
+        analysis_obj = getattr(inputs, 'analysis', None)
+        chapter_candidates = (
+            tuple(getattr(analysis_obj, 'glossary_candidates', ()) or ())
+            if analysis_obj is not None
+            else ()
+        )
         context['chapter_analysis'] = _llm_chapter_analysis(
             context['chapter_analysis'],
             aliases,
             allowed_block_ids=window_block_ids,
             block_order=block_order or None,
+            mandatory_glossary=mandatory_glossary,
+            chapter_candidates=chapter_candidates,
         )
     return context
 
@@ -394,7 +390,6 @@ def _estimate_candidate_review_bytes(
     return _serialized_utf8_bytes(
         {
             'current_result': cur_llm,
-            'proposed_result': prop_llm,
             'changes': changes,
             'issues': issues,
         }
@@ -603,12 +598,11 @@ def _compact_llm_scenes(
     block_order: Mapping[str, int] | None,
 ) -> list[Any]:
     allowed_positions = (
-        [block_order[bid] for bid in allowed_block_ids if bid in block_order]
+        sorted(block_order[bid] for bid in allowed_block_ids if bid in block_order)
         if (allowed_block_ids is not None and block_order)
         else []
     )
-    win_min = min(allowed_positions) if allowed_positions else None
-    win_max = max(allowed_positions) if allowed_positions else None
+    allowed_pos_set = set(allowed_positions)
 
     compacted: list[Any] = []
     for raw_scene in scenes:
@@ -618,18 +612,19 @@ def _compact_llm_scenes(
         start_id = raw_scene.get('start_block_id')
         end_id = raw_scene.get('end_block_id')
         if allowed_block_ids is not None:
-            if win_min is not None and win_max is not None and block_order is not None:
+            if allowed_positions and block_order is not None:
                 start_pos = block_order.get(start_id) if isinstance(start_id, str) else None
                 end_pos = block_order.get(end_id) if isinstance(end_id, str) else None
                 if start_pos is not None and end_pos is not None:
                     lo, hi = (start_pos, end_pos) if start_pos <= end_pos else (end_pos, start_pos)
-                    if hi < win_min or lo > win_max:
+                    idx = bisect_left(allowed_positions, lo)
+                    if idx >= len(allowed_positions) or allowed_positions[idx] > hi:
                         continue
                 elif start_pos is not None:
-                    if not (win_min <= start_pos <= win_max):
+                    if start_pos not in allowed_pos_set:
                         continue
                 elif end_pos is not None:
-                    if not (win_min <= end_pos <= win_max):
+                    if end_pos not in allowed_pos_set:
                         continue
                 else:
                     assert allowed_with_aliases is not None
@@ -671,6 +666,8 @@ def _llm_chapter_analysis(
     *,
     allowed_block_ids: set[str] | None = None,
     block_order: Mapping[str, int] | None = None,
+    mandatory_glossary: Sequence[Any] = (),
+    chapter_candidates: Sequence[Any] = (),
 ) -> dict[str, Any] | None:
     if analysis is None:
         return None
@@ -692,6 +689,25 @@ def _llm_chapter_analysis(
             'before_you_read_evidence',
         )
     }
+    raw_instructions = out.get('translation_instructions')
+    if isinstance(raw_instructions, str) and raw_instructions.strip() and mandatory_glossary:
+        candidates = tuple(chapter_candidates)
+        if not candidates and isinstance(analysis.get('glossary_candidates'), (list, tuple)):
+            candidates = tuple(
+                SimpleNamespace(
+                    source_text=c['source_text'],
+                    suggested_translation=c['suggested_translation'],
+                )
+                for c in analysis['glossary_candidates']
+                if isinstance(c, Mapping)
+                and isinstance(c.get('source_text'), str)
+                and isinstance(c.get('suggested_translation'), str)
+            )
+        out['translation_instructions'] = instructions_respecting_glossary(
+            raw_instructions,
+            decisions=cast(Any, mandatory_glossary),
+            chapter_candidates=cast(Any, candidates),
+        )
     treatment_plan = out.get('treatment_plan')
     if isinstance(treatment_plan, Mapping):
         tp = {k: v for k, v in treatment_plan.items() if k != 'section_id'}
@@ -983,10 +999,10 @@ def _field_change_entry(field_path: str, before: Any, after: Any) -> dict[str, A
             'field_path': field_path,
             'kind': 'modified',
             'diff': _compact_text_diff(before, after),
+            'after': after,
         }
         if len(before) <= _SHORT_DIFF_MAX_LEN and len(after) <= _SHORT_DIFF_MAX_LEN:
             entry['before'] = before
-            entry['after'] = after
         return entry
     return {'field_path': field_path, 'kind': 'modified', 'before': before, 'after': after}
 
@@ -1066,6 +1082,270 @@ def _candidate_changes(
             changes.append({'field_path': f'{list_key}.{idx}', 'kind': 'removed', 'value': cur_list[idx]})
 
     return changes
+
+
+_BLOCK_ALIAS_REF_RE = re.compile(r"\b(b\d+)\b")
+
+
+def _normalize_field_path(path: str) -> str:
+    return path.replace('[', '.').replace(']', '').strip('.')
+
+
+def _field_path_allowed(path: str, normalized_allowed: set[str]) -> bool:
+    norm = _normalize_field_path(path)
+    return any(
+        norm == allowed or norm.startswith(f'{allowed}.')
+        for allowed in normalized_allowed
+    )
+
+
+def _excerpt_in_texts(excerpt: str | None, texts: Sequence[str]) -> bool:
+    if not isinstance(excerpt, str) or not excerpt.strip():
+        return False
+    return any(find_quote_span(text, excerpt) is not None for text in texts if text)
+
+
+def _restrict_proposal_to_issue_fields(
+    proposal: ProposedBlockResponse,
+    previous: Any,
+    allowed_paths: set[str],
+) -> ProposedBlockResponse:
+    """Revert edits outside issue field_paths, preserving dependent translated_excerpt sync."""
+    normalized_allowed = {_normalize_field_path(p) for p in allowed_paths if isinstance(p, str) and p.strip()}
+    prev_hints = tuple(
+        GlossaryHintResponse(original=h.original, translation=h.translation, note=h.note)
+        for h in getattr(previous, 'glossary_hints', ()) or ()
+    )
+    prev_notes = tuple(
+        LanguageNoteResponse(
+            source_block_id=getattr(n, 'block_id', getattr(n, 'source_block_id', proposal.block_id)),
+            original_excerpt=n.original_excerpt,
+            note=n.note,
+            translated_excerpt=n.translated_excerpt,
+        )
+        for n in getattr(previous, 'language_notes', ()) or ()
+    )
+
+    stored_segs = tuple(getattr(previous, 'segment_translations', ()) or ())
+    stored_treatments = tuple(getattr(previous, 'segment_treatments', ()) or ())
+    is_multi = len(stored_segs) >= 2 or len(stored_treatments) >= 2
+
+    if is_multi:
+        new_translated_text: str | None = None
+        prev_seg_map = {
+            idx: text
+            for idx, text in enumerate(stored_segs, start=1)
+            if isinstance(text, str) and text.strip()
+        }
+        prop_seg_map = {seg.index: seg.translated_text for seg in proposal.segments}
+        restricted_segs: list[SegmentTranslationResponse] = []
+        for seg_idx in sorted(set(prev_seg_map) | set(prop_seg_map)):
+            seg_path = f'segments.{seg_idx}.translated_text'
+            if _field_path_allowed(seg_path, normalized_allowed):
+                if seg_idx in prop_seg_map:
+                    restricted_segs.append(SegmentTranslationResponse(seg_idx, prop_seg_map[seg_idx]))
+            elif seg_idx in prev_seg_map:
+                restricted_segs.append(SegmentTranslationResponse(seg_idx, prev_seg_map[seg_idx]))
+        new_segments = tuple(restricted_segs)
+        new_translation_texts = tuple(seg.translated_text for seg in new_segments if seg.translated_text)
+    else:
+        new_segments = ()
+        if _field_path_allowed('translated_text', normalized_allowed):
+            new_translated_text = proposal.translated_text
+        else:
+            new_translated_text = getattr(previous, 'translated_text', None)
+        new_translation_texts = (new_translated_text,) if isinstance(new_translated_text, str) and new_translated_text else ()
+
+    if proposal.glossary_hints is None:
+        new_hints = prev_hints
+    elif 'glossary_hints' in normalized_allowed:
+        new_hints = proposal.glossary_hints
+    else:
+        prop_hints = proposal.glossary_hints
+        allowed_single_removal = False
+        if len(prop_hints) == len(prev_hints) - 1:
+            for removed_idx in range(len(prev_hints)):
+                if (
+                    _field_path_allowed(f'glossary_hints.{removed_idx}', normalized_allowed)
+                    and tuple(h for i, h in enumerate(prev_hints) if i != removed_idx) == prop_hints
+                ):
+                    allowed_single_removal = True
+                    break
+        if allowed_single_removal:
+            new_hints = prop_hints
+        else:
+            restricted_hints: list[GlossaryHintResponse] = []
+            common = min(len(prev_hints), len(prop_hints))
+            for idx in range(common):
+                prev_h = prev_hints[idx]
+                prop_h = prop_hints[idx]
+                restricted_hints.append(
+                    GlossaryHintResponse(
+                        original=(
+                            prop_h.original
+                            if _field_path_allowed(f'glossary_hints.{idx}.original', normalized_allowed)
+                            else prev_h.original
+                        ),
+                        translation=(
+                            prop_h.translation
+                            if _field_path_allowed(f'glossary_hints.{idx}.translation', normalized_allowed)
+                            else prev_h.translation
+                        ),
+                        note=(
+                            prop_h.note
+                            if _field_path_allowed(f'glossary_hints.{idx}.note', normalized_allowed)
+                            else prev_h.note
+                        ),
+                    )
+                )
+            for idx in range(common, len(prop_hints)):
+                if _field_path_allowed(f'glossary_hints.{idx}', normalized_allowed):
+                    restricted_hints.append(prop_hints[idx])
+            for idx in range(common, len(prev_hints)):
+                if not _field_path_allowed(f'glossary_hints.{idx}', normalized_allowed):
+                    restricted_hints.append(prev_hints[idx])
+            new_hints = tuple(restricted_hints)
+
+    translation_edit_allowed = any(
+        p == 'translated_text'
+        or p.startswith('translated_text.')
+        or p == 'segments'
+        or p.startswith('segments.')
+        for p in normalized_allowed
+    )
+
+    if proposal.language_notes is None:
+        new_notes = prev_notes
+    elif 'language_notes' in normalized_allowed:
+        new_notes = proposal.language_notes
+    else:
+        prop_notes = proposal.language_notes
+        allowed_single_note_removal = False
+        if len(prop_notes) == len(prev_notes) - 1:
+            for removed_idx in range(len(prev_notes)):
+                if (
+                    _field_path_allowed(f'language_notes.{removed_idx}', normalized_allowed)
+                    and tuple(n for i, n in enumerate(prev_notes) if i != removed_idx) == prop_notes
+                ):
+                    allowed_single_note_removal = True
+                    break
+        if allowed_single_note_removal:
+            new_notes = prop_notes
+        else:
+            restricted_notes: list[LanguageNoteResponse] = []
+            common = min(len(prev_notes), len(prop_notes))
+            for idx in range(common):
+                prev_n = prev_notes[idx]
+                prop_n = prop_notes[idx]
+                allow_excerpt = _field_path_allowed(
+                    f'language_notes.{idx}.translated_excerpt', normalized_allowed
+                )
+                if (
+                    not allow_excerpt
+                    and translation_edit_allowed
+                    and prev_n.translated_excerpt != prop_n.translated_excerpt
+                    and isinstance(prev_n.translated_excerpt, str)
+                    and prev_n.translated_excerpt.strip()
+                    and not _excerpt_in_texts(prev_n.translated_excerpt, new_translation_texts)
+                    and _excerpt_in_texts(prop_n.translated_excerpt, new_translation_texts)
+                ):
+                    allow_excerpt = True
+                restricted_notes.append(
+                    LanguageNoteResponse(
+                        source_block_id=prev_n.source_block_id,
+                        original_excerpt=(
+                            prop_n.original_excerpt
+                            if _field_path_allowed(f'language_notes.{idx}.original_excerpt', normalized_allowed)
+                            else prev_n.original_excerpt
+                        ),
+                        note=(
+                            prop_n.note
+                            if _field_path_allowed(f'language_notes.{idx}.note', normalized_allowed)
+                            else prev_n.note
+                        ),
+                        translated_excerpt=(
+                            prop_n.translated_excerpt if allow_excerpt else prev_n.translated_excerpt
+                        ),
+                    )
+                )
+            for idx in range(common, len(prop_notes)):
+                if _field_path_allowed(f'language_notes.{idx}', normalized_allowed):
+                    restricted_notes.append(prop_notes[idx])
+            for idx in range(common, len(prev_notes)):
+                if not _field_path_allowed(f'language_notes.{idx}', normalized_allowed):
+                    restricted_notes.append(prev_notes[idx])
+            new_notes = tuple(restricted_notes)
+
+    return ProposedBlockResponse(
+        proposal.block_id,
+        new_translated_text,
+        new_hints,
+        new_notes,
+        proposal.issues,
+        segments=new_segments,
+    )
+
+
+def _restrict_payload_to_issue_fields(
+    payload: ChapterCorrectionV2Response,
+    results: Mapping[str, Any],
+) -> ChapterCorrectionV2Response:
+    restricted_blocks = tuple(
+        _restrict_proposal_to_issue_fields(
+            block,
+            results[block.block_id],
+            {issue.field_path for issue in block.issues},
+        )
+        if isinstance(block, ProposedBlockResponse) and block.block_id in results
+        else block
+        for block in payload.blocks
+    )
+    return payload if restricted_blocks == payload.blocks else ChapterCorrectionV2Response(restricted_blocks)
+
+
+def _referenced_block_ids(
+    candidates: Sequence[Any],
+    alias_to_block_id: Mapping[str, str],
+) -> set[str]:
+    """Extract canonical block IDs referenced as bN inside candidate issue reasons/evidence."""
+    referenced: set[str] = set()
+    if not alias_to_block_id:
+        return referenced
+
+    def _scan(value: Any) -> None:
+        if isinstance(value, str):
+            for match in _BLOCK_ALIAS_REF_RE.finditer(value):
+                bid = alias_to_block_id.get(match.group(1))
+                if bid is not None:
+                    referenced.add(bid)
+        elif isinstance(value, Mapping):
+            for v in value.values():
+                _scan(v)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                _scan(item)
+
+    for cand in candidates:
+        payload = getattr(cand, 'payload', None)
+        if not isinstance(payload, Mapping):
+            continue
+        proposal = payload.get('proposal')
+        if isinstance(proposal, Mapping):
+            _scan(proposal.get('issues'))
+    return referenced
+
+
+def _block_translation_text(result: Any) -> str | None:
+    if result is None:
+        return None
+    translated = getattr(result, 'translated_text', None)
+    if isinstance(translated, str) and translated.strip():
+        return translated
+    segments = getattr(result, 'segment_translations', ()) or ()
+    parts = [s.strip() for s in segments if isinstance(s, str) and s.strip()]
+    if parts:
+        return ' '.join(parts)
+    return None
 
 
 def _batch_expectation(inputs: Any, block_ids: Sequence[str]) -> ResultExpectation:
@@ -1853,15 +2133,17 @@ class CorrectChapterV2(CorrectChapter):
                         call_context=response.call_context,
                     )
                 materialized_payload = response.payload.materialize_for(inputs.results)
-                if materialized_payload != response.payload:
-                    response = replace(response, payload=materialized_payload)
+                restricted_payload = _restrict_payload_to_issue_fields(materialized_payload, inputs.results)
+                if restricted_payload != response.payload:
+                    response = replace(response, payload=restricted_payload)
                 response.payload.validate_for({b: inputs.results[b].treatment for b in block_ids})
                 with self.uow.transaction() as tx:
                     current, attempt = self._owned_response(tx, command, task, expected, context,
                                                            kind='correction_request')
                     current_materialized = response.payload.materialize_for(current.results)
-                    if current_materialized != response.payload:
-                        response = replace(response, payload=current_materialized)
+                    current_restricted = _restrict_payload_to_issue_fields(current_materialized, current.results)
+                    if current_restricted != response.payload:
+                        response = replace(response, payload=current_restricted)
                     prepared = self._candidates(
                         tx,
                         current,
@@ -1972,10 +2254,68 @@ class CorrectChapterV2(CorrectChapter):
     def _review_request(self, inputs, task, candidates):
         difficulty_aliases = _inputs_difficulty_aliases(inputs)
         allowed_block_ids = {c.block_id for c in candidates}
+        # Do NOT add referenced bN blocks into allowed_block_ids so scenes/analysis stay compact.
         context = _filtered_chapter_context(inputs, allowed_block_ids)
         for key in ('run_glossary', 'chapter_analysis', 'chapter_blocks'):
             context.setdefault(key, None)
-        aliases = getattr(inputs, 'block_aliases', {})
+        aliases = getattr(inputs, 'block_aliases', {}) or {}
+        alias_to_block_id = getattr(inputs, 'alias_to_block_id', None) or {
+            alias: bid for bid, alias in aliases.items()
+        }
+        section = getattr(inputs, 'section', None)
+        ordered_blocks = (
+            section.ordered_blocks
+            if section is not None and hasattr(section, 'ordered_blocks')
+            else getattr(inputs, 'blocks', ())
+        )
+        ordered_ids = [b.id for b in ordered_blocks if hasattr(b, 'id')]
+        blocks_by_id = {b.id: b for b in ordered_blocks if hasattr(b, 'id')}
+        block_order = {bid: idx for idx, bid in enumerate(ordered_ids)}
+
+        neighbor_block_ids: set[str] = set()
+        for idx, bid in enumerate(ordered_ids):
+            if bid in allowed_block_ids:
+                for n_idx in range(max(0, idx - 2), min(len(ordered_ids), idx + 3)):
+                    neighbor_bid = ordered_ids[n_idx]
+                    if neighbor_bid not in allowed_block_ids:
+                        neighbor_block_ids.add(neighbor_bid)
+
+        referenced_ids = _referenced_block_ids(candidates, alias_to_block_id) - allowed_block_ids
+        if referenced_ids and isinstance(context.get('chapter_blocks'), (list, tuple)):
+            existing_blocks = list(context['chapter_blocks'])
+            existing_aliases = {
+                cb.get('block_id')
+                for cb in existing_blocks
+                if isinstance(cb, Mapping)
+            }
+            for ref_bid in referenced_ids:
+                ref_alias = aliases.get(ref_bid, ref_bid)
+                if ref_alias not in existing_aliases and ref_bid in blocks_by_id:
+                    existing_blocks.append({'block_id': ref_alias, 'text': blocks_by_id[ref_bid].text})
+                    existing_aliases.add(ref_alias)
+            existing_blocks.sort(
+                key=lambda cb: (
+                    block_order.get(
+                        alias_to_block_id.get(cb.get('block_id', ''), cb.get('block_id', '')),
+                        len(ordered_ids),
+                    )
+                    if isinstance(cb, Mapping)
+                    else len(ordered_ids)
+                )
+            )
+            context['chapter_blocks'] = existing_blocks
+
+        results_map = getattr(inputs, 'results', None) or {}
+        neighbor_translations: dict[str, str] = {}
+        for bid in sorted(
+            neighbor_block_ids | referenced_ids,
+            key=lambda item_id: block_order.get(item_id, len(ordered_ids)),
+        ):
+            tr_text = _block_translation_text(results_map.get(bid))
+            if tr_text is not None:
+                neighbor_translations[aliases.get(bid, bid)] = tr_text
+        context['neighbor_translations'] = neighbor_translations
+
         candidates_payload = []
         for idx, c in enumerate(candidates, start=1):
             current_llm = _llm_block_result(
@@ -1992,9 +2332,7 @@ class CorrectChapterV2(CorrectChapter):
                 dict(
                     candidate_id=f'c{idx}',
                     block_id=aliases.get(c.block_id, c.block_id),
-                    original=thaw(c.payload['original']),
                     current_result=current_llm,
-                    proposed_result=proposed_llm,
                     changes=_candidate_changes(current_llm, proposed_llm),
                     issues=thaw(c.payload['proposal']['issues']),
                 )
@@ -2080,15 +2418,31 @@ class CorrectChapterV2(CorrectChapter):
                         raise RecoveryError('interrupted')
                     verdicts = {v.candidate_id: v for v in response.payload.candidates}
                     accepted = tuple(c for c in live if verdicts[c.candidate_id].confirmed and c.payload['evidence_valid'])
+                    accepted_ids = {c.candidate_id for c in accepted}
+                    rejected = tuple(
+                        c for c in live
+                        if c.candidate_id not in accepted_ids
+                        and c.payload.get('evidence_valid') is True
+                        and verdicts[c.candidate_id].error_supported is False
+                        and verdicts[c.candidate_id].evidence_valid is True
+                        and verdicts[c.candidate_id].verdict != 'confirmed'
+                    )
+                    rejected_ids = {c.candidate_id for c in rejected}
                     results = prepare_correction_candidates(tx, current, accepted, self.validator) if accepted else ()
                     artifact = self._archive_response(tx, current, context, response, 'correction_review', request)
                     tx.work.transition_attempt(attempt.id, 'accepted', expected_state='validated')
                     for candidate in live:
                         verdict = verdicts[candidate.candidate_id]
+                        if candidate.candidate_id in accepted_ids:
+                            state = 'auto_applied'
+                        elif candidate.candidate_id in rejected_ids:
+                            state = 'auto_rejected'
+                        else:
+                            state = 'awaiting_human'
                         tx.work.record_correction_verdict(candidate.candidate_id,
                             proposal_sha256=candidate.proposal_sha256, input_sha256=candidate.input_sha256,
                             review_attempt_id=attempt.id, review=dict(asdict(verdict), artifact_revision_id=artifact),
-                            state='auto_applied' if candidate in accepted else 'awaiting_human')
+                            state=state)
                     updated_bindings = {}
                     for candidate, result in zip(accepted, results, strict=True):
                         updated_bindings[candidate.block_id] = apply_correction_candidate(
@@ -2111,6 +2465,11 @@ class CorrectChapterV2(CorrectChapter):
                             fingerprint=correction_input_fingerprint(after, candidate.block_id))
                     checks = [CorrectionCheck(current.run.id, c.block_id, command.section_id,
                         after.checksums[c.block_id], c.proposal_attempt_id, 'confirmed', c.candidate_id) for c in accepted]
+                    checks.extend(
+                        CorrectionCheck(current.run.id, c.block_id, command.section_id,
+                            after.checksums[c.block_id], c.proposal_attempt_id, 'rejected', c.candidate_id)
+                        for c in rejected
+                    )
                     reviewed_ids = {c.candidate_id for c in live}
                     for group_id in sorted({c.group_id for c in live}):
                         group_binding = tx.work.get_binding('correction_group', group_id)

@@ -50,9 +50,9 @@ class CorrectionCheck:
         if (not isinstance(self.input_sha256, str) or len(self.input_sha256) != 64
                 or any(char not in "0123456789abcdef" for char in self.input_sha256)):
             raise WorkStateError("неверная контрольная сумма исправления")
-        if self.basis not in {'legacy', 'unchanged', 'confirmed', 'human'}:
+        if self.basis not in {'legacy', 'unchanged', 'confirmed', 'human', 'rejected'}:
             raise WorkStateError('неверное основание исправления')
-        if (self.basis in {'confirmed', 'human'}) != (self.candidate_id is not None):
+        if (self.basis in {'confirmed', 'human', 'rejected'}) != (self.candidate_id is not None):
             raise WorkStateError('отметка исправления не связана с кандидатом')
 
 
@@ -76,7 +76,7 @@ class CorrectionCandidate:
     decision: Mapping | None = None
 
     def __post_init__(self):
-        if self.state not in {'awaiting_review', 'awaiting_human', 'auto_applied', 'accepted', 'kept', 'stale'}:
+        if self.state not in {'awaiting_review', 'awaiting_human', 'auto_applied', 'auto_rejected', 'accepted', 'kept', 'stale'}:
             raise WorkStateError('неверное состояние кандидата исправления')
         if type(self.input_generation) is not int or self.input_generation < 1:
             raise WorkStateError('неверное поколение входов исправления')

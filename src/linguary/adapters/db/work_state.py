@@ -311,9 +311,11 @@ class SqlAlchemyWorkRepository:
                             or candidate.proposal_attempt_id != check.attempt_id
                             or (check.basis == 'confirmed' and (candidate.state != 'auto_applied'
                                 or not self._confirmed_candidate(candidate)))
+                            or (check.basis == 'rejected' and (candidate.state != 'auto_rejected'
+                                or not self._rejected_candidate(candidate)))
                             or (check.basis == 'human' and (candidate.decision is None
                                 or candidate.state not in {'accepted', 'kept'}))
-                            or check.basis not in {'confirmed', 'human'}):
+                            or check.basis not in {'confirmed', 'human', 'rejected'}):
                         raise WorkStateError('отсутствует принятое решение исправления')
         for check in checks:
             self._session.merge(CorrectionCheckRow(**asdict(check)))
@@ -427,7 +429,7 @@ class SqlAlchemyWorkRepository:
                                   review_attempt_id, review, state):
         candidate = self.get_correction_candidate(candidate_id)
         attempt = self.get_attempt(review_attempt_id)
-        if (candidate is None or state not in {'auto_applied', 'awaiting_human'}
+        if (candidate is None or state not in {'auto_applied', 'awaiting_human', 'auto_rejected'}
                 or candidate.state != 'awaiting_review' or candidate.review is not None
                 or candidate.proposal_sha256 != proposal_sha256 or candidate.input_sha256 != input_sha256
                 or review.get('candidate_id') != candidate_id or review.get('proposal_sha256') != proposal_sha256
@@ -442,6 +444,11 @@ class SqlAlchemyWorkRepository:
                 or review.get('verdict') != 'confirmed'
                 or any(review.get(k) is not True for k in ('error_supported', 'evidence_valid', 'minimal', 'no_semantic_loss'))):
             raise WorkStateError('кандидат не подтверждён всеми проверками')
+        if state == 'auto_rejected' and (candidate.payload.get('evidence_valid') is not True
+                or review.get('error_supported') is not False
+                or review.get('evidence_valid') is not True
+                or review.get('verdict') == 'confirmed'):
+            raise WorkStateError('кандидат не может быть автоматически отклонён')
         result = self._session.execute(update(CorrectionCandidateRow).where(
             CorrectionCandidateRow.candidate_id == candidate_id,
             CorrectionCandidateRow.state == 'awaiting_review',
@@ -488,6 +495,28 @@ class SqlAlchemyWorkRepository:
         return bool(candidate.payload.get('evidence_valid') is True
             and review.get('verdict') == 'confirmed'
             and all(review.get(k) is True for k in ('error_supported', 'evidence_valid', 'minimal', 'no_semantic_loss'))
+            and attempt is not None and attempt.state == 'accepted'
+            and attempt.context.get('stage') == 'chapter_correction_review'
+            and attempt.run_id == candidate.run_id and attempt.conditions_id == candidate.conditions_id
+            and artifact['kind'] == 'correction_review' and artifact['attempt_id'] == attempt.id
+            and artifact['run_id'] == candidate.run_id and artifact['conditions_id'] == candidate.conditions_id
+            and artifact['book_id'] == candidate.book_id
+            and sha256(encoded.encode()).hexdigest() == artifact['sha256']
+            and verdict in artifact['body'].get('response', {}).get('candidates', ()))
+
+    def _rejected_candidate(self, candidate):
+        review = candidate.review
+        attempt = self.get_attempt(candidate.review_attempt_id) if candidate.review_attempt_id else None
+        artifact = None if not review else self.get_artifact(review.get('artifact_revision_id'))
+        if artifact is None:
+            return False
+        verdict = {k: thaw(v) for k, v in review.items() if k != 'artifact_revision_id'}
+        encoded = json.dumps(artifact['body'], ensure_ascii=False, sort_keys=True,
+                             separators=(',', ':'), allow_nan=False)
+        return bool(candidate.payload.get('evidence_valid') is True
+            and review.get('verdict') != 'confirmed'
+            and review.get('error_supported') is False
+            and review.get('evidence_valid') is True
             and attempt is not None and attempt.state == 'accepted'
             and attempt.context.get('stage') == 'chapter_correction_review'
             and attempt.run_id == candidate.run_id and attempt.conditions_id == candidate.conditions_id
