@@ -484,6 +484,122 @@ def test_person_alias_pass2_rejects_surname_titles_ambiguous_surnames_conflicts_
     )
     assert {item.source_text for item in rev_legacy.items} == {"Vernon Dursley", "Uncle Vernon"}
 
+    # 4. Legacy DB manual decision ONLY on `Title Last` (`Mr Dursley`) blocks Pass 3 absorption into undecided `Vernon Dursley`.
+    a_legacy_p3 = _analysis(
+        "a-leg3",
+        "sec-1",
+        _candidate("p1", "a-leg3", "Vernon Dursley", "Вернон Дёрсли"),
+        _candidate("p2", "a-leg3", "Uncle Vernon", "дядя Вернон"),
+        _candidate("p3", "a-leg3", "Mr Dursley", "мистер Дёрсли"),
+        _candidate("p4", "a-leg3", "Petunia Dursley", "Петуния Дёрсли"),
+        _candidate("p5", "a-leg3", "Aunt Petunia", "тётя Петуния"),
+    )
+    mr_decision = _decision("tc-mr", "Mr Dursley", "мистер Дёрсли")
+    rev_legacy_p3 = build_glossary_review(
+        book_id="book-1",
+        analyses=(a_legacy_p3,),
+        confidence_threshold=0.8,
+        decisions=(mr_decision,),
+    )
+    assert {item.source_text for item in rev_legacy_p3.items} == {
+        "Vernon Dursley",
+        "Mr Dursley",
+        "Petunia Dursley",
+    }
+
+
+def test_merged_person_group_still_flags_first_name_conflict_in_observations_and_full_names() -> None:
+    """First-name disagreement in `NameTranslationEvidence.observations` or `Title First Last` is not masked after alias merge."""
+    from linguary.domain.name_translation import (
+        NameTranslationEvidence,
+        NameTranslationObservation,
+        NameTranslationPolicy,
+        NameTranslationStrategy,
+    )
+
+    policy = NameTranslationPolicy(version=1, strategy=NameTranslationStrategy.SOUND)
+    ev_neville_full = NameTranslationEvidence(
+        version=1,
+        conditions_id="cond-1",
+        policy_version=1,
+        strategy=NameTranslationStrategy.SOUND,
+        observations=(
+            NameTranslationObservation(
+                suggested_translation="Невилл Долгопупс",
+                confidence=0.95,
+                model_flagged_review=False,
+                assessment=None,
+            ),
+            NameTranslationObservation(
+                suggested_translation="Нэвил Долгопупс",
+                confidence=0.95,
+                model_flagged_review=False,
+                assessment=None,
+            ),
+        ),
+    )
+    ev_neville_short = NameTranslationEvidence(
+        version=1,
+        conditions_id="cond-1",
+        policy_version=1,
+        strategy=NameTranslationStrategy.SOUND,
+        observations=(
+            NameTranslationObservation(
+                suggested_translation="Невилл",
+                confidence=0.95,
+                model_flagged_review=False,
+                assessment=None,
+            ),
+        ),
+    )
+    c_full = GlossaryCandidate(
+        id="nf-1",
+        analysis_id="a1",
+        source_text="Neville Longbottom",
+        type=ConceptType.PERSON,
+        suggested_translation="Невилл Долгопупс",
+        confidence=0.95,
+        model_flagged_review=False,
+        requires_review=False,
+        name_translation_evidence=ev_neville_full,
+    )
+    c_short = GlossaryCandidate(
+        id="nf-2",
+        analysis_id="a1",
+        source_text="Neville",
+        type=ConceptType.PERSON,
+        suggested_translation="Невилл",
+        confidence=0.95,
+        model_flagged_review=False,
+        requires_review=False,
+        name_translation_evidence=ev_neville_short,
+    )
+    review = build_glossary_review(
+        book_id="book-1",
+        analyses=(_analysis("a1", "sec-1", c_full, c_short),),
+        confidence_threshold=0.8,
+        name_translation_policy=policy,
+        conditions_id="cond-1",
+    )
+    assert len(review.items) == 1
+    item = review.items[0]
+    assert item.has_translation_conflict is True
+    assert item.exempt_type_review is False
+    assert item.is_auto_mandatory is False
+
+    # Also verify a `Title First Last` variant (`Professor Severus Snape`) with conflicting first name flags conflict.
+    a_title_full = _analysis(
+        "a2",
+        "sec-1",
+        _candidate("s1", "a2", "Severus Snape", "Северус Снегг"),
+        _candidate("s2", "a2", "Professor Severus Snape", "профессор Северий Снегг"),
+    )
+    rev_title_full = build_glossary_review(
+        book_id="book-1", analyses=(a_title_full,), confidence_threshold=0.8
+    )
+    assert len(rev_title_full.items) == 1
+    assert rev_title_full.items[0].has_translation_conflict is True
+
 
 def test_language_validator_expects_first_name_for_first_name_person_aliases() -> None:
     """First-name aliases (`Neville`, `Uncle Vernon`) match first-name Russian translation, not surname."""

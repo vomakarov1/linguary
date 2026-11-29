@@ -611,6 +611,10 @@ def _merge_person_alias_groups(
                 continue
             pass3_candidates_by_target.setdefault(gender_targets[0], []).append(key)
         for target_key, alias_keys in pass3_candidates_by_target.items():
+            # Protect legacy DBs where a manual TermConcept exists only on `Title Last`
+            # (absorbing it into an undecided `First Last` would overwrite canonical `source_text` with `Title Last`).
+            if not decided.get(target_key) and any(decided.get(k) for k in alias_keys):
+                continue
             if not _can_merge_decisions([target_key, *alias_keys], decided):
                 continue
             _absorb_alias_keys(target_key, alias_keys, grouped, decided, merged_canonical_keys)
@@ -1057,6 +1061,11 @@ def _group_translations_conflict(
             surname = _translation_surname(proposal)
             if surname:
                 surnames.add(surname)
+            parsed_source = _parse_person_key(glossary_key(source_text))
+            if parsed_source is not None and parsed_source.first is not None:
+                first = _translation_first_name(proposal)
+                if first:
+                    firsts.add(first)
     return len(surnames) > 1 or (bool(primary_firsts) and len(firsts) > 1)
 
 
