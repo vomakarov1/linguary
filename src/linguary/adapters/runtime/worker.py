@@ -131,13 +131,16 @@ class TaskWorkerPool:
             asyncio.get_running_loop(),
             has_wakeup=has_wakeup,
         )
-        if has_wakeup:
-            subscribe(state.notify_threadsafe)
-        workers = [
-            asyncio.create_task(self._drain_worker(finished, state))
-            for _ in range(self._concurrency)
-        ]
+        workers: list[asyncio.Task[None]] = []
+        subscribed = False
         try:
+            if has_wakeup:
+                subscribe(state.notify_threadsafe)
+                subscribed = True
+            workers = [
+                asyncio.create_task(self._drain_worker(finished, state))
+                for _ in range(self._concurrency)
+            ]
             await asyncio.gather(*workers)
         except BaseException:
             state.done = True
@@ -145,12 +148,13 @@ class TaskWorkerPool:
             for worker in workers:
                 if not worker.done():
                     worker.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
+            if workers:
+                await asyncio.gather(*workers, return_exceptions=True)
             raise
         finally:
             state.done = True
             state.wake_all()
-            if callable(unsubscribe):
+            if subscribed and callable(unsubscribe):
                 unsubscribe(state.notify_threadsafe)
         return tuple(finished)
 

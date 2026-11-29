@@ -385,6 +385,9 @@ def _parse_person_key(key: str) -> _ParsedPersonKey | None:
     return _ParsedPersonKey(kind=0, title=None, first=tokens[0], surname=surname)
 
 
+_FIRST_NAME_TITLES: frozenset[str] = frozenset({"uncle", "aunt"})
+
+
 def _title_gender(title: str | None) -> str | None:
     if title is None:
         return None
@@ -516,7 +519,9 @@ def _merge_person_alias_groups(
                 if len(genders) == 1:
                     inferred_gender[canonical_key] = next(iter(genders))
 
-    # Pass 2: Unique first-name aliases (`Neville` -> `Neville Longbottom`, `Uncle Vernon` -> `Vernon Dursley`).
+    # Pass 2: Atomic unique first-name aliases (`Neville` -> `Neville Longbottom`,
+    # `Uncle Vernon` -> `Vernon Dursley`, `Aunt Petunia` -> `Petunia Dursley`).
+    # Surname titles (`Mr`, `Mrs`, `Professor`, etc.) are NEVER treated as `Title First`.
     parsed_map = _collect_parsed()
     for key, parsed in parsed_map.items():
         g = _title_gender(parsed.title)
@@ -524,35 +529,60 @@ def _merge_person_alias_groups(
             inferred_gender[key] = g
 
     multi_by_first: dict[str, list[tuple[str, _ParsedPersonKey]]] = {}
-    multi_surnames: set[str] = set()
+    all_surnames: set[str] = set()
     for key, parsed in parsed_map.items():
         if parsed.first is not None:
             multi_by_first.setdefault(parsed.first, []).append((key, parsed))
-            multi_surnames.add(parsed.surname)
+            all_surnames.add(parsed.surname)
+        elif parsed.kind == 2 and parsed.title not in _FIRST_NAME_TITLES:
+            all_surnames.add(parsed.surname)
 
-    for key, parsed in list(parsed_map.items()):
-        if key not in grouped or parsed.kind not in (2, 3):
+    pass2_candidates_by_target: dict[str, list[tuple[str, _ParsedPersonKey]]] = {}
+    for key, parsed in parsed_map.items():
+        if parsed.kind == 3:
+            pass
+        elif parsed.kind == 2 and parsed.title in _FIRST_NAME_TITLES:
+            pass
+        else:
             continue
         token = parsed.surname
-        if token in multi_surnames:
+        if token in all_surnames:
             continue
         targets = multi_by_first.get(token, ())
         if len(targets) != 1:
             continue
-        target_key, target_parsed = targets[0]
-        if target_key == key or target_key not in grouped:
+        target_key, _ = targets[0]
+        if target_key == key:
             continue
-        alias_gender = _title_gender(parsed.title)
-        target_gender = inferred_gender.get(target_key) or _title_gender(target_parsed.title)
-        if alias_gender is not None and target_gender is not None and alias_gender != target_gender:
-            continue
-        if not _can_merge_decisions([target_key, key], decided):
-            continue
-        _absorb_alias_keys(target_key, [key], grouped, decided, merged_canonical_keys)
-        if alias_gender is not None:
-            inferred_gender[target_key] = alias_gender
+        pass2_candidates_by_target.setdefault(target_key, []).append((key, parsed))
 
-    # Pass 3: Gender-disambiguated `Title Last` inside multi-first-name surnames
+    for target_key, alias_entries in pass2_candidates_by_target.items():
+        if target_key not in grouped:
+            continue
+        target_parsed = parsed_map[target_key]
+        # Protect legacy DBs where a manual TermConcept exists only on a first-name alias
+        # (absorbing it into an undecided `First Last` would overwrite `source_text` with the short alias).
+        if not decided.get(target_key) and any(decided.get(k) for k, _ in alias_entries):
+            continue
+        genders = {
+            g
+            for g in (
+                inferred_gender.get(target_key),
+                _title_gender(target_parsed.title),
+                *(_title_gender(p.title) for _, p in alias_entries),
+            )
+            if g is not None
+        }
+        if len(genders) > 1:
+            continue
+        alias_keys = [k for k, _ in alias_entries]
+        if not _can_merge_decisions([target_key, *alias_keys], decided):
+            continue
+        _absorb_alias_keys(target_key, alias_keys, grouped, decided, merged_canonical_keys)
+        if len(genders) == 1:
+            inferred_gender[target_key] = next(iter(genders))
+
+    # Pass 3: Atomic gender-disambiguated `Title Last` inside multi-first-name surnames
     # (e.g. `Mr Dursley` -> `Vernon Dursley` ONLY when every `First Last` of that surname
     # has a known title-inferred gender and exactly one matches the title's gender).
     parsed_map = _collect_parsed()
@@ -569,8 +599,9 @@ def _merge_person_alias_groups(
         by_gender: dict[str, list[str]] = {}
         for k, _ in full_entries:
             by_gender.setdefault(inferred_gender[k], []).append(k)
+        pass3_candidates_by_target: dict[str, list[str]] = {}
         for key, parsed in entries:
-            if key not in grouped or parsed.kind != 2:
+            if key not in grouped or parsed.kind != 2 or parsed.title in _FIRST_NAME_TITLES:
                 continue
             g = _title_gender(parsed.title)
             if g is None:
@@ -578,10 +609,11 @@ def _merge_person_alias_groups(
             gender_targets = by_gender.get(g, ())
             if len(gender_targets) != 1:
                 continue
-            target_key = gender_targets[0]
-            if not _can_merge_decisions([target_key, key], decided):
+            pass3_candidates_by_target.setdefault(gender_targets[0], []).append(key)
+        for target_key, alias_keys in pass3_candidates_by_target.items():
+            if not _can_merge_decisions([target_key, *alias_keys], decided):
                 continue
-            _absorb_alias_keys(target_key, [key], grouped, decided, merged_canonical_keys)
+            _absorb_alias_keys(target_key, alias_keys, grouped, decided, merged_canonical_keys)
 
     return merged_canonical_keys
 
@@ -791,18 +823,26 @@ def _review_item(
     if name_translation_policy is None:
         confidence = leading.confidence
         conflict = _group_translations_conflict(
-            group, primary_group=primary_group, merged_alias_group=canonical_key is not None
+            group,
+            primary_group=primary_group,
+            canonical_key=canonical_key,
         )
         eligible = False
     else:
         confidence = min(candidate.confidence for candidate in group)
         if observations:
             confidence = min(confidence, *(item.confidence for item in observations))
+        observation_proposals = tuple(
+            (candidate.source_text, observation.suggested_translation)
+            for candidate in group
+            if candidate.name_translation_evidence is not None
+            for observation in candidate.name_translation_evidence.observations
+        )
         conflict = _group_translations_conflict(
             group,
             primary_group=primary_group,
-            merged_alias_group=canonical_key is not None,
-            extra_proposals=tuple(observation.suggested_translation for observation in observations),
+            canonical_key=canonical_key,
+            extra_proposals=observation_proposals,
         )
         model_flagged = model_flagged or any(
             item.model_flagged_review
@@ -924,38 +964,100 @@ def _display_order(item: GlossaryReviewItem) -> tuple[bool, bool, bool, int, str
     )
 
 
+def _translation_words(text: str) -> list[str]:
+    return _TRANSLATION_WORD_RE.findall(_comparable_translation(text))
+
+
 def _translation_surname(text: str) -> str:
-    words = _TRANSLATION_WORD_RE.findall(_comparable_translation(text))
+    words = _translation_words(text)
     return words[-1] if words else ""
+
+
+def _translation_first_name(text: str) -> str:
+    words = _translation_words(text)
+    if not words:
+        return ""
+    if len(words) >= 2 and words[0] in _RUSSIAN_PERSON_TITLES:
+        return words[1]
+    return words[0]
+
+
+_RUSSIAN_PERSON_TITLES: frozenset[str] = frozenset(
+    {
+        "мистер",
+        "миссис",
+        "мисс",
+        "профессор",
+        "доктор",
+        "сэр",
+        "леди",
+        "лорд",
+        "дядя",
+        "тётя",
+        "тетя",
+        "мадам",
+        "мастер",
+        "капитан",
+        "король",
+        "королева",
+        "принц",
+        "принцесса",
+    }
+)
+
+
+def _is_first_name_alias_source(source_text: str, canonical_parsed: _ParsedPersonKey | None) -> bool:
+    if canonical_parsed is None or canonical_parsed.first is None:
+        return False
+    parsed = _parse_person_key(glossary_key(source_text))
+    if parsed is None or parsed.first is not None:
+        return False
+    return (
+        parsed.surname == canonical_parsed.first
+        and parsed.surname != canonical_parsed.surname
+    )
 
 
 def _group_translations_conflict(
     group: Sequence[GlossaryCandidate],
     *,
     primary_group: Sequence[GlossaryCandidate],
-    merged_alias_group: bool,
-    extra_proposals: Sequence[str] = (),
+    canonical_key: str | None = None,
+    extra_proposals: Sequence[tuple[str, str]] = (),
 ) -> bool:
-    if not merged_alias_group:
+    if canonical_key is None:
         proposals = [candidate.suggested_translation for candidate in group]
-        proposals.extend(extra_proposals)
+        proposals.extend(proposal for _, proposal in extra_proposals)
         return translations_conflict(proposals)
     if translations_conflict(candidate.suggested_translation for candidate in primary_group):
         return True
-    surnames = {
+    canonical_parsed = _parse_person_key(canonical_key)
+    primary_surnames = {
         surname
-        for candidate in group
+        for candidate in primary_group
         if (surname := _translation_surname(candidate.suggested_translation))
     }
-    if len(surnames) > 1:
-        return True
-    if extra_proposals:
-        extra_surnames = {
-            surname for proposal in extra_proposals if (surname := _translation_surname(proposal))
-        }
-        if len(surnames | extra_surnames) > 1:
-            return True
-    return False
+    primary_firsts = {
+        first
+        for candidate in primary_group
+        if (first := _translation_first_name(candidate.suggested_translation))
+    }
+    surnames = set(primary_surnames)
+    firsts = set(primary_firsts)
+    items: list[tuple[str, str]] = [
+        (candidate.source_text, candidate.suggested_translation) for candidate in group
+    ]
+    items.extend(extra_proposals)
+    for source_text, proposal in items:
+        if _is_first_name_alias_source(source_text, canonical_parsed):
+            alias_first = _translation_surname(proposal)
+            if alias_first:
+                firsts.add(alias_first)
+        else:
+            surname = _translation_surname(proposal)
+            if surname:
+                surnames.add(surname)
+    return len(surnames) > 1 or (bool(primary_firsts) and len(firsts) > 1)
 
 
 def _snapshot_aliases(item: GlossaryReviewItem, *, source_text: str) -> tuple[str, ...]:

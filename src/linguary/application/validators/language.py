@@ -265,16 +265,93 @@ def _calque_initial_warnings(
     return warnings
 
 
-def _person_alias_expected_translation(expected_translation: str) -> str:
-    """Surname expectation when a PERSON entry is matched via a shorter/titled alias."""
+_SOURCE_PERSON_TITLES: frozenset[str] = frozenset(
+    {
+        "mr",
+        "mrs",
+        "ms",
+        "miss",
+        "dr",
+        "prof",
+        "professor",
+        "sir",
+        "lady",
+        "lord",
+        "madam",
+        "madame",
+        "uncle",
+        "aunt",
+        "master",
+        "captain",
+        "king",
+        "queen",
+        "prince",
+        "princess",
+    }
+)
+_RUSSIAN_PERSON_TITLES: frozenset[str] = frozenset(
+    {
+        "мистер",
+        "миссис",
+        "мисс",
+        "профессор",
+        "доктор",
+        "сэр",
+        "леди",
+        "лорд",
+        "дядя",
+        "тётя",
+        "тетя",
+        "мадам",
+        "мастер",
+        "капитан",
+        "король",
+        "королева",
+        "принц",
+        "принцесса",
+    }
+)
+
+
+def _is_first_name_person_alias(canonical_source: str, matched_alias: str) -> bool:
+    canonical_words = [w.casefold() for w in _TERM_WORD.findall(canonical_source)]
+    alias_words = [w.casefold() for w in _TERM_WORD.findall(matched_alias)]
+    if not canonical_words or not alias_words:
+        return False
+    canonical_name_words = [w for w in canonical_words if w not in _SOURCE_PERSON_TITLES]
+    if len(canonical_name_words) < 2:
+        return False
+    canonical_first = canonical_name_words[0]
+    canonical_last = canonical_name_words[-1]
+    alias_last = alias_words[-1]
+    return alias_last == canonical_first and alias_last != canonical_last
+
+
+def _person_alias_expected_translation(
+    expected_translation: str,
+    *,
+    canonical_source: str = "",
+    matched_alias: str = "",
+) -> str:
+    """First-name or surname expectation when a PERSON entry is matched via a shorter/titled alias."""
+    use_first_name = bool(
+        canonical_source
+        and matched_alias
+        and _is_first_name_person_alias(canonical_source, matched_alias)
+    )
     cleaned = _PARENS.sub(" ", expected_translation)
     alternatives = [part.strip() for part in cleaned.split("/") if part.strip()]
-    surnames: list[str] = []
+    parts: list[str] = []
     for alternative in alternatives:
         words = _TERM_WORD.findall(alternative)
-        if words:
-            surnames.append(words[-1])
-    return " / ".join(dict.fromkeys(surnames)) if surnames else expected_translation
+        if not words:
+            continue
+        if use_first_name:
+            name_words = [w for w in words if w.casefold() not in _RUSSIAN_PERSON_TITLES]
+            parts.append(name_words[0] if name_words else words[0])
+        else:
+            parts.append(words[-1])
+    return " / ".join(dict.fromkeys(parts)) if parts else expected_translation
 
 
 def _glossary_mismatch_warnings(
@@ -334,7 +411,11 @@ def _glossary_mismatch_warnings(
         if not is_mandatory:
             continue
         expected = (
-            _person_alias_expected_translation(entry.translation)
+            _person_alias_expected_translation(
+                entry.translation,
+                canonical_source=entry.source_text,
+                matched_alias=source_term,
+            )
             if is_alias and entry.type is ConceptType.PERSON
             else entry.translation
         )
@@ -408,7 +489,7 @@ def _translation_contains_term(translated_text: str, expected_translation: str) 
 
 
 _REFLEXIVE_PARTICIPLE_RE = re.compile(
-    r"(?<=щ|ш)(?:ийся|аяся|ееся|иеся|егося|ейся|емуся|уюся|имся|емся|ихся|имися)$"
+    r"(?<=щ|ш)(?:ийся|аяся|ееся|иеся|егося|ейся|емуся|уюся|еюся|имся|емся|ихся|имися)$"
 )
 
 
@@ -424,8 +505,8 @@ def _word_stem_pattern(word: str) -> str:
     stem = lower
     reflexive_match = _REFLEXIVE_PARTICIPLE_RE.search(stem)
     if reflexive_match is not None and reflexive_match.start() >= 4:
-        stem = stem[: reflexive_match.start()]
-    elif len(stem) >= 5 and stem.endswith(_ADJ_ENDINGS):
+        return f"{_escape_yo(stem[: reflexive_match.start()])}[а-яё]{{1,3}}ся"
+    if len(stem) >= 5 and stem.endswith(_ADJ_ENDINGS):
         stem = stem[:-2]
     elif len(stem) >= 4 and stem[-1] in "аяоеыиуюьй":
         stem = stem[:-1]

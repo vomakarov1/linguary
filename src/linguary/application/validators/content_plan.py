@@ -193,6 +193,8 @@ def _cyrillic_inflection_matches(norm_target: str, norm_excerpt: str) -> bool:
             if stem_pat.endswith('[а-яё]*'):
                 stem_pat = stem_pat[:-1] + '{0,3}'
                 has_inflected_cyrillic = True
+            elif stem_pat.endswith('[а-яё]{1,3}ся'):
+                has_inflected_cyrillic = True
             word_patterns.append(rf'(?<!\w){stem_pat}(?!\w)')
         else:
             word_patterns.append(rf'(?<!\w){re.escape(word)}(?!\w)')

@@ -622,12 +622,22 @@ async def test_drain_wakes_idle_workers_without_queue_wakeup_subscription() -> N
     assert {task.scope_id for task in finished} == {"ch-1", "ch-2"}
 
 
-async def test_drain_cancels_parked_idle_workers_on_error() -> None:
-    """An unhandled error from one worker cancels parked siblings cleanly without hanging."""
+async def test_drain_cancels_parked_idle_workers_on_error_and_unsubscribes() -> None:
+    """An unhandled error cancels parked siblings without hanging and unsubscribes wakeup callbacks."""
     first_entered = asyncio.Event()
     calls = 0
+    subscribers: set[object] = set()
+
+    class _QueueWithWakeup:
+        def subscribe_wakeup(self, cb: object) -> None:
+            subscribers.add(cb)
+
+        def unsubscribe_wakeup(self, cb: object) -> None:
+            subscribers.discard(cb)
 
     class _FailingRunner:
+        _queue = _QueueWithWakeup()
+
         async def run_next(self) -> ProcessingTask | None:
             nonlocal calls
             calls += 1
@@ -644,3 +654,37 @@ async def test_drain_cancels_parked_idle_workers_on_error() -> None:
     )
     with pytest.raises(PersistenceError, match="критическая ошибка"):
         await asyncio.wait_for(pool.drain(), timeout=TIMEOUT_SECONDS)
+    assert subscribers == set()
+
+
+async def test_drain_handles_zero_idle_delay_and_transient_locks_with_concurrency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`concurrency > 1` handles `idle_delay_seconds=0` and transient lock retries cleanly."""
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(worker_module.asyncio, "sleep", lambda _delay: real_sleep(0))
+    task_1 = ProcessingTask(id="t-1", book_id=BOOK_ID, task_type=TaskType.ANALYZE_CHAPTER, scope_id="s-1")
+    task_2 = ProcessingTask(id="t-2", book_id=BOOK_ID, task_type=TaskType.ANALYZE_CHAPTER, scope_id="s-2")
+    outcomes: list[ProcessingTask | Exception | None] = [
+        PersistenceError("база данных занята"),
+        task_1,
+        PersistenceError("database is locked"),
+        task_2,
+    ]
+
+    class _ConcurrentFlakyRunner:
+        async def run_next(self) -> ProcessingTask | None:
+            if not outcomes:
+                return None
+            item = outcomes.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            await asyncio.sleep(0)
+            return item
+
+    pool = TaskWorkerPool(
+        _ConcurrentFlakyRunner(),  # type: ignore[arg-type]
+        WorkerSettings(concurrency=3, idle_delay_seconds=0.0),
+    )
+    finished = await asyncio.wait_for(pool.drain(), timeout=TIMEOUT_SECONDS)
+    assert {task.id for task in finished} == {"t-1", "t-2"}

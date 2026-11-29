@@ -173,9 +173,6 @@ def test_covering_glossary_masks_shorter_mandatory_term_without_warning_on_sugge
         pytest.param("башня", "башен", id="bashnya-bashen"),
         pytest.param("метла", "мётел", id="metla-myotel"),
         pytest.param("волшебный", "волшебен", id="volshebnyi-volsheben"),
-        pytest.param("выдающиеся", "выдающихся", id="reflexive-participle-genitive"),
-        pytest.param("выдающиеся", "выдающимся", id="reflexive-participle-dative"),
-        pytest.param("улыбавшийся", "улыбавшегося", id="past-reflexive-participle"),
     ],
 )
 def test_word_stem_pattern_matches_fleeting_vowels(
@@ -183,6 +180,32 @@ def test_word_stem_pattern_matches_fleeting_vowels(
 ) -> None:
     pattern = rf"(?<!\w){_word_stem_pattern(glossary_word)}(?!\w)"
     assert re.search(pattern, inflected_form, re.IGNORECASE) is not None
+
+
+@pytest.mark.parametrize(
+    ("glossary_word", "inflected_form"),
+    [
+        pytest.param("выдающиеся", "выдающихся", id="reflexive-participle-genitive"),
+        pytest.param("выдающиеся", "выдающимся", id="reflexive-participle-dative"),
+        pytest.param("выдающиеся", "выдающеюся", id="reflexive-participle-archaic-inst"),
+        pytest.param("учащийся", "учащихся", id="reflexive-participle-boundary-start-4"),
+        pytest.param("улыбавшийся", "улыбавшегося", id="past-reflexive-participle"),
+    ],
+)
+def test_word_stem_pattern_matches_reflexive_participles_and_preserves_content_plan_matcher(
+    glossary_word: str, inflected_form: str
+) -> None:
+    from linguary.application.validators.content_plan import _cyrillic_inflection_matches
+
+    stem_pat = _word_stem_pattern(glossary_word)
+    assert stem_pat.endswith("[а-яё]{1,3}ся")
+    assert re.search(rf"(?<!\w){stem_pat}(?!\w)", inflected_form, re.IGNORECASE) is not None
+    assert _cyrillic_inflection_matches(inflected_form, glossary_word) is True
+    assert _cyrillic_inflection_matches("выдающихся мастеров", "выдающиеся мастера") is True
+    # Past reflexive participle must NOT trigger fleeting-vowel insertion (`улыбавешегося`).
+    assert re.search(rf"(?<!\w){_word_stem_pattern('улыбавшийся')}(?!\w)", "улыбавешегося") is None
+    # Short words with start < 4 must not be over-stemmed.
+    assert not _word_stem_pattern("мящийся").endswith("[а-яё]{1,3}ся")
 
 
 @pytest.mark.parametrize(

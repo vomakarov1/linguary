@@ -338,7 +338,7 @@ def test_alias_matching_in_context_builder_correction_and_language_validator() -
 
 
 def test_person_alias_merge_unique_first_name_and_blocks_ambiguous_first_name() -> None:
-    """Single-word first name (`Neville`) merges into unique `Neville Longbottom`; ambiguous `Tom` stays separate."""
+    """Single-word first name (`Neville`) merges into unique `Neville Longbottom` without false conflict."""
     a1 = _analysis(
         "a1",
         "sec-1",
@@ -352,8 +352,22 @@ def test_person_alias_merge_unique_first_name_and_blocks_ambiguous_first_name() 
     by_source = {item.source_text: item for item in review.items}
     assert "Neville Longbottom" in by_source
     assert "Neville" not in by_source
-    assert set(by_source["Neville Longbottom"].spellings) == {"Neville Longbottom", "Neville"}
+    neville = by_source["Neville Longbottom"]
+    assert set(neville.spellings) == {"Neville Longbottom", "Neville"}
+    assert neville.has_translation_conflict is False
     assert {"Tom", "Tom Riddle", "Tom Smith"} <= set(by_source)
+
+    # Real first-name translation disagreement STILL raises has_translation_conflict.
+    a_conflict = _analysis(
+        "a2",
+        "sec-1",
+        _candidate("c6", "a2", "Neville", "Нэвил"),
+        _candidate("c7", "a2", "Neville Longbottom", "Невилл Долгопупс"),
+    )
+    review_conflict = build_glossary_review(
+        book_id="book-1", analyses=(a_conflict,), confidence_threshold=0.8
+    )
+    assert review_conflict.items[0].has_translation_conflict is True
 
 
 def test_person_alias_merge_title_first_and_gender_disambiguated_title_last() -> None:
@@ -371,6 +385,8 @@ def test_person_alias_merge_title_first_and_gender_disambiguated_title_last() ->
     review = build_glossary_review(book_id="book-1", analyses=(a1,), confidence_threshold=0.8)
     by_source = {item.source_text: item for item in review.items}
     assert set(by_source) == {"Vernon Dursley", "Petunia Dursley"}
+    assert by_source["Vernon Dursley"].has_translation_conflict is False
+    assert by_source["Petunia Dursley"].has_translation_conflict is False
     assert set(by_source["Vernon Dursley"].spellings) == {
         "Vernon Dursley",
         "Uncle Vernon",
@@ -381,6 +397,10 @@ def test_person_alias_merge_title_first_and_gender_disambiguated_title_last() ->
         "Aunt Petunia",
         "Mrs Dursley",
     }
+    snap = glossary_snapshot(review, language="ru")
+    snap_by_source = {entry.source_text: entry for entry in snap.entries}
+    assert set(snap_by_source["Vernon Dursley"].aliases) == {"Uncle Vernon", "Mr Dursley"}
+    assert set(snap_by_source["Petunia Dursley"].aliases) == {"Aunt Petunia", "Mrs Dursley"}
 
     # With an untitled third family member (`Dudley Dursley`), `Uncle Vernon`/`Aunt Petunia` still merge
     # safely by unique first name, while `Mr Dursley` stays conservatively separate (unknown gender of Dudley).
@@ -404,5 +424,133 @@ def test_person_alias_merge_title_first_and_gender_disambiguated_title_last() ->
         "Dudley Dursley",
         "Mr Dursley",
     }
+    assert by_source_dudley["Vernon Dursley"].has_translation_conflict is False
+    assert by_source_dudley["Petunia Dursley"].has_translation_conflict is False
     assert set(by_source_dudley["Vernon Dursley"].spellings) == {"Vernon Dursley", "Uncle Vernon"}
     assert set(by_source_dudley["Petunia Dursley"].spellings) == {"Petunia Dursley", "Aunt Petunia"}
+
+
+def test_person_alias_pass2_rejects_surname_titles_ambiguous_surnames_conflicts_and_legacy_alias_decision() -> None:
+    """Pass 2 never merges surname titles (`Mr Lee`, `Mrs George`, `Mr Thomas`), gender/decision conflicts, or legacy alias-only decisions."""
+    # 1. Surname titles (`Mr Lee`, `Mrs George`, `Mr Thomas`/`Mrs Thomas`) must stay separate.
+    a1 = _analysis(
+        "a1",
+        "sec-1",
+        _candidate("c1", "a1", "Lee Jordan", "Ли Джордан"),
+        _candidate("c2", "a1", "Mr Lee", "мистер Ли"),
+        _candidate("c3", "a1", "George Weasley", "Джордж Уизли"),
+        _candidate("c4", "a1", "Mrs George", "миссис Джордж"),
+        _candidate("c5", "a1", "Thomas Hardy", "Томас Харди"),
+        _candidate("c6", "a1", "Mr Thomas", "мистер Томас"),
+        _candidate("c7", "a1", "Mrs Thomas", "миссис Томас"),
+    )
+    review1 = build_glossary_review(book_id="book-1", analyses=(a1,), confidence_threshold=0.8)
+    assert {item.source_text for item in review1.items} == {
+        "Lee Jordan",
+        "Mr Lee",
+        "George Weasley",
+        "Mrs George",
+        "Thomas Hardy",
+        "Mr Thomas",
+        "Mrs Thomas",
+    }
+
+    # 2. Conflicting genders in Pass 2 are rejected atomically regardless of input order.
+    for order in (
+        ("Vernon Dursley", "Uncle Vernon", "Aunt Vernon"),
+        ("Vernon Dursley", "Aunt Vernon", "Uncle Vernon"),
+    ):
+        a_ord = _analysis(
+            "a-ord",
+            "sec-1",
+            *(_candidate(f"k{i}", "a-ord", name, name) for i, name in enumerate(order)),
+        )
+        rev_ord = build_glossary_review(book_id="book-1", analyses=(a_ord,), confidence_threshold=0.8)
+        assert {item.source_text for item in rev_ord.items} == set(order)
+
+    # 3. Legacy DB manual decision ONLY on short first-name alias blocks absorption into undecided First Last.
+    a_legacy = _analysis(
+        "a-leg",
+        "sec-1",
+        _candidate("l1", "a-leg", "Vernon Dursley", "Вернон Дёрсли"),
+        _candidate("l2", "a-leg", "Uncle Vernon", "дядя Вернон"),
+    )
+    legacy_decision = _decision("tc-u", "Uncle Vernon", "дядя Вернон")
+    rev_legacy = build_glossary_review(
+        book_id="book-1",
+        analyses=(a_legacy,),
+        confidence_threshold=0.8,
+        decisions=(legacy_decision,),
+    )
+    assert {item.source_text for item in rev_legacy.items} == {"Vernon Dursley", "Uncle Vernon"}
+
+
+def test_language_validator_expects_first_name_for_first_name_person_aliases() -> None:
+    """First-name aliases (`Neville`, `Uncle Vernon`) match first-name Russian translation, not surname."""
+    from linguary.application.llm_dto import BlockResultResponse, TranslationResultResponse
+    from linguary.domain import TreatmentPlanItem
+
+    neville_entry = GlossarySnapshotEntry(
+        source_text="Neville Longbottom",
+        translation="Невилл Долгопупс",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        aliases=("Neville",),
+    )
+    vernon_entry = GlossarySnapshotEntry(
+        source_text="Vernon Dursley",
+        translation="Вернон Дёрсли",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        aliases=("Uncle Vernon", "Mr Dursley"),
+    )
+    b1 = DocumentBlock(
+        id="b1",
+        section_id="sec-1",
+        order=0,
+        type=BlockType.PARAGRAPH,
+        text="Neville dropped his toad while Uncle Vernon shouted at Mr Dursley.",
+        source_reference=SourceReference("ch1.xhtml", "/html/body/p[1]"),
+    )
+    plan = TreatmentPlan(
+        section_id="sec-1",
+        items=(TreatmentPlanItem(block_id="b1", treatment=BlockTreatment.TRANSLATE),),
+    )
+    unit = TranslationUnit.of_blocks(id="u1", blocks=(b1,), plan=plan)
+
+    ok_payload = TranslationResultResponse(
+        blocks=(
+            BlockResultResponse(
+                source_block_id="b1",
+                treatment=BlockTreatment.TRANSLATE,
+                translated_text="Невилл уронил свою жабу, пока дядя Вернон кричал на мистера Дёрсли.",
+            ),
+        )
+    )
+    assert (
+        translation_quality_warnings(
+            ok_payload,
+            unit=unit,
+            target_language="ru",
+            mandatory_glossary=(neville_entry, vernon_entry),
+        )
+        == ()
+    )
+
+    bad_payload = TranslationResultResponse(
+        blocks=(
+            BlockResultResponse(
+                source_block_id="b1",
+                treatment=BlockTreatment.TRANSLATE,
+                translated_text="Нэвил уронил свою жабу, пока дядя Вернон кричал на мистера Дёрсли.",
+            ),
+        )
+    )
+    bad_warnings = translation_quality_warnings(
+        bad_payload,
+        unit=unit,
+        target_language="ru",
+        mandatory_glossary=(neville_entry, vernon_entry),
+    )
+    assert len(bad_warnings) == 1
+    assert "'Neville'" in bad_warnings[0]

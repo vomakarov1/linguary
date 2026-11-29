@@ -134,8 +134,9 @@ def test_pronunciation_lemma_key(form: str, expected: str) -> None:
         pytest.param("/ˈpoʊpz/", "us", "popes", "/poʊps/", id="us-popes"),
         pytest.param("/ˈbɑbˌkætz/", "us", "bobcats", "/ˈbɑbˌkæts/", id="us-bobcats"),
         pytest.param("/ˈfaɪtz/", "us", "fight's", "/faɪts/", id="us-possessive-fights"),
+        pytest.param("/mˈɒθz/", "uk", "moths", "/mɒθs/", id="uk-voiceless-theta-s"),
         pytest.param("/dˈɒɡz/", "uk", "dogs", "/dɒɡz/", id="voiced-dogs-unchanged"),
-        pytest.param("/bˈʌz/", "uk", "buzz", "/bʌz/", id="non-s-buzz-unchanged"),
+        pytest.param("/tɹˈɛfz/", "uk", "trefz", "/trɛfz/", id="non-s-trefz-unchanged"),
     ],
 )
 def test_normalize_display_ipa_fixes_voiceless_s_suffix(
