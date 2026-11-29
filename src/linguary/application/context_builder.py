@@ -1715,86 +1715,19 @@ class ContextBuilder:
             parts.append(
                 "Особенности этого раздела/фрагмента:\n" + "\n".join(dynamic_notes)
             )
-        already_shown_keys: set[str] = set()
-        if self._name_translation_policy is None:
-            selected_known = self._selected_candidates(
-                accumulated_candidates,
-                blocks=blocks,
-                blocks_text=blocks_text,
-                word_stems=word_stems,
-                normalized_blocks_text=normalized_blocks_text,
-            )
-            already_shown_keys = {glossary_key(c.source_text) for c in selected_known}
-            parts.append(
-                _known_decisions(
-                    selected_known,
-                    target_language=document.target_language,
-                )
-            )
-        else:
-            raw_decisions = tuple(self._user_decisions if user_decisions is None else user_decisions)
-            raw_suggestions = tuple(self._nonbinding_suggestions if nonbinding_suggestions is None else nonbinding_suggestions)
-            raw_accumulated = tuple(accumulated_candidates)
-
-            decisions = tuple(
-                d for d in raw_decisions
-                if _matches_chapter_text(
-                    d.canonical_source_text,
-                    blocks_text,
-                    word_stems,
-                    normalized_blocks_text=normalized_blocks_text,
-                )
-            )
-            suggestions = tuple(
-                s for s in raw_suggestions
-                if _matches_chapter_text(
-                    s.canonical_source_text if isinstance(s, TermConcept) else s.source_text,
-                    blocks_text,
-                    word_stems,
-                    normalized_blocks_text=normalized_blocks_text,
-                )
-            )
-            matched_candidates = self._selected_candidates(
-                raw_accumulated,
-                blocks=blocks,
-                blocks_text=blocks_text,
-                word_stems=word_stems,
-                normalized_blocks_text=normalized_blocks_text,
-            )
-            optional_items: list[TermConcept | GlossaryCandidate | GlossaryCandidateResponse] = [
-                *suggestions,
-                *matched_candidates,
-            ]
-            compact_backfill: tuple[TermConcept | GlossaryCandidate | GlossaryCandidateResponse, ...] = ()
-            if not pedagogical and self._max_accumulated_candidates > 0:
-                enrichment_for_selected, compact_backfill = self._backfilled_prior_candidates(
-                    raw_accumulated=raw_accumulated,
-                    raw_suggestions=raw_suggestions,
-                    raw_decisions=raw_decisions,
-                    already_selected=optional_items,
-                    target_language=document.target_language,
-                )
-                optional_items.extend(enrichment_for_selected)
-            already_shown_keys = {
-                glossary_key(concept.canonical_source_text)
-                for concept in decisions
-                if concept.status.is_user_decision
-                and (variant := concept.variant_for(document.target_language)) is not None
-                and variant.status.is_user_decision
-            }
-            already_shown_keys.update(
-                key
-                for item in optional_items
-                if (key := _optional_item_key(item, document.target_language))
-            )
-            parts.extend(
-                _name_context(
-                    decisions,
-                    optional_items,
-                    document.target_language,
-                    compact_backfill=compact_backfill,
-                )
-            )
+        decision_parts, already_shown_keys = self._chapter_decisions_section(
+            document=document,
+            section=section,
+            blocks=blocks,
+            blocks_text=blocks_text,
+            word_stems=word_stems,
+            normalized_blocks_text=normalized_blocks_text,
+            accumulated_candidates=accumulated_candidates,
+            user_decisions=user_decisions,
+            nonbinding_suggestions=nonbinding_suggestions,
+            pedagogical=pedagogical,
+        )
+        parts.extend(decision_parts)
         if findings is not None:
             parts.append(
                 "Уже найдено в предыдущих частях главы:\n"
@@ -1815,6 +1748,104 @@ class ContextBuilder:
         if limit_lines:
             parts.append("\n".join(limit_lines))
         return "\n\n".join(parts)
+
+    def _chapter_decisions_section(
+        self,
+        *,
+        document: CanonicalDocument,
+        section: DocumentSection,
+        blocks: Sequence[DocumentBlock],
+        blocks_text: str,
+        word_stems: set[str],
+        normalized_blocks_text: str,
+        accumulated_candidates: Iterable[GlossaryCandidate | GlossaryCandidateResponse],
+        user_decisions: Iterable[TermConcept] | None,
+        nonbinding_suggestions: Iterable[TermConcept | GlossaryCandidate | GlossaryCandidateResponse] | None,
+        pedagogical: bool = False,
+    ) -> tuple[tuple[str, ...], set[str]]:
+        """Renders previous-chapter decisions and suggestions for `_chapter_input`."""
+        if self._name_translation_policy is None:
+            selected_known = self._selected_candidates(
+                accumulated_candidates,
+                blocks=blocks,
+                blocks_text=blocks_text,
+                word_stems=word_stems,
+                normalized_blocks_text=normalized_blocks_text,
+            )
+            already_shown_keys = {glossary_key(c.source_text) for c in selected_known}
+            return (
+                (
+                    _known_decisions(
+                        selected_known,
+                        target_language=document.target_language,
+                    ),
+                ),
+                already_shown_keys,
+            )
+        raw_decisions = tuple(self._user_decisions if user_decisions is None else user_decisions)
+        raw_suggestions = tuple(self._nonbinding_suggestions if nonbinding_suggestions is None else nonbinding_suggestions)
+        raw_accumulated = tuple(accumulated_candidates)
+
+        decisions = tuple(
+            d for d in raw_decisions
+            if _matches_chapter_text(
+                d.canonical_source_text,
+                blocks_text,
+                word_stems,
+                normalized_blocks_text=normalized_blocks_text,
+            )
+        )
+        suggestions = tuple(
+            s for s in raw_suggestions
+            if _matches_chapter_text(
+                s.canonical_source_text if isinstance(s, TermConcept) else s.source_text,
+                blocks_text,
+                word_stems,
+                normalized_blocks_text=normalized_blocks_text,
+            )
+        )
+        matched_candidates = self._selected_candidates(
+            raw_accumulated,
+            blocks=blocks,
+            blocks_text=blocks_text,
+            word_stems=word_stems,
+            normalized_blocks_text=normalized_blocks_text,
+        )
+        optional_items: list[TermConcept | GlossaryCandidate | GlossaryCandidateResponse] = [
+            *suggestions,
+            *matched_candidates,
+        ]
+        compact_backfill: tuple[TermConcept | GlossaryCandidate | GlossaryCandidateResponse, ...] = ()
+        if not pedagogical and self._max_accumulated_candidates > 0:
+            enrichment_for_selected, compact_backfill = self._backfilled_prior_candidates(
+                raw_accumulated=raw_accumulated,
+                raw_suggestions=raw_suggestions,
+                raw_decisions=raw_decisions,
+                already_selected=optional_items,
+                target_language=document.target_language,
+            )
+            optional_items.extend(enrichment_for_selected)
+        already_shown_keys = {
+            glossary_key(concept.canonical_source_text)
+            for concept in decisions
+            if concept.status.is_user_decision
+            and (variant := concept.variant_for(document.target_language)) is not None
+            and variant.status.is_user_decision
+        }
+        already_shown_keys.update(
+            key
+            for item in optional_items
+            if (key := _optional_item_key(item, document.target_language))
+        )
+        return (
+            _name_context(
+                decisions,
+                optional_items,
+                document.target_language,
+                compact_backfill=compact_backfill,
+            ),
+            already_shown_keys,
+        )
 
     def _selected_candidates[CandidateT: GlossaryCandidate | GlossaryCandidateResponse](
         self,

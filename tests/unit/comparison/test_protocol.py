@@ -211,3 +211,15 @@ def test_context_envelope_rejects_unproven_bounds(tmp_path, change):
     approval = ProtocolApproval(protocol_hash=protocol.content_hash, accepted=True, accepted_by='TEST', accepted_at='2026-10-11')
     with pytest.raises(ProtocolError):
         validate_for_live(protocol, approval)
+
+
+def test_old_continuation_protocol_json_is_rejected(tmp_path):
+    document = draft_protocol().model_dump(mode='json')
+    document['continuation'] = {'path': '/tmp/continuation.json', 'sha256': 'a' * 64}
+    with pytest.raises(ValueError):
+        ComparisonProtocol.model_validate(document)
+    path = tmp_path / 'old-protocol.json'
+    import json
+    path.write_text(json.dumps(document))
+    with pytest.raises(ProtocolError):
+        load_protocol(path)

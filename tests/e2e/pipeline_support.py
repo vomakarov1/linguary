@@ -43,7 +43,10 @@ CLEAN_EPUBCHECK_REPORT: dict[str, object] = {
 
 
 def llm_replies(
-    document: CanonicalDocument, *, broken_reply_before_processing: bool = False
+    document: CanonicalDocument,
+    *,
+    broken_reply_before_processing: bool = False,
+    include_content_plan: bool = True,
 ) -> tuple[FakeReply | Exception, ...]:
     """Analysis and translation replies sized to actual chapter dimensions of imported book.
 
@@ -53,9 +56,6 @@ def llm_replies(
     """
     analysis = read_fixture("analysis-template.json")
     translation = read_fixture("translation-template.json")
-    include_content_plan = not sys._getframe(1).f_code.co_filename.endswith(
-        "test_model_comparison.py"
-    )
     replies: list[FakeReply | Exception] = [
         _analysis_reply(section, analysis, include_content_plan=include_content_plan)
         for section in document.ordered_sections

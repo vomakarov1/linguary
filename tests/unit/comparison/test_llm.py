@@ -668,3 +668,39 @@ async def test_observed_client_resets_max_completion_tokens_and_disables_explici
     assert seen_bodies[0]['max_completion_tokens'] == 8000
     assert all(isinstance(msg['content'], str) for msg in seen_bodies[0]['messages'])
 
+
+@pytest.mark.parametrize("missing_log", [False, True])
+def test_response_verdict_does_not_depend_on_failed_chapter(missing_log):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from linguary.comparison.runner import _finalize
+
+    ledger = ObservationLedger()
+    request = LLMRequest.for_translation(instructions="translate", input_text="group")
+    good = ledger.begin(request, model="model", route="route")
+    good.call_id = "good"
+    bad = ledger.begin(request, model="model", route="route")
+    bad.call_id = "bad"
+    logs = [SimpleNamespace(id="bad", success=False, task_id="chapter")]
+    if not missing_log:
+        logs.append(SimpleNamespace(id="good", success=True, task_id="chapter"))
+
+    @contextmanager
+    def transaction():
+        yield SimpleNamespace(
+            llm_calls=SimpleNamespace(list_for_book=lambda _: logs),
+            tasks=SimpleNamespace(
+                list_for_book=lambda _: [
+                    SimpleNamespace(
+                        id="chapter", status=SimpleNamespace(value="failed")
+                    )
+                ]
+            ),
+        )
+
+    application = SimpleNamespace(unit_of_work=SimpleNamespace(transaction=transaction))
+    _finalize(application, ledger, ["book"])
+    assert bad.accepted is False
+    assert good.accepted is (None if missing_log else True)
+    assert ledger.violations == (["unknown_final_status"] if missing_log else [])
+
