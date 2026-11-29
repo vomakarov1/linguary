@@ -1007,11 +1007,15 @@ def note_chapter_number(
     if note_numbering != "story-v1":
         return chapter_number(document, section)
     sections = document.ordered_sections
-    is_front = getattr(document, "is_front_matter", lambda _s: False)
+    is_non_story = getattr(
+        document,
+        "is_non_story_section",
+        getattr(document, "is_front_matter", lambda _s: False),
+    )
     story: list[DocumentSection] = []
     non_story: list[DocumentSection] = []
     for other in sections:
-        if not is_front(other) and not getattr(other, "is_notes_only", False):
+        if not is_non_story(other) and not getattr(other, "is_notes_only", False):
             story.append(other)
         else:
             non_story.append(other)

@@ -798,7 +798,11 @@ def _stage_estimate(
             for section in document.ordered_sections
             if section.id not in analyzed_ids
             and textual_blocks(section)
-            and not document.is_front_matter(section)
+            and not getattr(
+                document,
+                "is_non_story_section",
+                getattr(document, "is_front_matter", lambda _s: False),
+            )(section)
             and not section.is_notes_only
         ]
         section_blocks = [(section, textual_blocks(section)) for section in remaining_sections]
@@ -1228,8 +1232,12 @@ def book_result(
     if document is not None:
         for number, section in selected_sections:
             analysis = analyses_by_section.get(section.id)
-            is_front = document.is_front_matter(section)
-            is_notes_or_front = section.is_notes_only or is_front
+            is_non_story = getattr(
+                document,
+                "is_non_story_section",
+                getattr(document, "is_front_matter", lambda _s: False),
+            )(section)
+            is_notes_or_front = section.is_notes_only or is_non_story
             coverage, unresolved_count = _reading_support_coverage(analysis, section, results,
                 english_help=reading_support['english_help'])
             chapters.append(ResultChapterSummary(

@@ -75,6 +75,19 @@ class SupportStatus(StrEnum):
     FATAL = "FATAL"
 
 
+class SectionRole(StrEnum):
+    """Semantic role of a spine section within a canonical document."""
+
+    COVER = "cover"
+    FRONT_MATTER = "front_matter"
+    PART_DIVIDER = "part_divider"
+    STORY_CHAPTER = "story_chapter"
+    NOTES = "notes"
+    BACK_MATTER = "back_matter"
+    PROMO_INSERT = "promo_insert"
+    PREVIEW_EXCERPT = "preview_excerpt"
+
+
 @dataclass(frozen=True, slots=True)
 class InlineAnnotation:
     """Markup of a block text span with offsets within the text itself.
@@ -433,6 +446,14 @@ class CanonicalDocument:
                 return block
         raise UnknownBlockError(f"блок {block_id} отсутствует в документе {self.id}")
 
+    def section_role(self, section: DocumentSection) -> SectionRole:
+        """Semantic role of `section` in this document."""
+        return section_role(section, self)
+
+    def is_non_story_section(self, section: DocumentSection) -> bool:
+        """Whether `section` is outside main story chapters and notes pages."""
+        return is_non_story_section(section, self)
+
     def is_front_matter(self, section: DocumentSection) -> bool:
         """Whether the section is classified as front matter."""
         return is_front_matter(section, self)
@@ -629,54 +650,429 @@ def has_meaningful_part_title(section: DocumentSection) -> bool:
     return False
 
 
-def is_front_matter(
-    section: DocumentSection, document: CanonicalDocument | None = None
-) -> bool:
-    """Identifies introductory front matter sections (title page, table of contents, colophon).
+_COPYRIGHT_TITLES = frozenset(
+    {
+        "copyright",
+        "colophon",
+        "imprint",
+        "выходные данные",
+        "авторские права",
+    }
+)
 
-    Such sections are not story chapters: they receive no footnotes or translations,
-    do not open the book with a recap block, and do not serve as sources for 'Previously in...'.
-    """
-    if section.is_notes_only:
-        return False
+_PROTECTED_EDITORIAL_STEMS = frozenset(
+    {
+        "title",
+        "titlepage",
+        "title_page",
+        "halftitle",
+        "half_title",
+        "dedication",
+        "copyright",
+        "colophon",
+        "imprint",
+        "epigraph",
+    }
+)
 
-    if is_part_divider(section):
-        return True
+_PROTECTED_EDITORIAL_TITLES = frozenset(
+    {
+        "title",
+        "title page",
+        "titlepage",
+        "half title",
+        "half-title",
+        "титул",
+        "титульный лист",
+        "dedication",
+        "посвящение",
+        "copyright",
+        "colophon",
+        "imprint",
+        "выходные данные",
+        "авторские права",
+        "epigraph",
+        "эпиграф",
+    }
+)
 
-    if _is_story_chapter(section):
-        return False
+_TITLE_PAGE_STEMS = frozenset(
+    {"title", "titlepage", "title_page", "halftitle", "half_title"}
+)
 
-    title_norm = section.title.strip().casefold().strip("\"'«»")
+_TITLE_PAGE_STEM_TOKENS = frozenset({"title", "titlepage", "halftitle"})
+
+_TITLE_PAGE_TITLES = frozenset(
+    {
+        "title",
+        "title page",
+        "titlepage",
+        "half title",
+        "half-title",
+        "титул",
+        "титульный лист",
+    }
+)
+
+_BACK_MATTER_STEMS = frozenset(
+    {
+        "also_by",
+        "alsoby",
+        "about_the_author",
+        "abouttheauthor",
+        "about_author",
+        "acknowledgments",
+        "acknowledgements",
+        "permissions",
+        "glossary",
+        "bibliography",
+        "index",
+        "credits",
+        "colophon",
+        "copyright",
+        "imprint",
+        "contents",
+        "toc",
+        "tableofcontents",
+        "table_of_contents",
+    }
+)
+
+_BACK_MATTER_STEM_TOKENS = frozenset(
+    {
+        "alsoby",
+        "acknowledgments",
+        "acknowledgements",
+        "permissions",
+        "glossary",
+        "bibliography",
+        "index",
+        "credits",
+        "colophon",
+        "copyright",
+        "imprint",
+        "contents",
+        "toc",
+    }
+)
+
+_BACK_MATTER_TITLE_PATTERNS = (
+    re.compile(r"\b(?:also\s+by|other\s+books\s+by)\b", re.IGNORECASE),
+    re.compile(r"\babout\s+the\s+authors?\b|\bоб\s+авторе\b", re.IGNORECASE),
+    re.compile(r"\backnowledg(?:e)?ments\b|\bблагодарности\b", re.IGNORECASE),
+    re.compile(r"\b(?:copyright|colophon|permissions|glossary|bibliography|index|credits|imprint)\b", re.IGNORECASE),
+    re.compile(r"\b(?:table\s+of\s+contents|contents|toc|оглавление|содержание|авторские\s+права|выходные\s+данные)\b", re.IGNORECASE),
+)
+
+_PROMO_STEMS = frozenset(
+    {
+        "promo",
+        "advert",
+        "advertisement",
+        "adcard",
+        "publisher_promo",
+        "about_the_publisher",
+        "pottermore",
+    }
+)
+
+_PROMO_STEM_TOKENS = frozenset(
+    {"promo", "advert", "advertisement", "adcard", "pottermore"}
+)
+
+_URL_OR_DOMAIN_RE = re.compile(
+    r"(?:https?://\S+|www\.[\w.-]+\.[a-z]{2,}|\b[\w-]+\.(?:com|org|net|co\.uk|io|edu|gov)\b)",
+    re.IGNORECASE,
+)
+
+_BARE_DOMAIN_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?[\w-]+\.(?:com|org|net|co\.uk)/?$",
+    re.IGNORECASE,
+)
+
+_STRONG_PROMO_RE = re.compile(
+    r"\b(?:pottermore|newsletter|e-?books?|sign\s+up|online\s+(?:experience|shop|store)|"
+    r"official\s+(?:shop|store)|about\s+the\s+publisher|advert(?:isement|ising)?)\b",
+    re.IGNORECASE,
+)
+
+_BOUNDARY_CTA_RE = re.compile(r"\b(?:visit|discover|shop)\b", re.IGNORECASE)
+
+_BOUNDARY_CTA_CONTEXT_RE = re.compile(
+    r"\b(?:website|site|online|store|editions?|newsletter|e-?books?|pottermore|publisher|series)\b",
+    re.IGNORECASE,
+)
+
+_MID_BOOK_PUBLISHER_RE = re.compile(
+    r"\b(?:shop|e-?books?|newsletter|official|publisher|series|pottermore|copyright)\b",
+    re.IGNORECASE,
+)
+
+_PREVIEW_MARKER_RE = re.compile(
+    r"\b(?:preview|excerpt|sneak\s+peek|sample\s+chapter|read\s+on\s+for|extract\s+from)\b",
+    re.IGNORECASE,
+)
+
+_CHAPTER_ONE_RESET_RE = re.compile(
+    r"\b(?:chapter|глава)\s+(?:1|i|one|первая)\b|\b(?:prologue|пролог)\b",
+    re.IGNORECASE,
+)
+
+_CHAPTER_NUMBER_RE = re.compile(
+    r"\b(?:chapter|глава)\s+([0-9]+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)\b",
+    re.IGNORECASE,
+)
+
+_WORD_NUMBERS = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+    "twenty": 20,
+}
+
+_ROMAN_VALUES = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
+
+
+def _parse_chapter_token(token: str) -> int | None:
+    lowered = token.casefold()
+    if lowered.isdigit():
+        return int(lowered)
+    if lowered in _WORD_NUMBERS:
+        return _WORD_NUMBERS[lowered]
+    if all(ch in _ROMAN_VALUES for ch in lowered):
+        total = 0
+        prev = 0
+        for ch in reversed(lowered):
+            val = _ROMAN_VALUES[ch]
+            if val < prev:
+                total -= val
+            else:
+                total += val
+                prev = val
+        return total if total > 0 else None
+    return None
+
+
+def _extract_chapter_number(section: DocumentSection) -> int | None:
+    title_norm, headings = _section_title_and_headings(section)
+    for text in (title_norm, *headings):
+        match = _CHAPTER_NUMBER_RE.search(text)
+        if match is not None:
+            parsed = _parse_chapter_token(match.group(1))
+            if parsed is not None:
+                return parsed
+    return None
+
+_PROMO_MAX_TEXT_BLOCKS = 8
+_PROMO_MAX_CHARS = 1500
+_PREVIEW_MIN_CHAPTERS = 1
+_PREVIEW_MAX_CHAPTERS = 3
+_PREVIEW_MAX_INTERNAL_CLUSTERS = 1
+
+
+def _section_stem_and_tokens(section: DocumentSection) -> tuple[str, set[str]]:
+    filename = section.source_resource_path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    stem = filename.rsplit(".", 1)[0].casefold()
+    tokens = {tok for tok in re.split(r"[-_\s]+", stem) if tok}
+    return stem, tokens
+
+
+def _section_title_and_headings(section: DocumentSection) -> tuple[str, list[str]]:
+    title_norm = _collapse_spaces(section.title).casefold().strip("\"'«»")
     headings = [
-        b.text.strip().casefold()
+        _collapse_spaces(b.text).casefold().strip("\"'«»")
         for b in section.blocks
         if b.type is BlockType.HEADING and b.text.strip()
     ]
+    return title_norm, headings
 
-    filename = section.source_resource_path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
-    stem = filename.rsplit(".", 1)[0].casefold()
+
+def _section_text_blocks(section: DocumentSection) -> list[DocumentBlock]:
+    return [
+        b
+        for b in section.blocks
+        if b.type in _TEXT_BLOCK_TYPES and b.text.strip()
+    ]
+
+
+def _is_promo_filename(stem: str, stem_tokens: set[str]) -> bool:
+    return stem in _PROMO_STEMS or bool(stem_tokens & _PROMO_STEM_TOKENS)
+
+
+def _is_copyright_section(section: DocumentSection) -> bool:
+    stem, stem_tokens = _section_stem_and_tokens(section)
+    if _is_promo_filename(stem, stem_tokens):
+        return False
+    if stem in {"copyright", "imprint", "colophon"} or bool(
+        stem_tokens & {"copyright", "imprint", "colophon"}
+    ):
+        return True
+    title_norm, headings = _section_title_and_headings(section)
+    if title_norm in _COPYRIGHT_TITLES or any(h in _COPYRIGHT_TITLES for h in headings):
+        return True
+    text_blocks = _section_text_blocks(section)
+    sample = " ".join([title_norm, *headings, *(b.text.casefold() for b in text_blocks[:5])])
+    if "pottermore" in sample and "isbn" not in sample and "all rights reserved" not in sample:
+        return False
+    return any(
+        marker in sample
+        for marker in ("copyright", "©", "isbn", "all rights reserved", "все права защищены")
+    )
+
+
+def _is_protected_editorial_front(section: DocumentSection) -> bool:
+    stem, stem_tokens = _section_stem_and_tokens(section)
+    if _is_promo_filename(stem, stem_tokens):
+        return False
+    if stem in _PROTECTED_EDITORIAL_STEMS or bool(stem_tokens & _PROTECTED_EDITORIAL_STEMS):
+        return True
+    title_norm, headings = _section_title_and_headings(section)
+    if title_norm in _PROTECTED_EDITORIAL_TITLES or any(
+        h in _PROTECTED_EDITORIAL_TITLES for h in headings
+    ):
+        return True
+    text_blocks = _section_text_blocks(section)
+    sample = " ".join([title_norm, *headings, *(b.text.casefold() for b in text_blocks[:5])])
+    if "pottermore" in sample and "isbn" not in sample and "all rights reserved" not in sample:
+        return False
+    return any(
+        marker in sample
+        for marker in ("©", "isbn", "all rights reserved", "все права защищены")
+    )
+
+
+def _is_back_matter_marker(section: DocumentSection) -> bool:
+    stem, stem_tokens = _section_stem_and_tokens(section)
+    if _is_promo_filename(stem, stem_tokens):
+        return False
+    if stem in _BACK_MATTER_STEMS or bool(stem_tokens & _BACK_MATTER_STEM_TOKENS):
+        return True
+    title_norm, headings = _section_title_and_headings(section)
+    for text in (title_norm, *headings):
+        if any(pattern.search(text) for pattern in _BACK_MATTER_TITLE_PATTERNS):
+            return True
+    return _is_copyright_section(section)
+
+
+def _is_explicit_cover(section: DocumentSection) -> bool:
+    if section.is_notes_only:
+        return False
+    stem, stem_tokens = _section_stem_and_tokens(section)
+    if stem == "cover" or stem.startswith("cover") or "cover" in stem_tokens:
+        return True
+    title_norm, headings = _section_title_and_headings(section)
+    return title_norm == "cover" or any(h == "cover" for h in headings)
+
+
+def _is_explicit_title_page(section: DocumentSection) -> bool:
+    if section.is_notes_only or is_part_divider(section) or _is_story_chapter(section):
+        return False
+    stem, stem_tokens = _section_stem_and_tokens(section)
+    if stem in _TITLE_PAGE_STEMS or bool(stem_tokens & _TITLE_PAGE_STEM_TOKENS):
+        return True
+    title_norm, headings = _section_title_and_headings(section)
+    return title_norm in _TITLE_PAGE_TITLES or any(h in _TITLE_PAGE_TITLES for h in headings)
+
+
+def _is_explicit_preview_marker(section: DocumentSection) -> bool:
+    if section.is_notes_only:
+        return False
+    _, stem_tokens = _section_stem_and_tokens(section)
+    if bool(stem_tokens & {"preview", "excerpt", "teaser", "sample"}):
+        return True
+    title_norm, headings = _section_title_and_headings(section)
+    return any(_PREVIEW_MARKER_RE.search(text) for text in (title_norm, *headings))
+
+
+def _is_chapter_one_reset(section: DocumentSection) -> bool:
+    title_norm, headings = _section_title_and_headings(section)
+    return any(_CHAPTER_ONE_RESET_RE.search(text) for text in (title_norm, *headings))
+
+
+def _is_promo_insert(section: DocumentSection, *, at_boundary: bool) -> bool:
+    if (
+        section.is_notes_only
+        or is_cover_section(section)
+        or is_part_divider(section)
+        or _is_story_chapter(section)
+        or _is_protected_editorial_front(section)
+    ):
+        return False
+
+    text_blocks = _section_text_blocks(section)
+    if len(text_blocks) > _PROMO_MAX_TEXT_BLOCKS:
+        return False
+    if sum(len(block.text) for block in text_blocks) > _PROMO_MAX_CHARS:
+        return False
+
+    stem, stem_tokens = _section_stem_and_tokens(section)
+    title_norm, headings = _section_title_and_headings(section)
+    all_text = " ".join([title_norm, *headings, *(b.text.casefold() for b in text_blocks)])
+
+    has_promo_filename = _is_promo_filename(stem, stem_tokens)
+    has_bare_domain = bool(_BARE_DOMAIN_RE.match(title_norm)) or (
+        len(headings) == 1 and bool(_BARE_DOMAIN_RE.match(headings[0]))
+    )
+    has_url = bool(_URL_OR_DOMAIN_RE.search(all_text))
+    has_strong_promo = bool(_STRONG_PROMO_RE.search(all_text))
+
+    if at_boundary:
+        has_boundary_cta = bool(_BOUNDARY_CTA_RE.search(all_text)) and (
+            has_url
+            or bool(_BOUNDARY_CTA_CONTEXT_RE.search(all_text))
+            or not headings
+        )
+        return (
+            has_promo_filename
+            or has_bare_domain
+            or has_strong_promo
+            or has_url
+            or has_boundary_cta
+        )
+
+    return has_promo_filename or (
+        bool(_MID_BOOK_PUBLISHER_RE.search(all_text)) and (has_url or has_strong_promo)
+    )
+
+
+def _is_intrinsic_front_matter(
+    section: DocumentSection,
+    document: CanonicalDocument | None,
+    first_pattern_story_order: int | None,
+) -> bool:
+    if section.is_notes_only or is_part_divider(section) or _is_story_chapter(section):
+        return False
+
+    title_norm, headings = _section_title_and_headings(section)
+    stem, _ = _section_stem_and_tokens(section)
     if stem.startswith("wrap") or stem in _FRONT_MATTER_FILENAMES:
         return True
 
     if title_norm in _FRONT_MATTER_TITLES or any(h in _FRONT_MATTER_TITLES for h in headings):
         return True
 
-    text_blocks = [
-        b
-        for b in section.blocks
-        if b.type
-        in (
-            BlockType.PARAGRAPH,
-            BlockType.POEM,
-            BlockType.QUOTE,
-            BlockType.LIST_ITEM,
-        )
-        and b.text.strip()
-    ]
+    text_blocks = _section_text_blocks(section)
     if not text_blocks:
         return True
 
-    combined_sample = " ".join([title_norm] + headings + [b.text.casefold() for b in text_blocks[:5]])
+    combined_sample = " ".join([title_norm, *headings, *(b.text.casefold() for b in text_blocks[:5])])
     if any(marker in combined_sample for marker in _FRONT_MATTER_MARKERS):
         return True
 
@@ -685,22 +1081,291 @@ def is_front_matter(
         if (title_norm == book_title or (headings and headings[0] == book_title)) and len(text_blocks) <= 2:
             return True
 
-    if document is not None:
-        first_story_order = min(
-            (s.order for s in document.ordered_sections if _is_story_chapter(s)),
-            default=None,
-        )
-        if first_story_order is not None and section.order < first_story_order:
-            if len(text_blocks) <= 2:
-                return True
-            if (
-                not headings
-                and len(text_blocks) <= 5
-                and sum(len(block.text) for block in text_blocks) <= 600
-            ):
-                return True
+    if first_pattern_story_order is not None and section.order < first_pattern_story_order:
+        if len(text_blocks) <= 2:
+            return True
+        if (
+            not headings
+            and len(text_blocks) <= 5
+            and sum(len(block.text) for block in text_blocks) <= 600
+        ):
+            return True
 
     return False
+
+
+def _is_intro_continuation(section: DocumentSection) -> bool:
+    """Whether a section belongs to a contiguous intro block (cover/title/copyright/dedication/toc)."""
+    if section.is_notes_only or is_part_divider(section) or _is_story_chapter(section):
+        return False
+    if (
+        is_cover_section(section)
+        or _is_explicit_title_page(section)
+        or _is_explicit_preview_marker(section)
+        or _is_copyright_section(section)
+    ):
+        return True
+    stem, stem_tokens = _section_stem_and_tokens(section)
+    if stem in _FRONT_MATTER_FILENAMES or bool(
+        stem_tokens & {"dedication", "epigraph", "toc", "contents", "copyright", "title"}
+    ):
+        return True
+    title_norm, headings = _section_title_and_headings(section)
+    return title_norm in _FRONT_MATTER_TITLES or any(h in _FRONT_MATTER_TITLES for h in headings)
+
+
+def _classify_document_sections(document: CanonicalDocument) -> dict[str, SectionRole]:
+    ordered = document.ordered_sections
+    if not ordered:
+        return {}
+
+    first_pattern_story_order = min(
+        (s.order for s in ordered if _is_story_chapter(s)),
+        default=None,
+    )
+
+    # Pass 1: Identify baseline story chapter candidates.
+    story_indices: list[int] = []
+    for idx, sec in enumerate(ordered):
+        if sec.is_notes_only or is_part_divider(sec):
+            continue
+        if _is_story_chapter(sec):
+            story_indices.append(idx)
+            continue
+        if is_cover_section(sec):
+            continue
+        if _is_intrinsic_front_matter(sec, document, first_pattern_story_order):
+            continue
+        if _is_back_matter_marker(sec):
+            continue
+        if _is_promo_insert(sec, at_boundary=False):
+            continue
+        story_indices.append(idx)
+
+    # Peel boundary promo inserts from both ends of the baseline story list.
+    while story_indices and not _is_story_chapter(ordered[story_indices[0]]) and _is_promo_insert(
+        ordered[story_indices[0]], at_boundary=True
+    ):
+        story_indices.pop(0)
+    while story_indices and not _is_story_chapter(ordered[story_indices[-1]]) and _is_promo_insert(
+        ordered[story_indices[-1]], at_boundary=True
+    ):
+        story_indices.pop()
+
+    story_set = set(story_indices)
+    first_story_idx = story_indices[0] if story_indices else None
+
+    # Pass 2: Detect PREVIEW_EXCERPT with omnibus, anthology and trailing-copyright protections.
+    preview_start_idx: int | None = None
+    if first_story_idx is not None:
+        has_leading_copyright = any(
+            _is_copyright_section(ordered[i]) for i in range(first_story_idx)
+        )
+        # Find internal new-book boundary clusters after first_story_idx.
+        # Track clusters separated by story chapters so an anthology (>= 2 clusters) is protected.
+        story_separated_clusters: list[int] = []
+        last_cluster_in_gap: int | None = None
+        i = first_story_idx + 1
+        while i < len(ordered):
+            if i in story_set:
+                if last_cluster_in_gap is not None:
+                    story_separated_clusters.append(last_cluster_in_gap)
+                    last_cluster_in_gap = None
+                i += 1
+                continue
+
+            sec = ordered[i]
+            next_story_idx = next((idx for idx in story_indices if idx > i), None)
+            next_story_is_ch1 = (
+                next_story_idx is not None and _is_chapter_one_reset(ordered[next_story_idx])
+            )
+            next_is_intro = i + 1 < len(ordered) and _is_intro_continuation(ordered[i + 1])
+            prev_is_back_or_promo = i > 0 and (
+                _is_back_matter_marker(ordered[i - 1])
+                or _is_promo_insert(ordered[i - 1], at_boundary=True)
+            )
+
+            is_boundary = False
+            if not sec.is_notes_only and not is_part_divider(sec):
+                if (
+                    _is_explicit_cover(sec)
+                    or _is_explicit_title_page(sec)
+                    or _is_explicit_preview_marker(sec)
+                    or (has_leading_copyright and _is_copyright_section(sec))
+                ):
+                    is_boundary = True
+                elif is_cover_section(sec) and (
+                    prev_is_back_or_promo or next_is_intro or next_story_is_ch1
+                ):
+                    is_boundary = True
+                elif (
+                    not _is_back_matter_marker(sec)
+                    and not _is_promo_insert(sec, at_boundary=True)
+                    and len(_section_text_blocks(sec)) <= 2
+                    and _section_title_and_headings(sec)[1]
+                    and (next_is_intro or next_story_is_ch1)
+                ):
+                    is_boundary = True
+
+            if is_boundary:
+                cluster_start = i
+                i += 1
+                while i < len(ordered) and i not in story_set and _is_intro_continuation(ordered[i]):
+                    i += 1
+                # Prefer the latest boundary cluster in the same non-story gap before following story
+                # chapters (e.g., if HP1 trailing Copyright + Also By precedes HP2 Cover + HP2 Ch1).
+                if next_story_idx is not None:
+                    last_cluster_in_gap = cluster_start
+                continue
+            i += 1
+
+        if (
+            0 < len(story_separated_clusters) <= _PREVIEW_MAX_INTERNAL_CLUSTERS
+        ):
+            candidate_start = story_separated_clusters[-1]
+            tail_story_indices = [idx for idx in story_indices if idx > candidate_start]
+            tail_story_chapters = len(tail_story_indices)
+            if _PREVIEW_MIN_CHAPTERS <= tail_story_chapters <= _PREVIEW_MAX_CHAPTERS:
+                # Guard against continuously numbered multi-part books (e.g. Ch 1 -> Title 2 -> Ch 2).
+                before_story_indices = [idx for idx in story_indices if idx < candidate_start]
+                prev_num = (
+                    _extract_chapter_number(ordered[before_story_indices[-1]])
+                    if before_story_indices
+                    else None
+                )
+                first_tail_num = _extract_chapter_number(ordered[tail_story_indices[0]])
+                has_explicit_preview = any(
+                    _is_explicit_preview_marker(ordered[idx])
+                    for idx in range(candidate_start, tail_story_indices[0])
+                )
+                continues_numbering = (
+                    prev_num is not None
+                    and first_tail_num is not None
+                    and first_tail_num > 1
+                    and first_tail_num == prev_num + 1
+                )
+                if has_explicit_preview or not continues_numbering:
+                    preview_start_idx = candidate_start
+
+    # Pass 3: Determine main-book story indices and peel trailing boundary promos before preview.
+    main_story_indices = [
+        idx for idx in story_indices if preview_start_idx is None or idx < preview_start_idx
+    ]
+    while (
+        main_story_indices
+        and not _is_story_chapter(ordered[main_story_indices[-1]])
+        and _is_promo_insert(ordered[main_story_indices[-1]], at_boundary=True)
+    ):
+        main_story_indices.pop()
+
+    main_story_set = set(main_story_indices)
+    first_main_story_idx = main_story_indices[0] if main_story_indices else None
+    last_main_story_idx = main_story_indices[-1] if main_story_indices else None
+
+    roles: dict[str, SectionRole] = {}
+    for idx, sec in enumerate(ordered):
+        if preview_start_idx is not None and idx >= preview_start_idx:
+            roles[sec.id] = SectionRole.PREVIEW_EXCERPT
+        elif sec.is_notes_only:
+            roles[sec.id] = SectionRole.NOTES
+        elif is_part_divider(sec):
+            roles[sec.id] = SectionRole.PART_DIVIDER
+        elif idx in main_story_set:
+            roles[sec.id] = SectionRole.STORY_CHAPTER
+        elif is_cover_section(sec):
+            roles[sec.id] = SectionRole.COVER
+        elif last_main_story_idx is not None and idx > last_main_story_idx:
+            if _is_back_matter_marker(sec):
+                roles[sec.id] = SectionRole.BACK_MATTER
+            elif _is_promo_insert(sec, at_boundary=True):
+                roles[sec.id] = SectionRole.PROMO_INSERT
+            else:
+                roles[sec.id] = SectionRole.BACK_MATTER
+        elif first_main_story_idx is not None and idx < first_main_story_idx:
+            if _is_promo_insert(sec, at_boundary=True):
+                roles[sec.id] = SectionRole.PROMO_INSERT
+            else:
+                roles[sec.id] = SectionRole.FRONT_MATTER
+        else:
+            if _is_promo_insert(sec, at_boundary=False):
+                roles[sec.id] = SectionRole.PROMO_INSERT
+            else:
+                roles[sec.id] = SectionRole.FRONT_MATTER
+    return roles
+
+
+def _standalone_section_role(section: DocumentSection) -> SectionRole:
+    if section.is_notes_only:
+        return SectionRole.NOTES
+    if is_part_divider(section):
+        return SectionRole.PART_DIVIDER
+    if _is_story_chapter(section):
+        return SectionRole.STORY_CHAPTER
+    if is_cover_section(section):
+        return SectionRole.COVER
+    if _is_promo_insert(section, at_boundary=False):
+        return SectionRole.PROMO_INSERT
+    if _is_intrinsic_front_matter(section, None, None):
+        return SectionRole.FRONT_MATTER
+    if _is_back_matter_marker(section):
+        return SectionRole.BACK_MATTER
+    return SectionRole.STORY_CHAPTER
+
+
+def section_role(
+    section: DocumentSection, document: CanonicalDocument | None = None
+) -> SectionRole:
+    """Classifies `section` into a semantic `SectionRole`."""
+    if document is not None:
+        roles = _classify_document_sections(document)
+        found = roles.get(section.id)
+        if found is not None:
+            return found
+    return _standalone_section_role(section)
+
+
+def is_non_story_section(
+    section: DocumentSection, document: CanonicalDocument | None = None
+) -> bool:
+    """Whether `section` is outside main story chapters and notes pages."""
+    return section_role(section, document) not in (
+        SectionRole.STORY_CHAPTER,
+        SectionRole.NOTES,
+    )
+
+
+def is_front_matter(
+    section: DocumentSection, document: CanonicalDocument | None = None
+) -> bool:
+    """Identifies introductory front matter sections (cover, title page, TOC, part divider, leading promo).
+
+    Preserves compatibility for leading promotional inserts placed before the first story chapter
+    while excluding trailing back matter, trailing promos and preview excerpts.
+    """
+    if document is not None:
+        roles = _classify_document_sections(document)
+        role = roles.get(section.id, _standalone_section_role(section))
+        if role in (SectionRole.COVER, SectionRole.FRONT_MATTER, SectionRole.PART_DIVIDER):
+            return True
+        if role is SectionRole.PROMO_INSERT:
+            first_story_order = min(
+                (
+                    s.order
+                    for s in document.ordered_sections
+                    if roles.get(s.id) is SectionRole.STORY_CHAPTER
+                ),
+                default=None,
+            )
+            return first_story_order is None or section.order < first_story_order
+        return False
+
+    role = _standalone_section_role(section)
+    return role in (
+        SectionRole.COVER,
+        SectionRole.FRONT_MATTER,
+        SectionRole.PART_DIVIDER,
+        SectionRole.PROMO_INSERT,
+    )
 
 
 def is_cover_section(section: DocumentSection) -> bool:

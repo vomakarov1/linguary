@@ -14,7 +14,7 @@ so matrix decisions remain consistent across the book reader and resource persis
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -129,8 +129,15 @@ class DroppedBlockLog:
         """Records a dropped construct and its location in the document."""
         self._paths.setdefault(reason, []).append(structural_path)
 
-    def warnings(self) -> tuple[BookImportWarning, ...]:
+    def paths_for(self, reason: DropReason) -> tuple[str, ...]:
+        """Structural paths dropped for `reason` in this document."""
+        return tuple(self._paths.get(reason, ()))
+
+    def warnings(
+        self, *, exclude: Collection[DropReason] = ()
+    ) -> tuple[BookImportWarning, ...]:
         """Import warnings for accumulated dropped blocks."""
+        excluded = frozenset(exclude)
         return tuple(
             BookImportWarning(
                 kind=ImportWarningKind.DROPPED_BLOCK,
@@ -141,6 +148,55 @@ class DroppedBlockLog:
                 section_id=self.section_id,
             )
             for reason, paths in self._paths.items()
+            if reason not in excluded
+        )
+
+
+@dataclass(slots=True)
+class BookEmptyDecorationLog:
+    """Aggregates `EMPTY_DECORATION` drops across sections into one book-level warning."""
+
+    _total_count: int = 0
+    _sections: list[tuple[str, str, tuple[str, ...]]] = field(default_factory=list)
+
+    def add_section(
+        self, *, section_id: str, resource_path: str, paths: Sequence[str]
+    ) -> None:
+        """Records empty decoration paths dropped from a single section."""
+        if not paths:
+            return
+        self._total_count += len(paths)
+        self._sections.append((section_id, resource_path, tuple(paths)))
+
+    def warning(self) -> BookImportWarning | None:
+        """Single book-level (or single-section) warning for all empty decorations."""
+        if self._total_count == 0:
+            return None
+        if len(self._sections) == 1:
+            section_id, resource_path, paths = self._sections[0]
+            return BookImportWarning(
+                kind=ImportWarningKind.DROPPED_BLOCK,
+                message=(
+                    f"в документе {resource_path} пропущены "
+                    f"{DropReason.EMPTY_DECORATION.description} — {len(paths)}. "
+                    f"{_examples(paths)}"
+                ),
+                section_id=section_id,
+            )
+        _, example_resource, example_paths = self._sections[0]
+        example_detail = (
+            f"Например: {example_resource} ({example_paths[0]})"
+            if example_paths
+            else f"Например: {example_resource}"
+        )
+        return BookImportWarning(
+            kind=ImportWarningKind.DROPPED_BLOCK,
+            message=(
+                f"в книге пропущены {DropReason.EMPTY_DECORATION.description} "
+                f"— {self._total_count} в {len(self._sections)} разделах. "
+                f"{example_detail}"
+            ),
+            section_id=None,
         )
 
 
@@ -153,6 +209,7 @@ def _examples(paths: Sequence[str]) -> str:
 
 
 __all__ = [
+    "BookEmptyDecorationLog",
     "DropReason",
     "DroppedBlockLog",
     "block_support_status",

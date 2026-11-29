@@ -549,9 +549,14 @@ class IllustrationSource:
             }
             if not is_illustrable_content_section(document, section):
                 skipped_sections += 1
+                is_non_story = getattr(
+                    document,
+                    "is_non_story_section",
+                    getattr(document, "is_front_matter", lambda _s: False),
+                )
                 skip_reason = (
                     "non_content_section"
-                    if (document.is_front_matter(section) or getattr(section, "is_notes_only", False))
+                    if (is_non_story(section) or getattr(section, "is_notes_only", False))
                     else "no_content"
                 )
                 # Meaningful part divider NARRATIVE still contributes to prior accumulated!
@@ -818,7 +823,12 @@ class IllustrationSource:
         aliases = {b.id: b.id for b in blocks}
         texts = {b.id: b.text for b in blocks}
         visible = {b.id: source_text_for_model(b) for b in blocks}
-        is_notes_only = section.is_notes_only or document.is_front_matter(section)
+        is_non_story = getattr(
+            document,
+            "is_non_story_section",
+            getattr(document, "is_front_matter", lambda _s: False),
+        )
+        is_notes_only = section.is_notes_only or is_non_story(section)
 
         raw_prev_inputs = saved.payload.get("input_suggestions", ())
         previous_inputs: set[tuple[str, str, str]] = (

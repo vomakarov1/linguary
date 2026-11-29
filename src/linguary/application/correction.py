@@ -697,9 +697,14 @@ def correction_coverage_complete(
         document = tx.documents.get(book_id)
     if document is None:
         return False
+    is_non_story = getattr(
+        document,
+        "is_non_story_section",
+        getattr(document, "is_front_matter", lambda _s: False),
+    )
     sections = tuple(
         section for section in document.ordered_sections
-        if not document.is_front_matter(section) and not section.is_notes_only
+        if not is_non_story(section) and not section.is_notes_only
     )
     if not sections:
         return True
@@ -781,9 +786,14 @@ def reconcile_corrections(tx, book_id, *, section_id: str | None = None):
     document = tx.documents.get(book_id)
     if document is None:
         return ()
+    is_non_story = getattr(
+        document,
+        "is_non_story_section",
+        getattr(document, "is_front_matter", lambda _s: False),
+    )
     sections = tuple(
         section for section in document.ordered_sections
-        if not document.is_front_matter(section) and not section.is_notes_only
+        if not is_non_story(section) and not section.is_notes_only
     )
     if effective_section_id is not None:
         matched = tuple(section for section in sections if section.id == effective_section_id)

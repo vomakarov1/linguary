@@ -146,8 +146,13 @@ def _content_chapter_numbers(document: CanonicalDocument) -> dict[str, int]:
     """Content-chapter numbers by section id. The first content section is 1."""
     numbers: dict[str, int] = {}
     number = 0
+    is_non_story = getattr(
+        document,
+        "is_non_story_section",
+        getattr(document, "is_front_matter", lambda _s: False),
+    )
     for section in document.ordered_sections:
-        if document.is_front_matter(section) or section.is_notes_only:
+        if is_non_story(section) or section.is_notes_only:
             continue
         number += 1
         numbers[section.id] = number

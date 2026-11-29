@@ -807,7 +807,11 @@ class ContextBuilder:
                 f'а в chapter_summary верни нейтральный заголовок части на языке оригинала '
                 f'({document.source_language}) без выдумывания сюжета.'
             )
-        elif document.is_front_matter(section) or section.is_notes_only:
+        elif getattr(
+            document,
+            "is_non_story_section",
+            getattr(document, "is_front_matter", lambda _s: False),
+        )(section) or section.is_notes_only:
             dynamic_notes.append('Это служебный раздел: верни scenes=[].')
         if fragment is not None and fragment_count > 1:
             dynamic_notes.append(
@@ -1469,7 +1473,11 @@ class ContextBuilder:
             current_idx = next((i for i, s in enumerate(ordered) if s.id == section.id), None)
             if current_idx is not None and current_idx > 0:
                 for prev_sec in reversed(ordered[:current_idx]):
-                    if not prev_sec.is_notes_only and not document.is_front_matter(prev_sec):
+                    if not prev_sec.is_notes_only and not getattr(
+                        document,
+                        "is_non_story_section",
+                        getattr(document, "is_front_matter", lambda _s: False),
+                    )(prev_sec):
                         prev_blocks = textual_blocks(prev_sec)
                         if prev_blocks:
                             extra = list(prev_blocks[-needed:])

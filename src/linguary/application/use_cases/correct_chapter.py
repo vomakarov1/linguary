@@ -1400,7 +1400,11 @@ class CorrectChapter:
         notes = note_id_factory(chapter_number=_correction_chapter_number(tx, inputs), used=used_note_ids)
         originals = {b.id: b for b in inputs.blocks}
         is_body_section = (
-            not getattr(inputs.document, 'is_front_matter', lambda s: False)(inputs.section)
+            not getattr(
+                inputs.document,
+                'is_non_story_section',
+                getattr(inputs.document, 'is_front_matter', lambda s: False),
+            )(inputs.section)
             and not getattr(inputs.section, 'is_notes_only', False)
         )
         plan = (
@@ -1552,7 +1556,11 @@ class CorrectChapter:
             getattr(inputs, 'analysis', None) is not None
             and getattr(inputs.analysis, 'content_plan', None) is not None
             and inputs.analysis.content_plan.version == 3
-            and not getattr(inputs.document, 'is_front_matter', lambda s: False)(inputs.section)
+            and not getattr(
+                inputs.document,
+                'is_non_story_section',
+                getattr(inputs.document, 'is_front_matter', lambda s: False),
+            )(inputs.section)
             and not getattr(inputs.section, 'is_notes_only', False)
         )
         if not has_v3_content_plan:

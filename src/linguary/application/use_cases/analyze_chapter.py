@@ -302,7 +302,7 @@ class AnalyzeChapter:
                 analysis = _empty_analysis(section, id=self._id_factory())
                 self._save(command.book_id, analysis, task_id=command.task_id)
                 return AnalyzeChapterResult(analysis=analysis)
-            if document.is_front_matter(section):
+            if _is_non_story_section(document, section):
                 if _has_meaningful_part_title(document, section):
                     analysis, attempts, usage = await self._analyze_part_divider(
                         command=command,
@@ -547,7 +547,7 @@ class AnalyzeChapter:
         aliases = {b.id: b.id for b in blocks}
         texts = {b.id: b.text for b in blocks}
         visible = {b.id: source_text_for_model(b) for b in blocks}
-        is_notes_only = section.is_notes_only or document.is_front_matter(section)
+        is_notes_only = section.is_notes_only or _is_non_story_section(document, section)
         with self._unit_of_work.transaction() as tx:
             work = getattr(tx, 'work', None)
             conditions = work.latest_conditions(command.book_id) if work else None
@@ -1138,7 +1138,7 @@ class AnalyzeChapter:
                             frag_texts,
                             _context.visible_texts_by_alias,
                             ordered_block_ids=_fragment.block_ids,
-                            is_notes_only=section.is_notes_only or document.is_front_matter(section),
+                            is_notes_only=section.is_notes_only or _is_non_story_section(document, section),
                             mandatory_facts=glossary_context_constraints(concepts),
                             blocks=_fragment.blocks,
                             source_language=document.source_language,
@@ -1169,7 +1169,7 @@ class AnalyzeChapter:
                             frag_texts,
                             _context.visible_texts_by_alias,
                             ordered_block_ids=_fragment.block_ids,
-                            is_notes_only=section.is_notes_only or document.is_front_matter(section),
+                            is_notes_only=section.is_notes_only or _is_non_story_section(document, section),
                             mandatory_facts=glossary_context_constraints(concepts),
                             blocks=_fragment.blocks,
                             source_language=document.source_language,
@@ -2412,7 +2412,7 @@ class ChapterAnalysisSequence:
             if section.id == first_content.id
             or (
                 section.order < first_content.order
-                and document.is_front_matter(section)
+                and _is_non_story_section(document, section)
             )
         ]
 
@@ -3107,12 +3107,22 @@ def _has_meaningful_part_title(
     return bool(checker(section)) if callable(checker) else False
 
 
+def _is_non_story_section(
+    document: CanonicalDocument, section: DocumentSection
+) -> bool:
+    checker = getattr(
+        document,
+        "is_non_story_section",
+        getattr(document, "is_front_matter", lambda _s: False),
+    )
+    return bool(checker(section))
+
+
 def _is_meaningful_part_divider(
     document: CanonicalDocument, section: DocumentSection
 ) -> bool:
-    is_front_matter = getattr(document, "is_front_matter", lambda _s: False)
     return (
-        bool(is_front_matter(section))
+        _is_non_story_section(document, section)
         and _has_meaningful_part_title(document, section)
         and bool(textual_blocks(section))
     )
@@ -3121,8 +3131,9 @@ def _is_meaningful_part_divider(
 def _is_content_section(
     document: CanonicalDocument, section: DocumentSection
 ) -> bool:
-    is_front_matter = getattr(document, "is_front_matter", lambda _s: False)
-    return not is_front_matter(section) and not getattr(section, "is_notes_only", False)
+    return not _is_non_story_section(document, section) and not getattr(
+        section, "is_notes_only", False
+    )
 
 
 def _first_content_section(document: CanonicalDocument) -> DocumentSection | None:

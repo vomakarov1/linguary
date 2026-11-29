@@ -245,10 +245,15 @@ def build_glossary_review(
         order_by_section = {s.id: i for i, s in enumerate(document.ordered_sections)}
         analyses = sorted(analyses, key=lambda a: order_by_section.get(a.section_id, 999999))
         if total_chapters is None:
+            is_non_story = getattr(
+                document,
+                "is_non_story_section",
+                getattr(document, "is_front_matter", lambda _s: False),
+            )
             total_chapters = sum(
                 1
                 for section in document.ordered_sections
-                if not document.is_front_matter(section) and not section.is_notes_only
+                if not is_non_story(section) and not section.is_notes_only
             )
     grouped: dict[str, list[GlossaryCandidate]] = {}
     for analysis in analyses:

@@ -66,7 +66,7 @@ from linguary.domain import (
     InlineAnnotationType,
     SupportStatus,
 )
-from linguary.domain.document import is_front_matter
+from linguary.domain.document import SectionRole, is_front_matter
 
 _XHTML_NAMESPACE = "http://www.w3.org/1999/xhtml"
 _EPUB_NAMESPACE = "http://www.idpf.org/2007/ops"
@@ -652,12 +652,17 @@ _COPYRIGHT_MARKERS = frozenset(
 def _is_dropped_front_matter(
     section: DocumentSection, document: CanonicalDocument
 ) -> bool:
-    """Whether front matter is a duplicate HTML TOC or publisher promo to omit.
+    """Whether a non-story section is a promo, preview excerpt, or duplicate front HTML TOC to omit.
 
-    Covers, part dividers, and editorial front matter (title, dedication,
-    copyright) are preserved as source-only sections.
+    Covers, part dividers, back matter, and editorial front matter (title,
+    dedication, copyright) are preserved as source-only sections.
     """
-    if not document.is_front_matter(section):
+    role = document.section_role(section)
+    if role in (SectionRole.PROMO_INSERT, SectionRole.PREVIEW_EXCERPT):
+        return True
+    if role is SectionRole.BACK_MATTER:
+        return False
+    if not document.is_non_story_section(section):
         return False
     if document.is_cover_section(section) or document.is_part_divider(section):
         return False
@@ -1034,17 +1039,34 @@ def _render_chapters(
     previous: DocumentSection | None = None
     story_chapter_number = 1
     for section in _exported_sections(request):
+        role = request.document.section_role(section)
+        is_non_story = request.document.is_non_story_section(section)
+        is_back = role is SectionRole.BACK_MATTER
         is_front = request.document.is_front_matter(section)
-        number = 0 if is_front else story_chapter_number
+        number = 0 if is_non_story else story_chapter_number
+        if section.is_notes_only:
+            epub_type: str | None = None
+            source_only = False
+        elif is_back:
+            epub_type = "backmatter"
+            source_only = True
+        elif is_non_story:
+            epub_type = "frontmatter"
+            source_only = not request.document.has_meaningful_part_title(section)
+        else:
+            epub_type = "chapter"
+            source_only = False
         chapters.append(
             renderer.render(
                 section,
                 number=number,
-                previous=None if is_front else previous,
+                previous=None if is_non_story else previous,
                 is_front_matter=is_front,
+                epub_type=epub_type,
+                source_only=source_only,
             )
         )
-        if not section.is_notes_only and not is_front:
+        if not section.is_notes_only and not is_non_story:
             previous = section
             story_chapter_number += 1
     return tuple(chapters)
@@ -1072,13 +1094,16 @@ class _ChapterRenderer:
         number: int,
         previous: DocumentSection | None,
         is_front_matter: bool = False,
+        epub_type: str | None = None,
+        source_only: bool | None = None,
     ) -> _Chapter:
         """Assembles the whole chapter: learning sections, blocks, and aid layers.
 
         A notes page is assembled without chapter markup or learning sections before
         the text: its footnotes are translated, but it is not a chapter itself.
-        Introductory front matter sections (title page, table of contents) are assembled without
-        learning materials, footnotes, or translations.
+        Introductory front matter and trailing back matter sections are assembled
+        without learning materials, footnotes, or translations (except meaningful
+        part dividers, which keep `epub:type="frontmatter"` with `source_only=False`).
         """
         href = _contained_name(section.source_resource_path)
         root = _xhtml_document(
@@ -1087,22 +1112,34 @@ class _ChapterRenderer:
             stylesheet=_relative_href(href, _STYLESHEET_FILE),
         )
         body = root.find(f"{{{_XHTML_NAMESPACE}}}body")
+        resolved_epub_type = epub_type
+        if resolved_epub_type is None and not section.is_notes_only:
+            resolved_epub_type = "frontmatter" if is_front_matter else "chapter"
+        resolved_source_only = (
+            (is_front_matter and not self._document.has_meaningful_part_title(section))
+            if source_only is None
+            else source_only
+        )
         if section.is_notes_only:
             self._append_blocks(
-                body, section, href=href, number=number, is_front_matter=False
+                body, section, href=href, number=number, source_only=False
             )
-        elif is_front_matter:
+        elif resolved_epub_type in ("frontmatter", "backmatter"):
             container = _sub(
-                body, "section", {f"{{{_EPUB_NAMESPACE}}}type": "frontmatter"}
+                body, "section", {f"{{{_EPUB_NAMESPACE}}}type": resolved_epub_type}
             )
             self._append_blocks(
-                container, section, href=href, number=number, is_front_matter=True
+                container,
+                section,
+                href=href,
+                number=number,
+                source_only=resolved_source_only,
             )
         else:
             container = _sub(body, "section", {f"{{{_EPUB_NAMESPACE}}}type": "chapter"})
             self._append_chapter_front(container, section, previous)
             self._append_blocks(
-                container, section, href=href, number=number, is_front_matter=False
+                container, section, href=href, number=number, source_only=False
             )
         return _Chapter(
             section_id=section.id, href=href, title=section.title, root=root
@@ -1185,7 +1222,7 @@ class _ChapterRenderer:
         *,
         href: str,
         number: int,
-        is_front_matter: bool = False,
+        source_only: bool = False,
     ) -> None:
         """Chapter blocks in source order, each one rendered as reading units."""
         blocks = section.ordered_blocks
@@ -1196,7 +1233,7 @@ class _ChapterRenderer:
         state = _SectionState(section=section, href=href, number=number)
         roots = tuple(block for block in blocks if block.parent_id is None)
         blocks_for_reserve = blocks
-        if not is_front_matter and not section.is_notes_only and roots:
+        if not section.is_notes_only and roots:
             leading_ids = self._extract_leading_empty_pagebreak_ids(
                 roots[0], has_children=bool(children.get(roots[0].id))
             )
@@ -1213,7 +1250,7 @@ class _ChapterRenderer:
             roots,
             children=children,
             state=state,
-            is_front_matter=is_front_matter,
+            source_only=source_only,
         )
 
     def _extract_leading_empty_pagebreak_ids(
@@ -1307,7 +1344,7 @@ class _ChapterRenderer:
         children: Mapping[str, list[DocumentBlock]],
         state: _SectionState,
         parent_type: BlockType | None = None,
-        is_front_matter: bool = False,
+        source_only: bool = False,
     ) -> None:
         """Sibling blocks. Consecutive list items and quotes share one wrapper."""
         group: etree._Element | None = None
@@ -1329,7 +1366,7 @@ class _ChapterRenderer:
                 children=children,
                 state=state,
                 parent_type=parent_type,
-                is_front_matter=is_front_matter,
+                source_only=source_only,
             )
 
     def _append_block(
@@ -1340,7 +1377,7 @@ class _ChapterRenderer:
         children: Mapping[str, list[DocumentBlock]],
         state: _SectionState,
         parent_type: BlockType | None,
-        is_front_matter: bool = False,
+        source_only: bool = False,
     ) -> None:
         """One block: opaque markup, or a shell plus reading units and nested blocks."""
         nested = tuple(children.get(block.id, ()))
@@ -1361,7 +1398,7 @@ class _ChapterRenderer:
             self._attach_anchors(parent, host, block, state=state, inside=True)
         if _renders_units(block, nested=bool(nested)):
             self._render_units(
-                host, block, state=state, is_front_matter=is_front_matter
+                host, block, state=state, source_only=source_only
             )
         if nested:
             self._append_siblings(
@@ -1370,7 +1407,7 @@ class _ChapterRenderer:
                 children=children,
                 state=state,
                 parent_type=block.type,
-                is_front_matter=is_front_matter,
+                source_only=source_only,
             )
 
     def _append_opaque(
@@ -1413,9 +1450,9 @@ class _ChapterRenderer:
         block: DocumentBlock,
         *,
         state: _SectionState,
-        is_front_matter: bool,
+        source_only: bool,
     ) -> None:
-        """Units from the request layout. Plain front matter and missing entries stay source-only."""
+        """Units from the request layout. Source-only sections and missing entries stay source-only."""
         from linguary.adapters.epub.layout_render import render_cover_image, render_unit
 
         if (
@@ -1426,7 +1463,7 @@ class _ChapterRenderer:
             render_cover_image(host, block, state=state)
             return
 
-        for unit in self._units_for(block, state=state, is_front_matter=is_front_matter):
+        for unit in self._units_for(block, state=state, source_only=source_only):
             render_unit(
                 host,
                 block,
@@ -1441,11 +1478,11 @@ class _ChapterRenderer:
         block: DocumentBlock,
         *,
         state: _SectionState,
-        is_front_matter: bool,
+        source_only: bool,
     ):
         from linguary.adapters.epub.layout_render import source_only_unit
 
-        if is_front_matter and not self._document.has_meaningful_part_title(state.section):
+        if source_only:
             return (source_only_unit(block),)
         layout = self._request.layout
         chapter = None if layout is None else layout.chapters.get(state.section.id)
@@ -1728,7 +1765,27 @@ def _navigation(
     )
     _sub(navigation, "h1").text = "Contents"
     listing = _sub(navigation, "ol")
+    seen_entries: set[tuple[str, str]] = set()
+    seen_titles: set[str] = set()
+    sections_by_id = {section.id: section for section in document.sections}
     for chapter in chapters:
+        href_norm = posixpath.normpath(chapter.href.replace("\\", "/"))
+        title_norm = " ".join(chapter.title.split()).casefold()
+        entry_key = (href_norm, title_norm)
+        if entry_key in seen_entries:
+            continue
+        section = sections_by_id.get(chapter.section_id)
+        if (
+            title_norm
+            and title_norm in seen_titles
+            and section is not None
+            and document.section_role(section)
+            in (SectionRole.PREVIEW_EXCERPT, SectionRole.PROMO_INSERT)
+        ):
+            continue
+        seen_entries.add(entry_key)
+        if title_norm:
+            seen_titles.add(title_norm)
         link = _sub(_sub(listing, "li"), "a", {"href": chapter.href})
         link.text = chapter.title
     return root

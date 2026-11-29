@@ -31,12 +31,22 @@ def has_meaningful_part_title(
     return bool(checker(section)) if callable(checker) else False
 
 
+def _is_non_story_section(
+    document: CanonicalDocument, section: DocumentSection
+) -> bool:
+    checker = getattr(
+        document,
+        "is_non_story_section",
+        getattr(document, "is_front_matter", lambda _s: False),
+    )
+    return bool(checker(section))
+
+
 def is_meaningful_part_divider(
     document: CanonicalDocument, section: DocumentSection
 ) -> bool:
-    is_front_matter = getattr(document, "is_front_matter", lambda _s: False)
     return (
-        bool(is_front_matter(section))
+        _is_non_story_section(document, section)
         and has_meaningful_part_title(document, section)
         and bool(textual_blocks(section))
     )
@@ -46,22 +56,21 @@ def is_illustrable_content_section(
     document: CanonicalDocument, section: DocumentSection
 ) -> bool:
     """True for book sections that carry narrative content eligible for illustrations."""
-    is_front_matter = getattr(document, "is_front_matter", lambda _s: False)
     return (
         bool(textual_blocks(section))
-        and not bool(is_front_matter(section))
+        and not _is_non_story_section(document, section)
         and not getattr(section, "is_notes_only", False)
     )
 
 
 def first_content_section(document: CanonicalDocument) -> DocumentSection | None:
-    is_front_matter = getattr(document, "is_front_matter", lambda _s: False)
     sections = getattr(document, "ordered_sections", document.sections)
     return next(
         (
             section
             for section in sections
-            if not is_front_matter(section) and not getattr(section, "is_notes_only", False)
+            if not _is_non_story_section(document, section)
+            and not getattr(section, "is_notes_only", False)
         ),
         None,
     )
