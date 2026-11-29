@@ -19,6 +19,7 @@ from processing_fakes import (
 )
 
 from linguary.application.context_builder import (
+    _POEM_TRANSLATION_RULE,
     ContextBuilder,
     ContextBuildError,
     notes_budget,
@@ -2272,10 +2273,6 @@ _SEGMENT_TRANSLATION_RULE = (
     "сегментов, ставь тире «— » только в начале первого сегмента реплики, не повторяя "
     "«— » в последующих сегментах того же монолога."
 )
-_POEM_TRANSLATION_RULE = (
-    "Стихотворный блок переводи построчно, без рифмы, с тем же числом строк, "
-    "что и в оригинале; пустые строки строф сохраняй как \\n\\n."
-)
 
 
 def _span_block(
@@ -2744,13 +2741,20 @@ def test_regeneration_input_lists_segments() -> None:
 
 
 def test_shape_instructions_verse_paragraphs_across_chapter_and_glossary_only_reminder() -> None:
-    """WP7: whole-chapter verse detection adds literal-translation rule for PARAGRAPH verse and GLOSSARY_ONLY reminder."""
+    """Whole-chapter verse detection adds rhythmic verse rule (never forbidding rhyme) and GLOSSARY_ONLY reminder."""
     from linguary.application.context_builder import (
         _GLOSSARY_ONLY_HINTS_RULE,
         _VERSE_PARAGRAPH_TRANSLATION_RULE,
         snapshot_prompt_templates,
     )
     from linguary.domain.content_plan import ContentPlan
+
+    assert "без рифмы" not in _VERSE_PARAGRAPH_TRANSLATION_RULE
+    assert "без рифмы" not in _POEM_TRANSLATION_RULE
+    assert "подстрочником" not in _VERSE_PARAGRAPH_TRANSLATION_RULE
+    assert "ритм" in _VERSE_PARAGRAPH_TRANSLATION_RULE
+    assert "ритм" in _POEM_TRANSLATION_RULE
+    assert "\\n\\n" in _POEM_TRANSLATION_RULE
 
     verse_blocks = (
         make_block(order=0, text="‘Oh, you may not think I’m pretty,"),

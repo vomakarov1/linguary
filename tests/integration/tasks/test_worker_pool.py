@@ -543,3 +543,148 @@ async def test_drain_does_not_retry_non_lock_errors(
 
     assert calls == 1
     assert sleep_called is False
+
+
+async def test_drain_wakes_idle_workers_when_active_task_enqueues_followup(
+    task_queue: SqliteTaskQueue, stored_book: None
+) -> None:
+    """Idle drain workers stay parked while siblings run and claim newly enqueued tasks concurrently."""
+    await task_queue.enqueue(make_identity(scope_id="ch-1"))
+    followup_started = asyncio.Event()
+    first_can_finish = asyncio.Event()
+    counter = InFlightCounter()
+
+    async def handle(task: ProcessingTask) -> None:
+        counter.enter()
+        try:
+            if task.scope_id == "ch-1":
+                # Give sibling drain workers time to hit empty queue and park.
+                await asyncio.sleep(0.05)
+                await task_queue.enqueue(make_identity(scope_id="ch-2"))
+                await asyncio.wait_for(followup_started.wait(), timeout=TIMEOUT_SECONDS)
+                first_can_finish.set()
+            else:
+                followup_started.set()
+                await asyncio.wait_for(first_can_finish.wait(), timeout=TIMEOUT_SECONDS)
+        finally:
+            counter.leave()
+
+    pool = make_pool(task_queue, handle, WorkerSettings(concurrency=4, idle_delay_seconds=5.0))
+    finished = await asyncio.wait_for(pool.drain(), timeout=TIMEOUT_SECONDS)
+
+    assert counter.peak == 2
+    assert {task.scope_id for task in finished} == {"ch-1", "ch-2"}
+    assert {task.status for task in finished} == {TaskStatus.SUCCEEDED}
+
+
+async def test_drain_wakes_idle_workers_without_queue_wakeup_subscription() -> None:
+    """Even with a runner/queue lacking `subscribe_wakeup`, idle drain workers pick up dynamic tasks."""
+    pending: list[ProcessingTask] = [
+        ProcessingTask(id="t-1", book_id=BOOK_ID, task_type=TaskType.ANALYZE_CHAPTER, scope_id="ch-1")
+    ]
+    followup_started = asyncio.Event()
+    first_can_finish = asyncio.Event()
+    counter = InFlightCounter()
+
+    class _DynamicRunner:
+        async def run_next(self) -> ProcessingTask | None:
+            if not pending:
+                return None
+            task = pending.pop(0)
+            counter.enter()
+            try:
+                if task.scope_id == "ch-1":
+                    await asyncio.sleep(0.03)
+                    pending.append(
+                        ProcessingTask(
+                            id="t-2",
+                            book_id=BOOK_ID,
+                            task_type=TaskType.ANALYZE_CHAPTER,
+                            scope_id="ch-2",
+                        )
+                    )
+                    await asyncio.wait_for(followup_started.wait(), timeout=TIMEOUT_SECONDS)
+                    first_can_finish.set()
+                else:
+                    followup_started.set()
+                    await asyncio.wait_for(first_can_finish.wait(), timeout=TIMEOUT_SECONDS)
+            finally:
+                counter.leave()
+            return task
+
+    pool = TaskWorkerPool(
+        _DynamicRunner(),  # type: ignore[arg-type]
+        WorkerSettings(concurrency=3, idle_delay_seconds=0.02),
+    )
+    finished = await asyncio.wait_for(pool.drain(), timeout=TIMEOUT_SECONDS)
+
+    assert counter.peak == 2
+    assert {task.scope_id for task in finished} == {"ch-1", "ch-2"}
+
+
+async def test_drain_cancels_parked_idle_workers_on_error_and_unsubscribes() -> None:
+    """An unhandled error cancels parked siblings without hanging and unsubscribes wakeup callbacks."""
+    first_entered = asyncio.Event()
+    calls = 0
+    subscribers: set[object] = set()
+
+    class _QueueWithWakeup:
+        def subscribe_wakeup(self, cb: object) -> None:
+            subscribers.add(cb)
+
+        def unsubscribe_wakeup(self, cb: object) -> None:
+            subscribers.discard(cb)
+
+    class _FailingRunner:
+        _queue = _QueueWithWakeup()
+
+        async def run_next(self) -> ProcessingTask | None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                first_entered.set()
+                await asyncio.sleep(0.05)
+                raise PersistenceError("критическая ошибка")
+            await asyncio.wait_for(first_entered.wait(), timeout=TIMEOUT_SECONDS)
+            return None
+
+    pool = TaskWorkerPool(
+        _FailingRunner(),  # type: ignore[arg-type]
+        WorkerSettings(concurrency=3, idle_delay_seconds=5.0),
+    )
+    with pytest.raises(PersistenceError, match="критическая ошибка"):
+        await asyncio.wait_for(pool.drain(), timeout=TIMEOUT_SECONDS)
+    assert subscribers == set()
+
+
+async def test_drain_handles_zero_idle_delay_and_transient_locks_with_concurrency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`concurrency > 1` handles `idle_delay_seconds=0` and transient lock retries cleanly."""
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(worker_module.asyncio, "sleep", lambda _delay: real_sleep(0))
+    task_1 = ProcessingTask(id="t-1", book_id=BOOK_ID, task_type=TaskType.ANALYZE_CHAPTER, scope_id="s-1")
+    task_2 = ProcessingTask(id="t-2", book_id=BOOK_ID, task_type=TaskType.ANALYZE_CHAPTER, scope_id="s-2")
+    outcomes: list[ProcessingTask | Exception | None] = [
+        PersistenceError("база данных занята"),
+        task_1,
+        PersistenceError("database is locked"),
+        task_2,
+    ]
+
+    class _ConcurrentFlakyRunner:
+        async def run_next(self) -> ProcessingTask | None:
+            if not outcomes:
+                return None
+            item = outcomes.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            await asyncio.sleep(0)
+            return item
+
+    pool = TaskWorkerPool(
+        _ConcurrentFlakyRunner(),  # type: ignore[arg-type]
+        WorkerSettings(concurrency=3, idle_delay_seconds=0.0),
+    )
+    finished = await asyncio.wait_for(pool.drain(), timeout=TIMEOUT_SECONDS)
+    assert {task.id for task in finished} == {"t-1", "t-2"}

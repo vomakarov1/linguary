@@ -59,11 +59,12 @@ IPA_REFERENCE: tuple[IpaSymbol, ...] = (
     IpaSymbol("ɜ", "nurse /nɜs/", "как /ɜː/, но короткий"),
     IpaSymbol("ɝ", "bird /bɝd/ (US)", "«ё» с призвуком «р» (US)"),
     IpaSymbol("θ", "think /θɪŋk/", "глухой: кончик языка между зубами"),
-    IpaSymbol("ð", "this /ðɪs/", "то же, но звонкий"),
+    IpaSymbol("ð", "this /ðɪs/", "звонкий: кончик языка между зубами"),
     IpaSymbol("ʃ", "ship /ʃɪp/", "«ш»"),
     IpaSymbol("ʒ", "vision /ˈvɪʒən/", "мягкое «ж»"),
     IpaSymbol("ŋ", "sing /sɪŋ/", "«н» задней частью языка, без «г»"),
     IpaSymbol("ɡ", "go /ɡəʊ/", "твёрдое «г»"),
+    IpaSymbol("j", "yes /jes/", "«й» (как в «йод», не «дж»)"),
     IpaSymbol("w", "well /wel/", "губы трубочкой, краткое «у»"),
     IpaSymbol("t", "sit /sɪt/", "«т»"),
 )

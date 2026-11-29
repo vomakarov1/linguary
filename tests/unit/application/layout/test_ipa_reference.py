@@ -55,4 +55,15 @@ def test_ipa_reference_covers_100_percent_of_normalized_en_uk_and_en_us() -> Non
 
 def test_ipa_key_handles_normalized_diphthongs_and_long_vowels() -> None:
     symbols = {item.symbol for item in ipa_key(("/ˈkɜːnəl/", "/nɪə/", "/skweə/", "/kjʊə/", "/ˌɑːftəˈnuːn/"))}
-    assert {"ˈ", "ˌ", "ɜː", "ə", "ɪə", "eə", "ʊə", "ɑː", "uː"} <= symbols
+    assert {"ˈ", "ˌ", "ɜː", "ə", "ɪə", "eə", "ʊə", "ɑː", "uː", "j"} <= symbols
+
+
+def test_ipa_key_includes_j_and_self_contained_eth_without_theta() -> None:
+    entries = ipa_key(("/ðɪs/", "/jɔːnd/", "/pɪˈkjuːlɪə/"))
+    by_symbol = {item.symbol: item for item in entries}
+    assert "θ" not in by_symbol
+    assert "ð" in by_symbol
+    assert "то же" not in by_symbol["ð"].description.casefold()
+    assert "кончик языка" in by_symbol["ð"].description.casefold()
+    assert "j" in by_symbol
+    assert "«й»" in by_symbol["j"].description

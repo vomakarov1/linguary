@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 _ED_VOICELESS_RE = re.compile(r"([pkfʃ]|tʃ)d$")
+_S_VOICELESS_RE = re.compile(r"([pkftθ])z$")
 _POSSESSIVE_SUFFIX_RE = re.compile(r"['’]s$")
 
 _VOICED_SD_ED_ERRATA: frozenset[str] = frozenset(
@@ -135,6 +136,8 @@ def _normalize_token(token: str, *, form: str | None) -> str:
         folded = form.strip().casefold()
         if folded.endswith("ed"):
             text = _fix_ed_voicing(text, folded)
+        elif folded.endswith("s"):
+            text = _S_VOICELESS_RE.sub(r"\1s", text)
     text = _shift_stress_to_onset(text)
     if "ˌ" not in text and _count_syllable_nuclei(text) <= 1:
         text = text.replace("ˈ", "")
