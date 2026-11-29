@@ -34,7 +34,7 @@ def capacity_call(app, fake, *, neighbours=True, max_calls=12, mixed=False):
     source.write_bytes(b'isolated synthetic source')
     with app.unit_of_work.transaction() as tx:
         tx.books.save(replace(tx.books.get('book-1'), source_epub_path=str(source)))
-        conditions = app.book_conditions.create(tx, tx.books.get('book-1'), 0, continue_legacy=True)
+        conditions = app.book_conditions.create(tx, tx.books.get('book-1'), 0)
         analysis = tx.analyses.get_for_section('book-1', section.id)
         run = tx.runs.active_for_book('book-1')
         unit = TranslationUnit.of_blocks(id='capacity-unit', blocks=blocks, plan=analysis.treatment_plan)

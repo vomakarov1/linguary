@@ -10,7 +10,7 @@ from threading import Event
 
 import httpx
 import pytest
-from web_scenario import BOOK_ID, SOURCE_TEXT, TRANSLATED_TEXT, continue_legacy, start_run, store_book
+from web_scenario import BOOK_ID, SOURCE_TEXT, TRANSLATED_TEXT, pin_conditions, start_run, store_book
 
 from linguary.adapters.config import AppSettings, LLMSettings, StorageSettings
 from linguary.adapters.runtime import ExecutorLock
@@ -128,7 +128,7 @@ def observe_tasks(app, monkeypatch):
 
 
 async def enqueue(app, scenario, index):
-    continue_legacy(app, scenario.book_id)
+    pin_conditions(app, scenario.book_id)
     tasks = await app.processing.start(scenario.book_id)
     return next(task for task in tasks if task.scope_id == scenario.section(index).id)
 

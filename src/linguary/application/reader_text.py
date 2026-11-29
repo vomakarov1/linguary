@@ -156,11 +156,6 @@ def _split_sentences(paragraph: str) -> list[str]:
     return [part.replace('\0', '.') for part in re.split(r'[.!?]+', protected) if part.strip()]
 
 
-def _sentence_count(paragraph: str) -> int:
-    """Count sentences without treating titles or initials as boundaries."""
-    return len(_split_sentences(paragraph))
-
-
 def _has_ungrammatical_present_for(sentence: str) -> bool:
     """Detect explicit Present Simple + `for <duration>` errors within one sentence."""
     normalized = sentence.translate(_APOSTROPHES)
@@ -199,23 +194,13 @@ def validate_a2_summary(
     source_texts: tuple[str, ...],
     source_language: str,
     language_detector: LanguageDetector,
-    require_parallel_russian: bool = False,
     narrative_summary: str | None = None,
 ) -> None:
     """Validate an A2 chapter summary.
 
-    By default requires a single source-language paragraph (no line breaks and
-    no Russian translation mixed in). Legacy frozen conditions with the old
-    two-paragraph prompt pass `require_parallel_russian=True`.
+    Requires a single source-language paragraph (no line breaks and no Russian
+    translation mixed in).
     """
-    if require_parallel_russian:
-        _validate_legacy_parallel_a2_summary(
-            body,
-            source_texts=source_texts,
-            source_language=source_language,
-            language_detector=language_detector,
-        )
-        return
     stripped = body.strip()
     paragraphs = [part.strip() for part in re.split(r'\r?\n[ \t]*\r?\n+', stripped)]
     non_empty = [part for part in paragraphs if part]
@@ -331,76 +316,6 @@ def validate_a2_summary(
                         'требуется пересказ строго по фактам главы'
                     ),
                 )
-
-
-def _validate_legacy_parallel_a2_summary(
-    body: str,
-    *,
-    source_texts: tuple[str, ...],
-    source_language: str,
-    language_detector: LanguageDetector,
-) -> None:
-    """Legacy two-paragraph EN + RU validation for frozen pre-migration BookConditions."""
-    paragraphs = [part.strip() for part in re.split(r'\r?\n[ \t]*\r?\n+', body.strip())]
-    if len(paragraphs) != 2 or not all(paragraphs):
-        bad_idx = (
-            1
-            if not paragraphs or not paragraphs[0]
-            else (2 if len(paragraphs) < 2 or not paragraphs[1] else 3)
-        )
-        non_empty = len([part for part in paragraphs if part])
-        raise ReaderTextError(
-            'a2_summary_requires_parallel_russian',
-            detail=(
-                f'абзац {bad_idx}: получено абзацев — {non_empty}, '
-                r'требуется двухабзацный формат EN\nRU через пустую строку '
-                '(абзац 1 — язык оригинала, абзац 2 — перевод на русский)'
-            ),
-        )
-    source_script = dominant_script(' '.join(source_texts))
-    summary_script = dominant_script(paragraphs[0])
-    if source_script is not None and summary_script != source_script:
-        raise ReaderTextError(
-            'a2_summary_requires_parallel_russian',
-            detail=(
-                'абзац 1: алфавит не совпадает с языком оригинала; '
-                r'требуется формат EN\nRU (абзац 1 — язык оригинала, абзац 2 — перевод на русский)'
-            ),
-        )
-    source_language_probability = language_detector.probability_for_language(
-        paragraphs[0], source_language
-    )
-    if (
-        source_language_probability is not None
-        and source_language_probability < _A2_SUMMARY_LANGUAGE_MIN_PROBABILITY
-    ):
-        raise ReaderTextError(
-            'a2_summary_requires_parallel_russian',
-            detail=(
-                f'абзац 1: текст не распознан как язык оригинала ({source_language}); '
-                r'требуется формат EN\nRU (абзац 1 — язык оригинала, абзац 2 — перевод на русский)'
-            ),
-        )
-    letters = [char for char in paragraphs[1] if char.isalpha()]
-    cyrillic = [char for char in letters if unicodedata.name(char, '').startswith('CYRILLIC ')]
-    if not letters or len(cyrillic) / len(letters) < 0.5:
-        raise ReaderTextError(
-            'a2_summary_requires_parallel_russian',
-            detail=(
-                'абзац 2: ожидается перевод на русский язык; '
-                r'требуется формат EN\nRU (абзац 1 — язык оригинала, абзац 2 — перевод на русский)'
-            ),
-        )
-    for index, paragraph in enumerate(paragraphs, start=1):
-        sentence_count = _sentence_count(paragraph)
-        if sentence_count > A2_SUMMARY_MAX_SENTENCES:
-            raise ReaderTextError(
-                'a2_summary_too_many_sentences',
-                detail=(
-                    f'абзац {index}: {sentence_count} предложений, '
-                    f'не больше {A2_SUMMARY_MAX_SENTENCES}'
-                ),
-            )
 
 
 class ReaderTextPolicy:

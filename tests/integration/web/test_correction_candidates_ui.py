@@ -32,7 +32,7 @@ from linguary.domain.recovery import CallAttempt
 from web_scenario import (
     SOURCE_TEXT,
     TRANSLATED_TEXT,
-    continue_legacy,
+    pin_conditions,
     start_run,
     store_book,
     translated_result,
@@ -53,7 +53,7 @@ def _seed_book_with_awaiting_human_candidate(
     b0, b1 = scenario.block_ids(0)
     r0 = translated_result(b0)
     r1 = translated_result(b1)
-    conditions = continue_legacy(application, scenario.book_id)
+    conditions = pin_conditions(application, scenario.book_id)
     start_run(application, scenario, results=(r0, r1))
     snapshot = correction_snapshot(application.settings)
     section_id = scenario.section(0).id

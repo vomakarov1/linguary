@@ -9,7 +9,7 @@ import socket
 
 import httpx
 import pytest
-from pipeline_support import exported_documents, exported_reading, source_text
+from pipeline_support import exported_documents, source_text
 from test_content_plan_pipeline import import_story, analysis_payload, processing_payload, BOOK
 
 from linguary.adapters.config import AppSettings, LLMSettings, StorageSettings
@@ -271,26 +271,12 @@ async def test_partial_book_and_review_do_not_export(tmp_path, defect):
 
 
 @pytest.mark.parametrize('profile', ['legacy-v1', 'content-plan-v2'])
-async def test_legacy_v1_v2_fixture_roundtrip(tmp_path, profile):
+async def test_legacy_v1_v2_profiles_rejected_fail_closed(tmp_path, profile):
+    from linguary.application.context_builder import ContextBuildError
+
     fake = SceneFake(profile)
-    app = make_app(tmp_path / 'data', fake, profile)
-    try:
-        document, _, run, _, source_sha = await prepare(app, fake)
-        await successful(app)
-        await app.start_export(BOOK)
-        await successful(app)
-        with app.unit_of_work.transaction() as tx:
-            results = tx.results.list_for_run(run.id)
-            assert len(results) == len(tuple(document.blocks()))
-        corrections = [r for r in fake.requests if r.kind == LLMResponseKind.CHAPTER_CORRECTION]
-        assert corrections and all(r.contract_version == 2 for r in corrections)
-        assert all(r.contract_version == (1 if profile == 'legacy-v1' else 2)
-                   for r in fake.requests if r.kind != LLMResponseKind.CHAPTER_CORRECTION)
-        visible = exported_reading(app.paths.export_epub(BOOK))
-        assert all(text in visible for text in STORY['blocks'])
-        assert hashlib.sha256(app.paths.source_epub(BOOK).read_bytes()).hexdigest() == source_sha
-    finally:
-        await app.aclose()
+    with pytest.raises(ContextBuildError):
+        make_app(tmp_path / 'data', fake, profile)
 
 
 def test_synthetic_reader_cases_retain_semantic_uncertainty():

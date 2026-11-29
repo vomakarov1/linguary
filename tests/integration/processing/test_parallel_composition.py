@@ -147,12 +147,14 @@ async def test_requests_per_minute_spaces_calls_of_all_workers(
 
 def choose_fixture_conditions(application, tmp_path):
     from dataclasses import replace
-    from linguary.application.use_cases.reset_processing import ChooseBookConditions
     source = tmp_path / 'isolated-source.epub'
     source.write_bytes(b'synthetic isolated fixture source')
     with application.unit_of_work.transaction() as transaction:
-        book = transaction.books.get(BOOK_ID)
-        transaction.books.save(replace(book, source_epub_path=str(source)))
-    ChooseBookConditions(application.book_conditions, application.book_runtime)(BOOK_ID,
-        action='continue_legacy', expected_revision=0,
-        settings_revision=application.runtime_settings.revision, confirmed=True)
+        book = replace(transaction.books.get(BOOK_ID), source_epub_path=str(source))
+        transaction.books.save(book)
+        conditions = application.book_conditions.create(
+            transaction, book, application.runtime_settings.revision
+        )
+        run = transaction.runs.active_for_book(BOOK_ID)
+        if run is not None and transaction.work.get_binding('run', run.id) is None:
+            transaction.work.bind('run', run.id, book_id=BOOK_ID, conditions_id=conditions.id)

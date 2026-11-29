@@ -435,10 +435,9 @@ def test_no_hidden_paid_reanalysis(tmp_path: Path) -> None:
     app = build_application(
         settings=AppSettings(
             storage=StorageSettings(data_root=str(tmp_path / "data")),
-            llm=LLMSettings(api_key="k", model="gpt-5-mini", staged_analysis=True, max_attempts=1),
+            llm=LLMSettings(api_key="k", model="gpt-5-mini", staged_analysis=False, max_attempts=1),
         ),
         llm_client=fake_llm,
-        content_plan_profile="legacy-v1",
     )
     try:
         doc = _make_doc("book-legacy", 1)

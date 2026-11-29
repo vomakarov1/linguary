@@ -194,7 +194,7 @@ class RuntimeSequence:
             with self._book_runtime.service.uow.transaction() as transaction:
                 binding = transaction.work.get_binding('task', task.id)
                 if binding is None:
-                    raise ConditionsError('legacy_choice_required')
+                    raise ConditionsError('conditions_unavailable')
             async with self._book_runtime.lease(binding['conditions_id'], self._name) as generation:
                 await getattr(generation, self._name).run_task(task)
             return

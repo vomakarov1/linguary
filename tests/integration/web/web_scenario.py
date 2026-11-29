@@ -358,20 +358,44 @@ def _book(*, book_id: str, title: str, status: BookStatus) -> BookRecord:
     )
 
 
-def continue_legacy(application, book_id=BOOK_ID):
-    """Explicit choice for tests that execute pre-existing historical projections."""
-    from linguary.application.use_cases.reset_processing import ChooseBookConditions
+def pin_conditions(application: Application, book_id: str = BOOK_ID):
+    """Pin v3 book conditions and bind pre-seeded runs/tasks for web fixtures."""
     with application.unit_of_work.transaction() as transaction:
         previous = transaction.work.latest_conditions(book_id)
-    if previous is None:
-        return ChooseBookConditions(application.book_conditions, application.book_runtime)(book_id,
-            action='continue_legacy', expected_revision=0, settings_revision=application.runtime_settings.revision,
-            confirmed=True)
-    return previous
+        if previous is None:
+            book = transaction.books.get(book_id)
+            assert book is not None
+            conditions = application.book_conditions.create(
+                transaction,
+                book,
+                application.runtime_settings.revision,
+            )
+        else:
+            conditions = previous
+        run = transaction.runs.active_for_book(book_id)
+        if run is not None and transaction.work.get_binding("run", run.id) is None:
+            transaction.work.bind("run", run.id, book_id=book_id, conditions_id=conditions.id)
+        for task in transaction.tasks.list_for_book(book_id):
+            if (
+                task.task_type
+                in {
+                    TaskType.ANALYZE_CHAPTER,
+                    TaskType.PROCESS_TRANSLATION_UNIT,
+                    TaskType.REGENERATE_BLOCK,
+                }
+                and transaction.work.get_binding("task", task.id) is None
+            ):
+                transaction.work.bind("task", task.id, book_id=book_id, conditions_id=conditions.id)
+        return conditions
 
 
-def bound_queue(application, book_id=BOOK_ID):
+def bound_queue(application: Application, book_id: str = BOOK_ID):
     from linguary.composition.book_runtime import BoundTaskQueue
-    conditions = continue_legacy(application, book_id)
-    return BoundTaskQueue(application.task_queue, application.book_conditions, conditions.id,
-                          application.task_queue._store._id_factory)
+
+    conditions = pin_conditions(application, book_id)
+    return BoundTaskQueue(
+        application.task_queue,
+        application.book_conditions,
+        conditions.id,
+        application.task_queue._store._id_factory,
+    )

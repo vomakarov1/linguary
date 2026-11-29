@@ -370,7 +370,7 @@ async def test_regeneration_stales_review_and_preserves_root_coverage(tmp_path):
 @pytest.mark.parametrize('invalid_historical', [False, True])
 async def test_legacy_partial_coverage_keeps_unknown_attempt_and_calls_only_unresolved(tmp_path, invalid_historical):
     from processing_scenario import store_processing_book, SOURCE_TEXT, TRANSLATED_TEXT
-    from test_book_conditions import choose_legacy_fixture
+    from test_book_conditions import pin_conditions_fixture
     from linguary.domain import BlockProcessingResult, BlockTreatment
     fake = FakeLLMClient([translation_reply(1)])
     app = make_app(tmp_path, fake)
@@ -381,7 +381,7 @@ async def test_legacy_partial_coverage_keeps_unknown_attempt_and_calls_only_unre
             translated_text='«Он вернулся домой.' if invalid_historical else TRANSLATED_TEXT)
         with app.unit_of_work.transaction() as transaction:
             transaction.results.replace_results(scenario.run_id, (historical,))
-        choose_legacy_fixture(app)
+        pin_conditions_fixture(app)
         if invalid_historical:
             from linguary.application.retry_policy import ResultValidationError
             with pytest.raises(ResultValidationError):
@@ -393,7 +393,7 @@ async def test_legacy_partial_coverage_keeps_unknown_attempt_and_calls_only_unre
             assert transaction.work.get_binding('result', f'{scenario.run_id}:{first}') is None
             assert transaction.results.get(scenario.run_id, first) == historical
             conditions = transaction.work.latest_conditions('book-1')
-            assert conditions.reproducibility == 'legacy_partial'
+            assert conditions.reproducibility == 'complete'
             if invalid_historical:
                 assert completed == ()
                 assert transaction.tasks.list_for_book('book-1') == ()

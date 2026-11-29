@@ -727,7 +727,7 @@ class ContextBuilder:
         max_accumulated_candidates: int = DEFAULT_MAX_ACCUMULATED_CANDIDATES,
         regeneration_context_blocks: int = DEFAULT_REGENERATION_CONTEXT_BLOCKS,
         language_notes_per_chapter: int = 8,
-        content_plan_profile: str = "legacy-v1",
+        content_plan_profile: str = "content-plan-v3",
         max_unit_source_chars: int = 8000,
         reader_level: str = "b2",
         prompt_templates: Mapping[str, Any] | None = None,
@@ -735,31 +735,26 @@ class ContextBuilder:
         nonbinding_suggestions: Iterable[TermConcept | GlossaryCandidate] = (),
         name_translation_policy: NameTranslationPolicy | Mapping[str, object] | None = None,
     ) -> None:
-        if content_plan_profile not in {"legacy-v1", "content-plan-v2", "content-plan-v3"}:
+        if content_plan_profile != "content-plan-v3":
             raise ContextBuildError("неизвестный профиль содержательного плана")
         if max_unit_source_chars < 1:
             raise ContextBuildError("предел размера группы должен быть положительным")
         self._max_unit_source_chars = max_unit_source_chars
-        self._content_plan_profile = content_plan_profile
+        self._content_plan_profile = "content-plan-v3"
         self._reader_level = reader_level.strip().lower()
         self._prompt_templates = MappingProxyType(dict(prompt_templates or {}))
         if prompt_templates is not None:
             try:
                 validate_prompt_pack_version(
                     self._prompt_templates,
-                    effective_profile=content_plan_profile,
+                    effective_profile=self._content_plan_profile,
                 )
             except ValueError as exc:
                 raise ContextBuildError(str(exc)) from None
         contract_marker = self._prompt_templates.get('analysis_contract_version')
         if contract_marker is not None and (type(contract_marker) is not int or contract_marker != 5):
             raise ContextBuildError('неизвестная версия контракта анализа')
-        if contract_marker == 5 and content_plan_profile != 'content-plan-v3':
-            raise ContextBuildError('контракт анализа v5 требует план v3')
-        self._analysis_contract_version = (contract_marker if contract_marker is not None else
-            (5 if prompt_templates is None and content_plan_profile == 'content-plan-v3' else
-             (3 if content_plan_profile == 'content-plan-v3' else
-              (2 if content_plan_profile == 'content-plan-v2' else 1))))
+        self._analysis_contract_version = 5
         saved_policy = self._prompt_templates.get('name_translation_policy')
         self._name_translation_policy = _name_policy(name_translation_policy if name_translation_policy is not None else saved_policy)
         self._user_decisions = tuple(user_decisions)
@@ -1580,22 +1575,19 @@ class ContextBuilder:
             alias: source_text_for_model(block)
             for alias, block in zip(aliases, blocks, strict=True)
         }
-        candidate = self._content_plan_profile in {"content-plan-v2", "content-plan-v3"}
-        version = 3 if self._content_plan_profile == "content-plan-v3" else (2 if candidate else 1)
         effective_per_chapter = chapter_note_limit(section, self._language_notes_per_chapter)
         note_limit = effective_per_chapter if language_notes_limit is None else min(language_notes_limit, effective_per_chapter)
-        note_groups = self._analysis_note_groups(section, blocks) if candidate else ()
+        note_groups = self._analysis_note_groups(section, blocks)
         if self._english_help:
             before_you_read_limit = 0
             note_limit = 0
             note_groups = ()
-        if candidate and section.is_notes_only:
+        if section.is_notes_only:
             before_you_read_limit = 0
         limit_lines = ()
-        if candidate and not self._english_help:
+        if not self._english_help:
             a2_no_byr = (
-                version == 3
-                and self._reader_level.strip().lower() == "a2"
+                self._reader_level.strip().lower() == "a2"
                 and not self._english_help
             )
             note_budget_line = (
@@ -1620,7 +1612,7 @@ class ContextBuilder:
             note_limits_by_block={b.id: 0 if self._english_help else (min(2, notes_budget(unit_chars=len(b.text), chapter_chars=chapter_chars, per_chapter=effective_per_chapter)) if effective_per_chapter else 0) for b in blocks},
             section_id=section.id,
             request=LLMRequest.for_chapter_analysis(
-                contract_version=self._analysis_contract_version if version == 3 else version,
+                contract_version=self._analysis_contract_version,
                 name_translation_policy_version=self._name_translation_policy.version if self._name_translation_policy else None,
                 instructions=instructions,
                 input_text=self._chapter_input(
@@ -3104,22 +3096,20 @@ def snapshot_prompt_templates(
     source_language,
     target_language,
     reader_level,
-    profile="legacy-v1",
+    profile="content-plan-v3",
     english_help=False,
     name_translation_policy=None,
     pronunciation_help_enabled=False,
-    validators_version=1,
+    validators_version=3,
     analysis_contract_version: Any = _UNSET,
     prompt_pack_version: int | None = None,
 ):
     """Render immutable v9 instruction templates without book text or secrets."""
+    if profile != "content-plan-v3":
+        raise ContextBuildError("неизвестный профиль содержательного плана")
     if analysis_contract_version is _UNSET:
-        analysis_contract_version = 5 if profile == "content-plan-v3" else None
-    if analysis_contract_version is not None and (
-        type(analysis_contract_version) is not int or analysis_contract_version != 5
-        or not (profile == 'content-plan-v3' or
-                (profile == 'legacy-v1' and reader_level == 'a2' and validators_version == 4 and not english_help))
-    ):
+        analysis_contract_version = 5
+    if type(analysis_contract_version) is not int or analysis_contract_version != 5:
         raise ContextBuildError('неизвестная версия контракта анализа')
     if prompt_pack_version is not None and (
         type(prompt_pack_version) is not int or prompt_pack_version != 2

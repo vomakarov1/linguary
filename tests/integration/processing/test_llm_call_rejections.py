@@ -1,7 +1,7 @@
 """Rejected validation reply is linked to the model call."""
 
 from __future__ import annotations
-from test_book_conditions import choose_legacy_fixture
+from test_book_conditions import pin_conditions_fixture
 
 import json
 from dataclasses import replace
@@ -49,6 +49,13 @@ def _analysis_reply(aliases: tuple[str, ...]) -> FakeReply:
         ],
         "before_you_read": [],
         "chapter_summary": "Краткая сводка главы.",
+        "content_plan": {
+            "version": 3,
+            "profile": "content-plan-v3",
+            "difficulties": [],
+            "before_you_read_evidence": [],
+            "context_facts": [],
+        },
     }, ensure_ascii=False))
 
 
@@ -71,7 +78,7 @@ async def test_rejected_translation_logged_unsuccessful_with_reason(
     )
     try:
         scenario = store_processing_book(application.unit_of_work)
-        choose_legacy_fixture(application)
+        pin_conditions_fixture(application)
         await application.processing.start(BOOK_ID)
         await drain_tasks(application)
         with application.unit_of_work.transaction() as transaction:
@@ -156,7 +163,7 @@ async def test_retry_instruction_uses_alias_and_keeps_rejection_log(
         scenario = store_processing_book(
             application.unit_of_work, chapters=(('"We shall return." He left.',),)
         )
-        choose_legacy_fixture(application)
+        pin_conditions_fixture(application)
         await application.processing.start(BOOK_ID)
         await drain_tasks(application)
         assert client.call_count == 2

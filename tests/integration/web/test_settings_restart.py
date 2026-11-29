@@ -8,7 +8,7 @@ from dataclasses import replace
 
 import httpx
 import pytest
-from web_scenario import BOOK_ID, SOURCE_TEXT, TRANSLATED_TEXT, continue_legacy, start_run, store_book
+from web_scenario import BOOK_ID, SOURCE_TEXT, TRANSLATED_TEXT, pin_conditions, start_run, store_book
 
 from linguary.adapters.config import AppSettings, LLMSettings, StorageSettings
 from linguary.adapters.llm import FakeLLMClient, FakeReply
@@ -148,7 +148,7 @@ async def test_unconfigured_llm_can_be_configured_without_restart(tmp_path, monk
         assert_key_is_private(configured, "saved-secret")
         assert fake.call_count == 0
         scenario = store_book(app, status=BookStatus.PROCESSING, chapters=((SOURCE_TEXT,),))
-        continue_legacy(app)
+        pin_conditions(app)
         start_run(app, scenario)
         (task,) = await app.processing.start(BOOK_ID)
         await asyncio.wait_for(completed.wait(), 5)

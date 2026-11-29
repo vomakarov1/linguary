@@ -150,8 +150,6 @@ type Sleep = Callable[[float], Awaitable[None]]
 #: Factory for IDs of persisted analysis records.
 type IdFactory = Callable[[], str]
 
-_UNSET = object()
-
 _A2_VOCAB_NAME_TYPES = frozenset({
     ConceptType.PERSON,
     ConceptType.PLACE,
@@ -511,27 +509,6 @@ class AnalyzeChapter:
             usage,
         )
 
-    def _should_enforce_v7_name_policy(
-        self,
-        command: AnalyzeChapterCommand,
-        *,
-        conditions: object = _UNSET,
-    ) -> bool:
-        """Whether cached narrative validation must enforce V7 name-translation policy checks."""
-        resolved_conditions = conditions
-        if resolved_conditions is _UNSET:
-            with self._unit_of_work.transaction() as tx:
-                work = getattr(tx, 'work', None)
-                resolved_conditions = work.latest_conditions(command.book_id) if work else None
-        conditions_payload = getattr(resolved_conditions, 'payload', None)
-        if resolved_conditions is not None and isinstance(conditions_payload, Mapping):
-            versions = conditions_payload.get('versions')
-            if isinstance(versions, Mapping):
-                prompts_version = versions.get('prompts')
-                if isinstance(prompts_version, int) and prompts_version < 7:
-                    return False
-        return True
-
     def _narrative_max_fragment_blocks(self) -> int:
         """Maximum blocks per narrative fragment scaled by output token budget."""
         return min(self._max_fragment_blocks, max(20, self._max_output_tokens // 650))
@@ -635,8 +612,7 @@ class AnalyzeChapter:
                 narrative, scenes, facts = merge_narrative_fragments(
                     narrative_parts, section_blocks=section.ordered_blocks
                 )
-                enforce_v7 = self._should_enforce_v7_name_policy(command, conditions=conditions)
-                merged_name_policy = self._name_translation_policy if enforce_v7 else None
+                merged_name_policy = self._name_translation_policy
                 ordered_block_ids = tuple(aliases)
                 mandatory_facts = glossary_context_constraints(concepts)
                 try:
@@ -650,7 +626,7 @@ class AnalyzeChapter:
                         language_detector=self._language_detector,
                         known_names=known_names,
                         name_translation_policy=merged_name_policy,
-                        enforce_strict_gender_subject=enforce_v7,
+                        enforce_strict_gender_subject=True,
                     )
                 except AnalysisMergeError as error:
                     if (
@@ -677,7 +653,7 @@ class AnalyzeChapter:
                         language_detector=self._language_detector,
                         known_names=known_names,
                         name_translation_policy=merged_name_policy,
-                        enforce_strict_gender_subject=enforce_v7,
+                        enforce_strict_gender_subject=True,
                     )
                     narrative = downgraded
             except (AnalysisMergeError, DomainError, ResultValidationError):
@@ -706,8 +682,6 @@ class AnalyzeChapter:
         else:
             if saved.attempt_id is not None and saved.conditions_id == expected_conditions_id:
                 self._staged_attempt_ids.set((*self._staged_attempt_ids.get(), saved.attempt_id))
-            enforce_v7 = self._should_enforce_v7_name_policy(command, conditions=conditions)
-            cached_name_policy = self._name_translation_policy if enforce_v7 else None
             scenes, facts = validate_narrative_response(narrative, aliases, texts, visible,
                 ordered_block_ids=tuple(aliases), is_notes_only=is_notes_only,
                 mandatory_facts=glossary_context_constraints(concepts),
@@ -716,8 +690,8 @@ class AnalyzeChapter:
                 target_language=document.target_language,
                 language_detector=self._language_detector,
                 known_names=known_names,
-                name_translation_policy=cached_name_policy,
-                enforce_strict_gender_subject=enforce_v7)
+                name_translation_policy=self._name_translation_policy,
+                enforce_strict_gender_subject=True)
         self._notify_narrative_ready(command.book_id, document, section)
         await self._notify_narrative_persisted(
             command.book_id, section.id, expected_conditions_id
@@ -951,7 +925,6 @@ class AnalyzeChapter:
             validate_a2_summary(pedagogical.reader_chapter_summary or '',
                 source_texts=tuple(b.text for b in blocks), source_language=document.source_language,
                 language_detector=self._language_detector,
-                require_parallel_russian=self._a2_summary_requires_parallel_russian(),
                 narrative_summary=narrative.chapter_summary)
         mandatory_facts = glossary_context_constraints((*concepts, *user_decisions))
         payload = combine_staged_analysis_responses(
@@ -974,16 +947,6 @@ class AnalyzeChapter:
             id_factory=self._id_factory, name_translation_policy=self._name_translation_policy,
             conditions_id=self._conditions_id)
         return replace(analysis, content_plan=plan, scenes=tuple(scenes))
-
-    def _a2_summary_requires_parallel_russian(self) -> bool:
-        """Preserve legacy two-paragraph validation for books with frozen old prompt templates."""
-        templates = getattr(self._context_builder, "_prompt_templates", None)
-        if not isinstance(templates, Mapping):
-            return False
-        return any(
-            isinstance(value, str) and "ровно два абзаца" in value
-            for value in templates.values()
-        )
 
     def _byr_enabled(self, context: ChapterAnalysisContext) -> bool:
         limit = context.before_you_read_limit
@@ -1219,8 +1182,7 @@ class AnalyzeChapter:
                 incremental_merge_conflict = False
                 if is_narrative:
                     _ensure_candidates_single_script(payload, _context)
-                    enforce_v7 = not from_cache or self._should_enforce_v7_name_policy(command)
-                    name_policy = self._name_translation_policy if enforce_v7 else None
+                    name_policy = self._name_translation_policy
                     frag_texts = {b.id: b.text for b in _fragment.blocks}
                     try:
                         resolved_narrative = validate_narrative_response(
@@ -1237,7 +1199,7 @@ class AnalyzeChapter:
                             language_detector=self._language_detector,
                             known_names=_fragment_known_names,
                             name_translation_policy=name_policy,
-                            enforce_strict_gender_subject=enforce_v7,
+                            enforce_strict_gender_subject=True,
                         )
                     except AnalysisMergeError as error:
                         if (
@@ -1268,7 +1230,7 @@ class AnalyzeChapter:
                             language_detector=self._language_detector,
                             known_names=_fragment_known_names,
                             name_translation_policy=name_policy,
-                            enforce_strict_gender_subject=enforce_v7,
+                            enforce_strict_gender_subject=True,
                         )
                         payload = downgraded
                     return payload, resolved_narrative
@@ -1279,7 +1241,6 @@ class AnalyzeChapter:
                     validate_a2_summary(payload.reader_chapter_summary or '',
                         source_texts=tuple(b.text for b in _fragment.blocks), source_language=document.source_language,
                         language_detector=self._language_detector,
-                        require_parallel_russian=self._a2_summary_requires_parallel_russian(),
                         narrative_summary=narrative.chapter_summary)
                 _ensure_plan_covers_chapter(combined, _context)
                 resolved_plan = self._validate_pedagogical(combined, _context, _fragment.blocks)
@@ -1655,15 +1616,13 @@ class AnalyzeChapter:
     def _front_matter_analysis(
         self, section: DocumentSection, blocks: Sequence[DocumentBlock], *, id: str
     ) -> ChapterAnalysis:
-        profile = getattr(self._context_builder, "_content_plan_profile", "legacy-v1")
-        reader_level = getattr(self._context_builder, "_reader_level", "")
-        plan = None
-        if profile == "content-plan-v3":
-            plan = ContentPlan(version=3, profile="content-plan-v3", difficulties=(), before_you_read_evidence=(), context_facts=())
-        elif profile == "content-plan-v2":
-            plan = ContentPlan(version=2, profile="content-plan-v2", difficulties=(), before_you_read_evidence=(), context_facts=())
-        elif reader_level == "a2":
-            plan = ContentPlan(version=3, profile="content-plan-v3", difficulties=(), before_you_read_evidence=(), context_facts=())
+        plan = ContentPlan(
+            version=3,
+            profile="content-plan-v3",
+            difficulties=(),
+            before_you_read_evidence=(),
+            context_facts=(),
+        )
         return ChapterAnalysis.create(
             id=id,
             section_id=section.id,
@@ -2096,7 +2055,6 @@ class AnalyzeChapter:
                                 source_texts=tuple(block.text for block in blocks),
                                 source_language=source_language,
                                 language_detector=self._language_detector,
-                                require_parallel_russian=self._a2_summary_requires_parallel_russian(),
                             )
                         if request.contract_version in {3, 5}:
                             record_reader_warnings(self._unit_of_work, response,
@@ -2673,11 +2631,6 @@ class ChapterAnalysisSequence:
         """First chapter in reading order for which no analysis exists yet."""
         ids = self._unanalyzed_section_ids(book_id)
         return ids[0] if ids else None
-
-    async def _enqueue_next(self, book_id: str) -> ProcessingTask | None:
-        """Enqueues the next unanalyzed chapter task or completes analysis (legacy alias)."""
-        tasks = await self._enqueue_all(book_id)
-        return tasks[0] if tasks else None
 
     def _begin_analysis(self, book_id: str) -> None:
         """Transitions book to `ANALYZING` (ALG-06)."""

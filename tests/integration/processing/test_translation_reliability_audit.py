@@ -230,7 +230,7 @@ def _open_library(app, texts):
     with app.unit_of_work.transaction() as tx:
         book = replace(tx.books.get("book-1"), source_epub_path=str(source))
         tx.books.save(book)
-        conditions = app.book_conditions.create(tx, tx.books.get("book-1"), 0, continue_legacy=True)
+        conditions = app.book_conditions.create(tx, tx.books.get("book-1"), 0)
         versions = dict(conditions.payload["versions"])
     return scenario, conditions, versions
 

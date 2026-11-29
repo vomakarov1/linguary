@@ -141,13 +141,13 @@ __all__ = [
 
 
 class ChooseBookConditions:
-    """Explicitly continue historical work or atomically start a new analysis revision."""
+    """Atomically pin new book conditions and reset book state for reanalysis."""
     def __init__(self, service, resolver):
         self.service, self.resolver = service, resolver
 
     def __call__(self, book_id, *, action, expected_revision, settings_revision, confirmed, english_help=False, reader_level=None, pronunciation_help_enabled=False, pronunciation_variant=None, seed_first_chapter=None):
         from linguary.application.book_conditions import ConditionsError, BookConditionsService
-        if confirmed is not True or action not in {'continue_legacy', 'reanalyze'}:
+        if confirmed is not True or action != 'reanalyze':
             raise ConditionsError('invalid_conditions_choice')
         with self.service.uow.transaction() as transaction:
             book = transaction.books.get(book_id)
@@ -156,52 +156,39 @@ class ChooseBookConditions:
             previous = transaction.work.latest_conditions(book_id)
             if (0 if previous is None else previous.revision) != expected_revision:
                 raise ConditionsError('conditions_revision_conflict')
-            if action == 'continue_legacy' and previous is not None:
-                raise ConditionsError('conditions_already_selected')
             if book.status.value in {'IMPORTING', 'FAILED'}:
                 raise ConditionsError('invalid_book_state')
             conditions = self.service.create(transaction, book, settings_revision,
-                reproducibility='legacy_partial' if action == 'continue_legacy' else 'complete',
-                english_help=english_help if action == 'reanalyze' else False, reader_level=reader_level,
-                continue_legacy=action == 'continue_legacy',
-                pronunciation_help_enabled=pronunciation_help_enabled if action == 'reanalyze' else False,
-                pronunciation_variant=pronunciation_variant if action == 'reanalyze' else None,
-                seed_first_chapter=seed_first_chapter if action == 'reanalyze' else None)
+                reproducibility='complete',
+                english_help=english_help, reader_level=reader_level,
+                pronunciation_help_enabled=pronunciation_help_enabled,
+                pronunciation_variant=pronunciation_variant,
+                seed_first_chapter=seed_first_chapter)
             # Validate the complete executable route before committing any revision.
             self.resolver.settings_for(conditions)
             run = transaction.runs.active_for_book(book_id)
-            if action == 'reanalyze':
-                for analysis in transaction.analyses.list_for_book(book_id):
-                    binding = transaction.work.get_binding('analysis', analysis.id)
-                    BookConditionsService.archive_analysis(transaction, book_id, analysis,
-                        binding['conditions_id'] if binding else None,
-                        binding['attempt_id'] if binding else None)
-                if run is not None:
-                    _archive_run_results(transaction, book_id, run)
-                    transaction.work.invalidate_run_coverage(book_id, run.id)
-                    transaction.work.stale_reviews(book_id)
-                    transaction.work.delete_correction_checks(run.id)
-                    transaction.runs.delete(run.id)
-                transaction.analyses.delete_for_book(book_id)
-                revoke_active_in_transaction(
-                    transaction,
-                    book_id,
-                    reason_code=IllustrationReasonCode.SOURCE_CHANGED.value,
-                )
-                for task in transaction.tasks.list_for_book(book_id):
-                    if task.task_type in {TaskType.ANALYZE_CHAPTER, TaskType.PROCESS_TRANSLATION_UNIT, TaskType.REGENERATE_BLOCK, TaskType.CHAPTER_CORRECTION, TaskType.EXPORT_BOOK}:
-                        transaction.tasks.delete(task.id)
-                transaction.books.save(replace(book, status=apply_book_event(book.status, BookEvent.REANALYSIS_CONFIRMED),
-                                               export_validation_status=None))
-            else:
-                # Bind only future execution; old analyses and results stay unknown.
-                if run is not None:
-                    transaction.work.bind('run', run.id, book_id=book_id, conditions_id=conditions.id,
-                        payload={'schema_version': 1, 'legacy_partial': True})
-                for task in transaction.tasks.list_for_book(book_id):
-                    if task.task_type in {TaskType.ANALYZE_CHAPTER, TaskType.PROCESS_TRANSLATION_UNIT, TaskType.REGENERATE_BLOCK}:
-                        transaction.work.bind('task', task.id, book_id=book_id, conditions_id=conditions.id,
-                            payload={'schema_version': 1, 'legacy_partial': True})
+            for analysis in transaction.analyses.list_for_book(book_id):
+                binding = transaction.work.get_binding('analysis', analysis.id)
+                BookConditionsService.archive_analysis(transaction, book_id, analysis,
+                    binding['conditions_id'] if binding else None,
+                    binding['attempt_id'] if binding else None)
+            if run is not None:
+                _archive_run_results(transaction, book_id, run)
+                transaction.work.invalidate_run_coverage(book_id, run.id)
+                transaction.work.stale_reviews(book_id)
+                transaction.work.delete_correction_checks(run.id)
+                transaction.runs.delete(run.id)
+            transaction.analyses.delete_for_book(book_id)
+            revoke_active_in_transaction(
+                transaction,
+                book_id,
+                reason_code=IllustrationReasonCode.SOURCE_CHANGED.value,
+            )
+            for task in transaction.tasks.list_for_book(book_id):
+                if task.task_type in {TaskType.ANALYZE_CHAPTER, TaskType.PROCESS_TRANSLATION_UNIT, TaskType.REGENERATE_BLOCK, TaskType.CHAPTER_CORRECTION, TaskType.EXPORT_BOOK}:
+                    transaction.tasks.delete(task.id)
+            transaction.books.save(replace(book, status=apply_book_event(book.status, BookEvent.REANALYSIS_CONFIRMED),
+                                           export_validation_status=None))
             set_book_paused = getattr(transaction.work, 'set_book_paused', None)
             if set_book_paused is not None:
                 set_book_paused(book_id, conditions.id, False)

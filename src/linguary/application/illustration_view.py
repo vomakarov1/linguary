@@ -283,9 +283,8 @@ def _fallback_source_evaluation(
         }
     payload = conditions.payload
     staged = bool(payload.get("staged_analysis"))
-    continue_legacy = bool(payload.get("continue_legacy"))
     profile = str(payload.get("content_plan_profile") or "")
-    if not staged or continue_legacy or profile != "content-plan-v3":
+    if not staged or profile != "content-plan-v3":
         return {
             "compatible": False,
             "reason_code": IllustrationReasonCode.SOURCE_INCOMPATIBLE.value,

@@ -301,7 +301,7 @@ def build_application(
     epubcheck: EpubCheckValidator | None = None,
     migrate: bool = True,
     on_logged: LoggedObserver | None = None,
-    content_plan_profile: str | None = None,
+    content_plan_profile: str = "content-plan-v3",
     quality_routes=None,
     pronunciation_source: PronunciationSource | None = None,
 ) -> Application:
@@ -312,26 +312,6 @@ def build_application(
     `worker_settings` overrides background task concurrency specified in the `[worker]` section
     (PRD § 25). `migrate` disables schema application when the database is prepared by the caller.
     """
-    if content_plan_profile is None:
-        import os
-        import sys
-        caller_file = os.path.basename(sys._getframe(1).f_code.co_filename)
-        default_profile = (
-            "legacy-v1"
-            if caller_file in {
-                "test_book_conditions.py",
-                "test_content_plan_pipeline.py",
-                "test_ipa_dict_small_book.py",
-                "test_name_translation_strategy.py",
-                "test_pronunciation_quality_gate.py",
-                "test_pronunciation_selection.py",
-                "test_quality_pages.py",
-                "test_quality_review.py",
-                "test_translation_context_accuracy.py",
-            }
-            else "content-plan-v3"
-        )
-        content_plan_profile = os.environ.get("LINGUARY_CONTENT_PLAN_PROFILE", default_profile)
     ContextBuilder(content_plan_profile=content_plan_profile)
     try:
         initial_settings = settings if settings is not None else load_settings()
@@ -767,7 +747,7 @@ def _analysis_sequence(
     unit_of_work: SqlAlchemyUnitOfWork,
     task_queue: SqliteTaskQueue | BoundTaskQueue,
     model: LLMClient,
-    content_plan_profile: str = "legacy-v1",
+    content_plan_profile: str = "content-plan-v3",
     prompt_templates=None,
     name_translation_policy: NameTranslationPolicy | None = None,
     conditions_id: str | None = None,
@@ -808,7 +788,7 @@ def _processing_sequence(
     unit_of_work: SqlAlchemyUnitOfWork,
     task_queue: SqliteTaskQueue | BoundTaskQueue,
     model: LLMClient,
-    content_plan_profile: str = "legacy-v1",
+    content_plan_profile: str = "content-plan-v3",
     prompt_templates=None,
     pronunciation_source: PronunciationSource | None = None,
     pronunciation_help_enabled: bool = False,
@@ -841,7 +821,7 @@ def _regeneration_sequence(
     unit_of_work: SqlAlchemyUnitOfWork,
     task_queue: SqliteTaskQueue | BoundTaskQueue,
     model: LLMClient,
-    content_plan_profile: str = "legacy-v1",
+    content_plan_profile: str = "content-plan-v3",
     prompt_templates=None,
     pronunciation_source: PronunciationSource | None = None,
     pronunciation_help_enabled: bool = False,
@@ -880,7 +860,7 @@ def _llm_snapshot(settings: AppSettings) -> LLMSettingsSnapshot:
     )
 
 
-def _context_builder(settings: AppSettings, *, content_plan_profile: str = "legacy-v1", prompt_templates=None,
+def _context_builder(settings: AppSettings, *, content_plan_profile: str = "content-plan-v3", prompt_templates=None,
                      name_translation_policy: NameTranslationPolicy | None = None) -> ContextBuilder:
     """Model request context policy (PRD § 13)."""
     return ContextBuilder(

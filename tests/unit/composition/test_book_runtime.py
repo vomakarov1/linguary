@@ -586,28 +586,25 @@ def test_old_v3_conditions_keep_single_pass_without_new_templates_or_settings():
     assert pinned.llm.effective_analysis_pass_model('pedagogical') == 'gpt-test'
 
 
-def test_conditions_payload_disables_staged_analysis_for_non_v3_profile():
+def test_conditions_payload_rejects_non_v3_profile():
     settings = replace(
         _make_settings(),
         llm=replace(_make_settings().llm, staged_analysis=True),
     )
     book = SimpleNamespace(source_language="en", target_language="ru")
-    legacy_payload = conditions_payload(book, settings, 1, "legacy-v1")
-    v2_payload = conditions_payload(book, settings, 1, "content-plan-v2")
+    for bad_profile in ("legacy-v1", "content-plan-v2"):
+        with pytest.raises(ConditionsError, match="conditions_unavailable"):
+            conditions_payload(book, settings, 1, bad_profile)
     v3_payload = conditions_payload(book, settings, 1, "content-plan-v3")
-    assert legacy_payload["staged_analysis"] is False
-    assert v2_payload["staged_analysis"] is False
     assert v3_payload["staged_analysis"] is True
 
 
 def test_new_conditions_use_v9_versions_and_reject_mismatched_versions():
     from linguary.adapters.config.settings import ReadingSettings
     from linguary.application.book_conditions import (
-        A2_CONTENT_PLAN_VERSIONS,
         A2_CONTENT_PLAN_V9_VERSIONS,
         payload_digest,
     )
-    from linguary.application.context_builder import snapshot_prompt_templates
     from linguary.application.recovery import RecoveryError
     from linguary.application.translation_compatibility import _verify_conditions
     from linguary.composition.book_runtime import effective_content_plan_profile
@@ -626,16 +623,6 @@ def test_new_conditions_use_v9_versions_and_reject_mismatched_versions():
     }
     assert v3_payload["prompt_templates"]["analysis_contract_version"] == 5
     assert v3_payload["prompt_templates"]["prompt_pack_version"] == 2
-
-    legacy_b2_payload = conditions_payload(book, settings, 1, "legacy-v1")
-    assert legacy_b2_payload["versions"] == {
-        "runtime": 1,
-        "context_builder": 1,
-        "validators": 1,
-        "schemas": 1,
-        "prompts": 1,
-    }
-    assert "analysis_contract_version" not in legacy_b2_payload["prompt_templates"]
 
     def make_cond(payload: dict) -> BookConditions:
         return BookConditions(
@@ -679,44 +666,35 @@ def test_new_conditions_use_v9_versions_and_reject_mismatched_versions():
     check_compat(make_cond(v3_payload), expected_profile="content-plan-v3")
     v3_a2_settings = replace(settings, reading=ReadingSettings(reader_level="a2"))
     v3_a2_payload = conditions_payload(book, v3_a2_settings, 1, "content-plan-v3")
-    v3_a2_payload["versions"]["validators"] = 4
+    v3_a2_payload["versions"] = dict(A2_CONTENT_PLAN_V9_VERSIONS)
     check_compat(make_cond(v3_a2_payload), expected_profile="content-plan-v3")
 
-    # 2. A2 on legacy-v1: v9 and v3
-    legacy_a2_base = conditions_payload(book, v3_a2_settings, 1, "legacy-v1")
-    a2_v9_templates = snapshot_prompt_templates(
-        source_language="en",
-        target_language="ru",
-        reader_level="a2",
-        profile="legacy-v1",
-        validators_version=4,
-        name_translation_policy={"version": 1, "strategy": "sound"},
-        analysis_contract_version=5,
-    )
-    a2_payload = thaw(legacy_a2_base)
-    a2_payload["versions"] = dict(A2_CONTENT_PLAN_V9_VERSIONS)
-    a2_payload["prompt_templates"] = a2_v9_templates
-    a2_payload["prompt_sha256"] = payload_digest(a2_v9_templates)
-    check_compat(make_cond(a2_payload), expected_profile="content-plan-v3")
+    # 2. Legacy/v2 profiles and pre-v9 snapshots are rejected fail-closed.
+    for bad_payload in (
+        {**thaw(v3_payload), "profile": "legacy-v1"},
+        {**thaw(v3_payload), "profile": "content-plan-v2"},
+        {**thaw(v3_a2_payload), "profile": "legacy-v1"},
+        {
+            **thaw(v3_payload),
+            "prompt_templates": {
+                k: v for k, v in thaw(v3_payload["prompt_templates"]).items()
+                if k != "analysis_contract_version"
+            },
+        },
+    ):
+        bad_payload["prompt_sha256"] = payload_digest(bad_payload["prompt_templates"])
+        bad_cond = make_cond(bad_payload)
+        resolver = BookRuntimeResolver(
+            _make_service(bad_cond),
+            SimpleNamespace(current=SimpleNamespace(settings=settings)),
+            None,
+        )
+        with pytest.raises(ConditionsError, match="conditions_unavailable"):
+            effective_content_plan_profile(bad_cond)
+        with pytest.raises(ConditionsError, match="conditions_unavailable"):
+            resolver.settings_for(bad_cond)
 
-    a2_v3_templates = snapshot_prompt_templates(
-        source_language="en",
-        target_language="ru",
-        reader_level="a2",
-        profile="legacy-v1",
-        validators_version=4,
-        analysis_contract_version=None,
-    )
-    a2_v3_payload = thaw(legacy_a2_base)
-    a2_v3_payload["versions"] = dict(A2_CONTENT_PLAN_VERSIONS)
-    a2_v3_payload["prompt_templates"] = a2_v3_templates
-    a2_v3_payload["prompt_sha256"] = payload_digest(a2_v3_templates)
-    check_compat(make_cond(a2_v3_payload), expected_profile="content-plan-v3")
-
-    # 3. B2 legacy-v1 remains valid
-    check_compat(make_cond(legacy_b2_payload), expected_profile="legacy-v1")
-
-    # 4. Retired/mismatched versions (v5..v8 or mixed pairs) are rejected
+    # 3. Retired/mismatched versions (v5..v8 or mixed pairs) are rejected
     for bad_versions in (
         {"runtime": 1, "context_builder": 3, "validators": 3, "schemas": 5, "prompts": 5},
         {"runtime": 1, "context_builder": 4, "validators": 3, "schemas": 5, "prompts": 6},
@@ -769,19 +747,25 @@ def test_effective_content_plan_profile_rejects_retired_or_invalid_versions_and_
 
     settings = replace(_make_settings(), reading=ReadingSettings(reader_level="a2"))
     book = SimpleNamespace(source_language="en", target_language="ru")
-    base_payload = conditions_payload(book, settings, 1, "legacy-v1")
+    base_payload = conditions_payload(book, settings, 1, "content-plan-v3")
     a2_v9_templates = snapshot_prompt_templates(
         source_language="en",
         target_language="ru",
         reader_level="a2",
-        profile="legacy-v1",
+        profile="content-plan-v3",
         validators_version=4,
         name_translation_policy={"version": 1, "strategy": "sound"},
         analysis_contract_version=5,
     )
 
-    def make_legacy_a2(versions: dict[str, int], *, marker: object = 5) -> BookConditions:
+    def make_a2(
+        versions: dict[str, int],
+        *,
+        marker: object = 5,
+        profile: str = "content-plan-v3",
+    ) -> BookConditions:
         payload = thaw(base_payload)
+        payload["profile"] = profile
         payload["versions"] = dict(versions)
         templates = thaw(a2_v9_templates)
         if marker is None:
@@ -798,7 +782,13 @@ def test_effective_content_plan_profile_rejects_retired_or_invalid_versions_and_
             created_at=datetime.now(UTC),
         )
 
-    assert effective_content_plan_profile(make_legacy_a2(A2_CONTENT_PLAN_V9_VERSIONS)) == "content-plan-v3"
+    assert effective_content_plan_profile(make_a2(A2_CONTENT_PLAN_V9_VERSIONS)) == "content-plan-v3"
+
+    for bad_profile in ("legacy-v1", "content-plan-v2"):
+        with pytest.raises(ConditionsError, match="conditions_unavailable"):
+            effective_content_plan_profile(
+                make_a2(A2_CONTENT_PLAN_V9_VERSIONS, profile=bad_profile)
+            )
 
     invalid_cases = (
         {"runtime": 1, "context_builder": 3, "validators": 4, "schemas": 5, "prompts": 5},
@@ -809,12 +799,12 @@ def test_effective_content_plan_profile_rejects_retired_or_invalid_versions_and_
     )
     for bad_versions in invalid_cases:
         with pytest.raises(ConditionsError, match="conditions_unavailable"):
-            effective_content_plan_profile(make_legacy_a2(bad_versions))
+            effective_content_plan_profile(make_a2(bad_versions))
 
     for bad_marker in (None, 6, True, False):
         with pytest.raises(ConditionsError, match="conditions_unavailable"):
             effective_content_plan_profile(
-                make_legacy_a2(A2_CONTENT_PLAN_V9_VERSIONS, marker=bad_marker)
+                make_a2(A2_CONTENT_PLAN_V9_VERSIONS, marker=bad_marker)
             )
 
 

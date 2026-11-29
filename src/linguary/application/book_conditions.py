@@ -17,10 +17,7 @@ from linguary.domain import BookStatus
 
 PRONUNCIATION_VERSIONS = {'selection_policy': 2, 'form_rules': 1,
     'source': 'ipa-dict@972cd67dd5f96bc5660e28070cde26e3928abcd7:parser-1'}
-A2_CONTENT_PLAN_VERSIONS = {'runtime': 1, 'context_builder': 3, 'validators': 4, 'schemas': 3, 'prompts': 3}
 A2_CONTENT_PLAN_V9_VERSIONS = {'runtime': 1, 'context_builder': 7, 'validators': 4, 'schemas': 5, 'prompts': 9}
-
-_PROFILE_SCHEMAS = {'legacy-v1': 1, 'content-plan-v2': 2, 'content-plan-v3': 3}
 
 
 def supported_condition_versions(
@@ -31,46 +28,16 @@ def supported_condition_versions(
     analysis_contract_version: object,
 ) -> tuple[dict[str, int], ...]:
     """Return allowed `versions` dicts for a conditions snapshot, or `()` if invalid."""
-    if profile not in _PROFILE_SCHEMAS:
+    if profile != 'content-plan-v3':
         return ()
     if type(english_help) is not bool:
         return ()
-    if english_help and profile != 'content-plan-v3':
+    if type(analysis_contract_version) is not int or analysis_contract_version != 5:
         return ()
-    if analysis_contract_version is not None and (
-        type(analysis_contract_version) is not int or analysis_contract_version != 5
-    ):
-        return ()
-    if analysis_contract_version == 5:
-        if profile == 'content-plan-v3':
-            validators_version = 4 if reader_level == 'a2' else 3
-            return (
-                {'runtime': 1, 'context_builder': 7, 'validators': validators_version, 'schemas': 5, 'prompts': 9},
-            )
-        if profile == 'legacy-v1' and reader_level == 'a2' and not english_help:
-            return (
-                dict(A2_CONTENT_PLAN_V9_VERSIONS),
-            )
-        return ()
-    implementation = 3 if profile == 'content-plan-v3' else 1
-    expected = {
-        'runtime': 1,
-        'context_builder': implementation,
-        'validators': implementation,
-        'schemas': _PROFILE_SCHEMAS[profile],
-        'prompts': implementation,
-    }
-    if english_help:
-        expected['schemas'] = 4
-        expected['prompts'] = 4
-    if reader_level == 'a2':
-        a2_variant = (
-            dict(A2_CONTENT_PLAN_VERSIONS)
-            if profile == 'legacy-v1' and not english_help
-            else {**expected, 'validators': 4}
-        )
-        return (expected, a2_variant)
-    return (expected,)
+    validators_version = 4 if reader_level == 'a2' else 3
+    return (
+        {'runtime': 1, 'context_builder': 7, 'validators': validators_version, 'schemas': 5, 'prompts': 9},
+    )
 
 
 class ConditionsError(LLMConfigurationError):
@@ -80,30 +47,27 @@ class ConditionsError(LLMConfigurationError):
 
 
 def effective_content_plan_profile(conditions) -> str:
-    """Select the pinned internal plan without changing the reader's saved choice."""
+    """Return `'content-plan-v3'` when `conditions` matches the active v3/v9 contract."""
     payload = conditions.payload
-    profile = payload['profile']
+    profile = payload.get('profile')
     versions = thaw(payload.get('versions', {}))
-    if profile != 'legacy-v1' or versions.get('validators') != 4:
-        return profile
     prompt_templates = thaw(payload.get('prompt_templates', {}))
     marker = (
         prompt_templates.get('analysis_contract_version')
         if isinstance(prompt_templates, dict)
         else None
     )
-    expected_a2_versions = supported_condition_versions(
+    supported = supported_condition_versions(
         profile,
         reader_level=payload.get('reader_level'),
         english_help=bool(payload.get('english_help', False)),
         analysis_contract_version=marker,
     )
     if (
-        payload.get('reader_level') != 'a2'
-        or payload.get('english_help', False)
+        profile != 'content-plan-v3'
         or not isinstance(versions, dict)
-        or versions not in expected_a2_versions
         or any(type(value) is not int for value in versions.values())
+        or versions not in supported
     ):
         raise ConditionsError('conditions_unavailable')
     return 'content-plan-v3'
@@ -129,7 +93,7 @@ class BookConditionsService:
                     or transaction.analyses.list_for_book(book_id)
                     or transaction.runs.active_for_book(book_id)
                 ):
-                    raise ConditionsError('legacy_choice_required')
+                    raise ConditionsError('conditions_unavailable')
             digest = self.source_digest(book)
             if existing is not None:
                 if digest != existing.payload.get('source_sha256'):
@@ -154,7 +118,7 @@ class BookConditionsService:
                     or transaction.analyses.list_for_book(book_id)
                     or transaction.runs.active_for_book(book_id)
                 ):
-                    raise ConditionsError('legacy_choice_required')
+                    raise ConditionsError('conditions_unavailable')
                 return self.create(
                     transaction,
                     current_book,
@@ -170,7 +134,7 @@ class BookConditionsService:
                 self.verify_source(book, existing)
                 return existing.id
             if book.status != BookStatus.IMPORTED or transaction.analyses.list_for_book(book_id) or transaction.runs.active_for_book(book_id):
-                raise ConditionsError('legacy_choice_required')
+                raise ConditionsError('conditions_unavailable')
             return self.create(transaction, book, expected_settings_revision).id
 
     def create(
@@ -182,7 +146,6 @@ class BookConditionsService:
         reproducibility='complete',
         english_help=False,
         reader_level=None,
-        continue_legacy=False,
         pronunciation_help_enabled=False,
         pronunciation_variant=None,
         source_sha256: str | None = None,
@@ -198,6 +161,8 @@ class BookConditionsService:
             elif source_sha256 != previous.payload.get('source_sha256'):
                 raise ConditionsError('source_digest_mismatch')
         payload = self._snapshot_factory(book, settings_revision)
+        if payload.get('profile') != 'content-plan-v3':
+            raise ConditionsError('conditions_unavailable')
         payload.setdefault('checks', {}).setdefault('auto_approve_glossary', False)
         payload.setdefault('checks', {}).setdefault('sequential_analysis', True)
         if seed_first_chapter is not None:
@@ -209,17 +174,6 @@ class BookConditionsService:
                 raise ConditionsError('invalid_conditions_choice')
             payload.setdefault('checks', {})['sequential_analysis'] = sequential_analysis
         from linguary.application.context_builder import snapshot_prompt_templates
-        if continue_legacy:
-            payload['staged_analysis'] = False
-            payload.setdefault('llm_parameters', {})['staged_analysis'] = False
-            payload.pop('name_translation_policy', None)
-            payload['prompt_templates'] = snapshot_prompt_templates(
-                source_language=book.source_language, target_language=book.target_language,
-                reader_level=payload.get('reader_level', 'b1'), profile=payload.get('profile', 'legacy-v1'),
-                validators_version=payload.get('versions', {}).get('validators', 1),
-                analysis_contract_version=None,
-            )
-            payload['prompt_sha256'] = payload_digest(payload['prompt_templates'])
         if reader_level is not None and reader_level not in {'a2', 'b1', 'b2', 'c1'}:
             raise ConditionsError('invalid_reader_level')
         payload['reader_level'] = reader_level or payload['reader_level']
@@ -235,43 +189,29 @@ class BookConditionsService:
         payload['pronunciation_variant'] = pronunciation_variant if pronunciation_help_enabled else None
         payload['pronunciation_versions'] = dict(PRONUNCIATION_VERSIONS)
         payload['english_help'] = english_help
-        if english_help:
-            payload['profile'] = 'content-plan-v3'
-            payload['versions'] = {'runtime': 1, 'context_builder': 3 if continue_legacy else 7,
-                'validators': 3, 'schemas': 4 if continue_legacy else 5,
-                'prompts': 4 if continue_legacy else 9}
-        profile = payload.get('profile', 'legacy-v1')
-        if payload['reader_level'] == 'a2' and not continue_legacy:
-            if profile == 'legacy-v1' and not english_help:
-                payload['versions'] = dict(A2_CONTENT_PLAN_V9_VERSIONS)
-            else:
-                payload['versions'] = {**payload['versions'], 'validators': 4}
-        elif continue_legacy and not english_help:
-            if profile == 'legacy-v1' and payload['reader_level'] == 'a2':
-                payload['versions'] = dict(A2_CONTENT_PLAN_VERSIONS)
-            elif profile == 'content-plan-v3':
-                contract_v5 = payload.get('prompt_templates', {}).get('analysis_contract_version') == 5
-                payload['versions'] = {'runtime': 1, 'context_builder': 7 if contract_v5 else 3,
-                    'validators': 4 if payload['reader_level'] == 'a2' else 3,
-                    'schemas': 5 if contract_v5 else 3, 'prompts': 9 if contract_v5 else 3}
-        effective_v3 = (profile == 'content-plan-v3'
-                        or (profile == 'legacy-v1' and payload['reader_level'] == 'a2'
-                        and not english_help))
+        validators_version = 4 if payload['reader_level'] == 'a2' else 3
+        payload['versions'] = {
+            'runtime': 1,
+            'context_builder': 7,
+            'validators': validators_version,
+            'schemas': 5,
+            'prompts': 9,
+        }
         payload['staged_analysis'] = bool(
             payload.get('llm_parameters', {}).get('staged_analysis', False)
-            and effective_v3
-            and not continue_legacy
         )
-        analysis_contract_version = 5 if effective_v3 and not continue_legacy else None
-        validators_version = payload.get('versions', {}).get('validators', 1)
         if english_help or reader_level is not None or pronunciation_help_enabled or validators_version == 4:
-            payload['prompt_templates'] = snapshot_prompt_templates(source_language=book.source_language,
-                target_language=book.target_language, reader_level=payload['reader_level'],
-                profile=payload.get('profile', 'legacy-v1'), english_help=english_help,
+            payload['prompt_templates'] = snapshot_prompt_templates(
+                source_language=book.source_language,
+                target_language=book.target_language,
+                reader_level=payload['reader_level'],
+                profile='content-plan-v3',
+                english_help=english_help,
                 pronunciation_help_enabled=pronunciation_help_enabled,
                 validators_version=validators_version,
                 name_translation_policy=payload.get('name_translation_policy'),
-                analysis_contract_version=analysis_contract_version)
+                analysis_contract_version=5,
+            )
             payload['prompt_sha256'] = payload_digest(payload['prompt_templates'])
         payload['source_sha256'] = self.source_digest(book) if source_sha256 is None else source_sha256
         conditions = BookConditions(str(uuid4()), book.id, 1 if previous is None else previous.revision + 1,
@@ -289,7 +229,7 @@ class BookConditionsService:
             raise ConditionsError('book_not_found')
         conditions = transaction.work.latest_conditions(book_id)
         if conditions is None:
-            raise ConditionsError('legacy_choice_required')
+            raise ConditionsError('conditions_unavailable')
         self.verify_source(book, conditions)
         return conditions
 
@@ -444,7 +384,7 @@ class BookConditionsService:
             )
             if existing is None:
                 if not is_clean_imported:
-                    raise ConditionsError('legacy_choice_required')
+                    raise ConditionsError('conditions_unavailable')
                 conditions = self.create(
                     tx,
                     book,

@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 from web_scenario import (
-    continue_legacy,
+    pin_conditions,
     glossary_candidate,
     start_run,
     store_book,
@@ -372,7 +372,7 @@ def test_processing_start_is_rejected_while_review_is_incomplete(
         chapters=(("Mr. Bennet " * 5,),),
     )
 
-    continue_legacy(configured_application, scenario.book_id)
+    pin_conditions(configured_application, scenario.book_id)
     response = configured_client.post(f"/books/{scenario.book_id}/process")
 
     assert response.status_code == 409
@@ -391,7 +391,7 @@ def test_processing_start_rejects_explicit_null_name_strategy(
         configured_application, glossary_candidates={0: (candidate,)},
         chapters=(("Mr. Bennet " * 5,),),
     )
-    conditions = continue_legacy(configured_application, scenario.book_id)
+    conditions = pin_conditions(configured_application, scenario.book_id)
     with configured_application.unit_of_work.transaction() as uow:
         uow.work.add_conditions(replace(
             conditions,
@@ -422,7 +422,7 @@ def test_processing_start_rejects_incompatible_route_atomically(
         data={"action": "accept"},
     )
     assert accepted.status_code == 200
-    conditions = continue_legacy(configured_application, scenario.book_id)
+    conditions = pin_conditions(configured_application, scenario.book_id)
     with configured_application.unit_of_work.transaction() as uow:
         uow.work.add_conditions(
             replace(
@@ -468,7 +468,7 @@ def test_processing_start_creates_run_and_chapter_tasks(
     )
     assert accepted.status_code == 200
 
-    continue_legacy(configured_application, scenario.book_id)
+    pin_conditions(configured_application, scenario.book_id)
     response = configured_client.post(f"/books/{scenario.book_id}/process")
 
     assert response.status_code == 202

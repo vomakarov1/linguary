@@ -217,10 +217,11 @@ async def test_restart_one_root_keeps_other_dispatch_roots_running(tmp_path):
             model="pinned-model",
             api_key="synthetic-secret",
             proxy_mode="direct",
+            staged_analysis=False,
             max_unit_source_chars=15,
         ),
         storage=StorageSettings(data_root=str(tmp_path / "data")),
-    ), llm_client=fake, content_plan_profile="legacy-v1")
+    ), llm_client=fake)
     try:
         document = store_imported(app, (("The cat sat.", "The dog ran."),))
         await app.analysis.start("book-1")
@@ -388,11 +389,12 @@ def _split_chapter_app(tmp_path, fake, *, concurrency):
             model="pinned-model",
             api_key="synthetic-secret",
             proxy_mode="direct",
+            staged_analysis=False,
             max_unit_source_chars=15,
         ),
         storage=StorageSettings(data_root=str(tmp_path / "data")),
         worker=WorkerPoolSettings(concurrency=concurrency),
-    ), llm_client=fake, content_plan_profile="legacy-v1")
+    ), llm_client=fake)
 
 
 def _queue_translation(fake, request):
@@ -561,6 +563,7 @@ async def test_local_read_as_is_commits_in_single_transaction(tmp_path):
         glossary_candidates=[],
         treatment_plan=[dict(source_block_id="b1", treatment="READ_AS_IS")],
         before_you_read=[],
+        content_plan=dict(version=3, profile="content-plan-v3", difficulties=[], before_you_read_evidence=[], context_facts=[]),
     ))])
     app = make_app(tmp_path, fake)
     depth = {"n": 0}
@@ -720,12 +723,13 @@ async def test_restarted_root_failing_at_concurrency_2_isolates_sibling(tmp_path
             model="pinned-model",
             api_key="synthetic-secret",
             proxy_mode="direct",
+            staged_analysis=False,
             max_unit_source_chars=15,
             max_attempts=1,
         ),
         storage=StorageSettings(data_root=str(tmp_path / "data")),
         worker=WorkerPoolSettings(concurrency=2),
-    ), llm_client=fake, content_plan_profile="legacy-v1")
+    ), llm_client=fake)
     running = None
     try:
         store_imported(app, (("The cat sat.", "The dog ran."),))

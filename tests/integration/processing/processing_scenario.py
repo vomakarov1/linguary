@@ -238,17 +238,44 @@ def make_process_chapter(
 
 
 def _ensure_test_translation_conditions(unit_of_work: SqlAlchemyUnitOfWork):
-    """Give direct use-case tests persisted conditions and their provenance service."""
-    from linguary.application.book_conditions import BookConditionsService
+    """Give direct use-case tests persisted v3 conditions and their provenance service."""
+    from linguary.application.book_conditions import BookConditionsService, payload_digest
+    from linguary.application.context_builder import snapshot_prompt_templates
+
+    def _snapshot(book, revision):
+        templates = snapshot_prompt_templates(
+            source_language=book.source_language,
+            target_language=book.target_language,
+            reader_level='b1',
+            profile='content-plan-v3',
+            validators_version=3,
+            name_translation_policy={'version': 1, 'strategy': 'sound'},
+            analysis_contract_version=5,
+        )
+        return {
+            'schema_version': 1,
+            'profile': 'content-plan-v3',
+            'source_language': book.source_language,
+            'target_language': book.target_language,
+            'reader_level': 'b1',
+            'name_translation_policy': {'version': 1, 'strategy': 'sound'},
+            'models': {'analysis': 'test-analysis', 'processing': 'test-processing'},
+            'checks': {'language_notes_per_chapter': 10},
+            'versions': {
+                'runtime': 1,
+                'context_builder': 7,
+                'validators': 3,
+                'schemas': 5,
+                'prompts': 9,
+            },
+            'prompt_templates': templates,
+            'prompt_sha256': payload_digest(templates),
+            'settings_revision': revision,
+        }
 
     service = BookConditionsService(
         unit_of_work,
-        snapshot_factory=lambda book, revision: {
-            'schema_version': 1,
-            'reader_level': 'b1',
-            'models': {'analysis': 'test-analysis', 'processing': 'test-processing'},
-            'checks': {'language_notes_per_chapter': 10},
-        },
+        snapshot_factory=_snapshot,
         settings_revision=lambda: 0,
         source_digest=lambda path: 'synthetic-source',
     )

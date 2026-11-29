@@ -5,7 +5,7 @@ from uuid import uuid4
 from lxml import html
 import pytest
 from sqlalchemy import text
-from web_scenario import store_book, start_run, translated_result
+from web_scenario import pin_conditions, store_book, start_run, translated_result
 from linguary.domain import BookStatus
 from linguary.domain.book_conditions import BookConditions
 
@@ -23,18 +23,21 @@ def legacy_book(application, *, results=False):
     return scenario
 
 
-def choice(client, scenario, action='continue_legacy', revision=0):
+def choice(client, scenario, action='reanalyze', revision=0):
     return client.post(f'/books/{scenario.book_id}/conditions', json=dict(action=action, expected_revision=revision, settings_revision=0, confirmed=True))
 
 
-def test_legacy_resume_requires_explicit_choice(configured_client, configured_application):
+def test_unpinned_book_blocks_process_rejects_continue_legacy_and_allows_reanalyze(configured_client, configured_application):
     scenario = legacy_book(configured_application)
     response = configured_client.post(f'/books/{scenario.book_id}/process')
     assert response.status_code == 409
-    selected = choice(configured_client, scenario)
+    assert response.json()['detail']['reason_code'] == 'conditions_unavailable'
+    rejected = choice(configured_client, scenario, 'continue_legacy')
+    assert rejected.status_code == 422, rejected.text
+    assert rejected.json()['detail'] == 'invalid_conditions_choice'
+    selected = choice(configured_client, scenario, 'reanalyze')
     assert selected.status_code == 201, selected.text
-    assert selected.json()['reproducibility'] == 'legacy_partial'
-    assert configured_client.post(f'/books/{scenario.book_id}/process').status_code == 202
+    assert selected.json()['reproducibility'] == 'complete'
 
 
 def test_reanalyze_archives_before_reset(configured_client, configured_application):
@@ -77,23 +80,33 @@ def test_legacy_read_without_choice(configured_client, configured_application):
         assert transaction.work.latest_conditions(scenario.book_id) is None
 
 
-def test_conditions_not_saved_is_distinct_from_legacy(configured_client, configured_application):
+def test_conditions_not_saved_and_missing_policy_stays_safe(configured_client, configured_application):
     scenario = legacy_book(configured_application)
     response = configured_client.get(f'/books/{scenario.book_id}', headers={'Accept': 'text/html'})
     assert 'Условия ещё не сохранены' in response.text
     assert configured_client.get(f'/books/{scenario.book_id}').json()['conditions']['name_translation_state'] == 'not_saved'
-    assert choice(configured_client, scenario).status_code == 201
+    with configured_application.unit_of_work.transaction() as tx:
+        tx.work.add_conditions(BookConditions(
+            id=str(uuid4()), book_id=scenario.book_id, revision=1,
+            payload={'schema_version': 1, 'reader_level': 'b2', 'profile': 'content-plan-v3', 'models': {'analysis': 'm', 'processing': 'm'}},
+            created_at=datetime.now(UTC),
+        ))
     response = configured_client.get(f'/books/{scenario.book_id}', headers={'Accept': 'text/html'})
-    assert 'Сохранённые условия без способа передачи имён' in response.text
+    assert response.status_code == 200
+    assert 'Условия ещё не сохранены' in response.text
     assert 'Сохранённый способ передачи имён: По звучанию' not in response.text
-    legacy = configured_client.get(f'/books/{scenario.book_id}').json()['conditions']
-    assert legacy['name_translation_state'] == 'legacy' and legacy['name_translation_policy'] is None
+    without_policy = configured_client.get(f'/books/{scenario.book_id}').json()['conditions']
+    assert without_policy['name_translation_state'] == 'not_saved' and without_policy['name_translation_policy'] is None
 
 
-def test_continue_legacy_says_name_strategy_is_unchanged(configured_client, configured_application):
+def test_continue_legacy_form_is_absent_and_post_returns_422(configured_client, configured_application):
     scenario = legacy_book(configured_application)
     text = configured_client.get(f'/books/{scenario.book_id}', headers={'Accept': 'text/html'}).text
-    assert 'текущая общая стратегия имён не применяется' in text
+    assert 'continue_legacy' not in text
+    assert 'Продолжить со старыми материалами' not in text
+    rejected = choice(configured_client, scenario, 'continue_legacy')
+    assert rejected.status_code == 422
+    assert rejected.json()['detail'] == 'invalid_conditions_choice'
 
 
 def test_saved_book_mode_differs_from_global(configured_client, configured_application):
@@ -112,10 +125,9 @@ def test_saved_book_mode_differs_from_global(configured_client, configured_appli
     assert 'По звучанию' in configured_client.get(f'/books/{scenario.book_id}', headers={'Accept': 'text/html'}).text
 
 
-def test_legacy_choice_does_not_invent_historical_provenance(configured_client, configured_application):
+def test_reanalyze_does_not_invent_historical_provenance(configured_client, configured_application):
     scenario = legacy_book(configured_application, results=True)
-    assert choice(configured_client, scenario).status_code == 201
-    response = choice(configured_client, scenario, 'reanalyze', revision=1)
+    response = choice(configured_client, scenario, 'reanalyze', revision=0)
     assert response.status_code == 201, response.text
     with configured_application.unit_of_work.transaction():
         session = configured_application.unit_of_work._active_session()
@@ -235,7 +247,7 @@ def test_pronunciation_form_legacy_defaults(configured_client, configured_applic
 
 def test_pronunciation_form_keeps_existing_conditions(configured_client, configured_application):
     scenario = legacy_book(configured_application, results=True)
-    assert choice(configured_client, scenario).status_code == 201
+    pin_conditions(configured_application, scenario.book_id)
     form = reanalyze_form(configured_client, scenario)
     values = {field.get('name'): field.get('value') for field in form.xpath('.//input[@type="hidden"]')}
     assert values == {'action': 'reanalyze', 'expected_revision': '1', 'settings_revision': '0'}

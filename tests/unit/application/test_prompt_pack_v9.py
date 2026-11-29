@@ -187,7 +187,25 @@ def test_wp1_v9_versions_and_supported_condition_versions() -> None:
         english_help=False,
         analysis_contract_version=5,
     )
-    assert legacy_a2 == (A2_CONTENT_PLAN_V9_VERSIONS,)
+    assert legacy_a2 == ()
+    assert (
+        supported_condition_versions(
+            "content-plan-v3",
+            reader_level="a2",
+            english_help=False,
+            analysis_contract_version=5,
+        )
+        == (A2_CONTENT_PLAN_V9_VERSIONS,)
+    )
+    assert (
+        supported_condition_versions(
+            "content-plan-v3",
+            reader_level="b2",
+            english_help=False,
+            analysis_contract_version=None,
+        )
+        == ()
+    )
 
 
 @pytest.mark.parametrize("bad_pack", [None, 3, True, False, "2", 0, -1, 1])
@@ -200,7 +218,10 @@ def test_wp1_validate_prompt_pack_version_rejects_invalid_values(bad_pack: objec
 
 
 def test_wp1_validate_prompt_pack_version_validates_contract_marker() -> None:
-    assert validate_prompt_pack_version({}, effective_profile="legacy-v1") == 2
+    assert validate_prompt_pack_version({}, effective_profile="content-plan-v3") == 2
+    for bad_profile in ("legacy-v1", "content-plan-v2"):
+        with pytest.raises(ValueError, match="контракт анализа v5 требует план v3"):
+            validate_prompt_pack_version({}, effective_profile=bad_profile)
     assert (
         validate_prompt_pack_version(
             {"prompt_pack_version": 2, "analysis_contract_version": 5},

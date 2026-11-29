@@ -43,7 +43,7 @@ def data_root(tmp_path: Path) -> Path:
 def settings(data_root: Path) -> AppSettings:
     """Local test settings: unconfigured LLM simulates first-launch state."""
     return AppSettings(
-        llm=LLMSettings(),
+        llm=LLMSettings(staged_analysis=False),
         checks=CheckSettings(),
         storage=StorageSettings(data_root=str(data_root)),
         server=ServerSettings(),
@@ -78,7 +78,6 @@ def application(
         settings=settings,
         llm_client=llm_client,
         task_id_factory=web_task_ids,
-        content_plan_profile="legacy-v1",
     )
     try:
         yield built
@@ -93,13 +92,12 @@ def configured_application(
     """Application with fake configured model to enable starting processing."""
     configured = replace(
         settings,
-        llm=LLMSettings(model="fake-model", api_key="test-key"),
+        llm=LLMSettings(model="fake-model", api_key="test-key", staged_analysis=False),
     )
     built = build_application(
         settings=configured,
         llm_client=llm_client,
         task_id_factory=web_task_ids,
-        content_plan_profile="legacy-v1",
     )
     try:
         yield built

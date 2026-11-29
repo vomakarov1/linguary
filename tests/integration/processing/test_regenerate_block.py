@@ -30,7 +30,6 @@ from processing_scenario import (
 from linguary.adapters.db.unit_of_work import SqlAlchemyUnitOfWork
 from linguary.adapters.llm import FakeLLMClient
 from linguary.adapters.llm.logging import LoggingLLMClient
-from linguary.application.book_conditions import BookConditionsService
 from linguary.application.context_builder import ContextBuilder
 from linguary.application.recovery import RecoveryError
 from linguary.application.translation_policy import CURRENT_TRANSLATION_POLICY
@@ -64,18 +63,11 @@ DISTINCT_CHAPTER = (
 
 def pinned_client(unit_of_work, client):
     """Use the persisted call lifecycle for isolated processing fixtures."""
-    service = BookConditionsService(unit_of_work,
-        snapshot_factory=lambda book, revision: {"schema_version": 1,
-            "reader_level": "b1",
-            "models": {"processing": "pinned-model"},
-            "checks": {"language_notes_per_chapter": 10}},
-        settings_revision=lambda: 0, source_digest=lambda path: "synthetic-source")
-    with unit_of_work.transaction() as uow:
-        conditions = uow.work.latest_conditions(BOOK_ID)
-        if conditions is None:
-            conditions = service.create(uow, uow.books.get(BOOK_ID), 0)
+    from processing_scenario import _ensure_test_translation_conditions
+
+    service, conditions_id = _ensure_test_translation_conditions(unit_of_work)
     return ProvenanceClient(LoggingLLMClient(client, unit_of_work, "fake", "pinned-model"),
-        service, conditions.id)
+        service, conditions_id)
 
 
 def make_process_chapter(unit_of_work, client, **options):
@@ -459,7 +451,7 @@ async def test_regeneration_atomically_replaces_evidence(unit_of_work, accept):
     scenario = store_processing_book(unit_of_work)
     await process_chapter(unit_of_work, aliases=('b1', 'b2'))
     owner = scenario.block_ids()[0]
-    plan = ContentPlan(difficulties=(Difficulty('d', (SourceAnchor(owner, 0, 4, SOURCE_TEXT[:4]),), owner, 'wordplay', 'critical', 'explanation', (RequiredPoint('p', 'Explain the relation'),)),))
+    plan = ContentPlan(version=3, profile='content-plan-v3', difficulties=(Difficulty('d', (SourceAnchor(owner, 0, 4, SOURCE_TEXT[:4]),), owner, 'wordplay', 'critical', 'explanation', (RequiredPoint('p', 'Explain the relation'),)),))
     with unit_of_work.transaction() as uow:
         analysis = uow.analyses.get_for_section(BOOK_ID, 'section-1')
         uow.analyses.save(BOOK_ID, replace(analysis, content_plan=plan))
@@ -467,10 +459,10 @@ async def test_regeneration_atomically_replaces_evidence(unit_of_work, accept):
         uow.results.replace_results(RUN_ID, (replace(previous[0], content_evidence=ContentEvidence(plan.sha256)),))
     previous = stored_results(unit_of_work)
     body = 'Новое объяснение иронического отношения рассказчика.'
-    payload = json.loads(translation_reply([block_reply('b1', translated_text=REGENERATED_TEXT)], notes=(note_reply('b1', note=body),)).content)
+    payload = json.loads(translation_reply([block_reply('b1', translated_text=REGENERATED_TEXT)], notes=(note_reply('b1', translated_excerpt='Всем известно', note=body),)).content)
     payload['content_evidence'] = [dict(difficulty_id='d', point_id='p', artifact_kind='language_note.note', source_block_id='b1', artifact_index=0, body_excerpt=body)] if accept else []
     client = FakeLLMClient.always(FakeReply.of_payload(payload))
-    regenerate, _ = make_regenerate_block(unit_of_work, client, max_attempts=2, context_builder=ContextBuilder(content_plan_profile="content-plan-v2"))
+    regenerate, _ = make_regenerate_block(unit_of_work, client, max_attempts=2, context_builder=ContextBuilder(content_plan_profile="content-plan-v3"))
     command = RegenerateBlockCommand(book_id=BOOK_ID, block_id=owner)
     if accept:
         await regenerate(command)

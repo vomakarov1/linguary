@@ -19,7 +19,7 @@ def test_unknown_legacy_level_label(client, application):
     response = client.get(f'/books/{scenario.book_id}', headers=HTML)
     assert 'Уровень читателя неизвестен' in response.text
     assert 'Сохранённые условия отсутствуют' in response.text
-    assert 'Продолжить со старыми материалами' in response.text
+    assert 'Продолжить со старыми материалами' not in response.text
     assert 'Новый анализ заменит текущий анализ' in response.text
     assert 'Подтверждаю новый анализ' in response.text
     with application.unit_of_work.transaction() as tx:
@@ -96,13 +96,14 @@ async def test_recovery_env_is_pinned_across_restart_and_actual_calls(tmp_path, 
     from linguary.application.use_cases.approve_glossary import StartProcessingCommand
     from linguary.application.use_cases.retry_task import RetryTaskCommand, RetryTaskError
     config = tmp_path / 'config.toml'
-    config.write_text(f'[storage]\ndata_root={json.dumps(str(tmp_path / "data"))}\n[llm]\nmodel="fake"\napi_key="synthetic"\n')
+    config.write_text(f'[storage]\ndata_root={json.dumps(str(tmp_path / "data"))}\n[llm]\nmodel="fake"\napi_key="synthetic"\nstaged_analysis=false\n')
     initial = load_settings(config_path=config, environ={'LINGUARY_RECOVERY_MAX_CALLS': '1', 'LINGUARY_RECOVERY_MAX_SCOPE_CALLS': '1'})
     fake = FakeLLMClient()
     app = build_application(settings=initial, llm_client=fake)
     scenario = store_book(app, status=BookStatus.IMPORTED, analysed_chapters=())
     fake.replies = [FakeReply.of_payload(dict(translation_instructions='Сохраняй смысл.', chapter_summary='A scene.',
-        glossary_candidates=[], before_you_read=[], treatment_plan=[dict(source_block_id=f'b{index}', treatment='TRANSLATE') for index, _ in enumerate(scenario.block_ids(), 1)])), FakeReply(content='{')]
+        glossary_candidates=[], before_you_read=[], treatment_plan=[dict(source_block_id=f'b{index}', treatment='TRANSLATE') for index, _ in enumerate(scenario.block_ids(), 1)],
+        content_plan=dict(version=3, profile='content-plan-v3', difficulties=[], before_you_read_evidence=[], context_facts=[]))), FakeReply(content='{')]
     await app.analysis.start(scenario.book_id)
     analysed = await drain_tasks(app)
     assert all(task.status == TaskStatus.SUCCEEDED for task in analysed), [task.last_error for task in analysed]
@@ -218,10 +219,10 @@ def test_saved_conditions_visible_on_detail_result_and_poll(configured_client, c
         response = configured_client.get(f'/books/{scenario.book_id}{endpoint}', headers=headers)
         assert response.status_code == 200
         assert 'Редакция условий: 1' in response.text
-        assert 'Профиль обработки: legacy-v1' in response.text
+        assert 'Профиль обработки: content-plan-v3' in response.text
         assert 'Модель анализа: fake-model' in response.text
         assert 'Модель обработки: fake-model' in response.text
-        assert 'Сохранённые условия без способа передачи имён' in response.text
+        assert 'Сохранённый способ передачи имён: По звучанию' in response.text
 
 
 def test_html_uploaded_budget_is_rejected_without_queue(configured_client, configured_application):
@@ -335,7 +336,7 @@ def test_partial_book_result_keeps_hint_id_in_json_and_omits_it_on_the_page(clie
 def test_partial_book_result_and_book_overview_avoid_loading_unaffected_chapter_results(configured_application):
     application = configured_application
     from uuid import uuid4
-    from web_scenario import continue_legacy
+    from web_scenario import pin_conditions
     from linguary.adapters.db.repositories import SqlAlchemyBlockResultRepository
     from linguary.application.book_overview import book_overview, book_result
     from linguary.application.correction import CorrectionInputs, correction_input_fingerprint
@@ -368,7 +369,7 @@ def test_partial_book_result_and_book_overview_avoid_loading_unaffected_chapter_
     with application.unit_of_work.transaction() as tx:
         rec = tx.books.get(scenario.book_id)
         tx.books.save(replace(rec, source_epub_path=str(src)))
-    continue_legacy(application, scenario.book_id)
+    pin_conditions(application, scenario.book_id)
 
     b_ch1_1, b_ch1_2 = scenario.block_ids(0)
     b_ch2_1, = scenario.block_ids(1)

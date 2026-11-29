@@ -44,30 +44,27 @@ def candidate_json(item):
     return asdict(item)
 
 
-def analysis_reply(blocks=1, profile='legacy-v1', treatment='READ_AS_IS'):
+def analysis_reply(blocks=1, profile='content-plan-v3', treatment='READ_AS_IS'):
     data = dict(glossary_candidates=[], translation_instructions='Сохраняй смысл.',
-        chapter_summary='An invented action happens.\n\nПроисходит вымышленное действие.',
-        treatment_plan=[dict(source_block_id=f'b{i}', treatment=treatment) for i in range(1, blocks + 1)], before_you_read=[])
-    if profile != 'legacy-v1':
-        data['content_plan'] = dict(version=3, profile=profile, difficulties=[], before_you_read_evidence=[], context_facts=[])
+        chapter_summary='An invented action happens.',
+        treatment_plan=[dict(source_block_id=f'b{i}', treatment=treatment) for i in range(1, blocks + 1)], before_you_read=[],
+        content_plan=dict(version=3, profile=profile, difficulties=[], before_you_read_evidence=[], context_facts=[]))
     return FakeReply.of_payload(data)
 
 
-def processing_reply(candidates=(), *, blocks=1, english_help=False, profile='legacy-v1', treatment='READ_AS_IS', translated_text=None, glossary_hints=()):
+def processing_reply(candidates=(), *, blocks=1, english_help=False, profile='content-plan-v3', treatment='READ_AS_IS', translated_text=None, glossary_hints=()):
     data = dict(blocks=[dict(source_block_id=f'b{i}', treatment=treatment, translated_text=translated_text, glossary_hints=list(glossary_hints))
-                       for i in range(1, blocks + 1)], language_notes=[],
+                       for i in range(1, blocks + 1)], language_notes=[], content_evidence=[],
                 pronunciation_candidates=[candidate_json(item) for item in candidates])
-    if profile != 'legacy-v1' or english_help:
-        data['content_evidence'] = []
     if english_help:
         data['fragment_assistances'] = []
     return FakeReply.of_payload(data)
 
 
-async def prepare_app(tmp_path, source, candidates=(), *, text='zorp', english_help=False, profile='legacy-v1', replies=(), treatment='READ_AS_IS', translated_text=None, glossary_hints=(), processing_response=None, analysis_response=None, max_attempts=1, llm_client=None):
+async def prepare_app(tmp_path, source, candidates=(), *, text='zorp', english_help=False, profile='content-plan-v3', replies=(), treatment='READ_AS_IS', translated_text=None, glossary_hints=(), processing_response=None, analysis_response=None, max_attempts=1, llm_client=None):
     fake = llm_client or FakeLLMClient([analysis_response or analysis_reply(profile=profile, treatment=treatment), processing_response or processing_reply(candidates,
         english_help=english_help, profile=profile, treatment=treatment, translated_text=translated_text, glossary_hints=glossary_hints), *replies])
-    app = build_application(settings=AppSettings(llm=LLMSettings(model='synthetic', api_key='synthetic', proxy_mode='direct', max_attempts=max_attempts),
+    app = build_application(settings=AppSettings(llm=LLMSettings(model='synthetic', api_key='synthetic', proxy_mode='direct', max_attempts=max_attempts, staged_analysis=False),
         storage=StorageSettings(data_root=str(tmp_path / 'data'))), llm_client=fake,
         pronunciation_source=source, content_plan_profile=profile)
     document = store_imported(app, ((text,),))
@@ -84,7 +81,7 @@ async def prepare_app(tmp_path, source, candidates=(), *, text='zorp', english_h
     return app, fake, document, run, conditions
 
 
-@pytest.mark.parametrize('english_help,profile', [(False, 'legacy-v1'), (False, 'content-plan-v3'), (True, 'content-plan-v3')])
+@pytest.mark.parametrize('english_help,profile', [(False, 'content-plan-v3'), (True, 'content-plan-v3')])
 async def test_pronunciation_read_as_is_without_translation(tmp_path, english_help, profile):
     source = SyntheticSource([entry()])
     app, fake, document, run, conditions = await prepare_app(tmp_path, source, [candidate()], english_help=english_help, profile=profile)
@@ -215,13 +212,13 @@ async def test_ipa_dict_runtime_process_regenerate_recovery(tmp_path):
     def translation(count, *, bad=False, candidates=()):
         return FakeReply.of_payload(dict(blocks=[dict(source_block_id=f'b{i}', treatment='TRANSLATE',
             translated_text='«Он увидел очередь дома.' if bad and i == count else 'Он увидел очередь дома.',
-            glossary_hints=[]) for i in range(1, count + 1)], language_notes=[],
+            glossary_hints=[]) for i in range(1, count + 1)], language_notes=[], content_evidence=[],
             pronunciation_candidates=[candidate_json(item) for item in candidates]))
     items = [candidate('queue', start=7)]
     fake = FakeLLMClient([analysis_reply(2, treatment='TRANSLATE'), translation(2, bad=True),
         translation(2, bad=True), translation(1, candidates=items), translation(1, candidates=items),
         translation(1, candidates=items)])
-    app = build_application(settings=AppSettings(llm=LLMSettings(model='synthetic', api_key='synthetic', proxy_mode='direct'),
+    app = build_application(settings=AppSettings(llm=LLMSettings(model='synthetic', api_key='synthetic', proxy_mode='direct', staged_analysis=False),
         storage=StorageSettings(data_root=str(tmp_path / 'data'))), llm_client=fake)
     try:
         document = store_imported(app, (('He saw queue at home.', 'He saw queue at home.'),))
@@ -365,10 +362,10 @@ async def test_pronunciation_old_snapshot_unchanged(tmp_path, monkeypatch):
         kwargs.pop('pronunciation_help_enabled', None)
         return original_snapshot(**kwargs)
     plain = FakeReply.of_payload(dict(blocks=[dict(source_block_id='b1', treatment='READ_AS_IS',
-        translated_text=None, glossary_hints=[])], language_notes=[]))
+        translated_text=None, glossary_hints=[])], language_notes=[], content_evidence=[]))
     source = SyntheticSource([entry()])
     fake = FakeLLMClient([analysis_reply(), plain, plain])
-    app = build_application(settings=AppSettings(llm=LLMSettings(model='synthetic', api_key='synthetic', proxy_mode='direct'),
+    app = build_application(settings=AppSettings(llm=LLMSettings(model='synthetic', api_key='synthetic', proxy_mode='direct', staged_analysis=False),
         storage=StorageSettings(data_root=str(tmp_path / 'data'))), llm_client=fake, pronunciation_source=source)
     try:
         document = store_imported(app, (('zorp',),))
@@ -423,7 +420,7 @@ async def test_pronunciation_candidates_regeneration_and_recovery(tmp_path):
     def translation(count, *, bad=False, candidates=()):
         data = dict(blocks=[dict(source_block_id=f'b{i}', treatment='TRANSLATE',
             translated_text='«Он увидел выдумку дома.' if bad and i == count else 'Он увидел выдумку дома.',
-            glossary_hints=[]) for i in range(1, count + 1)], language_notes=[],
+            glossary_hints=[]) for i in range(1, count + 1)], language_notes=[], content_evidence=[],
             pronunciation_candidates=[candidate_json(item) for item in candidates])
         return FakeReply.of_payload(data)
     private = replace(entry(), ipa='ˈzɔːpˌɪvɪdəns', evidence=replace(entry().evidence,
@@ -431,7 +428,7 @@ async def test_pronunciation_candidates_regeneration_and_recovery(tmp_path):
     source = SyntheticSource([private])
     fake = FakeLLMClient([analysis_reply(2, treatment='TRANSLATE'), translation(2, bad=True), translation(2, bad=True),
         translation(1, candidates=[candidate(start=7)]), translation(1, candidates=[candidate(start=7)])])
-    app = build_application(settings=AppSettings(llm=LLMSettings(model='synthetic', api_key='synthetic', proxy_mode='direct'),
+    app = build_application(settings=AppSettings(llm=LLMSettings(model='synthetic', api_key='synthetic', proxy_mode='direct', staged_analysis=False),
         storage=StorageSettings(data_root=str(tmp_path / 'data'))), llm_client=fake, pronunciation_source=source)
     try:
         document = store_imported(app, (('He saw zorp at home.', 'He saw zorp at home.'),))
@@ -527,7 +524,7 @@ SYNTHETIC_TRANSLATION = 'Он увидел выдумку и хлеб.'
 SYNTHETIC_MEANING = 'Слово обозначает вымышленный объект.'
 
 
-def raw_mixed_reply(*, blocks=1, bad_translation=False, profile='legacy-v1'):
+def raw_mixed_reply(*, blocks=1, bad_translation=False, profile='content-plan-v3', include_evidence=False):
     data = json.loads(processing_reply([candidate(start=7)], blocks=blocks,
         profile=profile, treatment='TRANSLATE', translated_text=SYNTHETIC_TRANSLATION,
         glossary_hints=[dict(original='zorp', translation='выдумка', note='Условное название вымышленного объекта.')]).content)
@@ -542,7 +539,7 @@ def raw_mixed_reply(*, blocks=1, bad_translation=False, profile='legacy-v1'):
         translated_excerpt='выдумка', note=SYNTHETIC_MEANING)]
     if bad_translation:
         data['blocks'][-1]['translated_text'] = '«' + SYNTHETIC_TRANSLATION
-    if profile != 'legacy-v1':
+    if include_evidence:
         data['content_evidence'] = [dict(difficulty_id='d', point_id='p', artifact_kind='language_note.note',
             source_block_id='b1', artifact_index=0, body_excerpt=SYNTHETIC_MEANING)]
     return FakeReply.of_payload(data)
@@ -566,7 +563,7 @@ async def test_pronunciation_raw_malformed_candidates_preserve_translation_and_m
                 plan, _ = json.JSONDecoder().raw_decode(request.input_text.split(marker, 1)[1])
                 difficulty, = plan['difficulties']
                 point, = difficulty['required_points']
-                data = json.loads(raw_mixed_reply(profile='content-plan-v3').content)
+                data = json.loads(raw_mixed_reply(profile='content-plan-v3', include_evidence=True).content)
                 data['content_evidence'][0].update(difficulty_id=difficulty['id'], point_id=point['id'])
                 self.replies = [*self.replies, FakeReply.of_payload(data)]
             return await super().generate(request)
@@ -594,7 +591,7 @@ async def test_pronunciation_mixed_candidates_process_regenerate_and_recovery(tm
     fake = FakeLLMClient([analysis_reply(2, treatment='TRANSLATE'),
         raw_mixed_reply(blocks=2, bad_translation=True), raw_mixed_reply(blocks=2, bad_translation=True),
         raw_mixed_reply(), raw_mixed_reply(), raw_mixed_reply()])
-    app = build_application(settings=AppSettings(llm=LLMSettings(model='synthetic', api_key='synthetic', proxy_mode='direct'),
+    app = build_application(settings=AppSettings(llm=LLMSettings(model='synthetic', api_key='synthetic', proxy_mode='direct', staged_analysis=False),
         storage=StorageSettings(data_root=str(tmp_path / 'data'))), llm_client=fake, pronunciation_source=source)
     try:
         document = store_imported(app, ((SYNTHETIC_BOOK_TEXT, SYNTHETIC_BOOK_TEXT),))
@@ -674,7 +671,7 @@ async def test_pronunciation_invalid_translation_with_valid_candidate_saves_noth
     invalid = FakeReply.of_payload(data)
     source = SyntheticSource([entry()])
     fake = FakeLLMClient([analysis_reply(treatment='TRANSLATE')], default=invalid)
-    app = build_application(settings=AppSettings(llm=LLMSettings(model='synthetic', api_key='synthetic', proxy_mode='direct', max_attempts=1),
+    app = build_application(settings=AppSettings(llm=LLMSettings(model='synthetic', api_key='synthetic', proxy_mode='direct', max_attempts=1, staged_analysis=False),
         storage=StorageSettings(data_root=str(tmp_path / 'data'))), llm_client=fake, pronunciation_source=source)
     try:
         store_imported(app, ((SYNTHETIC_BOOK_TEXT,),))

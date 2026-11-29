@@ -108,11 +108,17 @@ async def test_first_fragment_request_has_no_findings() -> None:
 
 
 async def test_whole_chapter_analysis_strips_block_labels() -> None:
-    client = FakeLLMClient.always(analysis_reply(
+    bad_summary = analysis_reply(
         aliases=("b1", "b2", "b3", "b4"),
         chapter_summary="Событие в блоке b3.",
         translation_instructions="Сохранить паузу в блоке b4.",
-    ))
+    )
+    clean_summary = analysis_reply(
+        aliases=("b1", "b2", "b3", "b4"),
+        chapter_summary="Событие в начале сцены.",
+        translation_instructions="Сохранить паузу в блоке b4.",
+    )
+    client = FakeLLMClient.replying([bad_summary, clean_summary])
     scenario, _ = make_analyze_chapter(four_block_book(), client, max_fragment_blocks=4)
     analysis = (await scenario(command())).analysis
     assert "b3" not in analysis.chapter_summary
@@ -125,9 +131,10 @@ async def test_whole_chapter_before_you_read_capped() -> None:
         "golf", "hotel", "india", "juliet", "kilo", "lima",
     )
     entries = [{"expression": f"{word} phrase", "explanation": "значение"} for word in first_words]
-    client = FakeLLMClient.always(analysis_reply(
-        aliases=("b1", "b2", "b3", "b4"), before_you_read=entries,
-    ))
+    client = FakeLLMClient.replying([
+        analysis_reply(aliases=("b1", "b2", "b3", "b4"), before_you_read=entries),
+        analysis_reply(aliases=("b1", "b2", "b3", "b4"), before_you_read=entries[:10]),
+    ])
     scenario, _ = make_analyze_chapter(four_block_book(), client, max_fragment_blocks=4)
     assert len((await scenario(command())).analysis.before_you_read) == 10
 
@@ -282,10 +289,17 @@ async def test_unknown_or_mismatched_anchor_retries_analysis(max_blocks, bad_anc
     assert all(d.owner_block_id != "b1" for d in result.analysis.content_plan.difficulties)
 
 
-async def test_legacy_analysis_has_no_content_validation():
+async def test_default_analysis_uses_content_plan_v3_and_rejects_legacy():
+    from linguary.application.context_builder import ContextBuilder, ContextBuildError
+
+    with pytest.raises(ContextBuildError):
+        ContextBuilder(content_plan_profile="legacy-v1")
     client = FakeLLMClient.always(analysis_reply(aliases=("b1", "b2", "b3", "b4")))
     scenario, _ = make_analyze_chapter(four_block_book(), client, max_fragment_blocks=4)
-    assert (await scenario(command())).analysis.content_plan is None
+    plan = (await scenario(command())).analysis.content_plan
+    assert plan is not None
+    assert plan.version == 3
+    assert plan.profile == "content-plan-v3"
 
 
 @pytest.mark.parametrize("max_blocks", [2, 4])
@@ -349,7 +363,7 @@ async def test_candidate_note_budget_retries_before_save(max_blocks):
     data['before_you_read'] = []
     data['treatment_plan'] = [dict(source_block_id=f'b{i}', treatment='READ_AS_IS') for i in range(1, max_blocks + 1)]
     difficulty = dict(id='d', anchors=[dict(block_id='b1', start=0, end=9, quote='Paragraph')], owner_block_id='b1', kind='grammar', priority='critical', help_kind='explanation', required_points=[dict(id='p', description='Explain the construction')])
-    data['content_plan'] = dict(version=2, profile='content-plan-v2', difficulties=[difficulty], before_you_read_evidence=[])
+    data['content_plan'] = dict(version=3, profile='content-plan-v3', difficulties=[difficulty], before_you_read_evidence=[], context_facts=[])
     bad = FakeReply.of_payload(data)
     data['content_plan']['difficulties'] = []
     good = FakeReply.of_payload(data)
@@ -357,11 +371,11 @@ async def test_candidate_note_budget_retries_before_save(max_blocks):
     work = four_block_book()
     async def sleep(_):
         pass
-    scenario = AnalyzeChapter(unit_of_work=work, llm_client=client, language_detector=FakeLanguageDetector(), retry_policy=RetryPolicy(max_attempts=2), glossary_confidence_threshold=CONFIDENCE_THRESHOLD, max_fragment_blocks=max_blocks, id_factory=sequential_ids(), sleep=sleep, context_builder=ContextBuilder(content_plan_profile='content-plan-v2', language_notes_per_chapter=0))
+    scenario = AnalyzeChapter(unit_of_work=work, llm_client=client, language_detector=FakeLanguageDetector(), retry_policy=RetryPolicy(max_attempts=2), glossary_confidence_threshold=CONFIDENCE_THRESHOLD, max_fragment_blocks=max_blocks, id_factory=sequential_ids(), sleep=sleep, context_builder=ContextBuilder(content_plan_profile='content-plan-v3', language_notes_per_chapter=0))
     result = await scenario(command())
     assert result.analysis.content_plan.difficulties == ()
     assert result.attempts == (3 if max_blocks == 2 else 2)
-    assert all(r.contract_version == 2 for r in client.requests)
+    assert all(r.contract_version == 5 for r in client.requests)
     assert [r.attempt for r in client.requests[:2]] == [1, 2]
     assert work.analyses.get_for_section(BOOK_ID, 'section-1') == result.analysis
 
@@ -381,13 +395,13 @@ async def test_fragment_byr_budgets_preserve_all_bound_evidence():
         data = json.loads(analysis_reply(aliases=('b1', 'b2')).content)
         data['before_you_read'] = [dict(expression=f'{next(first_words)} {label} expression {i}', explanation=f'{label} explanation for aspect {i}.') for i in range(count)]
         points = [dict(id=f'p{i}', description=f'Explain aspect {i}') for i in range(count)]
-        data['content_plan'] = dict(version=2, profile='content-plan-v2', difficulties=[dict(id='d', anchors=[dict(block_id='b1', start=0, end=9, quote='Paragraph')], owner_block_id='b1', kind='semantic_relation', priority='critical', help_kind='explanation', required_points=points)], before_you_read_evidence=[dict(difficulty_id='d', point_id=f'p{i}', artifact_kind='before_you_read.explanation', source_block_id='b1', artifact_index=i, body_excerpt=f'{label} explanation for aspect {i}.') for i in range(count)])
+        data['content_plan'] = dict(version=3, profile='content-plan-v3', difficulties=[dict(id='d', anchors=[dict(block_id='b1', start=0, end=9, quote='Paragraph')], owner_block_id='b1', kind='semantic_relation', priority='critical', help_kind='explanation', required_points=points)], before_you_read_evidence=[dict(difficulty_id='d', point_id=f'p{i}', artifact_kind='before_you_read.explanation', source_block_id='b1', artifact_index=i, body_excerpt=f'{label} explanation for aspect {i}.') for i in range(count)], context_facts=[])
         return FakeReply.of_payload(data)
     client = FakeLLMClient.replying([reply('First', 6), reply('First', 5), reply('Second', 5)])
     work = four_block_book()
     async def sleep(_):
         pass
-    scenario = AnalyzeChapter(unit_of_work=work, llm_client=client, language_detector=FakeLanguageDetector(), retry_policy=RetryPolicy(max_attempts=2), glossary_confidence_threshold=CONFIDENCE_THRESHOLD, max_fragment_blocks=2, id_factory=sequential_ids(), sleep=sleep, context_builder=ContextBuilder(content_plan_profile='content-plan-v2', language_notes_per_chapter=0))
+    scenario = AnalyzeChapter(unit_of_work=work, llm_client=client, language_detector=FakeLanguageDetector(), retry_policy=RetryPolicy(max_attempts=2), glossary_confidence_threshold=CONFIDENCE_THRESHOLD, max_fragment_blocks=2, id_factory=sequential_ids(), sleep=sleep, context_builder=ContextBuilder(content_plan_profile='content-plan-v3', language_notes_per_chapter=0))
     result = await scenario(command())
     assert result.attempts == 3
     assert len(result.analysis.before_you_read) == 10
@@ -407,13 +421,13 @@ async def test_real_group_note_budget_retries_before_save():
     data = json.loads(analysis_reply(aliases=('b1', 'b2', 'b3', 'b4')).content)
     data['before_you_read'] = []
     data['treatment_plan'] = [dict(source_block_id=f'b{i}', treatment='READ_AS_IS') for i in range(1, 5)]
-    data['content_plan'] = dict(version=2, profile='content-plan-v2', difficulties=[dict(id=f'd{i}', anchors=[dict(block_id=f'b{i}', start=0, end=4, quote='Echo')], owner_block_id=f'b{i}', kind='wordplay', priority='critical', help_kind='explanation', required_points=[dict(id='p', description='Explain the relationship')]) for i in range(1, 4)], before_you_read_evidence=[])
+    data['content_plan'] = dict(version=3, profile='content-plan-v3', difficulties=[dict(id=f'd{i}', anchors=[dict(block_id=f'b{i}', start=0, end=4, quote='Echo')], owner_block_id=f'b{i}', kind='wordplay', priority='critical', help_kind='explanation', required_points=[dict(id='p', description='Explain the relationship')]) for i in range(1, 4)], before_you_read_evidence=[], context_facts=[])
     bad = FakeReply.of_payload(data)
     data['content_plan']['difficulties'] = data['content_plan']['difficulties'][:1]
     client = FakeLLMClient.replying([bad, FakeReply.of_payload(data)])
     async def sleep(_):
         pass
-    scenario = AnalyzeChapter(unit_of_work=work, llm_client=client, language_detector=FakeLanguageDetector(), retry_policy=RetryPolicy(max_attempts=2), glossary_confidence_threshold=CONFIDENCE_THRESHOLD, max_fragment_blocks=4, id_factory=sequential_ids(), sleep=sleep, context_builder=ContextBuilder(content_plan_profile='content-plan-v2'))
+    scenario = AnalyzeChapter(unit_of_work=work, llm_client=client, language_detector=FakeLanguageDetector(), retry_policy=RetryPolicy(max_attempts=2), glossary_confidence_threshold=CONFIDENCE_THRESHOLD, max_fragment_blocks=4, id_factory=sequential_ids(), sleep=sleep, context_builder=ContextBuilder(content_plan_profile='content-plan-v3'))
     result = await scenario(command())
     assert result.attempts == 2
     assert len(result.analysis.content_plan.difficulties) == 1

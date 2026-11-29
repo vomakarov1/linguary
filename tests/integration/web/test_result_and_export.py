@@ -10,7 +10,7 @@ from lxml import html
 
 from fastapi.testclient import TestClient
 from web_scenario import (
-    continue_legacy,
+    pin_conditions,
     SOURCE_TEXT,
     TRANSLATED_TEXT,
     failed_task,
@@ -210,7 +210,7 @@ def test_regeneration_returns_only_the_target_block(
         results=tuple(translated_result(block_id) for block_id in block_ids),
     )
 
-    continue_legacy(application, scenario.book_id)
+    pin_conditions(application, scenario.book_id)
     response = client.post(
         f"/books/{scenario.book_id}/blocks/{block_ids[0]}/regenerate"
     )
@@ -256,7 +256,7 @@ def test_regeneration_makes_the_previous_export_stale(
             replace(book, export_validation_status=ExportValidationStatus.PASSED)
         )
 
-    continue_legacy(application, scenario.book_id)
+    pin_conditions(application, scenario.book_id)
     response = client.post(
         f"/books/{scenario.book_id}/blocks/{block_ids[0]}/regenerate"
     )
@@ -281,7 +281,7 @@ def test_html_regeneration_redirects_back_to_the_result_tab(
         results=tuple(translated_result(block_id) for block_id in block_ids),
     )
 
-    continue_legacy(application, scenario.book_id)
+    pin_conditions(application, scenario.book_id)
     response = client.post(
         f"/books/{scenario.book_id}/blocks/{block_ids[0]}/regenerate",
         headers={"accept": "text/html"},
@@ -306,7 +306,7 @@ def test_fragment_regeneration_returns_the_updated_result_block(
         results=tuple(translated_result(block_id) for block_id in block_ids),
     )
 
-    continue_legacy(application, scenario.book_id)
+    pin_conditions(application, scenario.book_id)
     response = client.post(
         f"/books/{scenario.book_id}/blocks/{block_ids[0]}/regenerate",
         headers={
@@ -340,7 +340,7 @@ def test_regenerating_block_shows_progress_right_after_refresh_is_requested(
         results=tuple(translated_result(block_id) for block_id in block_ids),
     )
 
-    continue_legacy(application, scenario.book_id)
+    pin_conditions(application, scenario.book_id)
     response = client.post(
         f"/books/{scenario.book_id}/blocks/{block_ids[0]}/regenerate",
         headers={"accept": "text/html", "x-linguary-fragment": "result-block"},
@@ -456,7 +456,7 @@ def test_unknown_block_regeneration_returns_404(
     scenario = store_book(application, status=BookStatus.READY_TO_EXPORT)
     start_run(application, scenario)
 
-    continue_legacy(application, scenario.book_id)
+    pin_conditions(application, scenario.book_id)
     response = client.post(
         f"/books/{scenario.book_id}/blocks/unknown/regenerate"
     )
@@ -852,7 +852,7 @@ def test_regenerate_block_still_works(client: TestClient, application: Applicati
         scenario,
         results=tuple(translated_result(identifier) for identifier in scenario.block_ids()),
     )
-    continue_legacy(application, scenario.book_id)
+    pin_conditions(application, scenario.book_id)
 
     response = client.post(f"/books/{scenario.book_id}/blocks/{block_id}/regenerate")
 
@@ -1005,7 +1005,7 @@ def test_unresolved_kind_stays_in_json_and_the_page_omits_the_placeholder(client
 def test_group_polling_preserves_siblings_during_member_regeneration(client, application, failed):
     scenario, results, original = _split_result_scenario(application)
     ids = scenario.block_ids()
-    continue_legacy(application, scenario.book_id)
+    pin_conditions(application, scenario.book_id)
     headers = {"accept": "text/html", "x-linguary-fragment": "result-block"}
     own_text = scenario.section().ordered_blocks[1].text
     pending = client.post(f"/books/{scenario.book_id}/blocks/{ids[1]}/regenerate", headers=headers)
@@ -1508,7 +1508,7 @@ def test_analyze_initial_conditions_pause_resume_and_restart_routes_and_pending_
     with application.unit_of_work.transaction() as tx:
         b_rec = tx.books.get(restart_scenario.book_id)
         tx.books.save(replace(b_rec, source_epub_path=str(restart_source)))
-    continue_legacy(application, restart_scenario.book_id)
+    pin_conditions(application, restart_scenario.book_id)
     start_run(application, restart_scenario)
 
     ordered_blocks = tuple(restart_scenario.block_ids(0))
@@ -1626,7 +1626,7 @@ def test_analyze_initial_conditions_pause_resume_and_restart_routes_and_pending_
     with application.unit_of_work.transaction() as tx:
         c_rec = tx.books.get(corr_scenario.book_id)
         tx.books.save(replace(c_rec, source_epub_path=str(corr_source)))
-    continue_legacy(application, corr_scenario.book_id)
+    pin_conditions(application, corr_scenario.book_id)
     start_run(
         application,
         corr_scenario,
@@ -1797,7 +1797,7 @@ async def test_pause_lifecycle_restricts_inactive_statuses_clears_on_stage_end_a
     with application.unit_of_work.transaction() as tx:
         rec = tx.books.get(ready_book.book_id)
         tx.books.save(replace(rec, source_epub_path=str(ready_src)))
-    continue_legacy(application, ready_book.book_id)
+    pin_conditions(application, ready_book.book_id)
     start_run(
         application,
         ready_book,
@@ -1841,7 +1841,7 @@ async def test_pause_lifecycle_restricts_inactive_statuses_clears_on_stage_end_a
     with application.unit_of_work.transaction() as tx:
         rec = tx.books.get(analysing_book.book_id)
         tx.books.save(replace(rec, source_epub_path=str(stage_src)))
-    continue_legacy(application, analysing_book.book_id)
+    pin_conditions(application, analysing_book.book_id)
 
     assert client.post(f"/books/{analysing_book.book_id}/pause").status_code == 200
     with application.unit_of_work.transaction() as tx:
@@ -1959,7 +1959,6 @@ def test_web_analyze_and_reanalyze_forms_handle_unchecked_seed_and_existing_cond
         settings=seeded_settings,
         llm_client=llm_client,
         task_id_factory=web_task_ids,
-        content_plan_profile="legacy-v1",
     )
     try:
         scenario = store_book(
@@ -2124,7 +2123,7 @@ def test_pending_corrections_filter_recomputes_primary_pronunciations_and_preser
     with application.unit_of_work.transaction() as tx:
         rec = tx.books.get(scenario.book_id)
         tx.books.save(replace(rec, source_epub_path=str(src)))
-    continue_legacy(application, scenario.book_id)
+    pin_conditions(application, scenario.book_id)
 
     b_ch1 = scenario.block_ids(0)[0]
     b_ch2_1, b_ch2_2 = scenario.block_ids(1)
@@ -2371,7 +2370,7 @@ def test_result_header_fragment_preserves_epub_ready_and_pause_without_building_
     with application.unit_of_work.transaction() as tx:
         rec = tx.books.get(scenario.book_id)
         tx.books.save(replace(rec, source_epub_path=str(src)))
-    conditions = continue_legacy(application, scenario.book_id)
+    conditions = pin_conditions(application, scenario.book_id)
     start_run(
         application,
         scenario,
@@ -2443,7 +2442,6 @@ def test_quality_review_partial_uses_default_seed_first_chapter_on_result_page(
         settings=seeded_settings,
         llm_client=llm_client,
         task_id_factory=web_task_ids,
-        content_plan_profile="legacy-v1",
     )
     try:
         scenario = store_book(

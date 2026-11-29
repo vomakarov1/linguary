@@ -232,7 +232,7 @@ def quality_page_context(request, application, book_id, *, tasks=None, overview=
     from linguary.application.quality_context import INSTRUCTIONS, request_text
     from linguary.web.routes.diagnostics import require_local
     from linguary.web import labels
-    base = dict(forms=[], scope_choices=[], settings_revision=application.runtime_settings.revision, legacy=False,
+    base = dict(forms=[], scope_choices=[], settings_revision=application.runtime_settings.revision,
         llm_ready=application.settings.llm.is_ready,
         review_labels=labels.QUALITY_REVIEW_LABELS, reason_labels=labels.QUALITY_REASON_LABELS, usd=usd_amount,
         retry_tasks=[], unknown_retry_tasks=[], diagnostics=[],
@@ -245,14 +245,12 @@ def quality_page_context(request, application, book_id, *, tasks=None, overview=
         calls = getattr(overview, '_calls', ()) or ()
         if tasks is None:
             tasks = overview._tasks
-        legacy = bool(getattr(overview, '_legacy', False))
     else:
         with getattr(application.unit_of_work, 'read_transaction', application.unit_of_work.transaction)() as tx:
             document = tx.documents.get(book_id)
             calls = tx.llm_calls.list_for_book(book_id)
             if tasks is None:
                 tasks = tx.tasks.list_for_book(book_id)
-            legacy = tx.work.latest_conditions(book_id) is None and bool(tx.analyses.list_for_book(book_id) or tx.runs.active_for_book(book_id))
     try:
         require_local(request)
         local_diagnostics = True
@@ -307,7 +305,7 @@ def quality_page_context(request, application, book_id, *, tasks=None, overview=
         application, tasks, labels, overview=None if explicit_tasks else overview
     )
     return dict(base, forms=forms, scope_choices=[dict(value=key, title=title, selected=key == selected[0]) for key, _, title in scopes],
-        legacy=legacy, retry_tasks=retry_tasks, unknown_retry_tasks=unknown_retry_tasks,
+        retry_tasks=retry_tasks, unknown_retry_tasks=unknown_retry_tasks,
         diagnostics=diagnostics)
 
 

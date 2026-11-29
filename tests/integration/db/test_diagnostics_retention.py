@@ -410,7 +410,7 @@ async def test_result_bindings_filters_by_block_ids_pk_and_translation_call_scop
             items=(TranslationUnitItem(block=b0, treatment=BlockTreatment.TRANSLATE),),
         )
         analysis = make_analysis()
-        ctx = ContextBuilder(content_plan_profile='legacy-v1').for_translation_unit(
+        ctx = ContextBuilder().for_translation_unit(
             document=doc,
             section=sec,
             unit=unit,
