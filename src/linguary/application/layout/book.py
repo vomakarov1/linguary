@@ -35,7 +35,10 @@ from linguary.application.layout.parts import LayoutPart, compose_parts
 from linguary.application.layout.review import ReviewEntry
 from linguary.application.layout.units import LayoutUnit, _whole_block_translation, block_units
 from linguary.application.layout.who_is_who import WhoEntry, _content_chapter_numbers
-from linguary.application.pronunciation_projection import project_pronunciations
+from linguary.application.pronunciation_projection import (
+    PronunciationOccurrence,
+    project_pronunciations,
+)
 from linguary.application.verse import detect_verse_stanza_runs
 from linguary.domain import (
     BlockProcessingResult,
@@ -56,6 +59,9 @@ from linguary.domain.content_plan import (
     HelpEvidence,
     SourceAnchor,
 )
+from linguary.domain.pronunciation_normalize import pronunciation_lemma_key
+
+MAX_STANDALONE_IPA_PER_CHAPTER = 15
 
 _SHOWN_CERTAINTY = frozenset({"explicit", "inferred"})
 _UNIT_SPEAKER_CERTAINTY = frozenset({"inferred"})
@@ -485,9 +491,27 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
     chapters: dict[str, ChapterLayout] = {}
     hint_history: dict[str, _HintSeen] = {}
     grammar_history: dict[str, _GrammarSeen] = {}
+    seen_standalone_lemmas: set[str] = set()
     block_seq = 0
     current_chapter_num = 0
     for section in document.ordered_sections:
+        chapter_standalone_ipa_count = 0
+
+        def _accept_standalone_ipa(occ: PronunciationOccurrence) -> bool:
+            nonlocal chapter_standalone_ipa_count
+            if not occ.is_primary:
+                return False
+            lemma = pronunciation_lemma_key(occ.quote)
+            if not lemma or lemma in seen_standalone_lemmas:
+                return False
+            if is_trivial_a1_hint(occ.quote) or is_trivial_a1_hint(lemma):
+                return False
+            if chapter_standalone_ipa_count >= MAX_STANDALONE_IPA_PER_CHAPTER:
+                return False
+            seen_standalone_lemmas.add(lemma)
+            chapter_standalone_ipa_count += 1
+            return True
+
         section_number = numbers.get(section.id)
         if section_number is not None:
             current_chapter_num = section_number
@@ -533,6 +557,7 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                     suppressed_hint_indices=suppressed_hints,
                     stripped_hint_indices=stripped_hints,
                     suppressed_note_indices=suppressed_notes,
+                    standalone_ipa_filter=_accept_standalone_ipa,
                 )
             block_seq += 1
             block_facts = inferred_by_block.get(block.id, ())
@@ -2371,7 +2396,12 @@ def _features(
     return LayoutFeatures(
         has_translation=any(unit.translation for unit in units),
         has_notes=any(item.number is not None for unit in units for item in unit.notes),
-        labels=frozenset(label for note in notes for label in note.labels),
+        labels=frozenset(
+            label
+            for note in notes
+            if not note.is_standalone_ipa
+            for label in note.labels
+        ),
         has_ipa=any(note.ipa for note in notes),
         has_poems=any(unit.lines for unit in units),
         has_speakers=any(

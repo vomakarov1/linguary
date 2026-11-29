@@ -43,20 +43,20 @@ _SECTIONS = (
     ("before_you_read", "«Before You Read» — трудные места главы"),
 )
 _MOCKUP_SIGNS = (
-    ("ˈ", "/ˈweɪskəʊt/", "ударение на следующем слоге"),
+    ("ˈ", "about /əˈbaʊt/", "ударение на следующем слоге"),
     ("ː", "see /siː/", "звук долгий"),
     ("ɪ", "sit /sɪt/", "краткий, между «и» и «ы»"),
     ("æ", "cat /kæt/", "между «э» и «а», рот открыт шире"),
     ("ʌ", "cup /kʌp/", "краткое «а»"),
     ("ɜː", "bird /bɜːd/", "похоже на «ё» без «й», губы не округлять"),
     ("ə", "about /əˈbaʊt/", "безударный неясный звук"),
-    ("eɪ", "tale /teɪl/", "«эй»"),
+    ("eɪ", "day /deɪ/", "«эй»"),
     ("əʊ", "go /ɡəʊ/ (UK)", "от неясного звука к «у»; в US — /oʊ/"),
     ("θ", "think /θɪŋk/", "глухой: кончик языка между зубами"),
     ("ð", "this /ðɪs/", "то же, но звонкий"),
     ("ŋ", "sing /sɪŋ/", "«н» задней частью языка, без «г»"),
     ("w", "well /wel/", "губы трубочкой, краткое «у»"),
-    ("tʃ", "Cheshire /ˈtʃeʃə/", "твёрдое «ч»"),
+    ("tʃ", "chair /tʃeə/", "твёрдое «ч»"),
 )
 
 
@@ -135,7 +135,7 @@ def test_multichar_symbols_matched_greedily() -> None:
     assert "e" not in _symbols(["/teɪl/"])
     assert "ɪ" not in _symbols(["/teɪl/"])
     assert _symbols(["/bɜːd/"]) == ("ɜː",)
-    assert _symbols(["/ɡəʊ/"]) == ("əʊ",)
+    assert _symbols(["/ɡəʊ/"]) == ("əʊ", "ɡ")
     assert "ʊ" not in _symbols(["/əˈbaʊt/"])
     assert "aʊ" in _symbols(["/əˈbaʊt/"])
     assert _symbols(["/maɪ/"]) == ("aɪ",)
@@ -143,11 +143,11 @@ def test_multichar_symbols_matched_greedily() -> None:
     assert "ɪ" not in _symbols(["/nɪə/"])
     assert "ə" not in _symbols(["/nɪə/"])
 
-    both = _symbols(["/teɪl/", "/sɪt/", "/siː/"])
-    assert "eɪ" in both and "ɪ" in both and "ː" in both and "t" in both
+    both = _symbols(["/teɪl/", "/sɪt/", "/siː/", "/eː/"])
+    assert "eɪ" in both and "ɪ" in both and "iː" in both and "ː" in both and "t" in both
     assert both.index("eɪ") < both.index("ɪ")
     assert both.index("eɪ") < both.index("ː")
-    combined = _symbols(["/bɜːd siː/"])
+    combined = _symbols(["/bɜːd eː/"])
     assert combined.index("ɜː") < combined.index("ː")
     assert _symbols(["xɪ"]) == ("ɪ",)
 

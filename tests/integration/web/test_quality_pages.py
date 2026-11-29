@@ -325,7 +325,8 @@ def test_partial_book_result_keeps_hint_id_in_json_and_omits_it_on_the_page(clie
         headers={**HTML, "X-Linguary-Fragment": "result-block"},
     )
     assert fragment.status_code == 200
-    assert 'class="lg-ipa"' in fragment.text and '/ˈkɜː.nəl/' in fragment.text
+    # Chapter 2 repeat of standalone `colonel` is deduplicated from HTML notes.
+    assert 'class="lg-ipa"' not in fragment.text
     assert 'href="#ph-primary-chapter-1"' not in fragment.text
     assert 'id="ph-primary-chapter-1"' not in fragment.text
     assert 'id="ph-secondary-chapter-2"' not in fragment.text

@@ -300,14 +300,38 @@ def _append_notes(
             kind = _sub(item, "span", {"class": "lg-kind"})
             kind.text = label
             kind.tail = " "
+        has_ipa_form = bool(
+            note.term
+            and note.ipa
+            and note.ipa_form
+            and note.ipa_form.strip().casefold() != note.term.strip().casefold()
+        )
         if note.term:
             term = _sub(item, "span", {"class": "lg-term", "lang": source_language})
             term.text = note.term
-            term.tail = " " if note.ipa or not body else " — "
+            if has_ipa_form:
+                term.tail = " ("
+            else:
+                term.tail = " " if note.ipa or not body else " — "
         if note.ipa:
+            if has_ipa_form:
+                ipa_form_el = _sub(
+                    item, "span", {"class": "lg-ipa-form", "lang": source_language}
+                )
+                ipa_form_el.text = note.ipa_form
+                ipa_form_el.tail = " "
             pronunciation = _sub(item, "span", {"class": "lg-ipa"})
             pronunciation.text = _slashed(note.ipa)
-            if note.term and body:
+            if has_ipa_form:
+                if body:
+                    pronunciation.tail = (
+                        f") ({note.variant.upper()}) — " if note.variant else ") — "
+                    )
+                else:
+                    pronunciation.tail = (
+                        f") ({note.variant.upper()})" if note.variant else ")"
+                    )
+            elif note.term and body:
                 pronunciation.tail = (
                     f" ({note.variant.upper()}) — " if note.variant else " — "
                 )
@@ -338,38 +362,56 @@ def _insert_markers(
     prepared: Sequence[tuple[NumberedNote, tuple[str, ...], str]],
 ) -> None:
     """Digit links after each numbered marker that falls inside this slice."""
-    grouped: dict[int, list[tuple[int, int, str]]] = {}
+    grouped: dict[int, list[tuple[int, int, str, bool]]] = {}
     for index, (numbered, _, note_id) in enumerate(prepared):
         number = numbered.number
         if number is None or numbered.note.marker_end is None:
             continue
         offset = numbered.note.marker_end
         if unit.start < offset <= unit.end:
-            grouped.setdefault(offset, []).append((index, number, note_id))
+            grouped.setdefault(offset, []).append(
+                (index, number, note_id, numbered.note.is_standalone_ipa)
+            )
     for offset in sorted(grouped, reverse=True):
         group = tuple(
-            (number, note_id)
-            for _, number, note_id in sorted(grouped[offset], key=lambda item: item[0])
+            (number, note_id, is_standalone_ipa)
+            for _, number, note_id, is_standalone_ipa in sorted(
+                grouped[offset], key=lambda item: item[0]
+            )
         )
         _insert_marker_group(source, offset - unit.start, group)
+    _separate_adjacent_markers(source)
 
 
-def _marker_link(number: int, note_id: str) -> etree._Element:
-    """Build one footnote reference link ``<a class="lg-ref"><sup>N</sup></a>``."""
-    link = _element("a", {"class": "lg-ref", "href": f"#{note_id}"})
+def _marker_link(
+    number: int, note_id: str, *, is_standalone_ipa: bool = False
+) -> etree._Element:
+    """Build one footnote reference link ``<a class="lg-ref[ lg-ref-ipa]"><sup>N</sup></a>``."""
+    css_class = "lg-ref lg-ref-ipa" if is_standalone_ipa else "lg-ref"
+    link = _element("a", {"class": css_class, "href": f"#{note_id}"})
     _sub(link, "sup").text = str(number)
     return link
+
+
+def _marker_separator() -> etree._Element:
+    """Build separator ``<sup class="lg-ref-sep">,</sup>`` between adjacent markers."""
+    sep = _element("sup", {"class": "lg-ref-sep"})
+    sep.text = ","
+    return sep
 
 
 def _insert_marker_group(
     source: etree._Element,
     position: int,
-    group: Sequence[tuple[int, str]],
+    group: Sequence[tuple[int, str, bool]],
 ) -> None:
     """Place a group of ``a.lg-ref`` links at ``position`` without nesting inside a link."""
     if not group:
         return
-    links = [_marker_link(number, note_id) for number, note_id in group]
+    links = [
+        _marker_link(number, note_id, is_standalone_ipa=is_standalone_ipa)
+        for number, note_id, is_standalone_ipa in group
+    ]
     slots, length = _text_slots(source)
     if position >= length:
         for link in links:
@@ -392,6 +434,41 @@ def _insert_marker_group(
         return
     for link in links:
         source.append(link)
+
+
+def _is_ref_link(node: etree._Element) -> bool:
+    return local_name(node) == "a" and "lg-ref" in (node.get("class") or "").split()
+
+
+def _ends_with_ref_link(node: etree._Element) -> bool:
+    if _is_ref_link(node):
+        return True
+    if len(node) == 0:
+        return False
+    last = node[-1]
+    return not last.tail and _ends_with_ref_link(last)
+
+
+def _starts_with_ref_link(node: etree._Element) -> bool:
+    if _is_ref_link(node):
+        return True
+    if node.text or len(node) == 0:
+        return False
+    return _starts_with_ref_link(node[0])
+
+
+def _separate_adjacent_markers(element: etree._Element) -> None:
+    """Insert ``<sup class="lg-ref-sep">,</sup>`` between adjacent ``a.lg-ref`` markers."""
+    for child in list(element):
+        if not _is_marker(child):
+            _separate_adjacent_markers(child)
+        if child.tail:
+            continue
+        nxt = child.getnext()
+        if nxt is None:
+            continue
+        if _ends_with_ref_link(child) and _starts_with_ref_link(nxt):
+            child.addnext(_marker_separator())
 
 
 def _split_insert_group(
@@ -468,4 +545,5 @@ def _text_slots(
 
 
 def _is_marker(node: etree._Element) -> bool:
-    return "lg-ref" in (node.get("class") or "").split()
+    classes = (node.get("class") or "").split()
+    return "lg-ref" in classes or "lg-ref-sep" in classes

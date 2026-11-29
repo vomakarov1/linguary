@@ -1867,3 +1867,104 @@ def test_multibook_front_matter_preserves_chapter_numbering_and_previous_recap()
     assert "Previously in Chapter 1" in ch2_text
     assert "Alice opened the door." in ch2_text
     assert "Must not recap" not in ch2_text
+
+
+def test_verify_exported_epub_accepts_linear_no_pronunciation_sources(tmp_path) -> None:
+    """WP1: `pronunciation-sources.xhtml` gets `linear="no"` in OPF spine and passes `verify_exported_epub`."""
+    import zipfile
+    from lxml import etree
+
+    from linguary.adapters.epub.writer import (
+        _OPF_NAMESPACE,
+        EpubExportWriter,
+        verify_exported_epub,
+    )
+    from linguary.adapters.pronunciation.source import SNAPSHOT, SOURCE_VERSION
+    from linguary.application.layout.book import LayoutInputs, build_book_layout
+    from linguary.domain import BlockProcessingResult, BlockTreatment
+    from linguary.domain.content_plan import SourceAnchor
+    from linguary.domain.pronunciation import PronunciationAssistance, PronunciationEvidence
+
+    block = _block("sec-ch1", "b1", "The colonel nodded.", BlockType.PARAGRAPH, 0)
+    section = DocumentSection(
+        id="sec-ch1",
+        document_id="book-linear-no",
+        title="Chapter 1",
+        order=0,
+        source_resource_path="Text/ch1.xhtml",
+        blocks=(block,),
+    )
+    doc = CanonicalDocument(
+        id="book-linear-no",
+        metadata=BookMetadata(title="Linear Check"),
+        source_language="en",
+        target_language="ru",
+        sections=(section,),
+    )
+    start = block.text.index("colonel")
+    evidence = PronunciationEvidence(
+        source_id="ipa-dict",
+        source_version=SOURCE_VERSION,
+        entry_id="en_UK.txt:1:colonel",
+        sense_id=None,
+        part_of_speech=None,
+        dictionary_form="colonel",
+        dictionary_ipa="kˈɜːnəl",
+        attribution="IPA-Dict",
+        kind="lexicon_form",
+        license_id="GPL-3.0",
+        source_uri=(
+            f"https://raw.githubusercontent.com/open-dict-data/ipa-dict/{SNAPSHOT}/data/en_UK.txt"
+        ),
+    )
+    results = {
+        block.id: BlockProcessingResult(
+            block_id=block.id,
+            treatment=BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(
+                PronunciationAssistance(
+                    SourceAnchor(block.id, start, start + len("colonel"), "colonel"),
+                    "colonel",
+                    "kˈɜːnəl",
+                    "uk",
+                    "ph-colonel",
+                    evidence,
+                ),
+            ),
+        )
+    }
+    layout = build_book_layout(
+        LayoutInputs(document=doc, results=results, analyses=(), concepts=(), reader_level="a2")
+    )
+    target = tmp_path / "linear-no.epub"
+    EpubExportWriter().write(
+        EpubWriteRequest(
+            document=doc,
+            target_path=str(target),
+            block_results=results,
+            layout=layout,
+        )
+    )
+    assert verify_exported_epub(target) == ()
+    with zipfile.ZipFile(target) as zf:
+        opf = etree.fromstring(zf.read("OEBPS/content.opf"))
+        manifest_by_id = {
+            item.get("id"): item.get("href")
+            for item in opf.iter(f"{{{_OPF_NAMESPACE}}}item")
+        }
+        itemrefs = [
+            (manifest_by_id.get(ref.get("idref")), ref.get("linear"))
+            for ref in opf.iter(f"{{{_OPF_NAMESPACE}}}itemref")
+        ]
+    sources_entries = [
+        (href, linear)
+        for href, linear in itemrefs
+        if href and href.endswith("pronunciation-sources.xhtml")
+    ]
+    assert sources_entries == [("linguary/pronunciation-sources.xhtml", "no")]
+    assert all(
+        linear is None
+        for href, linear in itemrefs
+        if href and not href.endswith("pronunciation-sources.xhtml")
+    )
+

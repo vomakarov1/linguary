@@ -10,7 +10,10 @@ from collections.abc import Sequence
 
 from lxml import etree  # ty: ignore[missing-module-member]
 
-from linguary.adapters.epub.pronunciation_notices import IPA_KEY_LINK_LABEL
+from linguary.adapters.epub.pronunciation_notices import (
+    IPA_KEY_LINK_LABEL,
+    sources_ipa_key_href,
+)
 from linguary.adapters.epub.writer import _XHTML_NAMESPACE, _sub, _xhtml_document
 from linguary.application.layout.ipa_reference import IpaSymbol
 from linguary.application.layout.review import ReviewEntry
@@ -24,6 +27,10 @@ _IPA_INTRO = (
     "Здесь только знаки, которые встречаются в этой книге. "
     "Русские соответствия приблизительны."
 )
+_IPA_STANDALONE_NOTE = (
+    "Отдельные сноски с пометкой «Произношение.» подсказывают только чтение слова — без перевода."
+)
+_PRONUNCIATION_SOURCES_LINK_LABEL = "Источники транскрипций и лицензии"
 _REVIEW_INTRO = (
     "Эти слова уже объяснялись и снова встретятся в главе. "
     "В тексте главы примечания к ним не повторяются."
@@ -120,6 +127,7 @@ def ipa_key_document(
     language: str,
     example_language: str,
     stylesheet: str,
+    sources_href: str | None = None,
 ) -> etree._Element:
     """A row per given sign, in that order. No sign is added."""
     root = _xhtml_document(title=IPA_KEY_TITLE, language=language, stylesheet=stylesheet)
@@ -129,6 +137,7 @@ def ipa_key_document(
     )
     _sub(section, "h1").text = IPA_KEY_TITLE
     _sub(section, "p").text = _IPA_INTRO
+    _sub(section, "p").text = _IPA_STANDALONE_NOTE
     table = _sub(section, "table", {"class": "lg-key"})
     head = _sub(_sub(table, "thead"), "tr")
     for label in ("Знак", "Пример", "Как звучит"):
@@ -139,6 +148,11 @@ def ipa_key_document(
         _sub(row, "td").text = item.symbol
         _sub(row, "td", {"lang": example_language}).text = item.example
         _sub(row, "td").text = item.description
+    link_href = sources_ipa_key_href(sources_href)
+    if link_href is not None:
+        paragraph = _sub(section, "p")
+        link = _sub(paragraph, "a", {"href": link_href})
+        link.text = _PRONUNCIATION_SOURCES_LINK_LABEL
     return root
 
 

@@ -10,6 +10,20 @@ from linguary.application.validators.pronunciation import (
 )
 from linguary.domain import BlockProcessingResult, DocumentBlock
 from linguary.domain.errors import DomainError
+from linguary.domain.pronunciation_normalize import (
+    normalize_display_ipa,
+    pronunciation_lemma_key,
+)
+
+
+def pronunciation_projection_key(item) -> tuple[str, str, str]:
+    """Normalized book-wide projection key `(lemma_key, variant, display_ipa_bare)`."""
+    display_ipa = normalize_display_ipa(item.ipa, variant=item.variant, form=item.form)
+    return (
+        pronunciation_lemma_key(item.form),
+        item.variant,
+        display_ipa.strip("/"),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,18 +66,22 @@ def project_pronunciations(
             accepted.append(item)
     projected = []
     for group in group_pronunciations(accepted, block_order=order):
+        proj_key = pronunciation_projection_key(group.primary)
         norm_form, norm_ipa, variant = pronunciation_identity(group.primary)
         prior_hint_id = None
         if initial_seen:
-            prior_hint_id = initial_seen.get((norm_form, variant, norm_ipa)) or initial_seen.get(
-                (norm_form, norm_ipa, variant)
+            prior_hint_id = (
+                initial_seen.get(proj_key)
+                or initial_seen.get((norm_form, variant, norm_ipa))
+                or initial_seen.get((norm_form, norm_ipa, variant))
             )
         hint_id = prior_hint_id if prior_hint_id is not None else group.hint_id
         for item in group.occurrences:
             anchor = item.anchor
+            display_ipa = normalize_display_ipa(item.ipa, variant=item.variant, form=item.form)
             projected.append(PronunciationOccurrence(
                 hint_id, anchor.block_id, anchor.start, anchor.end, anchor.quote,
-                item.ipa, item.variant, item.evidence.attribution, item.evidence.entry_id,
+                display_ipa, item.variant, item.evidence.attribution, item.evidence.entry_id,
                 prior_hint_id is None and item is group.primary,
             ))
     return tuple(sorted(projected, key=lambda item: (order[item.block_id], item.start, item.end)))

@@ -515,10 +515,45 @@ def test_pronunciation_merged_into_matching_hint() -> None:
 
     assert notes == (
         LayoutNote((), "tale", "/teɪl/", "uk", ("сказка",), _end(text, "tale"), "glossary_hint", ()),
-        LayoutNote((), "tail", "/teɪl/", "us", (), _end(text, "tail"), "pronunciation", ()),
+        LayoutNote(
+            ("Произношение.",),
+            "tail",
+            "/teɪl/",
+            "us",
+            (),
+            _end(text, "tail"),
+            "pronunciation",
+            (),
+            is_standalone_ipa=True,
+        ),
     )
     assert notes[0].marker_end == 4
     assert first.end == 15
+
+
+def test_attached_pronunciation_records_ipa_form_only_when_inflected() -> None:
+    """`to yawn` with surface `yawned` carries `ipa_form='yawned'`; matching base form keeps `None`."""
+    text = "He yawned loudly, then let out a yawn."
+    block = _block(text)
+    inflected_hint = GlossaryHint("to yawn", "зевать")
+    base_hint = GlossaryHint("yawn", "зевок")
+    result = _result(
+        block,
+        treatment=BlockTreatment.GLOSSARY_ONLY,
+        hints=(inflected_hint, base_hint),
+    )
+    yawned_pron = _pron(block, "yawned", "/jɔːnd/", "uk")
+    yawn_pron = _pron(block, "yawn", "/jɔːn/", "uk", start=text.rfind("yawn"))
+
+    notes = block_notes(block, result, None, (yawned_pron, yawn_pron))
+    assert len(notes) == 2
+    assert notes[0].term == "to yawn"
+    assert notes[0].ipa == "/jɔːnd/"
+    assert notes[0].ipa_form == "yawned"
+    assert notes[0].is_standalone_ipa is False
+    assert notes[1].term == "yawn"
+    assert notes[1].ipa == "/jɔːn/"
+    assert notes[1].ipa_form is None
 
 
 def test_identical_anchor_difficulties_merge_labels() -> None:

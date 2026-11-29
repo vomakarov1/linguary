@@ -864,24 +864,28 @@ def test_adjacent_markers_preserve_ascending_order_and_none_slots() -> None:
     assert [_elements(ref, "sup")[0].text for ref in em_refs] == ["3", "4"]
     assert em_refs[-1].tail is None
 
-    # Paired markers targeting an enclosing <a> are placed right after it, never nested inside <a>.
+    # Paired markers targeting an enclosing <a> are placed right after it, separated by <sup class="lg-ref-sep">,</sup>.
     ext_link = next(
         node for node in _elements(source, "a") if node.get("href") == "https://example.com/glasses"
     )
     assert _elements(ext_link, "a") == [ext_link]
     assert ext_link.tail is None
     next_one = ext_link.getnext()
-    next_two = next_one.getnext() if next_one is not None else None
-    assert next_one is not None and next_two is not None
+    sep = next_one.getnext() if next_one is not None else None
+    next_two = sep.getnext() if sep is not None else None
+    assert next_one is not None and sep is not None and next_two is not None
+    assert etree.QName(sep).localname == "sup"
+    assert "lg-ref-sep" in _classes(sep)
+    assert sep.text == "," and sep.tail is None
     assert [_elements(next_one, "sup")[0].text, _elements(next_two, "sup")[0].text] == ["5", "6"]
     assert next_one.tail is None
     assert next_two.tail == " and saw"
 
-    # Before-text checks for every pair confirm exact positions.
+    # Before-text checks for every pair confirm exact positions (comma separator sits between pairs).
     assert _text_before(source, refs[0]) == "Harry wore"
-    assert _text_before(source, refs[1]) == "Harry wore1"
-    assert _text_before(source, refs[6]) == "Harry wore12 half-moon34 glasses56 and saw"
-    assert _text_before(source, refs[8]) == "Harry wore12 half-moon34 glasses56 and saw78 an owl."
+    assert _text_before(source, refs[1]) == "Harry wore1,"
+    assert _text_before(source, refs[6]) == "Harry wore1,2 half-moon3,4 glasses5,6 and saw"
+    assert _text_before(source, refs[8]) == "Harry wore1,2 half-moon3,4 glasses5,6 and saw7,8 an owl."
 
     # Empty before/rest and None text/tail normalize to None rather than empty string "".
     parent = etree.Element(f"{{{_XHTML}}}p")
@@ -1115,3 +1119,77 @@ def test_cover_section_image_renders_clean_lg_cover_without_unit_chrome() -> Non
     assert len(imgs) == 1
     assert imgs[0].get("src") == "cover.jpg"
     assert imgs[0].get("alt") == "Cover image"
+
+
+def test_ipa_form_standalone_ipa_class_label_and_css_rules() -> None:
+    """WP1: inflected attached IPA renders `term (ipa_form /ipa/)`, standalone gets `lg-ref-ipa` + `Произношение.`."""
+    text = "He yawned beside the colonel."
+    block = _block(text)
+    section = DocumentSection(
+        id="sec-1",
+        document_id="book-1",
+        title="Chapter One",
+        order=0,
+        source_resource_path="chapter.xhtml",
+        blocks=(block,),
+    )
+    yawn_end = text.index("yawned") + len("yawned")
+    colonel_end = text.index("colonel") + len("colonel")
+    notes = (
+        NumberedNote(
+            1,
+            LayoutNote(
+                labels=(),
+                term="to yawn",
+                ipa="/jɔːnd/",
+                variant="uk",
+                body=("зевать",),
+                marker_end=yawn_end,
+                origin="glossary_hint",
+                difficulty_kinds=(),
+                ipa_form="yawned",
+                is_standalone_ipa=False,
+            ),
+        ),
+        NumberedNote(
+            2,
+            LayoutNote(
+                labels=("Произношение.",),
+                term="colonel",
+                ipa="/ˈkɜːnəl/",
+                variant="uk",
+                body=(),
+                marker_end=colonel_end,
+                origin="pronunciation",
+                difficulty_kinds=(),
+                ipa_form=None,
+                is_standalone_ipa=True,
+            ),
+        ),
+    )
+    root = _chapter(block, layout=_layout(section, {block.id: (_unit(block, notes=notes),)}))
+    unit = _units(root)[0]
+    source = _source(unit)
+    refs = [node for node in _elements(source, "a") if "lg-ref" in _classes(node)]
+    assert len(refs) == 2
+    assert "lg-ref-ipa" not in _classes(refs[0])
+    assert {"lg-ref", "lg-ref-ipa"} <= _classes(refs[1])
+
+    items = _elements(unit, "li")
+    assert len(items) == 2
+    assert "to yawn (yawned /jɔːnd/) (UK) — зевать" in "".join(items[0].itertext())
+    ipa_forms = [el for el in _elements(items[0], "span") if "lg-ipa-form" in _classes(el)]
+    assert len(ipa_forms) == 1 and ipa_forms[0].text == "yawned"
+    kinds = [el for el in _elements(items[1], "span") if "lg-kind" in _classes(el)]
+    assert [k.text for k in kinds] == ["Произношение."]
+    assert "Произношение. colonel /ˈkɜːnəl/ (UK)" in "".join(items[1].itertext())
+
+    web = (
+        Path(__file__).resolve().parents[4] / "src" / "linguary" / "web" / "static" / "linguary.css"
+    ).read_text(encoding="utf-8")
+    for sheet in (_STYLESHEET, web):
+        assert "a.lg-ref + a.lg-ref" in sheet
+        assert "a.lg-ref-ipa" in sheet
+        assert "sup.lg-ref-sep" in sheet
+        assert ".lg-ipa-form" in sheet
+

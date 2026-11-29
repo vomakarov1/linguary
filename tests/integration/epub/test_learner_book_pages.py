@@ -67,6 +67,28 @@ def test_legend_and_ipa_key_in_spine_and_nav(tmp_path: Path) -> None:
     assert _one_link(_document(path, "pronunciation-sources.xhtml"), "Ключ к знакам").get(
         "href", ""
     ).endswith("ipa-key.xhtml#ipa-key")
+    # Bidirectional link: ipa-key.xhtml -> pronunciation-sources.xhtml + linear="no" on sources spine itemref.
+    ipa_root = _document(path, "ipa-key.xhtml")
+    assert "Произношение." in "".join(ipa_root.itertext())
+    assert _one_link(ipa_root, "Источники транскрипций и лицензии").get(
+        "href", ""
+    ).endswith("pronunciation-sources.xhtml#pronunciation-sources")
+    from export_pipeline import package_of
+
+    opf = package_of(path)
+    manifest_by_id = {
+        el.get("id"): el.get("href")
+        for el in opf.iter()
+        if el.tag.rpartition("}")[2] == "item"
+    }
+    sources_itemrefs = [
+        el
+        for el in opf.iter()
+        if el.tag.rpartition("}")[2] == "itemref"
+        and (manifest_by_id.get(el.get("idref")) or "").endswith("pronunciation-sources.xhtml")
+    ]
+    assert len(sources_itemrefs) == 1
+    assert sources_itemrefs[0].get("linear") == "no"
 
     empty = _export(tmp_path, "no-legend", legend=())
     empty_hrefs = spine_hrefs(empty)

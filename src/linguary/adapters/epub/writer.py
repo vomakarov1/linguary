@@ -230,11 +230,23 @@ a.lg-ref + a.lg-ref {
   margin-left: 0.18em;
 }
 
+a.lg-ref-ipa {
+  opacity: 0.72;
+  font-style: italic;
+}
+
 a.lg-ref sup,
 .lg-num {
   font-size: 0.7em;
   vertical-align: super;
   line-height: 0;
+}
+
+sup.lg-ref-sep {
+  font-size: 0.7em;
+  vertical-align: super;
+  line-height: 0;
+  margin: 0 0.05em;
 }
 
 .lg-example-ref sup {
@@ -245,6 +257,10 @@ a.lg-ref sup,
 
 .lg-term {
   font-weight: bold;
+}
+
+.lg-ipa-form {
+  font-style: italic;
 }
 
 .lg-kind {
@@ -346,8 +362,9 @@ class EpubExportWriter(EpubWriter):
         a previous successful export of the same book.
         """
         warnings = _ExportWarnings()
+        exported_sections = _exported_sections(request)
         try:
-            notices = pronunciation_notice_bundle(request)
+            notices = pronunciation_notice_bundle(request, sections=exported_sections)
         except (OSError, ValueError):
             raise EpubExportFatalError('уведомления об источнике транскрипций недоступны') from None
         potential_resources = {
@@ -358,7 +375,7 @@ class EpubExportWriter(EpubWriter):
         }
         used = set(potential_resources) | {
             _contained_name(section.source_resource_path)
-            for section in _exported_sections(request)
+            for section in exported_sections
         }
         used.update((_NAVIGATION_FILE, _STYLESHEET_FILE, _PACKAGE_FILE))
         pages = _book_page_hrefs(request.layout, used)
@@ -369,7 +386,7 @@ class EpubExportWriter(EpubWriter):
             provenance_href = _unique_resource_name('linguary/pronunciation-sources.json', used)
         with _OpaqueSource(request.source_epub_path) as opaque:
             chapters = _render_chapters(request, opaque=opaque, warnings=warnings)
-        chapters = _insert_book_pages(chapters, request, pages)
+        chapters = _insert_book_pages(chapters, request, pages, notices_href=notices_href)
         if notices is not None and notices_href is not None and provenance_href is not None:
             chapters += (_pronunciation_notices_chapter(
                 notices,
@@ -439,6 +456,7 @@ class _Chapter:
     href: str
     title: str
     root: etree._Element
+    linear: bool = True
 
 
 def _pronunciation_notices_chapter(
@@ -465,7 +483,7 @@ def _pronunciation_notices_chapter(
     provenance_para.text = 'Использованные транскрипции (JSON): '
     _sub(provenance_para, 'code').text = _relative_href(href, provenance_href)
     _sub(section, 'pre').text = notices.text
-    return _Chapter('linguary-pronunciation-sources', href, title, root)
+    return _Chapter('linguary-pronunciation-sources', href, title, root, linear=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -499,6 +517,8 @@ def _insert_book_pages(
     chapters: Sequence[_Chapter],
     request: EpubWriteRequest,
     pages: _BookPageHrefs,
+    *,
+    notices_href: str | None = None,
 ) -> tuple[_Chapter, ...]:
     """Front matter, then legend and IPA key, then the book, then who-is-who.
 
@@ -540,6 +560,11 @@ def _insert_book_pages(
             )
         )
     if pages.ipa is not None:
+        sources_link = (
+            sources_ipa_key_href(f"{_relative_href(pages.ipa, notices_href)}#pronunciation-sources")
+            if notices_href is not None
+            else None
+        )
         front.append(
             _Chapter(
                 "linguary-ipa-key",
@@ -550,6 +575,7 @@ def _insert_book_pages(
                     language=target,
                     example_language=source,
                     stylesheet=_relative_href(pages.ipa, _STYLESHEET_FILE),
+                    sources_href=sources_link,
                 ),
             )
         )
@@ -1822,7 +1848,10 @@ def _package(
     )
     spine = _sub(root, f"{{{_OPF_NAMESPACE}}}spine")
     for chapter in chapters:
-        _sub(spine, f"{{{_OPF_NAMESPACE}}}itemref", {"idref": identifiers[chapter.href]})
+        attrs = {"idref": identifiers[chapter.href]}
+        if not chapter.linear:
+            attrs["linear"] = "no"
+        _sub(spine, f"{{{_OPF_NAMESPACE}}}itemref", attrs)
     return root
 
 

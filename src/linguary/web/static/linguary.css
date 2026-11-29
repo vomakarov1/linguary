@@ -602,11 +602,23 @@ a.lg-ref + a.lg-ref {
   margin-left: 0.18em;
 }
 
+a.lg-ref-ipa {
+  opacity: 0.72;
+  font-style: italic;
+}
+
 a.lg-ref sup,
 .lg-num {
   font-size: 0.7em;
   vertical-align: super;
   line-height: 0;
+}
+
+sup.lg-ref-sep {
+  font-size: 0.7em;
+  vertical-align: super;
+  line-height: 0;
+  margin: 0 0.05em;
 }
 
 .lg-example-ref sup {
@@ -617,6 +629,10 @@ a.lg-ref sup,
 
 .lg-term {
   font-weight: bold;
+}
+
+.lg-ipa-form {
+  font-style: italic;
 }
 
 .lg-kind {

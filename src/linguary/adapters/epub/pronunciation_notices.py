@@ -1,5 +1,6 @@
 """Offline notices for the pinned pronunciation data shipped with the application."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from importlib import resources
@@ -8,6 +9,7 @@ import json
 from linguary.adapters.pronunciation.source import SNAPSHOT, SOURCE_VERSION
 from linguary.application.ports.epub import EpubWriteRequest
 from linguary.application.pronunciation_projection import project_pronunciations
+from linguary.domain.document import DocumentSection, SectionRole
 
 
 _NOTICE_HASHES = {
@@ -55,17 +57,66 @@ class PronunciationNoticeBundle:
     entries: tuple[dict[str, str | None], ...]
 
     def provenance_json(self) -> bytes:
-        return json.dumps({'schema_version': 1, 'entries': self.entries},
-                          ensure_ascii=False, indent=2).encode('utf-8')
+        sources: list[dict[str, str | None]] = []
+        source_indices: dict[tuple[str | None, str | None, str | None, str | None], int] = {}
+        compact_entries: list[dict[str, str | int | None]] = []
+        for entry in self.entries:
+            source_key = (
+                entry.get('source_id'),
+                entry.get('source_version'),
+                entry.get('license_id'),
+                entry.get('source_uri'),
+            )
+            source_idx = source_indices.get(source_key)
+            if source_idx is None:
+                source_idx = len(sources)
+                source_indices[source_key] = source_idx
+                sources.append({
+                    'source_id': source_key[0],
+                    'source_version': source_key[1],
+                    'license_id': source_key[2],
+                    'source_uri': source_key[3],
+                })
+            compact_entries.append({
+                'form': entry.get('form'),
+                'ipa': entry.get('ipa'),
+                'display_ipa': entry.get('display_ipa'),
+                'variant': entry.get('variant'),
+                'entry_id': entry.get('entry_id'),
+                'source_idx': source_idx,
+            })
+        return json.dumps(
+            {'schema_version': 2, 'sources': sources, 'entries': compact_entries},
+            ensure_ascii=False,
+            separators=(',', ':'),
+        ).encode('utf-8')
 
 
-def pronunciation_notice_bundle(request: EpubWriteRequest) -> PronunciationNoticeBundle | None:
-    """Include provenance only for the accepted occurrences shown in the book."""
-    blocks = tuple(block for section in request.document.ordered_sections for block in section.ordered_blocks)
-    visible = {(item.block_id, item.start, item.end, item.quote, item.ipa, item.variant,
-                item.source_ref, item.source_label)
-               for item in project_pronunciations(blocks, request.block_results)}
-    entries = {}
+def _default_exported_sections(request: EpubWriteRequest) -> tuple[DocumentSection, ...]:
+    section_role = getattr(request.document, 'section_role', None)
+    if section_role is None:
+        return request.document.ordered_sections
+    return tuple(
+        section
+        for section in request.document.ordered_sections
+        if section_role(section) not in {SectionRole.PROMO_INSERT, SectionRole.PREVIEW_EXCERPT}
+    )
+
+
+def pronunciation_notice_bundle(
+    request: EpubWriteRequest,
+    *,
+    sections: Sequence[DocumentSection] | None = None,
+) -> PronunciationNoticeBundle | None:
+    """Include provenance only for the accepted occurrences shown in exported sections."""
+    selected = tuple(sections) if sections is not None else _default_exported_sections(request)
+    blocks = tuple(block for section in selected for block in section.ordered_blocks)
+    visible_display = {
+        (item.block_id, item.start, item.end, item.quote, item.variant,
+         item.source_ref, item.source_label): item.ipa
+        for item in project_pronunciations(blocks, request.block_results)
+    }
+    entries: dict[tuple[str, str], dict[str, str | None]] = {}
     for block in blocks:
         result = request.block_results.get(block.id)
         if result is None or result.block_id != block.id:
@@ -73,15 +124,23 @@ def pronunciation_notice_bundle(request: EpubWriteRequest) -> PronunciationNotic
         for item in result.pronunciation_assistances:
             evidence = item.evidence
             key = (item.anchor.block_id, item.anchor.start, item.anchor.end, item.anchor.quote,
-                   item.ipa, item.variant, evidence.entry_id, evidence.attribution)
-            if evidence.kind != 'lexicon_form' or item.anchor.block_id != block.id or key not in visible:
+                   item.variant, evidence.entry_id, evidence.attribution)
+            display_ipa = visible_display.get(key)
+            if evidence.kind != 'lexicon_form' or item.anchor.block_id != block.id or display_ipa is None:
                 continue
             if evidence.source_id != 'ipa-dict' or evidence.source_version != SOURCE_VERSION:
                 raise ValueError('pronunciation source notices are unavailable')
-            entry = dict(form=item.form, ipa=item.ipa, variant=item.variant,
-                source_id=evidence.source_id, source_version=evidence.source_version,
-                license_id=evidence.license_id, entry_id=evidence.entry_id,
-                source_uri=evidence.source_uri)
+            entry: dict[str, str | None] = dict(
+                form=item.form,
+                ipa=item.ipa,
+                display_ipa=display_ipa,
+                variant=item.variant,
+                source_id=evidence.source_id,
+                source_version=evidence.source_version,
+                license_id=evidence.license_id,
+                entry_id=evidence.entry_id,
+                source_uri=evidence.source_uri,
+            )
             entries.setdefault((evidence.source_version, evidence.entry_id), entry)
     if not entries:
         return None

@@ -56,14 +56,19 @@ RESULT_FRAGMENT_HEADERS = {**HTML_HEADERS, "x-linguary-fragment": "result-block"
 
 
 def _plain_source(node) -> str:
-    """Reading-unit source with marker links removed and line breaks kept."""
+    """Reading-unit source with marker links and separators removed and line breaks kept."""
     parts: list[str] = []
     if node.text:
         parts.append(node.text)
     for child in node:
+        classes = (child.get("class") or "").split()
         if child.tag == "br":
             parts.append("\n")
-        elif child.tag != "a" or "lg-ref" not in (child.get("class") or "").split():
+        elif child.tag == "a" and "lg-ref" in classes:
+            pass
+        elif child.tag == "sup" and "lg-ref-sep" in classes:
+            pass
+        else:
             parts.append(_plain_source(child))
         if child.tail:
             parts.append(child.tail)
@@ -122,15 +127,17 @@ def test_pronunciation_template_shows_one_ipa_note_per_block_without_repeat_or_a
     tree = html.fromstring(response.text)
     notes = tree.xpath('//ol[@class="lg-notes"]/li')
 
-    assert len(notes) == 2
+    assert len(notes) == 1
     assert not tree.xpath('//a[@class="pronunciation-repeat"]')
-    for note in notes:
-        term = note.xpath('./span[@class="lg-term"]')[0]
-        ipa = note.xpath('./span[@class="lg-ipa"]')[0]
-        assert term.text == "zorp"
-        assert ipa.text == "/ˈzɔːp/"
-        assert (ipa.tail or "").strip() == f"({variant.upper()})"
-    assert response.text.count("/ˈzɔːp/") == 2
+    note = notes[0]
+    kind = note.xpath('./span[@class="lg-kind"]')[0]
+    term = note.xpath('./span[@class="lg-term"]')[0]
+    ipa = note.xpath('./span[@class="lg-ipa"]')[0]
+    assert kind.text == "Произношение."
+    assert term.text == "zorp"
+    assert ipa.text == "/zɔːp/"
+    assert (ipa.tail or "").strip() == f"({variant.upper()})"
+    assert response.text.count("/zɔːp/") == 1
     assert "Invented test data" not in response.text
     assert "entry-invented" not in response.text
     assert "private-" not in response.text
@@ -206,7 +213,10 @@ def test_pronunciation_template_original_unchanged(
     source, = tree.xpath('//p[@class="lg-src"]')
 
     assert _plain_source(source) == original
-    assert not source.xpath('.//*[not(self::a[@class="lg-ref"] or self::sup)]')
+    assert not source.xpath('.//*[not((self::a and contains(@class, "lg-ref")) or self::sup)]')
+    refs = source.xpath('.//a[contains(@class, "lg-ref")]')
+    assert len(refs) == 1
+    assert "lg-ref-ipa" in (refs[0].get("class") or "").split()
 
 
 def test_pronunciation_template_fragment_refresh(
@@ -217,18 +227,19 @@ def test_pronunciation_template_fragment_refresh(
         f"/books/{scenario.book_id}/blocks/{scenario.block_ids()[0]}", headers=RESULT_FRAGMENT_HEADERS,
     )
     primary = html.fromstring(primary_response.text)
-    assert primary.xpath('//span[@class="lg-ipa"]')[0].text == "/ˈzɔːp/"
+    assert primary.xpath('//span[@class="lg-ipa"]')[0].text == "/zɔːp/"
     assert 'class="lg-key"' not in primary_response.text
     for _ in range(2):
         response = client.get(
             f"/books/{scenario.book_id}/blocks/{scenario.block_ids(1)[0]}", headers=RESULT_FRAGMENT_HEADERS,
         )
         tree = html.fromstring(response.text)
-        assert tree.xpath('//span[@class="lg-ipa"]')[0].text == "/ˈzɔːp/"
+        # Second occurrence of the same lemma `zorp` is deduplicated from standalone notes.
+        assert tree.xpath('//span[@class="lg-ipa"]') == []
         assert not tree.xpath('//a[@class="pronunciation-repeat"] | //details[@class="ipa-guide"] | //table[@class="lg-key"]')
         assert _plain_source(tree.xpath('//p[@class="lg-src"]')[0]) == "zorp"
 
-    identifier = scenario.block_ids(1)[0]
+    identifier = scenario.block_ids()[0]
     with application.unit_of_work.transaction() as uow:
         result = next(item for item in uow.results.list_for_run(scenario.run_id) if item.block_id == identifier)
         previous, = result.pronunciation_assistances
@@ -241,7 +252,7 @@ def test_pronunciation_template_fragment_refresh(
         f"/books/{scenario.book_id}/blocks/{identifier}", headers=RESULT_FRAGMENT_HEADERS,
     )
     tree = html.fromstring(response.text)
-    assert tree.xpath('//span[@class="lg-ipa"]')[0].text == "/ˈzɛp/"
+    assert tree.xpath('//span[@class="lg-ipa"]')[0].text == "/zɛp/"
     assert not tree.xpath('//a[@class="pronunciation-repeat"] | //details[@class="ipa-guide"] | //table[@class="lg-key"]')
     assert _plain_source(tree.xpath('//p[@class="lg-src"]')[0]) == "zorp"
 
@@ -261,9 +272,8 @@ def test_ipa_key_is_visible_once_and_the_block_fragment_has_no_guide(
     assert 'class="lg-key"' not in fragment.text
     assert table.get("hidden") is None
     assert not table.xpath('.//script | .//iframe | .//*[@hidden] | .//*[@aria-hidden="true"]')
-    assert "ˈ" in table.text_content() and "ː" in table.text_content()
-    assert "ударение на следующем слоге" in table.text_content()
-    assert "звук долгий" in table.text_content()
+    assert "ɔː" in table.text_content()
+    assert "долгое «о»" in table.text_content()
     assert "Международный фонетический алфавит" not in response.text
     assert "вторичное" not in response.text
 
@@ -955,7 +965,69 @@ def test_result_groups_template_keeps_original_and_one_ipa_key(client, applicati
     assert [_plain_source(source) for source in root.xpath('.//p[@class="lg-src"]')] == [original, 'zorp']
     assert len(root.xpath('.//table[@class="lg-key"]')) == 1
     assert not root.xpath('.//details[@class="ipa-guide"] | .//a[@class="pronunciation-repeat"]')
-    assert len(root.xpath('.//span[@class="lg-ipa"]')) == 2
+    assert len(root.xpath('.//span[@class="lg-ipa"]')) == 1
+
+
+def test_result_block_renders_ipa_form_standalone_class_and_adjacent_separator(
+    client: TestClient, application: Application
+) -> None:
+    """WP1: Web UI renders `ipa_form`, `lg-ref-ipa`, `Произношение.`, and `<sup class="lg-ref-sep">,</sup>`."""
+    text = "He yawned beside the colonel."
+    scenario = store_book(
+        application,
+        status=BookStatus.COMPLETED,
+        chapters=((text,),),
+        treatments={0: (BlockTreatment.GLOSSARY_ONLY,)},
+    )
+    block, = scenario.document.ordered_sections[0].ordered_blocks
+    yawn_start = text.index("yawned")
+    colonel_start = text.index("colonel")
+    start_run(
+        application,
+        scenario,
+        results=(
+            BlockProcessingResult(
+                block_id=block.id,
+                treatment=BlockTreatment.GLOSSARY_ONLY,
+                glossary_hints=(GlossaryHint("to yawn", "зевать"),),
+                language_notes=(LanguageNote("ln-1", block.id, "yawned", "прошедшее время"),),
+                pronunciation_assistances=(
+                    PronunciationAssistance(
+                        SourceAnchor(block.id, yawn_start, yawn_start + len("yawned"), "yawned"),
+                        "yawned",
+                        "jˈɔːnd",
+                        "uk",
+                        "ph-yawned",
+                        PronunciationEvidence(
+                            "synthetic", "v1", "e-yawned", "s-1", "verb", "yawned", "jˈɔːnd", "Synthetic"
+                        ),
+                    ),
+                    PronunciationAssistance(
+                        SourceAnchor(block.id, colonel_start, colonel_start + len("colonel"), "colonel"),
+                        "colonel",
+                        "kˈɜːnəl",
+                        "uk",
+                        "ph-colonel",
+                        PronunciationEvidence(
+                            "synthetic", "v1", "e-colonel", "s-1", "noun", "colonel", "kˈɜːnəl", "Synthetic"
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    response = client.get(f"/books/{scenario.book_id}/result", headers=HTML_HEADERS)
+    tree = html.fromstring(response.text)
+    source, = tree.xpath('//p[@class="lg-src"]')
+    assert _plain_source(source) == text
+    seps = source.xpath('.//sup[@class="lg-ref-sep"]')
+    assert len(seps) == 1 and seps[0].text == ","
+    ipa_refs = source.xpath('.//a[contains(@class, "lg-ref-ipa")]')
+    assert len(ipa_refs) == 1
+
+    notes_text = ["".join(li.itertext()) for li in tree.xpath('//ol[@class="lg-notes"]/li')]
+    assert any("to yawn (yawned /jɔːnd/) (UK) — зевать" in item for item in notes_text)
+    assert any("Произношение. colonel /ˈkɜːnəl/ (UK)" in item for item in notes_text)
 
 
 def test_result_page_versions_updated_script(client, application):

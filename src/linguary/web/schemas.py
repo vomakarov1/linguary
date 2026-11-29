@@ -706,9 +706,11 @@ class ResultNoteResponse(BaseModel):
     labels: tuple[str, ...] = ()
     term: str | None = None
     ipa: str | None = None
+    ipa_form: str | None = None
     variant: str | None = None
     body: tuple[str, ...] = ()
     marker_end: int | None = None
+    is_standalone_ipa: bool = False
 
     @classmethod
     def of_note(cls, item: NumberedNote) -> ResultNoteResponse:
@@ -718,9 +720,11 @@ class ResultNoteResponse(BaseModel):
             labels=tuple(note.labels),
             term=note.term,
             ipa=note.ipa,
+            ipa_form=note.ipa_form,
             variant=note.variant,
             body=tuple(note.body),
             marker_end=note.marker_end,
+            is_standalone_ipa=note.is_standalone_ipa,
         )
 
 

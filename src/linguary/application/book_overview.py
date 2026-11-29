@@ -1290,11 +1290,9 @@ def _prior_pronunciation_hints(
     target_section_ids: set[str],
     pronunciations_by_block: Mapping[str, Sequence],
 ) -> dict[tuple[str, str, str], str]:
-    """Map `(normalized_form, variant, ipa) -> first hint_id` from preceding non-target sections."""
-    from linguary.application.validators.pronunciation import (
-        is_complete_pronunciation_form,
-        pronunciation_identity,
-    )
+    """Map `(lemma_key, variant, display_ipa_bare) -> first hint_id` from preceding non-target sections."""
+    from linguary.application.pronunciation_projection import pronunciation_projection_key
+    from linguary.application.validators.pronunciation import is_complete_pronunciation_form
 
     prior: dict[tuple[str, str, str], str] = {}
     seen_any: set[tuple[str, str, str]] = set()
@@ -1320,8 +1318,7 @@ def _prior_pronunciation_hints(
                 valid_items.append(item)
             valid_items.sort(key=lambda item: (item.anchor.start, item.anchor.end))
             for item in valid_items:
-                norm_form, norm_ipa, variant = pronunciation_identity(item)
-                key = (norm_form, variant, norm_ipa)
+                key = pronunciation_projection_key(item)
                 if in_target:
                     seen_any.add(key)
                 elif key not in seen_any:

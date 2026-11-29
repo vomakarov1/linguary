@@ -1168,7 +1168,7 @@ def test_features_collected_for_legend() -> None:
     poem = _block("one", 0, "Twinkle, twinkle, little bat.", kind=BlockType.POEM)
     grammar_block = _block("one", 1, "She had a curious dream.")
     wordplay_block = _block("one", 2, "The mouse's tale was long.")
-    pronounced = _block("one", 3, "The cat sat.")
+    pronounced = _block("one", 3, "The colonel sat.")
     speaker_block = _block("one", 4, "“Hello,” she said.")
     hinted = _block("one", 5, "Past prose.")
     current = _block("two", 0, "She saw a lantern.")
@@ -1186,19 +1186,19 @@ def test_features_collected_for_legend() -> None:
     )
     second = _section("two", 1, "Chapter 2", (current,))
     pronunciation = PronunciationAssistance(
-        _anchor(pronounced, "cat"),
-        "cat",
-        "kæt",
+        _anchor(pronounced, "colonel"),
+        "colonel",
+        "kˈɜːnəl",
         "uk",
-        "hint-cat",
+        "hint-colonel",
         PronunciationEvidence(
             "synthetic-private",
             "private-version",
             "entry-1",
             "private-sense",
             "noun",
-            "cat",
-            "kæt",
+            "colonel",
+            "kˈɜːnəl",
             "Invented test data",
         ),
     )
@@ -1273,7 +1273,7 @@ def test_features_collected_for_legend() -> None:
     assert grammar_notes[0].difficulty_kinds == ("grammar",)
     assert grammar_notes[0].body == ("странное время",)
     assert _labels(layout, wordplay_block.id) == ()
-    assert any(note.ipa == "kæt" for note in _notes(layout, pronounced.id))
+    assert any(note.ipa == "/ˈkɜːnəl/" for note in _notes(layout, pronounced.id))
     assert layout.features == LayoutFeatures(
         has_translation=True,
         has_notes=True,
@@ -1289,7 +1289,7 @@ def test_features_collected_for_legend() -> None:
     assert layout.legend[0] == "Абзац оригинала всегда идёт первым."
     assert "короткое напоминание на языке оригинала перед главой" in "\n".join(layout.legend)
     assert "Говорит" not in "\n".join(layout.legend)
-    assert layout.ipa_key == ipa_key(("kæt",))
+    assert layout.ipa_key == ipa_key(("/ˈkɜːnəl/",))
     assert layout.legend == legend_lines(layout.features)
     assert layout.who_is_who == ()
     assert layout.chapters[first.id].who_is_who == ()
@@ -3825,6 +3825,118 @@ def test_wp5_explicitly_named_speaker_suppresses_redundant_note_with_counterexam
     assert units[b_preposition.id][0].notes[0].note.body == ("Говорит Дадли",)
     assert units[b_quoted_apos.id][0].speaker == "Вернон Дёрсли"
     assert units[b_quoted_apos.id][0].notes[0].note.body == ("Говорит Вернон Дёрсли",)
+
+
+def test_standalone_ipa_lemma_dedup_a1_filter_and_chapter_budget() -> None:
+    """WP1: standalone IPA deduplicates by lemma, skips trivial A1, caps at 15/ch; attached bypasses."""
+    from linguary.application.layout.book import MAX_STANDALONE_IPA_PER_CHAPTER
+
+    assert MAX_STANDALONE_IPA_PER_CHAPTER == 15
+
+    words = [f"quux{chr(ord('a') + idx)}" for idx in range(18)]
+    b_ch1_lemma = _block("one", 0, "He would whisper, whispered, whispering softly.")
+    b_ch1_a1 = _block("one", 1, "The cat read a book.")
+    b_ch1_attached = _block("one", 2, "The cat yawned loudly.")
+    b_ch1_budget = tuple(_block("one", 3 + i, f"Rare {w} appeared.") for i, w in enumerate(words))
+    b_ch2 = _block("two", 0, f"Another whisper and {words[16]} and {words[17]} arrived.")
+
+    sec1 = _section("one", 0, "Chapter 1", (b_ch1_lemma, b_ch1_a1, b_ch1_attached, *b_ch1_budget))
+    sec2 = _section("two", 1, "Chapter 2", (b_ch2,))
+
+    def _p(blk: DocumentBlock, word: str, ipa: str, hint_id: str) -> PronunciationAssistance:
+        start = blk.text.index(word)
+        return PronunciationAssistance(
+            SourceAnchor(blk.id, start, start + len(word), word),
+            word,
+            ipa,
+            "uk",
+            hint_id,
+            PronunciationEvidence(
+                "synthetic", "v1", f"e-{hint_id}", "s-1", "noun", word, ipa, "Synthetic"
+            ),
+        )
+
+    results: dict[str, BlockProcessingResult] = {
+        b_ch1_lemma.id: BlockProcessingResult(
+            b_ch1_lemma.id,
+            BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(
+                _p(b_ch1_lemma, "whisper", "wˈɪspɐ", "h-wh1"),
+                _p(b_ch1_lemma, "whispered", "wˈɪspəd", "h-wh2"),
+                _p(b_ch1_lemma, "whispering", "wˈɪspəɹɪŋ", "h-wh3"),
+            ),
+        ),
+        b_ch1_a1.id: BlockProcessingResult(
+            b_ch1_a1.id,
+            BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(
+                _p(b_ch1_a1, "cat", "kˈæt", "h-cat"),
+                _p(b_ch1_a1, "book", "bˈʊk", "h-book"),
+            ),
+        ),
+        b_ch1_attached.id: BlockProcessingResult(
+            b_ch1_attached.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(
+                GlossaryHint("cat", "кот"),
+                GlossaryHint("to yawn", "зевать"),
+            ),
+            pronunciation_assistances=(
+                _p(b_ch1_attached, "cat", "kˈæt", "h-cat-att"),
+                _p(b_ch1_attached, "yawned", "jˈɔːnd", "h-yawn-att"),
+            ),
+        ),
+    }
+    for idx, (blk, w) in enumerate(zip(b_ch1_budget, words, strict=True)):
+        results[blk.id] = BlockProcessingResult(
+            blk.id,
+            BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(_p(blk, w, "kˈɜːnəl", f"h-q{idx}"),),
+        )
+    results[b_ch2.id] = BlockProcessingResult(
+        b_ch2.id,
+        BlockTreatment.READ_AS_IS,
+        pronunciation_assistances=(
+            _p(b_ch2, "whisper", "wˈɪspɐ", "h-wh-ch2"),
+            _p(b_ch2, words[16], "kˈɜːnəl", "h-q16-ch2"),
+            _p(b_ch2, words[17], "kˈɜːnəl", "h-q17-ch2"),
+        ),
+    )
+
+    layout = build_book_layout(_inputs(_document((sec1, sec2)), results=results))
+
+    # Only the first inflection of whisper is kept, labeled Произношение.
+    lemma_notes = _notes(layout, b_ch1_lemma.id)
+    assert len(lemma_notes) == 1
+    assert lemma_notes[0].term == "whisper"
+    assert lemma_notes[0].ipa == "/ˈwɪspə/"
+    assert lemma_notes[0].labels == ("Произношение.",)
+    assert lemma_notes[0].is_standalone_ipa is True
+
+    # Trivial A1 standalone IPA notes are dropped.
+    assert _notes(layout, b_ch1_a1.id) == ()
+
+    # Attached IPA on hints bypasses A1 stoplist and records ipa_form when inflected.
+    attached_notes = _notes(layout, b_ch1_attached.id)
+    assert len(attached_notes) == 2
+    assert attached_notes[0].term == "cat" and attached_notes[0].ipa == "/kæt/"
+    assert attached_notes[0].ipa_form is None and attached_notes[0].is_standalone_ipa is False
+    assert attached_notes[1].term == "to yawn" and attached_notes[1].ipa == "/jɔːnd/"
+    assert attached_notes[1].ipa_form == "yawned" and attached_notes[1].is_standalone_ipa is False
+
+    # Chapter 1 standalone total is capped at MAX_STANDALONE_IPA_PER_CHAPTER = 15 (1 whisper + 14 quux).
+    ch1_standalone = [
+        item.note
+        for grouped in layout.chapters[sec1.id].units.values()
+        for unit in grouped
+        for item in unit.notes
+        if item.note.is_standalone_ipa
+    ]
+    assert len(ch1_standalone) == MAX_STANDALONE_IPA_PER_CHAPTER
+
+    # Chapter 2 skips whisper (already seen in ch1) and quux16/quux17 (non-primary repeats in ch2).
+    assert _notes(layout, b_ch2.id) == ()
+
 
 
 

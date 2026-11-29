@@ -1031,16 +1031,16 @@ def pronunciation_nodes(path, tag, css_class):
 
 
 def test_pronunciation_epub_primary_and_repeat_links(tmp_path):
-    """Each reading keeps its own note in the same chapter. Repeats do not point at chapter 1."""
+    """Standalone IPA deduplicates book-wide by lemma and carries `lg-ref-ipa` + `Произношение.`."""
     run, _, _ = pronunciation_export(tmp_path)
     notes = pronunciation_nodes(run.path, 'span', 'lg-ipa')
     references = pronunciation_nodes(run.path, 'a', 'lg-ref')
-    assert len(notes) == 3 and len(references) == 3
-    assert sorted(node.text for _, node in notes) == ['/zɔːp/', '/zɔːp/', '/zɛp/']
+    assert len(notes) == 1 and len(references) == 1
+    assert [node.text for _, node in notes] == ['/zɔːp/']
+    assert 'lg-ref-ipa' in (references[0][1].get('class') or '').split()
+    kinds = pronunciation_nodes(run.path, 'span', 'lg-kind')
+    assert [node.text for _, node in kinds] == ['Произношение.']
     assert all(node.get('href', '').startswith('#') for _, node in references)
-    chapter2 = [node for name, node in references if name.endswith('chapter2.xhtml')]
-    assert len(chapter2) == 2
-    assert all(not node.get('href', '').startswith('chapter1.xhtml') for node in chapter2)
     assert all(node.get('{http://www.idpf.org/2007/ops}type') != 'footnote' for _, node in references)
 
 
@@ -1050,16 +1050,18 @@ def test_pronunciation_epub_matches_web_projection(tmp_path):
     projected = project_pronunciations(tuple(b for s in document.ordered_sections for b in s.ordered_blocks), results)
     notes = pronunciation_nodes(run.path, 'span', 'lg-ipa')
     references = pronunciation_nodes(run.path, 'a', 'lg-ref')
-    assert len(notes) == len(references) == len(projected)
-    assert sorted(node.text for _, node in notes) == sorted(f'/{item.ipa.strip("/")}/' for item in projected)
-    assert all(item.variant.upper() in (node.tail or '') for item in projected for _, node in notes if item.ipa in (node.text or ''))
+    # Book-wide standalone IPA lemma deduplication keeps the first primary occurrence of `zorp`.
+    assert len(notes) == len(references) == 1
+    primary = next(item for item in projected if item.is_primary)
+    assert [node.text for _, node in notes] == [primary.ipa]
+    assert primary.variant.upper() in (notes[0][1].tail or '')
     assert all('private' not in ''.join(root.itertext()) for root in documents_of(run.path).values())
 
 
 def test_pronunciation_epub_backlinks(tmp_path):
     run, _, _ = pronunciation_export(tmp_path)
     references = pronunciation_nodes(run.path, 'a', 'lg-ref')
-    assert len(references) == 3
+    assert len(references) == 1
     epub_type = '{http://www.idpf.org/2007/ops}type'
     links = [link for root in documents_of(run.path).values() for link in elements(root, 'a')]
     assert not any(link.get(epub_type) == 'backlink' for link in links)
@@ -1096,7 +1098,7 @@ def test_pronunciation_epub_guide_and_offline_reading(tmp_path, monkeypatch):
     monkeypatch.setattr(socket, 'create_connection', no_network)
     run, _, _ = pronunciation_export(tmp_path)
     notes = pronunciation_nodes(run.path, 'span', 'lg-ipa')
-    assert len(notes) == 3
+    assert len(notes) == 1
     text = ''.join(''.join(root.itertext()) for root in documents_of(run.path).values())
     assert 'IPA — международная фонетическая транскрипция' not in text
     assert 'основное' not in text and 'вторичное' not in text and 'долгот' not in text
@@ -1147,13 +1149,23 @@ async def test_ipa_dict_epub_contains_used_source_licenses_and_provenance(tmp_pa
     assert all(value in text for value in (SOURCE_VERSION, 'GNU GENERAL PUBLIC LICENSE', 'MIT License'))
     with zipfile.ZipFile(run.path) as archive:
         attachment, = [name for name in archive.namelist() if name.endswith('pronunciation-sources.json')]
-        provenance = json.loads(archive.read(attachment))
+        raw_bytes = archive.read(attachment)
+        provenance = json.loads(raw_bytes)
+    assert provenance['schema_version'] == 2
+    assert b'\n' not in raw_bytes  # compact separators=(",", ":")
     expected = {item.evidence.entry_id for result in results.values() for item in result.pronunciation_assistances}
     assert {record['entry_id'] for record in provenance['entries']} == expected
     assert {record['form'] for record in provenance['entries']} == {'colonel', 'queue'}
-    assert {record['license_id'] for record in provenance['entries']} == {'MIT', 'GPL-3.0'}
-    assert all(record['source_version'] == SOURCE_VERSION and record['source_uri'].startswith('https://raw.githubusercontent.com/')
-               for record in provenance['entries'])
+    assert {record['display_ipa'] for record in provenance['entries']} == {'/ˈkɜːnəl/', '/kju/'}
+    assert {record['ipa'] for record in provenance['entries']} == {'kˈɜːnəl', 'ˈkju'}
+    sources = provenance['sources']
+    assert {source['license_id'] for source in sources} == {'MIT', 'GPL-3.0'}
+    assert all(
+        source['source_version'] == SOURCE_VERSION
+        and source['source_uri'].startswith('https://raw.githubusercontent.com/')
+        for source in sources
+    )
+    assert all(0 <= record['source_idx'] < len(sources) for record in provenance['entries'])
 
 
 async def test_ipa_dict_epub_original_and_backlinks_unchanged(tmp_path):
@@ -1164,7 +1176,10 @@ async def test_ipa_dict_epub_original_and_backlinks_unchanged(tmp_path):
     assert len(originals) == 2
     notes = pronunciation_nodes(run.path, 'span', 'lg-ipa')
     references = pronunciation_nodes(run.path, 'a', 'lg-ref')
-    assert len(notes) == 3 and len(references) == 3
+    # Standalone IPA lemma deduplication keeps `colonel` and the first `queue` (2 instead of 3).
+    assert len(notes) == 2 and len(references) == 2
+    assert sorted(node.text for _, node in notes) == ['/kju/', '/ˈkɜːnəl/']
+    assert all('lg-ref-ipa' in (ref.get('class') or '').split() for _, ref in references)
     backlinks = [link for root in documents_of(run.path).values() for link in elements(root, 'a')
                  if link.get('{http://www.idpf.org/2007/ops}type') == 'backlink']
     assert backlinks == []
