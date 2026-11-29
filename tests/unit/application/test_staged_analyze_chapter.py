@@ -864,6 +864,23 @@ def test_pedagogical_context_facts_use_fragment_aliases_and_strip_offsets(stored
             certainty='explicit',
         ),
         ContextFact(
+            id='c' * 64,
+            kind='speaker',
+            anchors=(SourceAnchor(b1.id, 0, 3, 'She'),),
+            subject_anchor=SourceAnchor(b1.id, 0, 3, 'She'),
+            value='Twins',
+            certainty='explicit',
+            joint=True,
+        ),
+        ContextFact(
+            id='d' * 64,
+            kind='speaker',
+            anchors=(SourceAnchor(b1.id, 0, 3, 'She'),),
+            subject_anchor=SourceAnchor(b1.id, 0, 3, 'She'),
+            value=None,
+            certainty='unknown',
+        ),
+        ContextFact(
             id='b' * 64,
             kind='gender',
             anchors=(SourceAnchor(b2.id, 0, 6, 'Watson'),),
@@ -886,15 +903,17 @@ def test_pedagogical_context_facts_use_fragment_aliases_and_strip_offsets(stored
     assert b1.id not in prompt
     assert b2.id not in prompt
     assert 'a' * 64 not in prompt
-    payload_str = prompt.split('Принятый повествовательный анализ:\n', 1)[1]
+    legend = (
+        'Принятый повествовательный анализ '
+        '(context_facts: b=блок, kind=тип, cert=уверенность, val=значение, q=цитата, joint=связанные блоки):\n'
+    )
+    assert legend in prompt
+    payload_str = prompt.split(legend, 1)[1]
     parsed = json.loads(payload_str)
-    assert len(parsed['context_facts']) == 1
-    fact_json = parsed['context_facts'][0]
-    assert fact_json['id'] == 'f1'
-    assert fact_json['subject_anchor'] == {'block_id': 'b1', 'quote': 'She'}
-    assert sorted(fact_json['anchors'], key=lambda a: a['block_id']) == [
-        {'block_id': 'b1', 'quote': 'She'},
-        {'block_id': 'related-source-1', 'quote': 'Holmes'},
+    assert parsed['context_facts'] == [
+        {'b': 'b1', 'kind': 'gender', 'cert': 'explicit', 'val': 'female', 'q': 'She'},
+        {'b': 'b1', 'kind': 'speaker', 'cert': 'explicit', 'val': 'Twins', 'q': 'She', 'joint': True},
+        {'b': 'b1', 'kind': 'speaker', 'cert': 'unknown', 'q': 'She'},
     ]
 
 
@@ -4355,7 +4374,7 @@ def test_prior_chapter_topics_bounds_window_and_cap_and_handles_parallel_seed_mo
 
 
 async def test_narrative_and_pedagogical_use_separate_fragment_budgets(stored_book, monkeypatch):
-    """Narrative uses scaled _narrative_max_fragment_blocks() + block_overhead=450; pedagogical uses _pedagogical_max_fragment_blocks() + block_overhead=120."""
+    """Narrative uses scaled _narrative_max_fragment_blocks() + block_overhead=450; pedagogical uses _pedagogical_max_fragment_blocks() + block_overhead=280."""
     _, uow, _ = stored_book
     blocks = tuple(_block(i, f'Sentence number {i} about Holmes.') for i in range(30))
     _store(uow, blocks)
@@ -5012,7 +5031,7 @@ async def test_staged_fragment_cache_preserves_v6_name_policy_and_enforces_fresh
 
 
 async def test_pedagogical_max_fragment_blocks_budget_and_balanced_split(stored_book, monkeypatch):
-    """Pedagogical scales max_blocks by max_output_tokens // 400 (floor 40) with overhead=120."""
+    """Pedagogical caps max_blocks at <= 50 (floor 40) with block_overhead=280."""
     _, uow, _ = stored_book
     blocks_121 = tuple(
         _block(
@@ -5048,25 +5067,31 @@ async def test_pedagogical_max_fragment_blocks_budget_and_balanced_split(stored_
 
     client = AutoClient()
     ac_default = scenario(uow, client, context=ctx, max_fragment_blocks=160, max_output_tokens=32_768)
-    assert ac_default._pedagogical_max_fragment_blocks() == 81
+    assert ac_default._pedagogical_max_fragment_blocks() == 50
     assert scenario(uow, client, context=ctx, max_fragment_blocks=160, max_output_tokens=10_000)._pedagogical_max_fragment_blocks() == 40
     assert scenario(uow, client, context=ctx, max_fragment_blocks=30, max_output_tokens=32_768)._pedagogical_max_fragment_blocks() == 30
 
     result = await ac_default(COMMAND)
     assert result.analysis.is_complete
-    assert ped_sha_max_blocks == [81]
-    assert client.pedagogical_sizes == [61, 60]
+    assert ped_sha_max_blocks == [50]
+    assert client.pedagogical_sizes == [40, 41, 40]
 
-    # A 60-block chapter remains a single pedagogical call under default 32_768 tokens.
-    blocks_60 = blocks_121[:60]
-    _store(uow, blocks_60)
+    # 50 medium blocks (~300 chars each): 50 * (300 + 280) = 29_000 > 26_000 triggers weight split under overhead=280.
+    blocks_50_long = tuple(
+        _block(
+            i,
+            f'Block {i + 1}: ' + ('The winding stone corridor echoed softly in the dim candlelight. ' * 4),
+        )
+        for i in range(50)
+    )
+    _store(uow, blocks_50_long)
     with uow.transaction() as tx:
         tx.analyses.delete_passes_for_book(BOOK_ID)
-    client_60 = AutoClient()
-    ac_60 = scenario(uow, client_60, context=ctx, max_fragment_blocks=160, max_output_tokens=32_768)
-    result_60 = await ac_60(COMMAND)
-    assert result_60.analysis.is_complete
-    assert client_60.pedagogical_sizes == [60]
+    client_50 = AutoClient()
+    ac_50 = scenario(uow, client_50, context=ctx, max_fragment_blocks=160, max_output_tokens=32_768)
+    result_50 = await ac_50(COMMAND)
+    assert result_50.analysis.is_complete
+    assert client_50.pedagogical_sizes == [25, 25]
 
 
 async def test_a2_analyze_chapter_lexical_help_channel_omits_byr(stored_book):
@@ -6175,6 +6200,430 @@ async def test_analyze_chapter_logs_effective_language_notes_limit(stored_book, 
         and 'effective_language_notes_limit=9' in rec.message
         for rec in caplog.records
     )
+
+
+def _setup_three_chapter_db(tmp_path, db_name: str = 'pipeline.db'):
+    from linguary.adapters.runtime.task_queue import SqliteTaskQueue
+
+    engine = create_database_engine(tmp_path / db_name)
+    Base.metadata.create_all(engine)
+    uow = SqlAlchemyUnitOfWork.for_engine(engine)
+    queue = SqliteTaskQueue.for_engine(engine)
+    sections = (
+        make_analysis_section(
+            section_id='section-1',
+            title='Chapter 1',
+            order=0,
+            texts=('Holmes noticed an uncanny shadow near the door.',),
+        ),
+        make_analysis_section(
+            section_id='section-2',
+            title='Chapter 2',
+            order=1,
+            texts=('Watson inspected the lantern beside the staircase.',),
+        ),
+        make_analysis_section(
+            section_id='section-3',
+            title='Chapter 3',
+            order=2,
+            texts=('They reached the bridge before midnight.',),
+        ),
+    )
+    document = make_analysis_document(sections)
+    with uow.transaction() as tx:
+        tx.books.add(make_book_record())
+        tx.documents.save(document)
+    return engine, uow, queue, document
+
+
+async def _drain_sqlite_queue(runner, queue, *, workers: int = 2) -> None:
+    import asyncio
+
+    idle_streak = 0
+    lock = asyncio.Lock()
+
+    async def _worker() -> None:
+        nonlocal idle_streak
+        while True:
+            task = await runner.run_next()
+            if task is not None:
+                async with lock:
+                    idle_streak = 0
+                continue
+            running = await queue.list_running()
+            if running:
+                await asyncio.sleep(0.01)
+                continue
+            async with lock:
+                idle_streak += 1
+                if idle_streak >= workers * 3:
+                    return
+            await asyncio.sleep(0.01)
+
+    await asyncio.gather(*(_worker() for _ in range(workers)))
+
+
+async def test_wp4_pipeline_overlaps_narrative_n1_with_pedagogical_n_and_gates_pedagogical_n1(
+    tmp_path,
+):
+    """Depth-2 pipeline overlaps narrative(2) with pedagogical(1) while gating pedagogical(2) on ChapterAnalysis(1)."""
+    import asyncio
+    from linguary.application.task_runner import TaskRunner
+    from linguary.application.use_cases.analyze_chapter import ChapterAnalysisSequence
+    from linguary.domain import BookStatus, TaskType
+
+    engine, uow, queue, _ = _setup_three_chapter_db(tmp_path, 'pipeline_overlap.db')
+    ref_engine, ref_uow, ref_queue, _ = _setup_three_chapter_db(tmp_path, 'pipeline_ref.db')
+    try:
+        ped1_entered = asyncio.Event()
+        narr2_completed = asyncio.Event()
+        ped2_started_before_ch1_saved: list[bool] = []
+        pedagogical_inputs: dict[str, str] = {}
+        active_llm = 0
+        max_active_llm = 0
+
+        def _reply_for(request):
+            if request.stage is NARRATIVE:
+                return narrative(('b1',))
+            if request.scope_id == 'section-1':
+                return pedagogical(
+                    ('b1',),
+                    treatment_plan=[dict(source_block_id='b1', treatment='GLOSSARY_ONLY')],
+                    difficulties=[_vocab('b1', 'uncanny', 'd1', help_kind='lexical_hint')],
+                )
+            return pedagogical(('b1',))
+
+        class BarrierClient:
+            async def generate(self, request):
+                nonlocal active_llm, max_active_llm
+                active_llm += 1
+                max_active_llm = max(max_active_llm, active_llm)
+                try:
+                    if request.stage is PEDAGOGICAL and request.scope_id == 'section-1':
+                        ped1_entered.set()
+                        # Wait until narrative(2) has actually run concurrently with pedagogical(1)!
+                        await asyncio.wait_for(narr2_completed.wait(), timeout=5.0)
+                    elif request.stage is PEDAGOGICAL and request.scope_id == 'section-2':
+                        with uow.transaction() as tx:
+                            ch1_saved = tx.analyses.get_for_section(BOOK_ID, 'section-1') is not None
+                        ped2_started_before_ch1_saved.append(not ch1_saved)
+                    if request.stage is PEDAGOGICAL:
+                        pedagogical_inputs[request.scope_id] = request.input_text
+                    reply = _reply_for(request)
+                    response = await FakeLLMClient([reply]).generate(request)
+                    if request.stage is NARRATIVE and request.scope_id == 'section-2':
+                        assert ped1_entered.is_set()
+                        narr2_completed.set()
+                    return response
+                finally:
+                    active_llm -= 1
+
+        ac = scenario(
+            uow,
+            BarrierClient(),
+            context=builder('b2'),
+            max_concurrency=2,
+            sequential_analysis=True,
+        )
+        sequence = ChapterAnalysisSequence(
+            unit_of_work=uow,
+            queue=queue,
+            analyze_chapter=ac,
+            sequential_analysis=True,
+        )
+        runner = TaskRunner(
+            queue=queue,
+            handlers={TaskType.ANALYZE_CHAPTER: sequence.run_task},
+        )
+        await sequence.start(BOOK_ID)
+        await _drain_sqlite_queue(runner, queue, workers=2)
+
+        assert narr2_completed.is_set()
+        assert max_active_llm == 2
+        assert ped2_started_before_ch1_saved == [False]
+        assert 'uncanny' in pedagogical_inputs['section-2']
+
+        # Compare pedagogical_input_sha256 against strict max_concurrency=1 reference run (100% determinism).
+        class RefClient:
+            async def generate(self, request):
+                return await FakeLLMClient([_reply_for(request)]).generate(request)
+
+        ref_ac = scenario(
+            ref_uow,
+            RefClient(),
+            context=builder('b2'),
+            max_concurrency=1,
+            sequential_analysis=True,
+        )
+        ref_seq = ChapterAnalysisSequence(
+            unit_of_work=ref_uow,
+            queue=ref_queue,
+            analyze_chapter=ref_ac,
+            sequential_analysis=True,
+        )
+        ref_runner = TaskRunner(
+            queue=ref_queue,
+            handlers={TaskType.ANALYZE_CHAPTER: ref_seq.run_task},
+        )
+        await ref_seq.start(BOOK_ID)
+        await _drain_sqlite_queue(ref_runner, ref_queue, workers=1)
+
+        with uow.transaction() as tx_pipe, ref_uow.transaction() as tx_ref:
+            assert tx_pipe.books.get(BOOK_ID).status is BookStatus.GLOSSARY_REVIEW
+            assert tx_ref.books.get(BOOK_ID).status is BookStatus.GLOSSARY_REVIEW
+            for sec_id in ('section-1', 'section-2', 'section-3'):
+                pipe_ped = tx_pipe.analyses.get_pass(BOOK_ID, sec_id, AnalysisPassKind.PEDAGOGICAL)
+                ref_ped = tx_ref.analyses.get_pass(BOOK_ID, sec_id, AnalysisPassKind.PEDAGOGICAL)
+                assert pipe_ped is not None and ref_ped is not None
+                assert pipe_ped.input_sha256 == ref_ped.input_sha256
+    finally:
+        engine.dispose()
+        ref_engine.dispose()
+
+
+async def test_wp4_pipeline_recovers_without_deadlock_after_pedagogical_failure(tmp_path):
+    """After pedagogical(1) fails with NARRATIVE(1) persisted, start() retries section-1 with zero deadlock."""
+    from linguary.application.task_runner import TaskRunner
+    from linguary.application.use_cases.analyze_chapter import ChapterAnalysisSequence
+    from linguary.domain import BookStatus, TaskType
+
+    engine, uow, queue, _ = _setup_three_chapter_db(tmp_path, 'pipeline_deadlock.db')
+    try:
+        fail_ped1 = {'armed': True}
+
+        class FlakyPedClient:
+            async def generate(self, request):
+                if request.stage is NARRATIVE:
+                    return await FakeLLMClient([narrative(('b1',))]).generate(request)
+                if request.scope_id == 'section-1' and fail_ped1['armed']:
+                    fail_ped1['armed'] = False
+                    raise LLMTransportError('temporary drop during pedagogical(1)')
+                return await FakeLLMClient([pedagogical(('b1',))]).generate(request)
+
+        ac = scenario(
+            uow,
+            FlakyPedClient(),
+            context=builder('b2'),
+            max_concurrency=2,
+            sequential_analysis=True,
+        )
+        sequence = ChapterAnalysisSequence(
+            unit_of_work=uow,
+            queue=queue,
+            analyze_chapter=ac,
+            sequential_analysis=True,
+        )
+        runner = TaskRunner(
+            queue=queue,
+            handlers={TaskType.ANALYZE_CHAPTER: sequence.run_task},
+        )
+        await sequence.start(BOOK_ID)
+        await _drain_sqlite_queue(runner, queue, workers=2)
+
+        with uow.transaction() as tx:
+            assert tx.analyses.get_pass(BOOK_ID, 'section-1', AnalysisPassKind.NARRATIVE) is not None
+            assert tx.analyses.get_for_section(BOOK_ID, 'section-1') is None
+            assert tx.books.get(BOOK_ID).status is BookStatus.ANALYZING
+
+        # Restart/resume MUST pick section-1 (not skip it due to saved NARRATIVE) and finish all 3 chapters.
+        resumed = await sequence.start(BOOK_ID)
+        assert resumed is not None and resumed.scope_id == 'section-1'
+        await _drain_sqlite_queue(runner, queue, workers=2)
+
+        with uow.transaction() as tx:
+            assert tx.books.get(BOOK_ID).status is BookStatus.GLOSSARY_REVIEW
+            assert {a.section_id for a in tx.analyses.list_for_book(BOOK_ID)} == {
+                'section-1',
+                'section-2',
+                'section-3',
+            }
+    finally:
+        engine.dispose()
+
+
+async def test_wp4_pipeline_stale_conditions_id_serializes_narrative(tmp_path):
+    """A saved NARRATIVE from an old conditions_id must not unlock section-2 while section-1 is active under new conditions."""
+    from datetime import UTC, datetime
+    from uuid import uuid4
+    from linguary.application.use_cases.analyze_chapter import ChapterAnalysisSequence
+    from linguary.domain import TaskIdentity, TaskType
+    from linguary.domain.book_conditions import BookConditions
+
+    engine, uow, queue, _ = _setup_three_chapter_db(tmp_path, 'pipeline_stale_cond.db')
+    try:
+        cond1_id = str(uuid4())
+        cond2_id = str(uuid4())
+        cond1 = BookConditions(
+            id=cond1_id,
+            book_id=BOOK_ID,
+            revision=1,
+            payload={'schema_version': 1, 'checks': {'sequential_analysis': True}},
+            created_at=datetime.now(UTC),
+        )
+        cond2 = BookConditions(
+            id=cond2_id,
+            book_id=BOOK_ID,
+            revision=2,
+            payload={'schema_version': 1, 'checks': {'sequential_analysis': True}},
+            created_at=datetime.now(UTC),
+        )
+        with uow.transaction() as tx:
+            tx.work.add_conditions(cond1)
+        ac_old = scenario(
+            uow,
+            FakeLLMClient([narrative(('b1',)), LLMTransportError('stop after narrative')]),
+            context=builder('b2'),
+            conditions_id=cond1_id,
+            max_concurrency=2,
+            sequential_analysis=True,
+        )
+        with pytest.raises(LLMTransportError):
+            await ac_old(AnalyzeChapterCommand(BOOK_ID, 'section-1'))
+        with uow.transaction() as tx:
+            tx.work.add_conditions(cond2)
+        task1 = await queue.enqueue(
+            TaskIdentity(book_id=BOOK_ID, task_type=TaskType.ANALYZE_CHAPTER, scope_id='section-1')
+        )
+        await queue.save(task1.start())
+
+        ac_new = scenario(
+            uow,
+            FakeLLMClient([]),
+            context=builder('b2'),
+            conditions_id=cond2_id,
+            max_concurrency=2,
+            sequential_analysis=True,
+        )
+        sequence = ChapterAnalysisSequence(
+            unit_of_work=uow,
+            queue=queue,
+            analyze_chapter=ac_new,
+            sequential_analysis=True,
+        )
+        assert sequence._section_ids_for_wave(BOOK_ID) == []
+    finally:
+        engine.dispose()
+
+
+async def test_wp4_pipeline_pause_or_non_analyzing_status_blocks_on_narrative_persisted(tmp_path):
+    """_on_narrative_persisted enqueues nothing if book.status != ANALYZING or book is paused."""
+    from datetime import UTC, datetime
+    from uuid import uuid4
+    from linguary.application.use_cases.analyze_chapter import ChapterAnalysisSequence
+    from linguary.domain import BookStatus, TaskIdentity, TaskType
+    from linguary.domain.book_conditions import BookConditions
+
+    engine, uow, queue, _ = _setup_three_chapter_db(tmp_path, 'pipeline_pause.db')
+    try:
+        cond_id = str(uuid4())
+        cond = BookConditions(
+            id=cond_id,
+            book_id=BOOK_ID,
+            revision=1,
+            payload={'schema_version': 1, 'checks': {'sequential_analysis': True}},
+            created_at=datetime.now(UTC),
+        )
+        with uow.transaction() as tx:
+            tx.work.add_conditions(cond)
+        ac = scenario(
+            uow,
+            FakeLLMClient([]),
+            context=builder('b2'),
+            conditions_id=cond_id,
+            max_concurrency=2,
+            sequential_analysis=True,
+        )
+        sequence = ChapterAnalysisSequence(
+            unit_of_work=uow,
+            queue=queue,
+            analyze_chapter=ac,
+            sequential_analysis=True,
+        )
+        task1 = await queue.enqueue(
+            TaskIdentity(book_id=BOOK_ID, task_type=TaskType.ANALYZE_CHAPTER, scope_id='section-1')
+        )
+        await queue.save(task1.start())
+
+        # Case 1: book status is NOT ANALYZING (still IMPORTED).
+        await sequence._on_narrative_persisted(BOOK_ID, 'section-1', cond_id)
+        with uow.transaction() as tx:
+            assert [t.scope_id for t in tx.tasks.list_for_book(BOOK_ID)] == ['section-1']
+
+        # Case 2: book status is ANALYZING, but book is paused via PauseBook binding.
+        with uow.transaction() as tx:
+            tx.books.save(replace(tx.books.get(BOOK_ID), status=BookStatus.ANALYZING))
+            tx.work.set_book_paused(BOOK_ID, cond_id, True)
+        await sequence._on_narrative_persisted(BOOK_ID, 'section-1', cond_id)
+        with uow.transaction() as tx:
+            assert [t.scope_id for t in tx.tasks.list_for_book(BOOK_ID)] == ['section-1']
+    finally:
+        engine.dispose()
+
+
+async def test_wp4_pipeline_cache_hit_advances_pipeline_and_orphaned_scope_no_keyerror(tmp_path):
+    """NARRATIVE cache hit still triggers _notify_narrative_persisted, and orphaned scope_id never raises KeyError."""
+    from linguary.application.use_cases.analyze_chapter import ChapterAnalysisSequence
+    from linguary.domain import BookStatus, TaskIdentity, TaskType
+
+    engine, uow, queue, _ = _setup_three_chapter_db(tmp_path, 'pipeline_cache_hit.db')
+    try:
+        # First run section-1 narrative only (fail pedagogical) so NARRATIVE(1) is cached in DB.
+        first_client = FakeLLMClient([
+            narrative(('b1',)),
+            LLMTransportError('fail pedagogical once'),
+        ])
+        with pytest.raises(LLMTransportError):
+            await scenario(
+                uow,
+                first_client,
+                context=builder('b2'),
+                max_concurrency=2,
+                sequential_analysis=True,
+            )(AnalyzeChapterCommand(BOOK_ID, 'section-1'))
+
+        with uow.transaction() as tx:
+            tx.books.save(replace(tx.books.get(BOOK_ID), status=BookStatus.ANALYZING))
+
+        task1 = await queue.enqueue(
+            TaskIdentity(book_id=BOOK_ID, task_type=TaskType.ANALYZE_CHAPTER, scope_id='section-1')
+        )
+        await queue.save(task1.start())
+
+        section2_enqueued_before_ped1: list[bool] = []
+
+        class CacheHitClient:
+            async def generate(self, request):
+                assert request.stage is PEDAGOGICAL
+                with uow.transaction() as tx:
+                    scopes = [t.scope_id for t in tx.tasks.list_for_book(BOOK_ID)]
+                section2_enqueued_before_ped1.append('section-2' in scopes)
+                return await FakeLLMClient([pedagogical(('b1',))]).generate(request)
+
+        ac = scenario(
+            uow,
+            CacheHitClient(),
+            context=builder('b2'),
+            max_concurrency=2,
+            sequential_analysis=True,
+        )
+        sequence = ChapterAnalysisSequence(
+            unit_of_work=uow,
+            queue=queue,
+            analyze_chapter=ac,
+            sequential_analysis=True,
+        )
+        await ac(AnalyzeChapterCommand(BOOK_ID, 'section-1', task_id=task1.id))
+        assert section2_enqueued_before_ped1 == [True]
+
+        # Orphaned scope_id in active tasks must not raise KeyError.
+        await queue.enqueue(
+            TaskIdentity(book_id=BOOK_ID, task_type=TaskType.ANALYZE_CHAPTER, scope_id='ghost-section')
+        )
+        wave = sequence._section_ids_for_wave(BOOK_ID, finished_task_id=task1.id)
+        assert isinstance(wave, list)
+    finally:
+        engine.dispose()
+
 
 
 

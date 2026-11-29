@@ -242,6 +242,7 @@ class AnalyzeChapter:
         max_output_tokens: int | None = 32_768,
         staged_analysis: bool = False,
         on_narrative_ready: Callable[[str, str], None] | None = None,
+        on_narrative_persisted: Callable[[str, str, str | None], Awaitable[None] | None] | None = None,
     ) -> None:
         self._unit_of_work = unit_of_work
         self._llm_client = llm_client
@@ -258,6 +259,8 @@ class AnalyzeChapter:
         self._max_output_tokens = int(max_output_tokens) if max_output_tokens is not None else 32_768
         self._staged_analysis = staged_analysis
         self._on_narrative_ready = on_narrative_ready
+        self._on_narrative_persisted = on_narrative_persisted
+        self._section_finished_events: dict[tuple[str, str], asyncio.Event] = {}
         self._id_factory = id_factory or _new_id
         self._sleep = sleep or asyncio.sleep
         from contextvars import ContextVar
@@ -293,6 +296,13 @@ class AnalyzeChapter:
             token_attempts = attempts_var.set(())
         if responses_var is not None:
             token_responses = responses_var.set(())
+        event_key = (command.book_id, command.section_id)
+        existing_event = self._section_finished_events.get(event_key)
+        if existing_event is None or existing_event.is_set():
+            section_event = asyncio.Event()
+            self._section_finished_events[event_key] = section_event
+        else:
+            section_event = existing_event
         try:
             document, accumulated, user_decisions, nonbinding_suggestions = self._load(command)
             concepts = self._loaded_concepts.get()
@@ -378,6 +388,7 @@ class AnalyzeChapter:
             self._save(command.book_id, analysis, task_id=command.task_id)
             return AnalyzeChapterResult(analysis=analysis, attempts=attempts, usage=usage)
         finally:
+            section_event.set()
             self._staged_attempt_ids.reset(token_staged_attempts)
             self._resolved_content_plan.reset(token_plan)
             self._loaded_run_mode.reset(token_run_mode)
@@ -527,7 +538,7 @@ class AnalyzeChapter:
 
     def _pedagogical_max_fragment_blocks(self) -> int:
         """Maximum blocks per pedagogical fragment scaled by output token budget."""
-        return min(self._max_fragment_blocks, max(40, self._max_output_tokens // 400))
+        return min(self._max_fragment_blocks, 50, max(40, self._max_output_tokens // 400))
 
     async def _run_staged_narrative_pass(
         self, command: AnalyzeChapterCommand, document: CanonicalDocument, section: DocumentSection,
@@ -708,6 +719,9 @@ class AnalyzeChapter:
                 name_translation_policy=cached_name_policy,
                 enforce_strict_gender_subject=enforce_v7)
         self._notify_narrative_ready(command.book_id, document, section)
+        await self._notify_narrative_persisted(
+            command.book_id, section.id, expected_conditions_id
+        )
         return narrative, saved, scenes, facts, attempts, _total_usage(usages), dependencies, expected_conditions_id
 
     def _notify_narrative_ready(
@@ -727,6 +741,82 @@ class AnalyzeChapter:
             except Exception:
                 return
 
+    async def _notify_narrative_persisted(
+        self, book_id: str, section_id: str, conditions_id: str | None
+    ) -> None:
+        callback = self._on_narrative_persisted
+        if callback is None:
+            return
+        try:
+            result = callback(book_id, section_id, conditions_id)
+            if isinstance(result, Awaitable):
+                await result
+        except Exception:
+            logger.warning(
+                "Narrative persisted callback failed for book_id=%s section_id=%s",
+                book_id,
+                section_id,
+                exc_info=True,
+            )
+
+    @staticmethod
+    def _previous_story_section(
+        document: CanonicalDocument, section: DocumentSection
+    ) -> DocumentSection | None:
+        ordered = getattr(document, "ordered_sections", document.sections)
+        previous: DocumentSection | None = None
+        for candidate in ordered:
+            if candidate.order >= section.order:
+                break
+            if _is_content_section(document, candidate):
+                previous = candidate
+        return previous
+
+    def _is_section_analysis_pending(self, book_id: str, section_id: str) -> bool:
+        with self._unit_of_work.transaction() as tx:
+            get_for_section = getattr(tx.analyses, "get_for_section", None)
+            if callable(get_for_section):
+                if get_for_section(book_id, section_id) is not None:
+                    return False
+            elif any(a.section_id == section_id for a in tx.analyses.list_for_book(book_id)):
+                return False
+            tasks_repo = getattr(tx, "tasks", None)
+            if tasks_repo is None:
+                return False
+            return any(
+                task.task_type is TaskType.ANALYZE_CHAPTER
+                and task.scope_id == section_id
+                and task.status in {TaskStatus.PENDING, TaskStatus.RUNNING}
+                for task in tasks_repo.list_for_book(book_id)
+            )
+
+    async def _wait_for_previous_story_section(
+        self,
+        command: AnalyzeChapterCommand,
+        document: CanonicalDocument,
+        section: DocumentSection,
+    ) -> None:
+        seq_active, _parallel_batch, _seed_active = self._loaded_run_mode.get()
+        if not seq_active:
+            return
+        prev_story = self._previous_story_section(document, section)
+        if prev_story is None:
+            return
+        key = (command.book_id, prev_story.id)
+        poll_interval = 0.05
+        while self._is_section_analysis_pending(command.book_id, prev_story.id):
+            event = self._section_finished_events.get(key)
+            if event is None:
+                event = asyncio.Event()
+                self._section_finished_events[key] = event
+            elif event.is_set():
+                await asyncio.sleep(poll_interval)
+                continue
+            try:
+                await asyncio.wait_for(event.wait(), timeout=poll_interval)
+            except TimeoutError:
+                continue
+
     async def _analyze_staged(
         self, command: AnalyzeChapterCommand, document: CanonicalDocument, section: DocumentSection,
         accumulated: Sequence[GlossaryCandidate], user_decisions: Sequence[TermConcept],
@@ -740,6 +830,7 @@ class AnalyzeChapter:
             )
         )
         usages: list[TokenUsage | None] = [narrative_usage]
+        await self._wait_for_previous_story_section(command, document, section)
         cumulative_words = _cumulative_words_before(document, section)
         prior_chapter_topics = self._load_prior_chapter_topics(command, document, section)
         pedagogical_known_names = _a2_vocab_known_names_with_narrative(
@@ -965,7 +1056,7 @@ class AnalyzeChapter:
                 textual_blocks(section),
                 max_blocks=self._pedagogical_max_fragment_blocks(),
                 max_chars=DEFAULT_MAX_FRAGMENT_CHARS,
-                block_overhead=120,
+                block_overhead=280,
                 max_weight=DEFAULT_MAX_FRAGMENT_WEIGHT,
             )
         saved_fragment_passes: tuple[AnalysisPassResult, ...] = ()
@@ -2236,6 +2327,78 @@ class ChapterAnalysisSequence:
             self._sequential_analysis = bool(sequential_analysis)
             if hasattr(analyze_chapter, "_sequential_analysis"):
                 analyze_chapter._sequential_analysis = self._sequential_analysis
+        self._session_narrative_ready: set[tuple[str, str | None, str]] = set()
+        if (
+            hasattr(analyze_chapter, "_on_narrative_persisted")
+            and getattr(analyze_chapter, "_on_narrative_persisted", None) is None
+        ):
+            analyze_chapter._on_narrative_persisted = self._on_narrative_persisted
+
+    def _is_staged_pipeline_capable(self) -> bool:
+        """Whether depth-2 narrative(N+1) || pedagogical(N) pipelining is enabled."""
+        analyze = self._analyze_chapter
+        if not bool(getattr(analyze, "_staged_analysis", False)):
+            return False
+        if int(getattr(analyze, "_max_concurrency", 1) or 1) < 2:
+            return False
+        context_builder = getattr(analyze, "_context_builder", None)
+        return getattr(context_builder, "_content_plan_profile", None) == "content-plan-v3"
+
+    def _current_conditions_id(self, transaction: UnitOfWork, book_id: str) -> str | None:
+        client_cond = getattr(
+            getattr(self._analyze_chapter, "_llm_client", None), "conditions_id", None
+        )
+        if client_cond is not None:
+            return client_cond
+        ac_cond = getattr(self._analyze_chapter, "_conditions_id", None)
+        if ac_cond is not None:
+            return ac_cond
+        work_repo = getattr(transaction, "work", None)
+        latest = work_repo.latest_conditions(book_id) if work_repo is not None else None
+        return latest.id if latest is not None else None
+
+    async def _on_narrative_persisted(
+        self,
+        book_id: str,
+        section_id: str,
+        conditions_id: str | None,
+    ) -> None:
+        """Advance depth-2 sequential pipeline once a chapter's NARRATIVE pass is ready."""
+        if not self._is_staged_pipeline_capable():
+            return
+        with self._unit_of_work.transaction() as transaction:
+            book = transaction.books.get(book_id)
+            if book is None or book.status is not BookStatus.ANALYZING:
+                return
+            work_repo = getattr(transaction, "work", None)
+            is_book_paused = getattr(work_repo, "is_book_paused", None)
+            if callable(is_book_paused) and is_book_paused(book_id):
+                return
+            if not self._is_sequential_active(transaction, book_id):
+                return
+            current_conditions_id = self._current_conditions_id(transaction, book_id)
+            if (
+                conditions_id is not None
+                and current_conditions_id is not None
+                and conditions_id != current_conditions_id
+            ):
+                return
+            effective_conditions_id = (
+                conditions_id if conditions_id is not None else current_conditions_id
+            )
+            tasks_repo = getattr(transaction, "tasks", None)
+            if tasks_repo is None:
+                return
+            active_count = sum(
+                1
+                for task in tasks_repo.list_for_book(book_id)
+                if task.task_type is TaskType.ANALYZE_CHAPTER
+                and task.status in {TaskStatus.PENDING, TaskStatus.RUNNING}
+            )
+        self._session_narrative_ready.add((book_id, effective_conditions_id, section_id))
+        if active_count >= 2:
+            return
+        await self._enqueue_all(book_id, complete_if_empty=False)
 
     async def start(self, book_id: str) -> ProcessingTask | None:
         """Starts book analysis: transitions book to `ANALYZING` and enqueues chapters.
@@ -2363,27 +2526,66 @@ class ChapterAnalysisSequence:
                 for analysis in transaction.analyses.list_for_book(book_id)
             }
             sequential_active = self._is_sequential_active(transaction, book_id)
+            active_tasks: list[ProcessingTask] = []
+            narrative_done_ids: set[str] = set()
             if sequential_active:
                 tasks_repo = getattr(transaction, "tasks", None)
-                has_active_task = (
-                    tasks_repo is not None
-                    and any(
-                        task.task_type is TaskType.ANALYZE_CHAPTER
+                if tasks_repo is not None:
+                    active_tasks = [
+                        task
+                        for task in tasks_repo.list_for_book(book_id)
+                        if task.task_type is TaskType.ANALYZE_CHAPTER
                         and task.id != finished_task_id
                         and task.status in {TaskStatus.PENDING, TaskStatus.RUNNING}
-                        for task in tasks_repo.list_for_book(book_id)
-                    )
-                )
+                    ]
+                if active_tasks and self._is_staged_pipeline_capable():
+                    current_conditions_id = self._current_conditions_id(transaction, book_id)
+                    list_passes = getattr(transaction.analyses, "list_passes_for_book", None)
+                    if callable(list_passes):
+                        for saved_pass in list_passes(
+                            book_id,
+                            pass_kind=AnalysisPassKind.NARRATIVE,
+                            scope_key="",
+                        ):
+                            if saved_pass.conditions_id == current_conditions_id:
+                                narrative_done_ids.add(saved_pass.section_id)
+                    for ready_book_id, ready_cond_id, ready_sec_id in self._session_narrative_ready:
+                        if ready_book_id == book_id and ready_cond_id == current_conditions_id:
+                            narrative_done_ids.add(ready_sec_id)
                 seed_active = False
             else:
-                has_active_task = False
                 seed_active = self._is_seed_active(transaction, book_id)
         ordered = document.ordered_sections
         unanalyzed = [section for section in ordered if section.id not in analyzed]
         if sequential_active:
-            if has_active_task or not unanalyzed:
+            if not unanalyzed:
                 return []
-            return [unanalyzed[0].id]
+            if not active_tasks:
+                return [unanalyzed[0].id]
+            if not self._is_staged_pipeline_capable() or len(active_tasks) >= 2:
+                return []
+            section_by_id = {section.id: section for section in ordered}
+            has_pending_narrative = any(
+                (sec := section_by_id.get(task.scope_id)) is not None
+                and (
+                    not _is_non_story_section(document, sec)
+                    or _is_meaningful_part_divider(document, sec)
+                )
+                and task.scope_id not in narrative_done_ids
+                for task in active_tasks
+            )
+            if has_pending_narrative:
+                return []
+            active_scope_ids = {task.scope_id for task in active_tasks}
+            next_section = next(
+                (
+                    section
+                    for section in unanalyzed
+                    if section.id not in active_scope_ids
+                ),
+                None,
+            )
+            return [next_section.id] if next_section is not None else []
         if not seed_active or len(unanalyzed) <= 1:
             return [section.id for section in unanalyzed]
         has_analyzed_content = any(

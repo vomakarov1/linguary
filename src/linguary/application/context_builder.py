@@ -889,12 +889,19 @@ class ContextBuilder:
             pedagogical=True,
             extra_match_text=narrative_summary)
         aliases_by_block_id = {b_id: alias for alias, b_id in context.block_ids_by_alias.items()}
-        accepted = '\n\nПринятый повествовательный анализ:\n' + json.dumps(
-            dict(
-                chapter_summary=narrative_summary,
-                context_facts=_pedagogical_context_facts(context_facts, aliases_by_block_id),
-            ),
-            ensure_ascii=False, sort_keys=True)
+        accepted = (
+            '\n\nПринятый повествовательный анализ '
+            '(context_facts: b=блок, kind=тип, cert=уверенность, val=значение, q=цитата, joint=связанные блоки):\n'
+            + json.dumps(
+                dict(
+                    chapter_summary=narrative_summary,
+                    context_facts=_pedagogical_context_facts(context_facts, aliases_by_block_id),
+                ),
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(',', ':'),
+            )
+        )
         cleaned_narrative_instructions = narrative_instructions.strip()
         if cleaned_narrative_instructions:
             accepted += f'\nУказания переводчику:\n{cleaned_narrative_instructions}'
@@ -2994,20 +3001,22 @@ def _pedagogical_context_facts(
     aliases_by_block_id: Mapping[str, str],
 ) -> list[dict[str, object]]:
     facts: list[dict[str, object]] = []
-    related: dict[str, str] = {}
     for fact in context_facts:
-        if fact.subject_anchor.block_id not in aliases_by_block_id:
+        block_alias = aliases_by_block_id.get(fact.subject_anchor.block_id)
+        if block_alias is None:
             continue
-        value = fact.to_dict()
-        value["id"] = f"f{len(facts) + 1}"
-        for anchor in (*value["anchors"], value["subject_anchor"]):
-            source_id = anchor["block_id"]
-            if source_id not in aliases_by_block_id:
-                related.setdefault(source_id, f"related-source-{len(related) + 1}")
-            anchor["block_id"] = aliases_by_block_id.get(source_id, related.get(source_id))
-            anchor.pop("start", None)
-            anchor.pop("end", None)
-        facts.append(value)
+        entry: dict[str, object] = {
+            "b": block_alias,
+            "kind": fact.kind,
+            "cert": fact.certainty,
+        }
+        if fact.certainty != "unknown" and fact.value is not None:
+            entry["val"] = fact.value
+        if fact.subject_anchor.quote:
+            entry["q"] = fact.subject_anchor.quote
+        if fact.joint:
+            entry["joint"] = True
+        facts.append(entry)
     return facts
 
 

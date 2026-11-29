@@ -105,7 +105,7 @@ DEFAULT_MAX_FRAGMENT_WEIGHT = 26_000
 #: Upper-bound estimate of response tokens per analyzed block from real runs.
 TOKENS_PER_ANALYSED_BLOCK = 200
 MAX_BEFORE_YOU_READ = 10
-MAX_MERGED_INSTRUCTIONS = 20
+MAX_MERGED_INSTRUCTIONS = 12
 
 
 def fragment_blocks_for(max_output_tokens: int | None) -> int:

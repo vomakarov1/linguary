@@ -3249,7 +3249,11 @@ def test_pedagogical_narrative_instructions_in_input_and_sha256() -> None:
         "- Не раскрывай имя до финала сцены."
     )
     assert expected_block in ctx_with.request.input_text
-    accepted_idx = ctx_with.request.input_text.index("Принятый повествовательный анализ:")
+    accepted_header = (
+        "Принятый повествовательный анализ "
+        "(context_facts: b=блок, kind=тип, cert=уверенность, val=значение, q=цитата, joint=связанные блоки):"
+    )
+    accepted_idx = ctx_with.request.input_text.index(accepted_header)
     instr_idx = ctx_with.request.input_text.index(expected_block)
     assert instr_idx > accepted_idx
 
