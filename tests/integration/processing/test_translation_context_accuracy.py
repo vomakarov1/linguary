@@ -35,6 +35,13 @@ class ContextReplyClient(FakeLLMClient):
                     for index, _ in enumerate(request.ordered_block_ids, 1)
                 ],
                 "before_you_read": [],
+                "content_plan": {
+                    "version": 3,
+                    "profile": "content-plan-v3",
+                    "difficulties": [],
+                    "before_you_read_evidence": [],
+                    "context_facts": [],
+                },
             }
         else:
             payload = {
@@ -48,6 +55,7 @@ class ContextReplyClient(FakeLLMClient):
                     for index, _ in enumerate(request.ordered_block_ids, 1)
                 ],
                 "language_notes": [],
+                "content_evidence": [],
             }
         self.default = FakeReply.of_payload(payload)
         return await super().generate(request)
@@ -59,6 +67,7 @@ def make_context_app(tmp_path, *, client=None, max_attempts=1):
             model="context-fixture-model",
             api_key="synthetic-secret",
             proxy_mode="direct",
+            staged_analysis=False,
             max_attempts=max_attempts,
             max_unit_source_chars=1,
         ),
@@ -168,7 +177,8 @@ async def test_old_analysis_keeps_optional_facts_absent(tmp_path):
         await run_cases(app, (case,))
         with app.unit_of_work.transaction() as transaction:
             analysis = transaction.analyses.get_for_section("book-1", "section-1")
-            assert analysis.content_plan is None
+            assert analysis.content_plan is not None
+            assert analysis.content_plan.context_facts == ()
         for request in requests_for(client, LLMCallStage.TRANSLATION_UNIT) + requests_for(
             client, LLMCallStage.BLOCK_REGENERATION
         ):

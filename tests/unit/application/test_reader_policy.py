@@ -115,21 +115,13 @@ def test_a2_summary_accepts_single_source_language_paragraph():
     )
 
 
-def test_a2_summary_supports_legacy_parallel_russian_for_frozen_conditions():
-    validate_a2_summary(
-        'The story continues.\n\nИстория продолжается.',
-        source_texts=('The story continues.',),
-        source_language='en',
-        language_detector=LANGUAGE_DETECTOR,
-        require_parallel_russian=True,
-    )
-    with pytest.raises(ReaderTextError, match='a2_summary_requires_parallel_russian'):
+def test_a2_summary_rejects_two_paragraph_parallel_russian():
+    with pytest.raises(ReaderTextError, match='a2_summary_requires_single_source_paragraph'):
         validate_a2_summary(
-            'The story continues.',
+            'The story continues.\n\nИстория продолжается.',
             source_texts=('The story continues.',),
             source_language='en',
             language_detector=LANGUAGE_DETECTOR,
-            require_parallel_russian=True,
         )
 
 
@@ -385,15 +377,6 @@ def test_validate_a2_summary_rejects_excessive_sentence_length_and_present_simpl
         )
     assert exc_info.value.reason_code == 'a2_summary_sentence_too_long'
 
-    # Legacy frozen two-paragraph mode keeps previous behavior unchanged.
-    validate_a2_summary(
-        f"{sentence_27}\n\nХолодным осенним утром мистер Смит медленно шёл по пустой улице.",
-        source_texts=("The story continues.",),
-        source_language="en",
-        language_detector=LANGUAGE_DETECTOR,
-        require_parallel_russian=True,
-    )
-
     # Ungrammatical Present Simple + for <duration> within one sentence.
     ungrammatical_cases = (
         "Nick and Allie live in Everlost for a long time.",
@@ -522,18 +505,8 @@ def test_validate_a2_summary_allows_present_perfect_and_checks_factual_anchor():
             narrative_summary=empty_narrative,
         )
 
-    # Legacy parallel Russian mode skips factual anchor validation.
-    validate_a2_summary(
-        f"{off_topic}\n\nКапитан Морган плывёт через штормовой океан в поисках сокровищ.",
-        source_texts=("The story continues.",),
-        source_language="en",
-        language_detector=LANGUAGE_DETECTOR,
-        require_parallel_russian=True,
-        narrative_summary=narrative_summary,
-    )
 
-
-def test_validate_a2_summary_rejects_semicolon_in_monolingual_mode_only():
+def test_validate_a2_summary_rejects_semicolon():
     assert A2_SUMMARY_WARNING_MAX_WORDS == 22
     assert A2_SUMMARY_HARD_MAX_SENTENCE_WORDS == 26
 
@@ -563,18 +536,8 @@ def test_validate_a2_summary_rejects_semicolon_in_monolingual_mode_only():
         language_detector=LANGUAGE_DETECTOR,
     )
 
-    # Legacy parallel Russian mode keeps previous behavior and does not reject semicolons.
-    validate_a2_summary(
-        "Nick wakes up in Everlost; Allie stands next to him.\n\n"
-        "Ник просыпается в Эверлосте; Элли стоит рядом с ним.",
-        source_texts=("Nick woke up in the woods.",),
-        source_language="en",
-        language_detector=LANGUAGE_DETECTOR,
-        require_parallel_russian=True,
-    )
 
-
-def test_validate_a2_summary_rejects_disallowed_heading_prefix_in_monolingual_mode_only():
+def test_validate_a2_summary_rejects_disallowed_heading_prefix():
     bad_prefixes = (
         "Previously in Chapter: Nick wakes up in Everlost.",
         "Previously in Chapter 1: Nick wakes up in Everlost.",
@@ -613,16 +576,6 @@ def test_validate_a2_summary_rejects_disallowed_heading_prefix_in_monolingual_mo
             source_language="en",
             language_detector=LANGUAGE_DETECTOR,
         )
-
-    # Legacy frozen two-paragraph mode keeps previous behavior and does not reject heading prefixes.
-    validate_a2_summary(
-        "Previously in Chapter 1: Nick wakes up in Everlost.\n\n"
-        "Ранее в главе 1: Ник просыпается в Эверлосте.",
-        source_texts=("Nick woke up in the woods.",),
-        source_language="en",
-        language_detector=LANGUAGE_DETECTOR,
-        require_parallel_russian=True,
-    )
 
 
 def test_a2_instructions_specify_note_guillemets_and_yo_anti_hypercorrection_without_changing_prepare():

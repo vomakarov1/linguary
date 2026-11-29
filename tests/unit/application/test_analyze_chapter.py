@@ -60,7 +60,15 @@ def command() -> AnalyzeChapterCommand:
 async def test_saved_analysis_keeps_chapter_summary_and_materials() -> None:
     """Saved analysis preserves chapter summary, instructions, and `Before You Read`."""
     unit_of_work = two_block_book()
-    scenario, _ = make_analyze_chapter(unit_of_work, FakeLLMClient.always(analysis_reply()))
+    reply = analysis_reply(
+        before_you_read=[
+            {
+                "expression": "entailed estate",
+                "explanation": "имение с ограничением наследования",
+            }
+        ]
+    )
+    scenario, _ = make_analyze_chapter(unit_of_work, FakeLLMClient.always(reply))
 
     result = await scenario(command())
 
@@ -575,17 +583,22 @@ async def test_a2_analysis_retries_when_summary_is_in_another_latin_language() -
     assert result.analysis.chapter_summary == "The story continues."
 
 
-async def test_a2_analysis_accepts_legacy_two_paragraph_summary_with_frozen_prompt_template() -> None:
+async def test_a2_analysis_rejects_two_paragraph_summary_even_with_old_prompt_text() -> None:
     unit_of_work = two_block_book()
     legacy_summary = "The story continues.\n\nИстория продолжается."
-    client = FakeLLMClient.replying((analysis_reply(chapter_summary=legacy_summary),))
+    client = FakeLLMClient.replying(
+        (
+            analysis_reply(chapter_summary=legacy_summary),
+            analysis_reply(chapter_summary="The story continues."),
+        )
+    )
     scenario, _ = make_analyze_chapter(unit_of_work, client, reader_level="a2")
     scenario._context_builder._prompt_templates = {"analysis": "Верни ровно два абзаца."}
 
     result = await scenario(command())
 
-    assert result.attempts == 1
-    assert result.analysis.chapter_summary == legacy_summary
+    assert result.attempts == 2
+    assert result.analysis.chapter_summary == "The story continues."
 
 
 async def test_unknown_block_in_plan_is_rejected() -> None:

@@ -36,36 +36,39 @@ async def test_startup_reconciles_attempts_not_cost_zero(tmp_path):
         await restarted.aclose()
 
 
-@pytest.mark.parametrize('profile', ['legacy-v1', 'content-plan-v2', 'content-plan-v3'])
-async def test_restart_rebuilds_supported_policies(tmp_path, monkeypatch, profile):
+async def test_restart_rebuilds_supported_v3_policy_and_rejects_legacy_profiles(tmp_path):
+    from linguary.application.context_builder import ContextBuildError
+
     settings = AppSettings(llm=LLMSettings(model='synthetic', api_key='synthetic-key'),
         storage=StorageSettings(data_root=str(tmp_path / 'data')))
-    app = build_application(settings=settings, llm_client=FakeLLMClient(), content_plan_profile=profile)
+    for bad_profile in ('legacy-v1', 'content-plan-v2'):
+        with pytest.raises(ContextBuildError):
+            build_application(settings=settings, llm_client=FakeLLMClient(), content_plan_profile=bad_profile)
+    app = build_application(settings=settings, llm_client=FakeLLMClient(), content_plan_profile='content-plan-v3')
     store_imported(app)
     conditions_id = app.book_conditions.freeze_before_analysis('book-1', 0)
     before = app.book_conditions.require('book-1')
     await app.aclose()
-    monkeypatch.setenv('LINGUARY_CONTENT_PLAN_PROFILE', 'content-plan-v3')
     new_settings = replace(settings, recovery=replace(settings.recovery, max_calls=100))
     restarted = build_application(settings=new_settings, llm_client=FakeLLMClient())
     try:
         async with restarted.book_runtime.lease(conditions_id, 'processing') as generation:
             processor = generation.processing._process_chapter
-            assert processor._context_builder._content_plan_profile == profile
+            assert processor._context_builder._content_plan_profile == 'content-plan-v3'
             assert generation.settings.recovery == settings.recovery
         assert restarted.book_conditions.require('book-1') == before
     finally:
         await restarted.aclose()
 
 
-def test_legacy_profile_explicit(tmp_path, monkeypatch):
-    monkeypatch.setenv('LINGUARY_CONTENT_PLAN_PROFILE', 'content-plan-v3')
+def test_env_profile_override_ignored_and_defaults_to_v3(tmp_path, monkeypatch):
+    monkeypatch.setenv('LINGUARY_CONTENT_PLAN_PROFILE', 'legacy-v1')
     app = build_application(settings=AppSettings(storage=StorageSettings(data_root=str(tmp_path / 'data'))),
-        llm_client=FakeLLMClient(), content_plan_profile='legacy-v1')
+        llm_client=FakeLLMClient())
     try:
         store_imported(app)
         app.book_conditions.freeze_before_analysis('book-1', 0)
-        assert app.book_conditions.require('book-1').payload['profile'] == 'legacy-v1'
+        assert app.book_conditions.require('book-1').payload['profile'] == 'content-plan-v3'
     finally:
         app.dispose()
 

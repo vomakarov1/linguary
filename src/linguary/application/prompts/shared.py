@@ -14,6 +14,8 @@ def validate_prompt_pack_version(
     effective_profile: str,
 ) -> int:
     """Validate `prompt_pack_version` marker fail-closed and return pack version `2`."""
+    if effective_profile != "content-plan-v3":
+        raise ValueError("контракт анализа v5 требует план v3")
     if "prompt_pack_version" in prompt_templates:
         raw_pack = prompt_templates["prompt_pack_version"]
         if type(raw_pack) is not int or raw_pack != 2:
@@ -22,8 +24,6 @@ def validate_prompt_pack_version(
         contract_marker = prompt_templates["analysis_contract_version"]
         if type(contract_marker) is not int or contract_marker != 5:
             raise ValueError("пакет промптов v2 требует контракт анализа v5")
-        if effective_profile != "content-plan-v3":
-            raise ValueError("контракт анализа v5 требует план v3")
     return 2
 
 _ENGLISH_HELP_LEVEL_GUIDANCE: dict[str, str] = {

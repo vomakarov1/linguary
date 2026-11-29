@@ -30,6 +30,13 @@ def analysis_reply(*, treatment="READ_AS_IS", assessment=True):
         "glossary_candidates": [candidate],
         "translation_instructions": "Сохраняй имя.", "chapter_summary": "Alice appeared.",
         "before_you_read": [],
+        "content_plan": {
+            "version": 3,
+            "profile": "content-plan-v3",
+            "difficulties": [],
+            "before_you_read_evidence": [],
+            "context_facts": [],
+        },
     })
 
 
@@ -37,7 +44,7 @@ def analysis_reply(*, treatment="READ_AS_IS", assessment=True):
 async def test_full_book_uses_pinned_policy_after_global_save_restart(tmp_path, strategy):
     fake = FakeLLMClient.always(analysis_reply())
     initial_settings = AppSettings(
-        llm=LLMSettings(model="pinned-model", api_key="synthetic-secret", proxy_mode="direct"),
+        llm=LLMSettings(model="pinned-model", api_key="synthetic-secret", proxy_mode="direct", staged_analysis=False),
         reading=ReadingSettings(name_translation_strategy=strategy),
         storage=StorageSettings(data_root=str(tmp_path / "data")))
     app = build_application(settings=initial_settings, llm_client=fake)
@@ -71,7 +78,7 @@ async def test_first_request_after_reanalysis_contains_saved_decisions(tmp_path)
         translation_reply((block_reply("b1", translated_text="Алиса и Боб появились."),)),
         translation_reply((block_reply("b1", translated_text="Алиса и Боб снова появились."),))))
     app = build_application(settings=AppSettings(
-        llm=LLMSettings(model="pinned-model", api_key="synthetic-secret", proxy_mode="direct"),
+        llm=LLMSettings(model="pinned-model", api_key="synthetic-secret", proxy_mode="direct", staged_analysis=False),
         storage=StorageSettings(data_root=str(tmp_path / "data"))), llm_client=fake)
     try:
         document = store_imported(app, (("Alice and Bob appeared.",),))
@@ -114,30 +121,23 @@ async def test_first_request_after_reanalysis_contains_saved_decisions(tmp_path)
         await app.aclose()
 
 
-async def test_legacy_conditions_resume_with_old_schema(tmp_path):
+async def test_continue_legacy_rejected_for_name_strategy_choice(tmp_path):
     fake = FakeLLMClient.always(analysis_reply(assessment=False))
     app = build_application(settings=AppSettings(
-        llm=LLMSettings(model="pinned-model", api_key="synthetic-secret", proxy_mode="direct"),
+        llm=LLMSettings(model="pinned-model", api_key="synthetic-secret", proxy_mode="direct", staged_analysis=False),
         storage=StorageSettings(data_root=str(tmp_path / "data"))), llm_client=fake)
     try:
         store_imported(app, (("Alice Alice Alice Alice Alice appeared.",),))
-        ChooseBookConditions(app.book_conditions, app.book_runtime)("book-1",
-            action="continue_legacy", expected_revision=0, settings_revision=0, confirmed=True)
-        await app.analysis.start("book-1")
-        completed = await drain_tasks(app)
-        assert all(task.last_error is None for task in completed)
-        assert fake.last_request.name_translation_policy_version is None
-        with app.unit_of_work.transaction() as transaction:
-            candidate = transaction.analyses.list_for_book("book-1")[0].glossary_candidates[0]
-        assert candidate.name_translation_evidence is None
-        assert app.approve_glossary.review("book-1").items[0].requires_review
+        with pytest.raises(ConditionsError, match="invalid_conditions_choice"):
+            ChooseBookConditions(app.book_conditions, app.book_runtime)("book-1",
+                action="continue_legacy", expected_revision=0, settings_revision=0, confirmed=True)
     finally:
         await app.aclose()
 
 
 async def test_reanalysis_replaces_policy_and_rejects_old_task(tmp_path):
     app = build_application(settings=AppSettings(
-        llm=LLMSettings(model="pinned-model", api_key="synthetic-secret", proxy_mode="direct"),
+        llm=LLMSettings(model="pinned-model", api_key="synthetic-secret", proxy_mode="direct", staged_analysis=False),
         storage=StorageSettings(data_root=str(tmp_path / "data"))),
         llm_client=FakeLLMClient.always(analysis_reply()))
     try:

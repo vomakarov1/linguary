@@ -55,7 +55,7 @@ async def _small_book(tmp_path, variant):
     replies += [processing_reply(_candidates(TEXTS[0]), treatment='TRANSLATE', translated_text=TRANSLATIONS[0])] * 2
     fake = FakeLLMClient(replies)
     app = build_application(settings=AppSettings(
-        llm=LLMSettings(model='small-book', api_key='synthetic', proxy_mode='direct'),
+        llm=LLMSettings(model='small-book', api_key='synthetic', proxy_mode='direct', staged_analysis=False),
         storage=StorageSettings(data_root=str(tmp_path / 'data')),
     ), llm_client=fake)
     store_imported(app, tuple((text,) for text in TEXTS))

@@ -1013,14 +1013,13 @@ def test_illustrations_stale_form_conflict_409_and_invalid_form_422_safe_html(tm
 
 
 def test_illustrations_missing_analysis_and_call_limit_new_generation(tmp_path: Path) -> None:
-    # 1) Legacy book -> needs_analysis notice & no prepare button
+    # 1) Non-staged book -> needs_analysis notice & no prepare button
     legacy_app = build_application(
         settings=AppSettings(
             storage=StorageSettings(data_root=str(tmp_path / "legacy_data")),
-            llm=LLMSettings(api_key="test-key", model="gpt-5-mini", staged_analysis=True),
+            llm=LLMSettings(api_key="test-key", model="gpt-5-mini", staged_analysis=False),
         ),
         llm_client=_StagedDummyLLM(),
-        content_plan_profile="legacy-v1",
     )
     try:
         _seed_v3_book(legacy_app, tmp_path, "book-leg", chapter_count=1)

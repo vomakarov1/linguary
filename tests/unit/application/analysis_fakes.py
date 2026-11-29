@@ -80,7 +80,7 @@ def analysis_reply(
     usage: TokenUsage | None = None,
     **overrides: Any,
 ) -> FakeReply:
-    """Valid chapter analysis response for the specified block aliases."""
+    """Valid v3 / wire-5 chapter analysis response for the specified block aliases."""
     payload: dict[str, Any] = {
         "glossary_candidates": candidates
         if candidates is not None
@@ -102,13 +102,15 @@ def analysis_reply(
             }
             for alias in aliases
         ],
-        "before_you_read": [
-            {
-                "expression": "entailed estate",
-                "explanation": "имение с ограничением наследования",
-            }
-        ],
+        "before_you_read": [],
         "chapter_summary": chapter_summary,
+        "content_plan": {
+            "version": 3,
+            "profile": "content-plan-v3",
+            "difficulties": [],
+            "before_you_read_evidence": [],
+            "context_facts": [],
+        },
     }
     payload.update(overrides)
     return FakeReply(content=json.dumps(payload, ensure_ascii=False), usage=usage)

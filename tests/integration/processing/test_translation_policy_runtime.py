@@ -25,7 +25,7 @@ def pinned_request(app, policy_version=LEGACY_TRANSLATION_POLICY):
     block_id = document.sections[0].blocks[0].id
     with app.unit_of_work.transaction() as transaction:
         conditions = app.book_conditions.create(
-            transaction, transaction.books.get('book-1'), 0, continue_legacy=True,
+            transaction, transaction.books.get('book-1'), 0,
         )
         run = ProcessingRun('run-pinned', 'book-1', ProcessingRunStatus.ACTIVE,
             GlossarySnapshot(), LLMSettingsSnapshot('fake', 'model', .2, None))

@@ -199,7 +199,6 @@ class BookOverview:
     _document: CanonicalDocument | None = field(default=None, repr=False, compare=False)
     _tasks: tuple[ProcessingTask, ...] | None = field(default=None, repr=False, compare=False)
     _calls: tuple[LLMCallLog, ...] | None = field(default=None, repr=False, compare=False)
-    _legacy: bool | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -359,7 +358,7 @@ def _quality_projection(transaction, book, document, analyses, run, tasks, *, st
             reader_level=conditions.payload.get('reader_level'), english_help=conditions.payload.get('english_help'), profile=conditions.payload.get('profile'),
             models=thaw(conditions.payload.get('models', {})), state='saved',
             staged_analysis=conditions.payload.get('staged_analysis', False),
-            name_translation_state='configured' if policy is not None else 'legacy',
+            name_translation_state='configured' if policy is not None else 'not_saved',
             name_translation_policy=thaw(policy) if policy is not None else None,
             pronunciation_help_enabled=conditions.pronunciation_help_enabled,
             pronunciation_variant=conditions.pronunciation_variant,
@@ -705,7 +704,6 @@ def book_overview(
         warning_count = len(import_warnings) + result_warning_count
         is_book_paused_fn = getattr(transaction.work, "is_book_paused", None)
         pause_requested = bool(is_book_paused_fn(book_id)) if is_book_paused_fn is not None else False
-        legacy = quality["conditions"].get("conditions_id") is None and bool(analyses or run is not None)
         pending_corrections = 0
         if run is not None and hasattr(transaction.work, "list_correction_candidates"):
             try:
@@ -765,7 +763,6 @@ def book_overview(
         _document=document,
         _tasks=tuple(tasks),
         _calls=tuple(calls),
-        _legacy=legacy,
         **quality,
     )
 

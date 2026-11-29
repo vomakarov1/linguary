@@ -109,29 +109,31 @@ def routes_compatible(
     )
 
 
-def conditions_payload(book, settings, revision, profile):
+def conditions_payload(book, settings, revision, profile='content-plan-v3'):
+    if profile != 'content-plan-v3':
+        raise ConditionsError('conditions_unavailable')
     templates = snapshot_prompt_templates(source_language=book.source_language,
         target_language=book.target_language, reader_level=settings.reading.normalized_level, profile=profile,
-        validators_version=3 if profile == 'content-plan-v3' else 1,
+        validators_version=3,
         name_translation_policy={'version': 1, 'strategy': settings.reading.name_translation_strategy},
-        analysis_contract_version=5 if profile == 'content-plan-v3' else None)
+        analysis_contract_version=5)
     llm = asdict(settings.llm)
     for key in ('api_key', 'proxy_url', 'base_url'):
         llm.pop(key)
     return {'schema_version': 1, 'name_translation_policy': {'version': 1, 'strategy': settings.reading.name_translation_strategy},
         'pronunciation_help_enabled': False, 'pronunciation_variant': None,
         'source_language': book.source_language, 'target_language': book.target_language,
-        'staged_analysis': bool(settings.llm.staged_analysis and profile == 'content-plan-v3'),
+        'staged_analysis': bool(settings.llm.staged_analysis),
         'reader_level': settings.reading.normalized_level, 'models': {'analysis': settings.llm.effective_analysis_model,
         'analysis_passes': {kind: settings.llm.effective_analysis_pass_model(kind)
                             for kind in ('narrative', 'pedagogical')},
         'processing': settings.llm.effective_processing_model}, 'route': route_snapshot(settings.llm),
         'llm_parameters': llm, 'checks': asdict(settings.checks), 'profile': profile,
         'recovery_policy': asdict(settings.recovery),
-        'versions': {'runtime': 1, 'context_builder': 7 if profile == 'content-plan-v3' else 1,
-                     'validators': 3 if profile == 'content-plan-v3' else 1,
-                     'schemas': {'legacy-v1': 1, 'content-plan-v2': 2, 'content-plan-v3': 5}[profile],
-                     'prompts': 9 if profile == 'content-plan-v3' else 1}, 'prompt_templates': templates,
+        'versions': {'runtime': 1, 'context_builder': 7,
+                     'validators': 3,
+                     'schemas': 5,
+                     'prompts': 9}, 'prompt_templates': templates,
         'prompt_sha256': payload_digest(templates), 'settings_revision': revision}
 
 
@@ -474,7 +476,7 @@ class _CachedBookGeneration:
 class BookRuntimeResolver:
     def __init__(self, service, runtime, factory):
         self.service, self.runtime, self.factory = service, runtime, factory
-        self.supported = {'legacy-v1': 1, 'content-plan-v2': 2, 'content-plan-v3': 3}
+        self.supported = {'content-plan-v3': 3}
         self._cache: dict[str, _CachedBookGeneration] = {}
         self._closed: bool = False
 

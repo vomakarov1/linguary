@@ -70,7 +70,7 @@ async def test_pronunciation_partial_failure_preserves_materials(tmp_path):
     fake = FakeLLMClient([analysis_reply(2, treatment='TRANSLATE'),
         processing_reply(candidates, blocks=2, treatment='TRANSLATE', translated_text='Вымышленное действие.'),
         processing_reply(candidates, treatment='TRANSLATE', translated_text='Новое вымышленное действие.')])
-    app = build_application(settings=AppSettings(llm=LLMSettings(model='synthetic', api_key='synthetic', proxy_mode='direct'),
+    app = build_application(settings=AppSettings(llm=LLMSettings(model='synthetic', api_key='synthetic', proxy_mode='direct', staged_analysis=False),
         storage=StorageSettings(data_root=str(tmp_path / 'data'))), llm_client=fake, pronunciation_source=source)
     document = store_imported(app, (('zorp bip', 'A separate paragraph.'),))
     ChooseBookConditions(app.book_conditions, app.book_runtime)('book-1', action='reanalyze', expected_revision=0,
@@ -89,6 +89,8 @@ async def test_pronunciation_partial_failure_preserves_materials(tmp_path):
         language_notes=(note,), fragment_assistances=(fragment,))
     try:
         with app.unit_of_work.transaction() as tx:
+            existing_sibling = tx.results.get(run.id, sibling.id)
+            semantic = replace(semantic, content_evidence=existing_sibling.content_evidence)
             tx.results.replace_results(run.id, [semantic])
         # Both lookup failures must leave prior accepted IPA and all other stored materials usable.
         source.failures = {'zorp', 'bip'}

@@ -369,12 +369,19 @@ async def test_process_chapter_skips_llm_ipa_on_non_story_sections(tmp_path: Pat
         {
             "glossary_candidates": [],
             "translation_instructions": "Сохраняй смысл.",
-            "chapter_summary": "The Dursleys live on Privet Drive.\n\nДёрсли живут на Тисовой улице.",
+            "chapter_summary": "The Dursleys live on Privet Drive.",
             "treatment_plan": [
                 {"source_block_id": "b1", "treatment": "READ_AS_IS"},
                 {"source_block_id": "b2", "treatment": "READ_AS_IS"},
             ],
             "before_you_read": [],
+            "content_plan": {
+                "version": 3,
+                "profile": "content-plan-v3",
+                "difficulties": [],
+                "before_you_read_evidence": [],
+                "context_facts": [],
+            },
         }
     )
     processing_reply = FakeReply.of_payload(
@@ -384,17 +391,17 @@ async def test_process_chapter_skips_llm_ipa_on_non_story_sections(tmp_path: Pat
                 {"source_block_id": "b2", "treatment": "READ_AS_IS", "translated_text": None, "glossary_hints": []},
             ],
             "language_notes": [],
+            "content_evidence": [],
             "pronunciation_candidates": [],
         }
     )
     fake_llm = FakeLLMClient([analysis_reply, processing_reply])
     app = build_application(
         settings=AppSettings(
-            llm=LLMSettings(model="synthetic", api_key="synthetic", proxy_mode="direct", max_attempts=1),
+            llm=LLMSettings(model="synthetic", api_key="synthetic", proxy_mode="direct", max_attempts=1, staged_analysis=False),
             storage=StorageSettings(data_root=str(tmp_path / "data")),
         ),
         llm_client=fake_llm,
-        content_plan_profile="legacy-v1",
     )
     try:
         source = app.paths.source_epub(compact_doc.id)

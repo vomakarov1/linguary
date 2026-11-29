@@ -242,7 +242,7 @@ async def test_a2_retries_reader_summary_without_repeating_narrative(stored_book
     assert result.analysis.content_plan.version == 3
 
 
-async def test_a2_staged_accepts_legacy_two_paragraph_summary_with_frozen_template(stored_book):
+async def test_a2_staged_rejects_two_paragraph_summary_even_with_old_template_text(stored_book):
     _, uow, _ = stored_book
     legacy_summary = 'Holmes opens the door.\n\nХолмс открывает дверь.'
     templates = dict(snapshot_prompt_templates(
@@ -255,10 +255,14 @@ async def test_a2_staged_accepts_legacy_two_paragraph_summary_with_frozen_templa
         language_notes_per_chapter=8,
         prompt_templates=templates,
     )
-    client = FakeLLMClient([narrative(), pedagogical(summary=legacy_summary)])
-    result = await scenario(uow, client, context=ctx_builder, attempts=1)(COMMAND)
-    assert [r.stage for r in client.requests] == [NARRATIVE, PEDAGOGICAL]
-    assert result.analysis.chapter_summary == legacy_summary
+    client = FakeLLMClient([
+        narrative(),
+        pedagogical(summary=legacy_summary),
+        pedagogical(summary='Holmes opens the door.'),
+    ])
+    result = await scenario(uow, client, context=ctx_builder, attempts=2)(COMMAND)
+    assert [r.stage for r in client.requests] == [NARRATIVE, PEDAGOGICAL, PEDAGOGICAL]
+    assert result.analysis.chapter_summary == 'Holmes opens the door.'
 
 
 async def test_notes_only_sections_require_empty_scenes(stored_book):
@@ -4629,8 +4633,11 @@ async def test_staged_narrative_validation_passes_name_policy_and_preserves_v6_c
     )
     ac_v6._save_pass(COMMAND, AnalysisPassKind.NARRATIVE, nar_hash, decoded_conflict, v6_id)
 
-    v6_result = await ac_v6(COMMAND)
-    assert v6_result.analysis.is_complete
+    # Cached narrative passes ALWAYS enforce V7+ name policy (no legacy prompts < 7 exemption).
+    from linguary.application.analysis_merge import AnalysisMergeError
+
+    with pytest.raises(AnalysisMergeError, match='review_reasons'):
+        await ac_v6(COMMAND)
 
     # 3. With V7 conditions (prompts=7), cached narrative pass IS validated against MEANING policy and rejected.
     v7_id = str(uuid4())
@@ -4985,10 +4992,17 @@ async def test_staged_fragment_cache_preserves_v6_name_policy_and_enforces_fresh
     with pytest.raises(ResultValidationError, match='review_reasons'):
         await ac_v6_bad_fresh(COMMAND)
 
-    # 2. Under V6, cached_frag 1 with legacy SOUND+transparent candidate succeeds when fragment 2 is valid.
-    v6_result = await ac_v6(COMMAND)
-    assert v6_result.analysis.is_complete
-    assert [c.source_text for c in v6_result.analysis.glossary_candidates] == ['Longbottom']
+    # 2. Cached fragment passes ALWAYS enforce name policy regardless of old prompts version and self-heal to cache-miss.
+    ac_v6_retry = scenario(
+        uow,
+        FakeLLMClient([FakeReply.of_payload(frag0_raw)]),
+        context=ctx,
+        max_fragment_blocks=1,
+        name_translation_policy=policy,
+        conditions_id=v6_id,
+    )
+    with pytest.raises(ResultValidationError, match='review_reasons'):
+        await ac_v6_retry(COMMAND)
 
     # 3. Under V7 (prompts == 7), cached_frag 1 with conflicting candidate IS rejected and self-heals to cache-miss.
     v7_id = str(uuid4())

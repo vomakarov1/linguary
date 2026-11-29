@@ -2,7 +2,7 @@ from dataclasses import asdict, replace
 from decimal import Decimal
 from uuid import uuid4
 import pytest
-from web_scenario import continue_legacy, store_book, start_run
+from web_scenario import pin_conditions, store_book, start_run
 from linguary.application.book_conditions import payload_digest
 from linguary.application.quality_budget import QualityRoute
 from linguary.application.recovery import NOTES_POLICY, RecoveryPolicy, root_manifest
@@ -17,9 +17,7 @@ from linguary.domain.recovery import RecoveryRoot, RecoveryScope, CallAttempt
 
 def setup_review(client, app, book_id=None):
     scenario = store_book(app) if book_id is None else store_book(app, book_id=book_id)
-    response = client.post(f'/books/{scenario.book_id}/conditions', json=dict(
-        action='continue_legacy', expected_revision=0, settings_revision=0, confirmed=True))
-    assert response.status_code == 201
+    pin_conditions(app, scenario.book_id)
     app.quality_review.routes['test', 'review'] = QualityRoute('review', 'test', 'fixture-v1',
         Decimal('1'), Decimal('2'), Decimal('0'), 100, lambda request: 1000, 'synthetic-proof', True)
     manifest = app.quality_review.preview(scenario.book_id)
@@ -171,7 +169,7 @@ def test_stalled_processing_without_failed_tasks_stops_auto_refresh(
 
 def restartable_unknown_root(app, *, book_id, reason='unknown_outcome'):
     scenario = store_book(app, status=BookStatus.PROCESSING, book_id=book_id)
-    continue_legacy(app, book_id)
+    pin_conditions(app, book_id)
     start_run(app, scenario)
     ordered = tuple(scenario.block_ids(0))
     with app.unit_of_work.transaction() as tx:

@@ -126,10 +126,26 @@ def test_meaning_keeps_opaque_parts():
     assert 'этимологию' in templates['analysis']
 
 
-@pytest.mark.parametrize('profile', ['legacy-v1', 'content-plan-v2', 'content-plan-v3'])
 @pytest.mark.parametrize('english_help', [False, True])
-def test_all_profiles_and_english_help(profile, english_help):
-    templates = snapshot_prompt_templates(source_language='en', target_language='ru', reader_level='b2', profile=profile, english_help=english_help, name_translation_policy=_policy('meaning'))
+def test_v3_profile_and_english_help_and_non_v3_rejected(english_help):
+    for bad_profile in ('legacy-v1', 'content-plan-v2'):
+        with pytest.raises(ContextBuildError):
+            snapshot_prompt_templates(
+                source_language='en',
+                target_language='ru',
+                reader_level='b2',
+                profile=bad_profile,
+                english_help=english_help,
+                name_translation_policy=_policy('meaning'),
+            )
+    templates = snapshot_prompt_templates(
+        source_language='en',
+        target_language='ru',
+        reader_level='b2',
+        profile='content-plan-v3',
+        english_help=english_help,
+        name_translation_policy=_policy('meaning'),
+    )
     assert all('непрозрачные части' in templates[key] for key in ('analysis', 'fragment', 'translation', 'regeneration'))
     assert templates['name_translation_policy'] == {'version': 1, 'strategy': 'meaning'}
 
@@ -655,20 +671,21 @@ def test_analysis_requires_natural_character_speech() -> None:
 def test_candidate_profile_and_fragment_byr_budgets():
     section = make_analysis_section(section_id='section-1', title='Chapter', order=0, texts=FRAGMENTED_TEXTS)
     document = make_analysis_document((section,))
-    builder = ContextBuilder(content_plan_profile='content-plan-v2', language_notes_per_chapter=3)
+    builder = ContextBuilder(content_plan_profile='content-plan-v3', language_notes_per_chapter=3)
     fragments = plan_fragments(textual_blocks(section), max_blocks=1)
     contexts = [builder.for_chapter_fragment(document=document, section=section, fragment=f, fragment_count=len(fragments)) for f in fragments]
     assert sum(c.before_you_read_limit for c in contexts) == 10
     assert [c.before_you_read_limit for c in contexts] == [3, 3, 2, 2]
-    assert all(c.request.contract_version == 2 for c in contexts)
+    assert all(c.request.contract_version == 5 for c in contexts)
     assert sum(c.language_notes_per_chapter for c in contexts) == 3
     assert 'wordplay' in contexts[0].request.instructions
-    assert build_context().request.contract_version == 1
+    assert build_context().request.contract_version == 5
 
 
 def test_unknown_content_profile_rejected():
-    with pytest.raises(ContextBuildError):
-        ContextBuilder(content_plan_profile='unknown')
+    for bad in ('unknown', 'legacy-v1', 'content-plan-v2'):
+        with pytest.raises(ContextBuildError):
+            ContextBuilder(content_plan_profile=bad)
 
 
 def test_analysis_checks_real_processing_group_notes_budget():
@@ -677,7 +694,7 @@ def test_analysis_checks_real_processing_group_notes_budget():
     from linguary.domain.content_plan import Difficulty, SourceAnchor, RequiredPoint
     section = make_analysis_section(section_id='s', title='Chapter', order=0, texts=('Echo', 'Echo', 'Echo', 'Long text. ' * 1000))
     document = make_analysis_document((section,))
-    context = ContextBuilder(content_plan_profile='content-plan-v2').for_chapter_analysis(document=document, section=section)
+    context = ContextBuilder(content_plan_profile='content-plan-v3').for_chapter_analysis(document=document, section=section)
     difficulties = tuple(Difficulty(f'd{i}', (SourceAnchor(f'b{i}', 0, 4, 'Echo'),), f'b{i}', 'wordplay', 'critical', 'explanation', (RequiredPoint('p', 'Explain'),)) for i in range(1, 4))
     payload = ChapterAnalysisResponse('i', 's', treatment_plan=tuple(TreatmentPlanItemResponse(f'b{i}', BlockTreatment.READ_AS_IS) for i in range(1, 5)), content_plan=ContentPlanResponse(difficulties))
     assert context.note_group_limits[0][1] == 1

@@ -19,7 +19,7 @@ def document(content):
 
 
 def request():
-    return LLMRequest.for_chapter_analysis(instructions='Analyse synthetic story.', input_text='Synthetic source.').with_logging(
+    return LLMRequest.for_chapter_analysis(contract_version=5, instructions='Analyse synthetic story.', input_text='Synthetic source.').with_logging(
         book_id='book-1', stage=LLMCallStage.CHAPTER_ANALYSIS)
 
 
@@ -98,7 +98,8 @@ async def test_result_correlates_to_accepted_attempt(tmp_path):
     from linguary.application.use_cases.approve_glossary import StartProcessingCommand
     fake = FakeLLMClient([
         FakeReply.of_payload({'treatment_plan': [{'source_block_id': 'b1', 'treatment': 'TRANSLATE'}],
-            'glossary_candidates': [], 'translation_instructions': 'Сохраняй смысл.', 'chapter_summary': 'The cat sat.', 'before_you_read': []}),
+            'glossary_candidates': [], 'translation_instructions': 'Сохраняй смысл.', 'chapter_summary': 'The cat sat.', 'before_you_read': [],
+            'content_plan': {'version': 3, 'profile': 'content-plan-v3', 'difficulties': [], 'before_you_read_evidence': [], 'context_facts': []}}),
         FakeReply.of_payload({'blocks': [{'source_block_id': 'b1', 'treatment': 'TRANSLATE', 'translated_text': 'Кот сидел.', 'glossary_hints': []}], 'language_notes': []})
     ])
     app = make_app(tmp_path, fake)
@@ -197,7 +198,8 @@ async def test_late_result_does_not_replace_accepted_attempt(tmp_path):
     from linguary.composition import drain_tasks
     entered, release = asyncio.Event(), asyncio.Event()
     analysis = FakeLLMClient([FakeReply.of_payload({'treatment_plan': [{'source_block_id': 'b1', 'treatment': 'TRANSLATE'}],
-        'glossary_candidates': [], 'translation_instructions': 'Сохраняй смысл.', 'chapter_summary': 'The cat sat.', 'before_you_read': []})])
+        'glossary_candidates': [], 'translation_instructions': 'Сохраняй смысл.', 'chapter_summary': 'The cat sat.', 'before_you_read': [],
+        'content_plan': {'version': 3, 'profile': 'content-plan-v3', 'difficulties': [], 'before_you_read_evidence': [], 'context_facts': []}})])
     processing = FakeLLMClient.always(FakeReply.of_payload({'blocks': [{'source_block_id': 'b1', 'treatment': 'TRANSLATE', 'translated_text': 'Кот сидел.', 'glossary_hints': []}], 'language_notes': []}))
     count = 0
     class Delayed:

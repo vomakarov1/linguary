@@ -188,13 +188,13 @@ def test_child_scope_uses_its_own_target_boundaries():
 
 
 @pytest.mark.parametrize("route", ROUTES)
-@pytest.mark.parametrize("plan", [None, ContentPlan()])
-def test_v2_works_without_content_plan_v3(route, plan):
+@pytest.mark.parametrize("plan", [None, ContentPlan(version=3, profile="content-plan-v3")])
+def test_v2_translation_policy_works_with_and_without_content_plan_v3(route, plan):
     target = make_block(order=0)
     analysis = replace(make_analysis(make_unit((target,))), content_plan=plan)
     context = context_for((target,), (target,), route=route, analysis=analysis,
-                          builder=ContextBuilder(content_plan_profile="content-plan-v2"))
-    assert context.request.contract_version == (1 if plan is None else 2)
+                          builder=ContextBuilder(content_plan_profile="content-plan-v3"))
+    assert context.request.contract_version == (1 if plan is None else 3)
     for rule in ("Политика надёжности translation-context-v2", "идиомы", "отрицания", "не додумывай", "полностью"):
         assert rule in context.request.instructions
     assert '"context_facts"' not in context.request.input_text

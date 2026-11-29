@@ -1,4 +1,5 @@
 import json
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from linguary.adapters.validation import EpubCheckValidator
 from linguary.application.context_builder import textual_blocks
 from linguary.comparison.protocol import file_hash
 from linguary.adapters.llm import FakeLLMClient
+from linguary.domain import TaskType
 from linguary.comparison.protocol import draft_protocol
 from linguary.comparison.runner import run_comparison
 from linguary.comparison.workspace import prepare_workspace
@@ -88,14 +90,57 @@ def protocol():
 
 
 async def test_four_variants_reuse_two_analysis_artifacts(tmp_path):
-    workspace = prepare_workspace(tmp_path / 'comparison', [tmp_path / 'production'], protocol())
+    import sqlite3
+    from linguary.application.ports.llm import LLMResponseKind
+
+    value = protocol()
+    workspace = prepare_workspace(tmp_path / 'comparison', [tmp_path / 'production'], value)
+    assert workspace.settings.llm.staged_analysis is False
     factory = Factory()
-    result = await run_comparison(protocol(), workspace, factory)
+    result = await run_comparison(value, workspace, factory)
     assert len(result.analyses) == 2
     assert len(result.variants) == 4
     assert all(v.completed for v in result.variants), [v.failures for v in result.variants]
     assert len({v.analysis_hash for v in result.variants}) == 2
-    assert sum(len(client.requests) for client in factory.clients[:]) == 6
+    all_requests = [req for client in factory.clients for req in client.requests]
+    assert len(all_requests) == 6
+    analysis_requests = [req for req in all_requests if req.kind == LLMResponseKind.CHAPTER_ANALYSIS]
+    translation_requests = [req for req in all_requests if req.kind == LLMResponseKind.TRANSLATION_RESULT]
+    assert len(analysis_requests) == 2
+    assert len(translation_requests) == 4
+    assert all(req.contract_version == 5 for req in analysis_requests)
+    assert all(req.contract_version in (3, 4) for req in translation_requests)
+    assert not any(
+        req.kind in {
+            LLMResponseKind.CHAPTER_ANALYSIS_NARRATIVE,
+            LLMResponseKind.CHAPTER_ANALYSIS_PEDAGOGICAL,
+            LLMResponseKind.CHAPTER_CORRECTION,
+            LLMResponseKind.CHAPTER_CORRECTION_REVIEW,
+        }
+        for req in all_requests
+    )
+    assert all('FIXED PREVIOUS CONTEXT' in req.input_text for req in analysis_requests)
+    variants_by_id = {v.id: v for v in value.variants}
+    mixed_checked = 0
+    for branch in result.variants:
+        spec = variants_by_id[branch.variant_id]
+        snapshot, = branch.llm_snapshots.values()
+        assert snapshot.model == spec.processing_model
+        if spec.analysis_model != spec.processing_model:
+            assert snapshot.model != spec.analysis_model
+            mixed_checked += 1
+        with closing(sqlite3.connect(branch.workspace.database_path)) as db:
+            task_types = {
+                row[0]
+                for row in db.execute("SELECT DISTINCT task_type FROM processing_tasks").fetchall()
+            }
+            assert TaskType.CHAPTER_CORRECTION.value not in task_types
+            assert task_types <= {
+                TaskType.IMPORT_BOOK.value,
+                TaskType.ANALYZE_CHAPTER.value,
+                TaskType.PROCESS_TRANSLATION_UNIT.value,
+            }
+    assert mixed_checked == 2
     assert result.simulated
 
 
@@ -135,231 +180,101 @@ async def test_analysis_receipts_not_duplicated_by_forks(tmp_path):
     assert all(item.accepted is True for item in result.observations)
 
 
-class RemainingMatrixFactory:
-    simulated = True
-
-    def __init__(self, stop_after=None):
-        self.clients = []
-        self.stop_after = stop_after
-
-    def __call__(self, *, model, stage, ledger, budget, **kwargs):
-        import re
-        from linguary.adapters.llm import FakeReply
-        from pipeline_support import read_fixture
-
-        owner = self
-
-        class DynamicFake(FakeLLMClient):
-            async def generate(self, request):
-                if stage == 'analysis' and owner.stop_after is not None and len(self.requests) == owner.stop_after:
-                    ledger.stop('unknown_or_changed_route')
-                    ledger.ensure_open()
-                aliases = tuple(dict.fromkeys(re.findall(r'\[(b\d+)\]', request.input_text)))
-                if stage == 'analysis':
-                    payload = read_fixture('analysis-template.json')
-                    payload['treatment_plan'] = [{'source_block_id': alias, 'treatment': 'TRANSLATE'} for alias in aliases]
-                else:
-                    payload = {'blocks': [{'source_block_id': alias, 'treatment': 'TRANSLATE',
-                        'translated_text': f'Русский перевод учебного блока сохраняет смысл и события главы. Рен Колдер. {alias}.',
-                        'glossary_hints': []} for alias in aliases], 'language_notes': []}
-                self.default = replace(FakeReply.of_payload(payload), model=model)
-                return await super().generate(request)
-
-        client = DynamicFake()
-        self.clients.append((stage, model, client, ledger, budget))
-        return client
-
-
-@pytest.fixture
-async def partial_analysis_continuation(tmp_path, monkeypatch):
-    import hashlib
-    import zipfile
-    from dataclasses import asdict
-    from decimal import Decimal
-    from linguary.comparison import runner
-    from linguary.comparison.protocol import stable_hash
-    from linguary.comparison.workspace import ContinuationState, PartialAnalysisSeed, fork_processing
-
-    corpus = tmp_path / 'six-chapters.epub'
-    with zipfile.ZipFile(SYNTHETIC_EPUB) as original, zipfile.ZipFile(corpus, 'w') as target:
-        first = original.read('OEBPS/chapter1.xhtml')
-        third = original.read('OEBPS/chapter3.xhtml')
-        for member in original.infolist():
-            data = original.read(member)
-            if member.filename == 'OEBPS/content.opf':
-                additions = b''.join(f'<item id="chapter{i}" href="chapter{i}.xhtml" media-type="application/xhtml+xml"/>'.encode() for i in range(4, 7))
-                spine = b''.join(f'<itemref idref="chapter{i}"/>'.encode() for i in range(4, 7))
-                data = data.replace(b'</manifest>', additions + b'</manifest>').replace(b'</spine>', spine + b'</spine>')
-            if member.filename == 'OEBPS/chapter2.xhtml':
-                data = first.replace(b'chapter1', b'chapter2')
-            target.writestr(member, data)
-        for index in range(4, 7):
-            target.writestr(f'OEBPS/chapter{index}.xhtml', third.replace(b'chapter3', f'chapter{index}'.encode()))
-    draft = protocol()
-    value = draft.model_copy(update={'chapters': tuple(draft.chapters[min(i - 1, 3)].model_copy(update={'id': f'ch-{i}', 'source': str(corpus), 'chapter_id': str(i)}) for i in range(1, 7)),
-        'previous_context': {f'ch-{i}': f'FIXED CONTEXT {i}' for i in range(1, 7)},
-        'splitting': dict(draft.splitting, max_unit_source_chars=1250), 'budget': 9.888884480, 'max_total_attempts': 67})
-    origin = prepare_workspace(tmp_path / 'historical', [tmp_path / 'production'], value)
-    sources = {file_hash(corpus): 'book-' + file_hash(corpus)[:16]}
-    baseline = runner.ComparisonResult(value.content_hash, True)
-    factory = RemainingMatrixFactory()
-    luna, sonnet = value.variants[0].analysis_model, value.variants[-1].analysis_model
-    luna_artifact, selection = await runner._run_analysis(value, origin, factory, baseline, None, True, sources, 1, luna)
-    sonnet_artifact, _ = await runner._run_analysis(value, origin, factory, baseline, None, True, sources, 1, sonnet)
-    inspection = fork_processing(sonnet_artifact, 'seed-inspection')
-    application = inspection.build_application(llm_client=FakeLLMClient.replying(()))
-    book_id, = sources.values()
-    with application.unit_of_work.transaction() as transaction:
-        document = transaction.documents.get(book_id)
-        section = document.ordered_sections[0]
-        analysis = transaction.analyses.get_for_section(book_id, section.id)
-        observation = next(item for item in baseline.observations if item.assigned_model == sonnet and item.chapter_id == section.id)
-        log = next(item for item in transaction.llm_calls.list_for_book(book_id) if item.id == observation.call_id)
-    await application.aclose()
-    observation = replace(observation, cost=Decimal('.064236'), duration_ms=355243, generation_id='historical-sonnet-generation',
-        model_identity_source='generation_metadata', metadata_status_code=200, metadata_check_reason='verified')
-    log = replace(log, cost=observation.cost, duration_ms=observation.duration_ms)
-    context = runner._FixedContext({section.id: 'FIXED CONTEXT 1'}, runner.ObservationLedger()).for_chapter_analysis(document=document, section=section, accumulated_candidates=())
-    fragment = {'analysis_id': analysis.id, 'book_id': book_id, 'section_id': section.id, 'call_uid': observation.call_uid,
-        'call_id': log.id, 'operation_id': observation.operation_id, 'generation_id': observation.generation_id,
-        'block_ids': list(analysis.treatment_plan.block_ids), 'typed_analysis_sha256': stable_hash(asdict(analysis)),
-        'request_input_sha256': hashlib.sha256(context.request.input_text.encode()).hexdigest(),
-        'request_instructions_sha256': hashlib.sha256(context.request.instructions.encode()).hexdigest()}
-    imported = [replace(item, cost=Decimal('.002'), generation_id=f'historical-luna-{i}') for i, item in enumerate(baseline.observations[:6])]
-    imported.extend(replace(imported[0], call_uid=f'old-ll-{i}', call_id=f'old-log-{i}', generation_id=f'old-generation-{i}',
-        operation_id=f'old-operation-{i}', stage='translation_result', variant_id=value.variants[0].id,
-        accepted=False if i == 9 else True, sequence=i + 1) for i in range(10))
-    imported[-1] = replace(imported[-1], cost=Decimal('.008675320'))
-    provenance = {'kind': 'late_sonnet_canterville', 'historical_violations': {'sonnet': ['unknown_or_changed_route', 'unlinked_log']},
-        'excluded_local_logs': [{'call_id': 'forbidden-local-log', 'new_post': False}],
-        'accounting': {'spent_posts': 21, 'spent_cost': '.111115520', 'remaining_posts': 67, 'remaining_cost': '9.888884480'}}
-    seed = PartialAnalysisSeed(analysis, log, observation, fragment, provenance)
-    stored = {'variant_id': value.variants[0].id, 'repeat': 1, 'analysis_hash': luna_artifact.content_hash,
-        'failures': ['chapter_failed:historical', 'branch_incomplete'], 'completed_chapters': [], 'epub_chapters': {}}
-    stage = f'analysis:1:{sonnet}'
-    state = ContinuationState(luna_artifact, stored, [*imported, observation], selection, provenance, {stage: 359.376}, seed)
-    monkeypatch.setattr(runner, 'load_continuation', lambda workspace: state)
-    return value, state
-
-
-async def test_remaining_matrix_has_29_logical_operations(tmp_path, partial_analysis_continuation):
-    from decimal import Decimal
-    value, state = partial_analysis_continuation
-    workspace = prepare_workspace(tmp_path / 'remaining', [tmp_path / 'production'], value)
-    factory = RemainingMatrixFactory()
-    result = await run_comparison(value, workspace, factory)
-    assert all(branch.completed for branch in result.variants[1:]), result.violations
-    assert result.variants[0].failures == state.variant['failures'] and not result.variants[0].completed
-    luna, sonnet = value.variants[0].analysis_model, value.variants[-1].analysis_model
-    assert [(stage, model) for stage, model, *_ in factory.clients] == [('processing', sonnet), ('analysis', sonnet), ('processing', luna), ('processing', sonnet)]
-    analysis_calls = [request for stage, _, client, *_ in factory.clients if stage == 'analysis' for request in client.requests]
-    assert len(analysis_calls) == 5
-    assert all('FIXED CONTEXT 1\n' not in request.input_text for request in analysis_calls)
-    assert sum(len(client.requests) for _, _, client, *_ in factory.clients) == 29
-    assert len(result.analyses) == 2
-    assert result.variants[2].analysis_hash == result.variants[3].analysis_hash == result.analyses[1].content_hash
-    assert len(result.observations) == 46
-    for field in ('call_uid', 'call_id'):
-        assert len({getattr(item, field) for item in result.observations}) == 46
-    assert len({item.operation_id for item in result.observations if item.first_response}) == 46
-    assert sum(item.cost for item in result.observations) == Decimal('.102911320')
-    assert result.observations[:17] == state.observations
-    assert all(budget.spent == 0 and budget.attempts == 0 and budget.max_total_attempts == 67 for *_, budget in factory.clients)
-    seed = state.partial_seed
-    resumed = result.variants[2].workspace.build_application(llm_client=FakeLLMClient.replying(()))
-    try:
-        with resumed.unit_of_work.transaction() as transaction:
-            assert transaction.analyses.get_for_section(seed.log.book_id, seed.analysis.section_id) == seed.analysis
-            logs = transaction.llm_calls.list_for_book(seed.log.book_id)
-            assert next(log for log in logs if log.id == seed.log.id) == seed.log
-            assert not any(log.id == 'forbidden-local-log' for log in logs)
-            assert not any(task.id == seed.log.task_id for task in transaction.tasks.list_for_book(seed.log.book_id))
-    finally:
-        await resumed.aclose()
-    stage = f'analysis:1:{sonnet}'
-    segments = result.stage_wall_segments[stage]
-    assert segments[0] == {'origin': 'imported', 'seconds': 359.376}
-    assert segments[1]['origin'] == 'current' and segments[1]['seconds'] > 0
-    assert result.stage_wall_seconds[stage] == sum(segment['seconds'] for segment in segments)
-    assert seed.observation.duration_ms == 355243
-
-
-@pytest.mark.parametrize('changed', ['typed', 'context', 'instructions', 'blocks'])
-async def test_seed_data_or_context_change_stops_before_analysis_call(tmp_path, partial_analysis_continuation, changed):
-    value, state = partial_analysis_continuation
-    fragment = state.partial_seed.fragment
-    key = {'typed': 'typed_analysis_sha256', 'context': 'request_input_sha256', 'instructions': 'request_instructions_sha256', 'blocks': 'block_ids'}[changed]
-    fragment[key] = [] if changed == 'blocks' else 'changed'
-    workspace = prepare_workspace(tmp_path / 'remaining', [tmp_path / 'production'], value)
-    factory = RemainingMatrixFactory()
-    result = await run_comparison(value, workspace, factory)
-    assert not any(client.requests for stage, _, client, *_ in factory.clients if stage == 'analysis')
-    assert len(result.analyses) == 1
-    assert 'partial_seed_mismatch' in result.violations
-
-
-async def test_remaining_analysis_stops_on_future_metadata_failure(tmp_path, partial_analysis_continuation):
-    value, _ = partial_analysis_continuation
-    workspace = prepare_workspace(tmp_path / 'remaining', [tmp_path / 'production'], value)
-    factory = RemainingMatrixFactory(stop_after=1)
-    result = await run_comparison(value, workspace, factory)
-    assert len(factory.clients) == 2
-    assert len(factory.clients[1][2].requests) == 1
-    assert len(result.analyses) == 1
-    assert len(result.variants) == 2
-    assert 'unknown_or_changed_route' in result.violations
-
-
-async def test_future_missing_metadata_stops_followup_post(tmp_path, partial_analysis_continuation, monkeypatch):
+async def test_fixed_context_prevents_cross_chapter_leakage_and_handles_empty_context(tmp_path):
     import re
-    import httpx
-    from decimal import Decimal
-    from linguary.comparison import llm, runner
-    from linguary.comparison.protocol import CostBounds, RouteMetadata
+    from linguary.adapters.llm import FakeReply
+    from linguary.application.ports.llm import LLMResponseKind
     from pipeline_support import read_fixture
 
-    value, state = partial_analysis_continuation
-    seed = state.partial_seed
-    model = seed.observation.assigned_model
-    value = value.model_copy(update={'routes': {model: 'mock-route'}, 'max_call_cost': .2})
-    workspace = prepare_workspace(tmp_path / 'remaining', [tmp_path / 'production'], value)
-    monkeypatch.setattr(llm, '_METADATA_MAX_ATTEMPTS', 2)
-    monkeypatch.setattr(llm, '_METADATA_RETRY_DELAYS', (0,))
-    methods = []
+    class MultiChapterFake(FakeLLMClient):
+        async def generate(self, request):
+            aliases = tuple(dict.fromkeys(re.findall(r'\[(b\d+)\]', request.input_text)))
+            if request.kind == LLMResponseKind.CHAPTER_ANALYSIS:
+                payload = read_fixture('analysis-template.json')
+                payload['treatment_plan'] = [{'source_block_id': alias, 'treatment': 'TRANSLATE'} for alias in aliases]
+                payload['content_plan'] = {
+                    'version': 3,
+                    'profile': 'content-plan-v3',
+                    'difficulties': [],
+                    'context_facts': [],
+                }
+                if 'FIXED CHAPTER 1 CONTEXT' in request.input_text:
+                    payload['glossary_candidates'] = [
+                        *payload['glossary_candidates'],
+                        {
+                            'source_text': 'Duskmere',
+                            'type': 'place',
+                            'suggested_translation': 'УТЕЧКА_ИЗ_ГЛАВЫ_1',
+                            'confidence': 0.95,
+                            'model_flagged_review': False,
+                            'note': 'уникальная метка главы 1',
+                        },
+                    ]
+                self.default = replace(FakeReply.of_payload(payload), model=self.assigned_model)
+            else:
+                payload = {
+                    'blocks': [
+                        {
+                            'source_block_id': alias,
+                            'treatment': 'TRANSLATE',
+                            'translated_text': f'Русский перевод учебного блока сохраняет смысл и события главы. Рен Колдер ({alias[1:]}).',
+                            'glossary_hints': [],
+                        }
+                        for alias in aliases
+                    ],
+                    'language_notes': [],
+                }
+                self.default = replace(FakeReply.of_payload(payload), model=self.assigned_model)
+            return await super().generate(request)
 
-    def handler(request):
-        methods.append(request.method)
-        if request.method == 'GET':
-            return httpx.Response(404, json={'error': 'metadata unavailable'})
-        body = json.loads(request.content)
-        aliases = tuple(dict.fromkeys(re.findall(r'\[(b\d+)\]', body['messages'][-1]['content'])))
-        payload = read_fixture('analysis-template.json')
-        payload['treatment_plan'] = [{'source_block_id': alias, 'treatment': 'TRANSLATE'} for alias in aliases]
-        return httpx.Response(200, json={'id': 'new-generation', 'model': model, 'provider': 'mock-route',
-            'usage': {'cost': .01, 'prompt_tokens': 100, 'completion_tokens': 100, 'prompt_tokens_details': {'cached_tokens': 0}},
-            'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps(payload, ensure_ascii=False)}}]})
+    class MultiChapterFactory:
+        simulated = True
 
-    budget = llm.BudgetGuard(Decimal('9.888884480'), 67)
+        def __init__(self):
+            self.clients = []
 
-    def factory(*, settings, ledger, budget, **kwargs):
-        assert budget.attempts == 0 and budget.spent == 0
-        return llm.ObservedLLMClient(settings=replace(settings, api_key='synthetic-test-only'), route='mock-route',
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)), ledger=ledger, budget=budget, max_call_cost=Decimal('.2'),
-            cost_bounds=CostBounds(max_request_bytes=1000000, max_input_tokens=100000, input_price_per_mtok=1, output_price_per_mtok=1,
-                output_includes_reasoning=True, input_bound_method='synthetic', evidence='MockTransport only'),
-            route_metadata=RouteMetadata(provider_names=('mock-route',), model_versions=(model + '-snapshot',)))
+        def __call__(self, *, model, **kwargs):
+            client = MultiChapterFake()
+            client.assigned_model = model
+            self.clients.append(client)
+            return client
 
-    result = runner.ComparisonResult(value.content_hash, False, observations=list(state.observations))
-    source = Path(value.chapters[0].source)
-    prepared = await runner._run_analysis(value, workspace, factory, result, budget, False,
-        {file_hash(source): seed.log.book_id}, 1, model, seed=seed)
-    assert prepared is None and result.analyses == []
-    assert methods == ['POST', 'GET', 'GET']
-    assert 'unknown_or_changed_route' in result.violations
-    assert budget.attempts == 1 and budget.spent == Decimal('.01')
-    assert len(result.observations) == 18 and result.observations[-1].actual_model is None
-    assert result.observations[-1].metadata_check_reason == 'attempts_exhausted'
-    assert seed.observation.duration_ms == 355243
+    base = protocol()
+    chapters = tuple(
+        chapter.model_copy(update={'chapter_id': str(index % 2 + 1)})
+        for index, chapter in enumerate(base.chapters)
+    )
+    previous_context = {
+        chapter.id: ('FIXED CHAPTER 1 CONTEXT' if chapter.chapter_id == '1' else '')
+        for chapter in chapters
+    }
+    prepared_protocol = base.model_copy(
+        update={
+            'chapters': chapters,
+            'previous_context': previous_context,
+            'fixed_glossary': {
+                **base.fixed_glossary,
+                'Duskmere': {'decision': 'accept', 'translation': 'УТЕЧКА_ИЗ_ГЛАВЫ_1', 'note': 'уникальная метка главы 1'},
+            },
+        }
+    )
+    workspace = prepare_workspace(tmp_path / 'comparison', [tmp_path / 'production'], prepared_protocol)
+    factory = MultiChapterFactory()
+    result = await run_comparison(prepared_protocol, workspace, factory)
+    assert all(branch.completed for branch in result.variants), [branch.failures for branch in result.variants]
+    analysis_requests = [
+        req
+        for client in factory.clients
+        for req in client.requests
+        if req.kind == LLMResponseKind.CHAPTER_ANALYSIS
+    ]
+    assert len(analysis_requests) == 4
+    assert all(req.contract_version == 5 for req in analysis_requests)
+    ch1_prompts = [req.input_text for req in analysis_requests if 'FIXED CHAPTER 1 CONTEXT' in req.input_text]
+    ch2_prompts = [req.input_text for req in analysis_requests if 'FIXED CHAPTER 1 CONTEXT' not in req.input_text]
+    assert len(ch1_prompts) == 2 and len(ch2_prompts) == 2
+    assert all('УТЕЧКА_ИЗ_ГЛАВЫ_1' not in prompt for prompt in ch2_prompts)
+    assert all('Нет.' in prompt for prompt in ch2_prompts)
 
 
 async def test_stage_client_and_snapshot_match(tmp_path):
@@ -456,9 +371,10 @@ async def test_chapter_and_group_refs_with_two_chapters_and_retries(tmp_path):
             elif request.kind == LLMResponseKind.CHAPTER_ANALYSIS:
                 payload = read_fixture('analysis-template.json')
                 payload['treatment_plan'] = [{'source_block_id': alias, 'treatment': 'TRANSLATE'} for alias in aliases]
+                payload['content_plan'] = {'version': 3, 'profile': 'content-plan-v3', 'difficulties': [], 'context_facts': []}
                 self.default = replace(FakeReply.of_payload(payload), model=self.assigned_model)
             else:
-                payload = {'blocks': [{'source_block_id': alias, 'treatment': 'TRANSLATE', 'translated_text': f'Русский перевод учебного блока сохраняет смысл и события главы. Рен Колдер. {alias}.', 'glossary_hints': []} for alias in aliases], 'language_notes': []}
+                payload = {'blocks': [{'source_block_id': alias, 'treatment': 'TRANSLATE', 'translated_text': f'Русский перевод учебного блока сохраняет смысл и события главы. Рен Колдер ({alias[1:]}).', 'glossary_hints': []} for alias in aliases], 'language_notes': []}
                 self.default = replace(FakeReply.of_payload(payload), model=self.assigned_model)
             return await super().generate(request)
 
@@ -544,239 +460,6 @@ async def test_prepare_without_api_key_or_network(tmp_path, monkeypatch):
     assert not calls and (tmp_path / 'comparison' / 'manifest.json').exists()
 
 
-@pytest.fixture
-async def continuation_origin(tmp_path, monkeypatch, request):
-    import httpx
-    import re
-    from linguary.comparison import runner
-    from linguary.comparison.__main__ import execute
-    from linguary.comparison.protocol import ProtocolApproval, ContinuationBinding
-    from linguary.comparison.workspace import _continuation_inventory
-    from pipeline_support import read_fixture
-
-    value = four_chapter_protocol(tmp_path)
-    native_provider = getattr(request, 'param', 'OpenAI')
-    value = value.model_copy(update={'routes': {model: 'openai' for model in value.routes},
-        'route_metadata': {model: route.model_copy(update={'provider_names': (native_provider,)}) for model, route in value.route_metadata.items()}})
-    value = value.model_copy(update={'generation': dict(value.generation, max_output_tokens=8000),
-        'splitting': dict(value.splitting, max_unit_source_chars=700), 'max_call_cost': .2})
-    processing_calls, requests = 0, []
-    def handler(request):
-        nonlocal processing_calls
-        assert request.method == 'POST'
-        body = json.loads(request.content)
-        requests.append(body)
-        aliases = tuple(dict.fromkeys(re.findall(r'\[(b\d+)\]', body['messages'][-1]['content'])))
-        if 'analysis' in body['response_format']['json_schema']['name'].lower():
-            payload = read_fixture('analysis-template.json')
-            payload['treatment_plan'] = [{'source_block_id': alias, 'treatment': 'TRANSLATE'} for alias in aliases]
-        else:
-            processing_calls += 1
-            payload = {'blocks': [{'source_block_id': alias, 'treatment': 'TRANSLATE',
-                'translated_text': f'Русский перевод учебного блока сохраняет смысл и события главы. Рен Колдер. {alias}.',
-                'glossary_hints': []} for alias in aliases], 'language_notes': []}
-            if processing_calls == 2:
-                payload = {'invalid': 'schema'}
-        return httpx.Response(200, headers={'X-OpenRouter-Cache-Status': 'MISS'}, json={
-            'id': f'gen-{len(requests)}', 'model': body['model'], 'provider': native_provider,
-            'usage': {'cost': .01, 'prompt_tokens': 100, 'completion_tokens': 10,
-                      'prompt_tokens_details': {'cached_tokens': 32}},
-            'choices': [{'message': {'content': json.dumps(payload, ensure_ascii=False)}, 'finish_reason': 'stop'}]})
-    def http_factory(**kwargs):
-        return httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs)
-    await execute(cli_args(tmp_path, value, '--prepare'))
-    approval = tmp_path / 'approval.json'
-    approval.write_text(ProtocolApproval(protocol_hash=value.content_hash, accepted=True, accepted_by='TEST ONLY', accepted_at='2026-10-14').model_dump_json())
-    monkeypatch.setenv('COMPARISON_API_KEY', 'synthetic-key')
-    original_finalize = runner._finalize
-    def legacy_finalize(application, ledger, book_ids):
-        statuses = {}
-        with application.unit_of_work.transaction() as transaction:
-            for book_id in book_ids:
-                tasks = {task.id: task for task in transaction.tasks.list_for_book(book_id)}
-                for item in transaction.llm_calls.list_for_book(book_id):
-                    task = tasks.get(item.task_id)
-                    statuses[item.id] = item.success if not item.success or (task is not None and task.status.value == 'succeeded') else None
-        for operation in {item.operation_id for item in ledger.observations}:
-            ledger.finalize_operation(operation, accepted=None, call_statuses=statuses)
-    monkeypatch.setattr(runner, '_finalize', legacy_finalize)
-    await execute(cli_args(tmp_path, value, '--live', approval), http_factory=http_factory)
-    monkeypatch.setattr(runner, '_finalize', original_finalize)
-    root = tmp_path / 'comparison'
-    result = json.loads((root / 'result.json').read_text())
-    assert len(result['analyses']) == len(result['variants']) == 1
-    assert result['variants'][0]['completed'] is False and 'unknown_final_status' in result['violations']
-    frozen = root / result['analyses'][0]['path']
-    manifest_files = json.loads((frozen / 'artifact.json').read_text())['files']
-    assert 'data/linguary.db-wal' not in manifest_files and 'data/linguary.db-shm' not in manifest_files
-    (frozen / 'data' / 'linguary.db-wal').write_bytes(b'')
-    (frozen / 'data' / 'linguary.db-shm').write_bytes(bytes(32768))
-    recipe = {'source_root': str(root), 'source_protocol': value.model_dump(mode='json'),
-        'file_hashes': _continuation_inventory(root), 'analysis_path': result['analyses'][0]['path'],
-        'variant_path': str(next(root.glob('processing/*')).relative_to(root))}
-    binding_path = tmp_path / 'continuation.json'
-    binding_path.write_text(json.dumps(recipe))
-    following = value.model_copy(update={'budget': 9.8, 'max_total_attempts': 68,
-        'continuation': ContinuationBinding(path=str(binding_path), sha256=file_hash(binding_path))})
-    return following, root, binding_path, result, http_factory, requests
-
-
-@pytest.mark.parametrize('continuation_origin', ['OpenAI', 'Anthropic'], indirect=True)
-async def test_continuation_keeps_failed_control_and_runs_only_remaining_variants(tmp_path, continuation_origin):
-    from decimal import Decimal
-    from linguary.comparison.__main__ import execute, _restore, result_document, LiveClientFactory
-    from linguary.comparison.runner import run_comparison
-    from linguary.comparison.protocol import ProtocolApproval, validate_for_live
-    from linguary.comparison.workspace import _continuation_inventory
-
-    value, old_root, _, original, http_factory, requests = continuation_origin
-    before, prior_requests = _continuation_inventory(old_root), len(requests)
-    args = cli_args(tmp_path, value, '--prepare')
-    args.root = str(tmp_path / 'continued')
-    await execute(args)
-    workspace, _ = _restore(args.root, args.protected_root, value)
-    clients = []
-    class RecordingFactory(LiveClientFactory):
-        def __call__(self, **kwargs):
-            if not clients:
-                assert kwargs['budget'].spent == 0 and kwargs['budget'].attempts == 0
-            clients.append((kwargs['stage'], kwargs['model']))
-            return super().__call__(**kwargs)
-    approval = ProtocolApproval(protocol_hash=value.content_hash, accepted=True, accepted_by='TEST ONLY', accepted_at='2026-10-14')
-    factory = RecordingFactory(value, 'synthetic-key', http_factory)
-    result = await run_comparison(validate_for_live(value, approval), workspace, factory)
-    luna, sonnet = value.variants[0].analysis_model, value.variants[-1].analysis_model
-    assert clients == [('processing', sonnet), ('analysis', sonnet), ('processing', luna), ('processing', sonnet)]
-    assert [branch.variant_id for branch in result.variants] == list(value.schedule)
-    assert result.variants[0].completed is False and result.variants[0].failures == original['variants'][0]['failures']
-    assert all(branch.completed for branch in result.variants[1:]), result.violations
-    assert result.variants[0].analysis_hash == result.variants[1].analysis_hash == original['analyses'][0]['content_hash']
-    assert result.analyses[0].sidecar_hashes.keys() == {'data/linguary.db-wal', 'data/linguary.db-shm'}
-    assert len({item.call_uid for item in result.observations}) == len(result.observations)
-    old_receipts = [json.loads(path.read_text()) for path in (old_root / 'receipts').glob('*.json')]
-    assert sum(item.cost for item in result.observations) == sum(Decimal(item['cost']) for item in old_receipts) + Decimal('.01') * (len(requests) - prior_requests)
-    imported = {item.call_uid: item for item in result.observations if item.call_uid in {r['call_uid'] for r in old_receipts}}
-    assert all(imported[item['call_uid']].first_response == item['first_response'] for item in old_receipts)
-    assert all(imported[item['call_uid']].accepted is False for item in old_receipts if item['accepted'] is False)
-    assert result.continuation_provenance['verdict_repairs']
-    assert all(item.context_cache is True for item in imported.values())
-    assert all(branch.workspace.root.is_relative_to(workspace.root) for branch in result.variants[1:])
-    assert _continuation_inventory(old_root) == before
-    assert result_document(result, value, workspace.root)['continuation_provenance']['origin_protocol_hash'] == original['protocol_hash']
-
-
-@pytest.mark.parametrize('change', ['inventory', 'unknown_cost', 'unknown_route', 'wrong_logged_adapter', 'wrong_native_provider', 'cache_hit', 'unknown_context_cache', 'missing_log', 'committed_wal_missing_log',
-    'symlink', 'escape', 'copied_artifact', 'budget_extension', 'attempt_extension',
-    'nonempty_frozen_wal', 'unbound_frozen_sidecar', 'foreign_frozen_extra', 'missing_frozen_file', 'modified_frozen_file'])
-async def test_continuation_admission_rejects_unproven_origin_before_http(tmp_path, continuation_origin, change):
-    import sqlite3
-    from contextlib import closing
-    from linguary.comparison.__main__ import execute
-    from linguary.comparison.protocol import ProtocolApproval, stable_hash
-    from linguary.comparison.workspace import _continuation_inventory, WorkspaceError
-
-    value, origin, binding_path, _, _, _ = continuation_origin
-    args = cli_args(tmp_path, value, '--prepare')
-    args.root = str(tmp_path / 'continued')
-    await execute(args)
-    fresh = Path(args.root)
-    wal_writer = None
-    recipe = json.loads(binding_path.read_text())
-    if change == 'inventory':
-        (origin / 'result.json').write_text('{}')
-    elif change == 'copied_artifact':
-        source = next((fresh / 'imported-analysis' / 'inputs').glob('*.epub'))
-        source.write_bytes(b'changed')
-    elif change == 'symlink':
-        target = tmp_path / 'recipe-copy.json'
-        target.write_bytes(binding_path.read_bytes())
-        binding_path.unlink()
-        binding_path.symlink_to(target)
-    else:
-        receipt = next((origin / 'receipts').glob('*.json'))
-        data = json.loads(receipt.read_text())
-        if change == 'unknown_cost':
-            data['cost'] = None
-        if change == 'unknown_route':
-            data['actual_model'] = 'unapproved'
-        if change == 'wrong_native_provider':
-            data['actual_provider'] = 'openai'
-        if change == 'wrong_logged_adapter':
-            processing = next(json.loads(p.read_text()) for p in (origin / 'receipts').glob('*.json')
-                              if json.loads(p.read_text())['stage'] == 'translation_result')
-            with closing(sqlite3.connect(origin / recipe['variant_path'] / 'data' / 'linguary.db')) as db, db:
-                db.execute('UPDATE llm_call_logs SET provider = ? WHERE id = ?', ('OpenAI', processing['call_id']))
-        if change == 'cache_hit':
-            data['full_response_cache'] = True
-        if change == 'unknown_context_cache':
-            data['context_cache'] = None
-        if change in ('unknown_cost', 'unknown_route', 'wrong_native_provider', 'cache_hit', 'unknown_context_cache'):
-            receipt.write_text(json.dumps(data))
-        if change in ('missing_log', 'committed_wal_missing_log'):
-            branch_db = origin / recipe['variant_path'] / 'data' / 'linguary.db'
-            processing = next(json.loads(p.read_text()) for p in (origin / 'receipts').glob('*.json')
-                              if json.loads(p.read_text())['stage'] == 'translation_result')
-            if change == 'committed_wal_missing_log':
-                wal_writer = sqlite3.connect(branch_db)
-                wal_writer.execute('PRAGMA journal_mode=WAL')
-                wal_writer.execute('DELETE FROM llm_call_logs WHERE id = ?', (processing['call_id'],))
-                wal_writer.commit()
-                assert branch_db.with_name(branch_db.name + '-wal').is_file()
-            else:
-                with closing(sqlite3.connect(branch_db)) as db, db:
-                    db.execute('DELETE FROM llm_call_logs WHERE id = ?', (processing['call_id'],))
-        if change == 'escape':
-            recipe['analysis_path'] = '../outside'
-        frozen = origin / json.loads(binding_path.read_text())['analysis_path']
-        if change == 'nonempty_frozen_wal':
-            (frozen / 'data' / 'linguary.db-wal').write_bytes(b'committed state outside the frozen digest')
-        if change == 'foreign_frozen_extra':
-            (frozen / 'data' / 'unexpected.bin').write_bytes(b'extra')
-        if change == 'missing_frozen_file':
-            next((frozen / 'inputs').glob('*.epub')).unlink()
-        if change == 'modified_frozen_file':
-            next((frozen / 'inputs').glob('*.epub')).write_bytes(b'changed')
-        recipe['file_hashes'] = _continuation_inventory(origin)
-        if change == 'unbound_frozen_sidecar':
-            recipe['file_hashes'].pop(str((frozen / 'data' / 'linguary.db-wal').relative_to(origin)))
-        binding_path.write_text(json.dumps(recipe))
-        updates = {'continuation': value.continuation.model_copy(update={'sha256': file_hash(binding_path)})}
-        if change == 'budget_extension':
-            updates['budget'] = 10
-        if change == 'attempt_extension':
-            updates['max_total_attempts'] = 88
-        value = value.model_copy(update=updates)
-        (fresh / 'continuation.json').write_bytes(binding_path.read_bytes())
-        manifest = json.loads((fresh / 'manifest.json').read_text())
-        manifest['protocol_hash'] = value.content_hash
-        manifest['artifact_hashes']['continuation.json'] = file_hash(fresh / 'continuation.json')
-        (fresh / 'manifest.json').write_text(json.dumps(manifest))
-        (fresh / 'prepared.json').write_text(json.dumps({'protocol_hash': value.content_hash, 'manifest_hash': stable_hash(manifest)}))
-    approval_path = tmp_path / 'next-approval.json'
-    approval_path.write_text(ProtocolApproval(protocol_hash=value.content_hash, accepted=True, accepted_by='TEST ONLY', accepted_at='2026-10-14').model_dump_json())
-    args = cli_args(tmp_path, value, '--live', approval_path)
-    args.root = str(fresh)
-    clients = []
-    try:
-        with pytest.raises((WorkspaceError, ValueError)):
-            await execute(args, http_factory=lambda **kwargs: clients.append(kwargs))
-    finally:
-        if wal_writer is not None:
-            wal_writer.close()
-    assert not clients
-
-
-def test_legacy_admission_hash_is_preserved_without_continuation(tmp_path):
-    from linguary.comparison.protocol import ComparisonProtocol, ProtocolApproval, stable_hash, validate_for_live
-    document = four_chapter_protocol(tmp_path).model_dump(mode='json')
-    document.pop('continuation')
-    old_hash = stable_hash(document)
-    restored = ComparisonProtocol.model_validate(document)
-    assert restored.content_hash == old_hash
-    approval = ProtocolApproval(protocol_hash=old_hash, accepted=True, accepted_by='TEST ONLY', accepted_at='2026-10-14')
-    assert validate_for_live(restored, approval).protocol_hash == old_hash
-
-
 @pytest.mark.parametrize('proxy_mode', ['auto', 'direct'])
 async def test_cli_factory_uses_prepared_proxy_mode_without_persisting_credentials(tmp_path, monkeypatch, proxy_mode):
     import httpx
@@ -792,6 +475,7 @@ async def test_cli_factory_uses_prepared_proxy_mode_without_persisting_credentia
     value = four_chapter_protocol(tmp_path).model_copy(update={'proxy_mode': proxy_mode})
     workspace = prepare(tmp_path / 'comparison', [tmp_path / 'production'], value)
     restored, manifest = _restore(workspace.root, workspace.protected_roots, value)
+    assert restored.settings.llm.staged_analysis is False
     assert restored.settings.llm.proxy_mode == manifest.effective_settings['llm']['proxy_mode'] == proxy_mode
     for name in ('settings.json', 'manifest.json'):
         persisted = (workspace.root / name).read_text()
@@ -965,8 +649,9 @@ async def test_live_admission_and_run_with_mock_transport(tmp_path, monkeypatch,
         if 'analysis' in kind.lower():
             payload = read_fixture('analysis-template.json')
             payload['treatment_plan'] = [{'source_block_id': alias, 'treatment': 'TRANSLATE'} for alias in aliases]
+            payload['content_plan'] = {'version': 3, 'profile': 'content-plan-v3', 'difficulties': [], 'context_facts': []}
         else:
-            payload = {'blocks': [{'source_block_id': alias, 'treatment': 'TRANSLATE', 'translated_text': f'Русский перевод учебного блока сохраняет смысл и события главы. Рен Колдер. {alias}.', 'glossary_hints': []} for alias in aliases], 'language_notes': []}
+            payload = {'blocks': [{'source_block_id': alias, 'treatment': 'TRANSLATE', 'translated_text': f'Русский перевод учебного блока сохраняет смысл и события главы. Рен Колдер ({alias[1:]}).', 'glossary_hints': []} for alias in aliases], 'language_notes': []}
         content = json.dumps(payload, ensure_ascii=False)
         return httpx.Response(200, json={'id': f'gen-{len(calls)}', 'model': body['model'], 'provider': 'mock-route', 'full_response_cache': False, 'context_cache': False,
                                       'usage': {'cost': .01, 'prompt_tokens': 100, 'completion_tokens': 100, 'prompt_tokens_details': {'cached_tokens': 0}}, 'choices': [{'finish_reason': 'stop', 'message': {'content': content}}]})

@@ -18,9 +18,19 @@ from linguary.domain import BookStatus, BookMetadata, TaskStatus
 from processing_scenario import build_document
 
 
-def make_app(tmp_path, fake=None):
-    return build_application(settings=AppSettings(llm=LLMSettings(model='pinned-model', api_key='synthetic-secret', proxy_mode='direct'),
-        storage=StorageSettings(data_root=str(tmp_path / 'data'))), llm_client=fake or FakeLLMClient())
+def make_app(tmp_path, fake=None, *, staged_analysis=False):
+    return build_application(
+        settings=AppSettings(
+            llm=LLMSettings(
+                model='pinned-model',
+                api_key='synthetic-secret',
+                proxy_mode='direct',
+                staged_analysis=staged_analysis,
+            ),
+            storage=StorageSettings(data_root=str(tmp_path / 'data')),
+        ),
+        llm_client=fake or FakeLLMClient(),
+    )
 
 
 def store_imported(app, chapters=(('The cat sat.',),)):
@@ -35,8 +45,20 @@ def store_imported(app, chapters=(('The cat sat.',),)):
 
 
 def reply():
-    return FakeReply.of_payload({'treatment_plan': [{'source_block_id': 'b1', 'treatment': 'READ_AS_IS'}],
-        'glossary_candidates': [], 'translation_instructions': 'Сохраняй смысл.', 'chapter_summary': 'The cat sat.', 'before_you_read': []})
+    return FakeReply.of_payload({
+        'treatment_plan': [{'source_block_id': 'b1', 'treatment': 'READ_AS_IS'}],
+        'glossary_candidates': [],
+        'translation_instructions': 'Сохраняй смысл.',
+        'chapter_summary': 'The cat sat.',
+        'before_you_read': [],
+        'content_plan': {
+            'version': 3,
+            'profile': 'content-plan-v3',
+            'difficulties': [],
+            'before_you_read_evidence': [],
+            'context_facts': [],
+        },
+    })
 
 
 async def test_freeze_precedes_first_analysis(tmp_path):
@@ -101,25 +123,35 @@ async def test_source_digest_mismatch_stops(tmp_path):
         await app.aclose()
 
 
-def choose_legacy_fixture(application, book_id='book-1'):
-    """Explicit historical continuation for isolated pre-existing test projections."""
+def pin_conditions_fixture(application, book_id='book-1'):
+    """Pin current v3 conditions and bind existing run/tasks for pre-seeded test projections."""
     from dataclasses import replace
-    from linguary.application.use_cases.reset_processing import ChooseBookConditions
+    from linguary.domain import TaskType
     source = application.paths.source_epub(book_id)
     source.parent.mkdir(parents=True, exist_ok=True)
-    source.write_bytes(b'isolated legacy fixture source')
+    source.write_bytes(b'isolated fixture source')
     with application.unit_of_work.transaction() as transaction:
         book = transaction.books.get(book_id)
-        transaction.books.save(replace(book, source_epub_path=str(source)))
-        previous = transaction.work.latest_conditions(book_id)
-    if previous is None:
-        ChooseBookConditions(application.book_conditions, application.book_runtime)(book_id,
-            action='continue_legacy', expected_revision=0, settings_revision=application.runtime_settings.revision, confirmed=True)
-    else:
-        with application.unit_of_work.transaction() as transaction:
-            for task in transaction.tasks.list_for_book(book_id):
-                if transaction.work.get_binding('task', task.id) is None:
-                    transaction.work.bind('task', task.id, book_id=book_id, conditions_id=previous.id)
+        updated = replace(book, source_epub_path=str(source))
+        transaction.books.save(updated)
+        conditions = transaction.work.latest_conditions(book_id)
+        if conditions is None:
+            conditions = application.book_conditions.create(
+                transaction,
+                updated,
+                application.runtime_settings.revision,
+            )
+        run = transaction.runs.active_for_book(book_id)
+        if run is not None and transaction.work.get_binding('run', run.id) is None:
+            transaction.work.bind('run', run.id, book_id=book_id, conditions_id=conditions.id)
+        for task in transaction.tasks.list_for_book(book_id):
+            if task.task_type in {
+                TaskType.ANALYZE_CHAPTER,
+                TaskType.PROCESS_TRANSLATION_UNIT,
+                TaskType.REGENERATE_BLOCK,
+            } and transaction.work.get_binding('task', task.id) is None:
+                transaction.work.bind('task', task.id, book_id=book_id, conditions_id=conditions.id)
+        return conditions
 
 
 async def test_late_old_analysis_cannot_write(tmp_path):
@@ -211,32 +243,51 @@ async def test_reanalysis_captures_new_policy(tmp_path):
     app = make_app(tmp_path)
     try:
         store_imported(app)
-        previous = ChooseBookConditions(app.book_conditions, app.book_runtime)('book-1', action='continue_legacy', expected_revision=0, settings_revision=0, confirmed=True)
-        assert 'name_translation_policy' not in previous.payload
-        current = ChooseBookConditions(app.book_conditions, app.book_runtime)('book-1', action='reanalyze', expected_revision=1, settings_revision=0, confirmed=True)
+        previous = ChooseBookConditions(app.book_conditions, app.book_runtime)(
+            'book-1', action='reanalyze', expected_revision=0, settings_revision=0, confirmed=True
+        )
+        assert previous.payload['name_translation_policy']['strategy'] == 'sound'
+        await app.system_settings.save(SystemSettingsUpdate(
+            provider='openai_compatible', model='pinned-model', base_url='https://api.openai.com/v1',
+            requests_per_minute=None, concurrency=1, name_translation_strategy='meaning',
+        ), expected_revision=0)
+        current = ChooseBookConditions(app.book_conditions, app.book_runtime)(
+            'book-1', action='reanalyze', expected_revision=1, settings_revision=1, confirmed=True
+        )
         assert current.revision == 2
-        assert current.payload['name_translation_policy']['strategy'] == 'sound'
+        assert current.payload['name_translation_policy']['strategy'] == 'meaning'
         assert previous.payload['prompt_sha256'] == payload_digest(previous.payload['prompt_templates'])
     finally:
         await app.aclose()
 
 
-async def test_continue_legacy_has_no_policy(tmp_path):
+async def test_continue_legacy_action_rejected(tmp_path):
     app = make_app(tmp_path)
     try:
         store_imported(app)
-        conditions = ChooseBookConditions(app.book_conditions, app.book_runtime)('book-1', action='continue_legacy', expected_revision=0, settings_revision=0, confirmed=True)
-        assert 'name_translation_policy' not in conditions.payload
+        with pytest.raises(ConditionsError, match='invalid_conditions_choice'):
+            ChooseBookConditions(app.book_conditions, app.book_runtime)(
+                'book-1', action='continue_legacy', expected_revision=0, settings_revision=0, confirmed=True
+            )
     finally:
         await app.aclose()
 
 
-async def test_old_snapshots_keep_exact_prompts(tmp_path):
+async def test_v3_snapshots_keep_exact_prompts(tmp_path):
     app = make_app(tmp_path)
     try:
         store_imported(app)
-        conditions = ChooseBookConditions(app.book_conditions, app.book_runtime)('book-1', action='continue_legacy', expected_revision=0, settings_revision=0, confirmed=True)
-        assert conditions.payload['prompt_templates'] == snapshot_prompt_templates(source_language='en', target_language='ru', reader_level='b2', profile=conditions.payload['profile'])
+        conditions = ChooseBookConditions(app.book_conditions, app.book_runtime)(
+            'book-1', action='reanalyze', expected_revision=0, settings_revision=0, confirmed=True
+        )
+        assert conditions.payload['prompt_templates'] == snapshot_prompt_templates(
+            source_language='en',
+            target_language='ru',
+            reader_level='b2',
+            profile='content-plan-v3',
+            name_translation_policy=conditions.payload['name_translation_policy'],
+            analysis_contract_version=5,
+        )
     finally:
         await app.aclose()
 
@@ -533,6 +584,13 @@ async def test_complete_analysis_updates_archived_analysis_binding_without_break
         'translation_instructions': 'Сохраняй смысл.',
         'chapter_summary': 'The cat sat.',
         'before_you_read': shared_byr,
+        'content_plan': {
+            'version': 3,
+            'profile': 'content-plan-v3',
+            'difficulties': [],
+            'before_you_read_evidence': [],
+            'context_facts': [],
+        },
     })
     app = make_app(tmp_path, FakeLLMClient([reply_with_byr, reply_with_byr]))
     try:
@@ -765,10 +823,9 @@ async def test_staged_runtime_uses_pinned_models_and_reuses_narrative_on_reanaly
         await app.aclose()
 
 
-@pytest.mark.parametrize('historical_snapshot', [False, True])
-async def test_continue_legacy_with_current_opt_in_keeps_single_pass(tmp_path, historical_snapshot):
+async def test_monolithic_v3_opt_out_runs_single_pass_wire5(tmp_path):
     settings = AppSettings(llm=LLMSettings(model='base', api_key='synthetic-secret',
-        staged_analysis=True, narrative_analysis_model='story', pedagogical_analysis_model='teaching',
+        staged_analysis=False, narrative_analysis_model='story', pedagogical_analysis_model='teaching',
         proxy_mode='direct'), storage=StorageSettings(data_root=str(tmp_path / 'data')))
     fake = FakeLLMClient([FakeReply.of_payload(dict(
         treatment_plan=[dict(source_block_id='b1', treatment='READ_AS_IS')],
@@ -779,26 +836,13 @@ async def test_continue_legacy_with_current_opt_in_keeps_single_pass(tmp_path, h
     try:
         store_imported(app)
         conditions = ChooseBookConditions(app.book_conditions, app.book_runtime)('book-1',
-            action='continue_legacy', expected_revision=0, settings_revision=0, confirmed=True)
+            action='reanalyze', expected_revision=0, settings_revision=0, confirmed=True)
         assert conditions.payload['staged_analysis'] is False
-        if historical_snapshot:
-            from linguary.domain.book_conditions import thaw
-            from uuid import uuid4
-            payload = thaw(conditions.payload)
-            payload.pop('staged_analysis')
-            payload['models'].pop('analysis_passes')
-            for key in ('staged_analysis', 'narrative_analysis_model', 'pedagogical_analysis_model'):
-                payload['llm_parameters'].pop(key)
-            for key in ('narrative_analysis', 'pedagogical_analysis'):
-                payload['prompt_templates'].pop(key)
-            payload['prompt_sha256'] = payload_digest(payload['prompt_templates'])
-            conditions = replace(conditions, id=str(uuid4()), revision=2, payload=payload)
-            with app.unit_of_work.transaction() as tx:
-                tx.work.add_conditions(conditions)
         await app.analysis.start('book-1')
         done = await drain_tasks(app)
         assert all(t.status is TaskStatus.SUCCEEDED for t in done)
         assert [r.stage.value for r in fake.requests] == ['chapter_analysis']
+        assert fake.requests[0].contract_version == 5
         assert app.book_conditions.require('book-1').id == conditions.id
         from linguary.application.book_overview import book_overview
         stats = book_overview(app.unit_of_work, 'book-1').ordinary_cost['analysis']
@@ -808,20 +852,17 @@ async def test_continue_legacy_with_current_opt_in_keeps_single_pass(tmp_path, h
         await app.aclose()
 
 
-async def test_a2_and_continue_legacy_conditions_versions(tmp_path):
-    from linguary.application.book_conditions import (
-        A2_CONTENT_PLAN_VERSIONS,
-        A2_CONTENT_PLAN_V9_VERSIONS,
-    )
+async def test_v3_conditions_versions_and_non_v3_fail_closed(tmp_path):
+    from linguary.application.book_conditions import A2_CONTENT_PLAN_V9_VERSIONS
     from linguary.composition.book_runtime import effective_content_plan_profile
+    from linguary.domain.book_conditions import thaw
 
     app = make_app(tmp_path / 'main')
     try:
         store_imported(app)
         choice = ChooseBookConditions(app.book_conditions, app.book_runtime)
 
-        # B2 on legacy-v1 stays 1/1/1/1
-        b2_legacy = choice(
+        b2_v3 = choice(
             'book-1',
             action='reanalyze',
             expected_revision=0,
@@ -830,18 +871,19 @@ async def test_a2_and_continue_legacy_conditions_versions(tmp_path):
             reader_level='b2',
             english_help=False,
         )
-        assert b2_legacy.payload['profile'] == 'legacy-v1'
-        assert b2_legacy.payload['versions'] == {
+        assert b2_v3.payload['profile'] == 'content-plan-v3'
+        assert b2_v3.payload['versions'] == {
             'runtime': 1,
-            'context_builder': 1,
-            'validators': 1,
-            'schemas': 1,
-            'prompts': 1,
+            'context_builder': 7,
+            'validators': 3,
+            'schemas': 5,
+            'prompts': 9,
         }
-        assert effective_content_plan_profile(b2_legacy) == 'legacy-v1'
-        app.book_runtime.settings_for(b2_legacy)
+        assert b2_v3.payload['prompt_templates']['analysis_contract_version'] == 5
+        assert b2_v3.payload['prompt_templates']['prompt_pack_version'] == 2
+        assert effective_content_plan_profile(b2_v3) == 'content-plan-v3'
+        app.book_runtime.settings_for(b2_v3)
 
-        # A2 on legacy-v1 without english_help gets A2_CONTENT_PLAN_V9_VERSIONS
         a2_v9 = choice(
             'book-1',
             action='reanalyze',
@@ -851,97 +893,33 @@ async def test_a2_and_continue_legacy_conditions_versions(tmp_path):
             reader_level='a2',
             english_help=False,
         )
-        assert a2_v9.payload['profile'] == 'legacy-v1'
+        assert a2_v9.payload['profile'] == 'content-plan-v3'
         assert a2_v9.payload['versions'] == A2_CONTENT_PLAN_V9_VERSIONS
         assert a2_v9.payload['prompt_templates']['analysis_contract_version'] == 5
         assert a2_v9.payload['prompt_templates']['prompt_pack_version'] == 2
         assert effective_content_plan_profile(a2_v9) == 'content-plan-v3'
         app.book_runtime.settings_for(a2_v9)
+
+        # Persisted legacy-v1, content-plan-v2, and pre-v9 snapshots are rejected fail-closed.
+        for bad_profile in ('legacy-v1', 'content-plan-v2'):
+            bad_payload = thaw(a2_v9.payload)
+            bad_payload['profile'] = bad_profile
+            bad_cond = replace(a2_v9, payload=bad_payload)
+            with pytest.raises(ConditionsError, match='conditions_unavailable'):
+                effective_content_plan_profile(bad_cond)
+            with pytest.raises(ConditionsError, match='conditions_unavailable'):
+                app.book_runtime.settings_for(bad_cond)
+
+        pre_v9_payload = thaw(b2_v3.payload)
+        pre_v9_payload['prompt_templates'].pop('analysis_contract_version', None)
+        pre_v9_payload['prompt_sha256'] = payload_digest(pre_v9_payload['prompt_templates'])
+        pre_v9_cond = replace(b2_v3, payload=pre_v9_payload)
+        with pytest.raises(ConditionsError, match='conditions_unavailable'):
+            effective_content_plan_profile(pre_v9_cond)
+        with pytest.raises(ConditionsError, match='conditions_unavailable'):
+            app.book_runtime.settings_for(pre_v9_cond)
     finally:
         await app.aclose()
-
-    # continue_legacy with english_help in BookConditionsService.create preserves 3/3/4/4
-    app_help = make_app(tmp_path / 'legacy_help')
-    try:
-        store_imported(app_help)
-        with app_help.unit_of_work.transaction() as tx:
-            book = tx.books.get('book-1')
-            legacy_help = app_help.book_conditions.create(
-                tx,
-                book,
-                0,
-                english_help=True,
-                continue_legacy=True,
-                reader_level='b2',
-            )
-        assert legacy_help.payload['profile'] == 'content-plan-v3'
-        assert legacy_help.payload['versions'] == {
-            'runtime': 1,
-            'context_builder': 3,
-            'validators': 3,
-            'schemas': 4,
-            'prompts': 4,
-        }
-        assert legacy_help.payload['prompt_templates']['prompt_pack_version'] == 2
-        assert 'analysis_contract_version' not in legacy_help.payload['prompt_templates']
-        app_help.book_runtime.settings_for(legacy_help)
-    finally:
-        await app_help.aclose()
-
-    # continue_legacy with A2 on legacy-v1 preserves A2_CONTENT_PLAN_VERSIONS (3/4/3/3)
-    app_a2 = make_app(tmp_path / 'legacy_a2')
-    try:
-        store_imported(app_a2)
-        legacy_a2 = ChooseBookConditions(app_a2.book_conditions, app_a2.book_runtime)(
-            'book-1',
-            action='continue_legacy',
-            expected_revision=0,
-            settings_revision=0,
-            confirmed=True,
-            english_help=False,
-            reader_level='a2',
-        )
-        assert legacy_a2.payload['profile'] == 'legacy-v1'
-        assert legacy_a2.payload['versions'] == A2_CONTENT_PLAN_VERSIONS
-        assert legacy_a2.payload['prompt_templates']['prompt_pack_version'] == 2
-        assert effective_content_plan_profile(legacy_a2) == 'content-plan-v3'
-        app_a2.book_runtime.settings_for(legacy_a2)
-    finally:
-        await app_a2.aclose()
-
-    # continue_legacy on content-plan-v3 stays resolvable for A2, explicit reader_level, and pronunciation_help
-    app_v3_legacy = build_application(
-        settings=AppSettings(
-            llm=LLMSettings(model='pinned-model', api_key='synthetic-secret', proxy_mode='direct'),
-            storage=StorageSettings(data_root=str(tmp_path / 'legacy_v3' / 'data')),
-        ),
-        llm_client=FakeLLMClient(),
-        content_plan_profile='content-plan-v3',
-    )
-    try:
-        store_imported(app_v3_legacy)
-        for kwargs in (
-            dict(reader_level='a2', pronunciation_help_enabled=False, pronunciation_variant=None),
-            dict(reader_level='b2', pronunciation_help_enabled=False, pronunciation_variant=None),
-            dict(reader_level='b1', pronunciation_help_enabled=True, pronunciation_variant='uk'),
-        ):
-            with app_v3_legacy.unit_of_work.transaction() as tx:
-                book = tx.books.get('book-1')
-                cond = app_v3_legacy.book_conditions.create(
-                    tx,
-                    book,
-                    0,
-                    continue_legacy=True,
-                    english_help=False,
-                    **kwargs,
-                )
-            assert cond.payload['profile'] == 'content-plan-v3'
-            assert 'analysis_contract_version' not in cond.payload['prompt_templates']
-            assert cond.payload['versions']['prompts'] == 3
-            assert effective_content_plan_profile(cond) == 'content-plan-v3'
-            app_v3_legacy.book_runtime.settings_for(cond)
-    finally:
-        await app_v3_legacy.aclose()
 
 
 async def test_book_conditions_sequential_analysis_default_override_and_overview_compat(tmp_path):
@@ -1024,7 +1002,15 @@ def test_supported_condition_versions_v9_and_fail_closed_checks():
         english_help=False,
         analysis_contract_version=5,
     )
-    assert legacy_a2 == (A2_CONTENT_PLAN_V9_VERSIONS,)
+    assert legacy_a2 == ()
+
+    pre_v9_v3 = supported_condition_versions(
+        'content-plan-v3',
+        reader_level='b2',
+        english_help=False,
+        analysis_contract_version=None,
+    )
+    assert pre_v9_v3 == ()
 
     # Rejects bool markers, unsupported contract markers, and english_help on non-v3 profiles.
     assert supported_condition_versions(

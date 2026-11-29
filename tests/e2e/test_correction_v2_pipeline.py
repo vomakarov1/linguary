@@ -32,7 +32,7 @@ from linguary.domain import BookStatus
 class MixedVerdictCorrectionFake(SceneFake):
     """Proposes two candidates (one confirmed, one needs_human) and leaves others unchanged."""
 
-    def __init__(self, profile: str = "legacy-v1") -> None:
+    def __init__(self, profile: str = "content-plan-v3") -> None:
         super().__init__(profile=profile)
         self.correction_calls = 0
         self.review_calls = 0
@@ -139,8 +139,8 @@ class MixedVerdictCorrectionFake(SceneFake):
 async def test_awaiting_human_candidate_does_not_block_ready_to_export_or_epub_build(
     tmp_path,
 ) -> None:
-    fake = MixedVerdictCorrectionFake(profile="legacy-v1")
-    app = make_app(tmp_path / "data", fake, profile="legacy-v1")
+    fake = MixedVerdictCorrectionFake(profile="content-plan-v3")
+    app = make_app(tmp_path / "data", fake, profile="content-plan-v3")
     try:
         _document, section, run, _, _ = await prepare(app, fake)
         await successful(app)

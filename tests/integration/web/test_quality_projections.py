@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import uuid4
 import pytest
-from web_scenario import SOURCE_TEXT, store_book, start_run, translated_result
+from web_scenario import SOURCE_TEXT, pin_conditions, store_book, start_run, translated_result
 from test_quality_api import setup_review, recovery_fixture
 from linguary.application.translation_policy import CURRENT_TRANSLATION_POLICY
 from linguary.domain import (
@@ -54,7 +54,7 @@ def test_limit_unknown_stale_distinct(configured_client, configured_application,
     for path in ('', '/result'):
         value = configured_client.get(f'/books/{scenario.book_id}{path}').json()
         assert value['quality_review']['state'] == ('completed-with-findings' if state == 'completed' else state)
-        assert value['reproducibility'] == 'legacy_partial'
+        assert value['reproducibility'] == 'complete'
         assert value['conditions']['reader_level'] == configured_application.settings.reading.normalized_level
         assert value['epub_ready'] is False
     assert llm_client.requests == []
@@ -168,14 +168,8 @@ def test_complete_root_projection_does_not_mark_it_complete(configured_client, c
 
 def _prepared_book(client, app, *, chapters=None):
     scenario = store_book(app, chapters=chapters) if chapters is not None else store_book(app)
-    response = client.post(
-        f'/books/{scenario.book_id}/conditions',
-        json=dict(action='continue_legacy', expected_revision=0, settings_revision=0, confirmed=True),
-    )
-    assert response.status_code == 201, response.text
+    conditions = pin_conditions(app, scenario.book_id)
     start_run(app, scenario)
-    with app.unit_of_work.transaction() as tx:
-        conditions = tx.work.latest_conditions(scenario.book_id)
     return scenario, conditions
 
 

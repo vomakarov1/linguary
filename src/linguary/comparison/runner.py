@@ -5,12 +5,11 @@ persisted model, source EPUB, and resources remain immutable.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import time
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
 
@@ -18,7 +17,8 @@ from linguary.adapters.epub import EpubExportWriter
 from linguary.adapters.llm import FakeLLMClient, LoggingLLMClient, RateLimitedLLMClient
 from linguary.adapters.validation import Py3LangidDetector
 from linguary.adapters.runtime import TaskWorkerPool, WorkerSettings
-from linguary.application.context_builder import ContextBuilder, textual_blocks
+from linguary.application.book_conditions import effective_content_plan_profile
+from linguary.application.context_builder import ContextBuilder
 from linguary.application.retry_policy import RetryPolicy
 from linguary.application.task_runner import TaskRunner
 from linguary.application.use_cases.analyze_chapter import AnalyzeChapter, AnalyzeChapterCommand
@@ -28,7 +28,7 @@ from linguary.application.use_cases.process_chapter import ChapterProcessingSequ
 from linguary.application.use_cases.register_book import RegisterBookCommand
 from linguary.comparison.llm import BudgetGuard, CallObservation, ComparisonStopped, ObservationLedger, ObservedLLMClient
 from linguary.comparison.protocol import ComparisonManifest, ComparisonProtocol, ValidatedProtocol, build_manifest, file_hash, settings_projection, stable_hash, validate_for_live
-from linguary.comparison.workspace import AnalysisArtifact, PartialAnalysisSeed, fork_processing, freeze_analysis, prepare_workspace, load_continuation
+from linguary.comparison.workspace import AnalysisArtifact, fork_processing, freeze_analysis, prepare_workspace
 from linguary.composition import drain_tasks
 from linguary.composition.container import _llm_snapshot, _validator
 from linguary.domain import BookEvent, TaskIdentity, TaskType, apply_book_event
@@ -59,8 +59,6 @@ class ComparisonResult:
     violations: list[str] = field(default_factory=list)
     manifests: dict[str, ComparisonManifest] = field(default_factory=dict)
     stage_wall_seconds: dict[str, float] = field(default_factory=dict)
-    stage_wall_segments: dict[str, list[dict[str, object]]] = field(default_factory=dict)
-    continuation_provenance: dict[str, object] = field(default_factory=dict)
 
 
 class _Documents:
@@ -128,14 +126,16 @@ class _FixedContext(_ObservedContext):
         super().__init__(ledger, **kwargs)
         self.fixed = fixed
 
-    def _chapter_input(self, **kwargs):
-        # Replaces the existing previous chapter decisions field; instructions,
-        # blocks, schema, and previous fragment results remain standard.
+    def _chapter_decisions_section(self, **kwargs):
+        # Replaces previous chapter decisions with fixed protocol context while
+        # clearing cross-chapter state under name_translation_policy.
         kwargs['accumulated_candidates'] = ()
-        text = super()._chapter_input(**kwargs)
-        section = kwargs['section']
-        fixed = self.fixed.get(section.id, '')
-        return text.replace('Предыдущие главы переводческих решений пока не дали.', fixed or 'Предыдущие главы переводческих решений пока не дали.', 1)
+        kwargs['user_decisions'] = ()
+        kwargs['nonbinding_suggestions'] = ()
+        fixed = self.fixed.get(kwargs['section'].id, '').strip()
+        if fixed:
+            return (fixed,), set()
+        return super()._chapter_decisions_section(**kwargs)
 
 
 class _SimulatedClient:
@@ -294,7 +294,6 @@ async def run_comparison(protocol, workspace, client_factory) -> ComparisonResul
     protocol = ComparisonProtocol.model_validate(protocol.model_dump())
     if protocol.content_hash != workspace.protocol.content_hash or not protocol.repeats:
         raise ComparisonStopped('Каталог или число повторов не соответствует протоколу')
-    continuation = load_continuation(workspace)
     result = ComparisonResult(protocol.content_hash, simulated)
     budget = BudgetGuard(Decimal(str(protocol.budget)), protocol.max_total_attempts) if protocol.budget else None
     # Copies of identical EPUBs are grouped by content, not file name.
@@ -307,40 +306,18 @@ async def run_comparison(protocol, workspace, client_factory) -> ComparisonResul
         raise ComparisonStopped('Расписание не соответствует матрице и числу повторов')
     repeats = {v.id: 0 for v in protocol.variants}
     analyses = {}
-    terminal = set()
-    if continuation is not None:
-        artifact = continuation.artifact
-        result.analyses.append(artifact)
-        result.observations.extend(continuation.observations)
-        result.continuation_provenance = continuation.provenance
-        result.stage_wall_seconds.update(continuation.stage_wall_seconds)
-        stored = continuation.variant
-        prior = VariantResult(stored['variant_id'], stored['repeat'], stored['analysis_hash'], None,
-                              failures=list(stored['failures']), completed_chapters=list(stored['completed_chapters']),
-                              epub_chapters=dict(stored['epub_chapters']),
-                              observations=[item for item in continuation.observations if item.variant_id == stored['variant_id']])
-        result.variants.append(prior)
-        terminal.add((prior.repeat, prior.variant_id))
-        analyses[(1, variants[prior.variant_id].analysis_model)] = artifact, continuation.selection
     for variant_id in scheduled:
         variant = variants[variant_id]
         repeats[variant_id] += 1
         repeat = repeats[variant_id]
-        if (repeat, variant_id) in terminal:
-            continue
         key = repeat, variant.analysis_model
         if key not in analyses:
-            seed = continuation.partial_seed if continuation is not None and repeat == 1 and continuation.partial_seed is not None and variant.analysis_model == continuation.partial_seed.observation.assigned_model else None
             stage = f"analysis:{repeat}:{variant.analysis_model}"
-            historical = result.stage_wall_seconds.get(stage, 0)
             started = time.monotonic()
             try:
-                analyses[key] = await _run_analysis(protocol, workspace, client_factory, result, budget, simulated, sources, repeat, variant.analysis_model, seed=seed)
+                analyses[key] = await _run_analysis(protocol, workspace, client_factory, result, budget, simulated, sources, repeat, variant.analysis_model)
             finally:
-                elapsed = time.monotonic() - started
-                result.stage_wall_seconds[stage] = historical + elapsed
-                if seed is not None:
-                    result.stage_wall_segments[stage] = [{'origin': 'imported', 'seconds': historical}, {'origin': 'current', 'seconds': elapsed}]
+                result.stage_wall_seconds[stage] = time.monotonic() - started
         if result.violations and any(not violation.startswith('analysis_failed:') for violation in result.violations):
             break
         prepared = analyses[key]
@@ -358,46 +335,7 @@ async def run_comparison(protocol, workspace, client_factory) -> ComparisonResul
     return result
 
 
-def _import_analysis_seed(seed, application, selection, fixed, ledger, analysis_model, repeat):
-    try:
-        if not isinstance(seed, PartialAnalysisSeed):
-            raise ValueError('Нужен проверенный типизированный анализ')
-        fragment, analysis, log, observation = seed.fragment, seed.analysis, seed.log, seed.observation
-        book_id, section_id = fragment['book_id'], fragment['section_id']
-        if (section_id not in selection.get(book_id, set()) or analysis.section_id != section_id
-                or analysis.id != fragment['analysis_id'] or log.book_id != book_id or not log.success
-                or observation.assigned_model != analysis_model or observation.repeat != repeat
-                or observation.stage != 'chapter_analysis' or log.stage.value != observation.stage or observation.accepted is not True
-                or observation.chapter_id != section_id or observation.call_id != log.id
-                or log.id != fragment['call_id'] or observation.call_uid != fragment['call_uid']
-                or observation.generation_id != fragment['generation_id']
-                or observation.operation_id != fragment['operation_id']
-                or stable_hash(asdict(analysis)) != fragment['typed_analysis_sha256']):
-            raise ValueError('Сохранённый анализ не соответствует доказательству')
-        analysis.ensure_ready_for_processing()
-        with application.unit_of_work.transaction() as transaction:
-            document = transaction.documents.get(book_id)
-        section = next(section for section in document.sections if section.id == section_id)
-        block_ids = [block.id for block in textual_blocks(section)]
-        context_ledger = ObservationLedger(variant_id=ledger.variant_id, repeat=repeat)
-        context = _FixedContext(fixed, context_ledger).for_chapter_analysis(document=document, section=section, accumulated_candidates=())
-        group = hashlib.sha256(json.dumps([book_id, observation.stage, section_id, block_ids], separators=(',', ':')).encode()).hexdigest()
-        operation = hashlib.sha256('\0'.join((ledger.variant_id, str(repeat), book_id, observation.stage, group)).encode()).hexdigest()
-        if (block_ids != fragment['block_ids'] or list(analysis.treatment_plan.block_ids) != block_ids
-                or hashlib.sha256(context.request.input_text.encode()).hexdigest() != fragment['request_input_sha256']
-                or hashlib.sha256(context.request.instructions.encode()).hexdigest() != fragment['request_instructions_sha256']
-                or operation != observation.operation_id or group != observation.group_id):
-            raise ValueError('Источник или фиксированный контекст изменился')
-        with application.unit_of_work.transaction() as transaction:
-            transaction.analyses.save(book_id, analysis)
-            transaction.llm_calls.add(log)
-        return book_id, section_id
-    except Exception:
-        ledger.stop('partial_seed_mismatch')
-        raise
-
-
-async def _run_analysis(protocol, workspace, client_factory, result, budget, simulated, sources, repeat, analysis_model, seed=None):
+async def _run_analysis(protocol, workspace, client_factory, result, budget, simulated, sources, repeat, analysis_model):
     analysis_ws = prepare_workspace(workspace.root / f'analysis-{repeat}-{_safe_id(analysis_model)}', workspace.protected_roots, protocol)
     route = protocol.routes.get(analysis_model, 'fake')
     _settings(analysis_ws, analysis_model, route)
@@ -420,19 +358,39 @@ async def _run_analysis(protocol, workspace, client_factory, result, budget, sim
                 book_id, application.runtime_settings.revision
             )
         selection, fixed = _selection(application, protocol, sources)
-        seeded_section = _import_analysis_seed(seed, application, selection, fixed, ledger, analysis_model, repeat) if seed is not None else None
         _manifest(analysis_ws, result, f"analysis:{repeat}:{analysis_model}", selection, fixed)
         selected_uow = _SelectedUnitOfWork(application.unit_of_work, selection)
-        analyze = AnalyzeChapter(unit_of_work=selected_uow, llm_client=_model(application, inner, ledger), language_detector=Py3LangidDetector(), retry_policy=RetryPolicy(max_attempts=application.settings.llm.max_attempts), glossary_confidence_threshold=application.settings.checks.glossary_confidence_threshold, max_fragment_blocks=application.settings.llm.effective_max_fragment_blocks, context_builder=_FixedContext(fixed, ledger))
+        analysis_client = _model(application, inner, ledger)
+        analyzers = {}
+        for book_id in selection:
+            conditions = application.book_conditions.require(book_id)
+            analyzers[book_id] = AnalyzeChapter(
+                unit_of_work=selected_uow,
+                llm_client=analysis_client,
+                language_detector=Py3LangidDetector(),
+                retry_policy=RetryPolicy(max_attempts=application.settings.llm.max_attempts),
+                glossary_confidence_threshold=application.settings.checks.glossary_confidence_threshold,
+                max_fragment_blocks=application.settings.llm.effective_max_fragment_blocks,
+                conditions_id=conditions.id,
+                staged_analysis=False,
+                context_builder=_FixedContext(
+                    fixed,
+                    ledger,
+                    content_plan_profile=effective_content_plan_profile(conditions),
+                    reader_level=conditions.payload['reader_level'],
+                    prompt_templates=conditions.payload['prompt_templates'],
+                    name_translation_policy=conditions.payload.get('name_translation_policy'),
+                    max_unit_source_chars=application.settings.llm.max_unit_source_chars,
+                    language_notes_per_chapter=application.settings.checks.language_notes_per_chapter,
+                ),
+            )
         async def analyze_task(task):
-            await analyze(AnalyzeChapterCommand(task.book_id, task.scope_id, task.id))
+            await analyzers[task.book_id](AnalyzeChapterCommand(task.book_id, task.scope_id, task.id))
         for book_id in selection:
             _transition(selected_uow, book_id, BookEvent.ANALYSIS_STARTED)
             with selected_uow.transaction() as transaction:
                 document = transaction.documents.get(book_id)
             for section in document.ordered_sections:
-                if (book_id, section.id) == seeded_section:
-                    continue
                 task = await application.task_queue.enqueue(TaskIdentity(book_id, TaskType.ANALYZE_CHAPTER, section.id))
                 ledger.task_scopes[task.id] = section.id
         tasks = await TaskWorkerPool(TaskRunner(queue=application.task_queue, handlers={TaskType.ANALYZE_CHAPTER: analyze_task}), WorkerSettings(concurrency=1)).drain()
@@ -482,15 +440,53 @@ async def _run_processing(protocol, client_factory, result, budget, simulated, s
         _, fixed = _selection(application, protocol, sources)
         _manifest(processing_ws, result, f"{repeat}:{variant.id}", selection, fixed, artifact.content_hash)
         selected_uow = _SelectedUnitOfWork(application.unit_of_work, selection)
-        start = StartProcessing(unit_of_work=selected_uow, glossary_confidence_threshold=application.settings.checks.glossary_confidence_threshold, glossary_review_min_mentions=application.settings.checks.glossary_review_min_mentions, glossary_review_min_chapters=application.settings.checks.glossary_review_min_chapters, llm_settings_snapshot=_llm_snapshot(application.settings))
+        start = StartProcessing(
+            unit_of_work=selected_uow,
+            book_conditions=None,
+            correction_snapshot=None,
+            glossary_confidence_threshold=application.settings.checks.glossary_confidence_threshold,
+            glossary_review_min_mentions=application.settings.checks.glossary_review_min_mentions,
+            glossary_review_min_chapters=application.settings.checks.glossary_review_min_chapters,
+            llm_settings_snapshot=_llm_snapshot(application.settings),
+        )
         processing_client = _BookProvenanceClient(_model(application, inner, ledger), application.book_conditions)
-        sequence = ChapterProcessingSequence(unit_of_work=selected_uow, queue=application.task_queue, process_chapter=ProcessChapter(unit_of_work=selected_uow, llm_client=processing_client, retry_policy=RetryPolicy(max_attempts=application.settings.llm.max_attempts), validator=_validator(application.settings), max_unit_source_chars=application.settings.llm.max_unit_source_chars, context_builder=_ObservedContext(ledger, language_notes_per_chapter=application.settings.checks.language_notes_per_chapter)))
-        for book_id in sources.values():
+        sequences = {}
+        for book_id in dict.fromkeys(sources.values()):
+            conditions = application.book_conditions.require(book_id)
+            sequences[book_id] = ChapterProcessingSequence(
+                unit_of_work=selected_uow,
+                queue=application.task_queue,
+                process_chapter=ProcessChapter(
+                    unit_of_work=selected_uow,
+                    llm_client=processing_client,
+                    retry_policy=RetryPolicy(max_attempts=application.settings.llm.max_attempts),
+                    validator=_validator(application.settings),
+                    max_unit_source_chars=application.settings.llm.max_unit_source_chars,
+                    context_builder=_ObservedContext(
+                        ledger,
+                        content_plan_profile=effective_content_plan_profile(conditions),
+                        reader_level=conditions.payload['reader_level'],
+                        prompt_templates=conditions.payload['prompt_templates'],
+                        name_translation_policy=conditions.payload.get('name_translation_policy'),
+                        max_unit_source_chars=application.settings.llm.max_unit_source_chars,
+                        language_notes_per_chapter=application.settings.checks.language_notes_per_chapter,
+                    ),
+                ),
+            )
+        for book_id in dict.fromkeys(sources.values()):
             run = start(StartProcessingCommand(book_id))
             branch.llm_snapshots[book_id] = run.llm_settings_snapshot
-            tasks = await sequence.start(book_id)
+            tasks = await sequences[book_id].start(book_id)
             ledger.task_scopes.update({task.id: task.scope_id for task in tasks})
-        tasks = await TaskWorkerPool(TaskRunner(queue=application.task_queue, handlers={TaskType.PROCESS_TRANSLATION_UNIT: sequence.run_task}), WorkerSettings(concurrency=application.settings.worker.concurrency)).drain()
+        async def process_task(task):
+            return await sequences[task.book_id].run_task(task)
+        tasks = await TaskWorkerPool(
+            TaskRunner(
+                queue=application.task_queue,
+                handlers={TaskType.PROCESS_TRANSLATION_UNIT: process_task},
+            ),
+            WorkerSettings(concurrency=application.settings.worker.concurrency),
+        ).drain()
         branch.completed_chapters = [task.scope_id for task in tasks if task.last_error is None]
         branch.failures.extend(f'chapter_failed:{task.scope_id}' for task in tasks if task.last_error is not None)
         _finalize(application, ledger, sources.values())

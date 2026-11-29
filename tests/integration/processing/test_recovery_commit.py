@@ -12,7 +12,9 @@ from test_book_conditions import make_app, store_imported
 
 def analysis_reply(count):
     return FakeReply.of_payload(dict(translation_instructions='Сохраняй смысл.', chapter_summary='They returned home.',
-        glossary_candidates=[], treatment_plan=[dict(source_block_id=f'b{index}', treatment='TRANSLATE') for index in range(1, count + 1)], before_you_read=[]))
+        glossary_candidates=[], treatment_plan=[dict(source_block_id=f'b{index}', treatment='TRANSLATE') for index in range(1, count + 1)],
+        before_you_read=[],
+        content_plan=dict(version=3, profile='content-plan-v3', difficulties=[], before_you_read_evidence=[], context_facts=[])))
 
 
 def translation_reply(count, *, bad=False):

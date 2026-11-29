@@ -67,15 +67,6 @@ extend-immutable-calls = ["fastapi.Depends", "fastapi.Query"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S", "ASYNC"]
-# SHA-256 pinned in comparison/workspace.py for P14 -> P15 verification
-"src/linguary/comparison/late_metadata.py" = ["RUF021"]
 
 [tool.ty.src]
 include = ["src/linguary", "alembic"]
-
-# SHA-256 pinned in comparison/workspace.py for P14 -> P15 verification.
-[[tool.ty.overrides]]
-include = ["src/linguary/comparison/late_metadata.py"]
-
-[tool.ty.overrides.rules]
-missing-union-attribute = "ignore"

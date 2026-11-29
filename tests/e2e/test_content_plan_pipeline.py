@@ -49,11 +49,12 @@ def finish(app):
 def make_app(root, client, story, *, candidate=True):
     return build_application(
         settings=AppSettings(llm=LLMSettings(model='fake-model', api_key='nonworking-test-key', max_attempts=2,
+                                            staged_analysis=False,
                                             max_fragment_blocks=story.get('fragment_blocks', 100), max_unit_source_chars=1_000_000),
                              storage=StorageSettings(data_root=str(root)), worker=WorkerPoolSettings(concurrency=1)),
         llm_client=client, task_id_factory=sequential_ids('task'),
         epubcheck=EpubCheckValidator(settings=EpubCheckSettings(java_executable='missing-content-plan-java')),
-        **({'content_plan_profile': 'content-plan-v2'} if candidate else {}),
+        content_plan_profile='content-plan-v3',
     )
 
 
@@ -113,7 +114,7 @@ def analysis_payload(story, indices, *, candidate=True):
                    glossary_candidates=([dict(source_text=glossary['source'], type='person', suggested_translation=glossary['suggested'], confidence=0.95, model_flagged_review=True, note='Имя героини.')] if glossary else []),
                    before_you_read=story['byr'])
     if candidate:
-        payload['content_plan'] = dict(version=2, profile='content-plan-v2', difficulties=difficulties, before_you_read_evidence=evidence)
+        payload['content_plan'] = dict(version=3, profile='content-plan-v3', difficulties=difficulties, before_you_read_evidence=evidence, context_facts=[])
     return payload
 
 
@@ -134,7 +135,9 @@ def processing_payload(story, blocks, plan, *, indices=None, regenerated=False, 
             response['language_notes'].append(dict(source_block_id=aliases[owner], original_excerpt=expected['anchors'][-1]['quote'], translated_excerpt=None, note=body))
             response['content_evidence'].append(dict(difficulty_id=actual.id, point_id=point['id'], artifact_kind='language_note.note', source_block_id=aliases[owner], artifact_index=index, body_excerpt=body))
     if story['byr'] and not regenerated:
-        response['language_notes'].append(dict(source_block_id=aliases[blocks[-1].id], original_excerpt=story['byr'][0]['expression'], translated_excerpt=None, note=story['byr'][0]['explanation']))
+        expr = story['byr'][0]['expression']
+        byr_block = next((b for b in blocks if expr.casefold() in b.text.casefold()), blocks[-1])
+        response['language_notes'].append(dict(source_block_id=aliases[byr_block.id], original_excerpt=expr, translated_excerpt=None, note=story['byr'][0]['explanation']))
     if omit_evidence:
         response['content_evidence'] = []
         response['language_notes'] = []
@@ -167,7 +170,7 @@ def pipeline(tmp_path, name, *, retry=False, regenerate=False):
         run(app.analysis.start(BOOK))
         finish(app)
         assert len(client.requests) == len(groups)
-        assert all(r.contract_version == 2 for r in client.requests)
+        assert all(r.contract_version == 5 for r in client.requests)
         with app.unit_of_work.transaction() as uow:
             analysis = uow.analyses.get_for_section(BOOK, section.id)
         plan = analysis.content_plan
@@ -228,8 +231,11 @@ def pipeline(tmp_path, name, *, retry=False, regenerate=False):
             assert correction_requests and all(request.contract_version == 2 for request in correction_requests)
         else:
             assert not correction_requests
-        assert all(request.contract_version == 2 for request in client.requests
-                   if request.kind is not LLMResponseKind.CHAPTER_CORRECTION)
+        assert all(
+            request.contract_version == (5 if request.kind is LLMResponseKind.CHAPTER_ANALYSIS else 3)
+            for request in client.requests
+            if request.kind is not LLMResponseKind.CHAPTER_CORRECTION
+        )
         if regenerate:
             owner = story['difficulties'][0]['owner']
             client.replies = (*client.replies,
@@ -343,22 +349,34 @@ def test_user_glossary_and_original_unchanged(tmp_path):
     pipeline(tmp_path, 'lantern')
 
 
-def test_candidate_is_opt_in_and_network_free(tmp_path):
+def test_v3_profile_is_enforced_and_network_free(tmp_path):
+    from linguary.application.context_builder import ContextBuildError
+
     story = STORIES['window']
-    for candidate in (False, True):
-        client = FakeLLMClient()
-        app = make_app(tmp_path / str(candidate), client, story, candidate=candidate)
-        try:
-            _, section, blocks, _ = import_story(app, story)
-            client.replies = (FakeReply.of_payload(analysis_payload(story, list(range(len(blocks))), candidate=candidate)),)
-            run(app.analysis.start(BOOK))
-            finish(app)
-            assert client.requests[0].contract_version == (2 if candidate else 1)
-            with app.unit_of_work.transaction() as uow:
-                analysis = uow.analyses.get_for_section(BOOK, section.id)
-            assert (analysis.content_plan is not None) == candidate
-        finally:
-            app.dispose()
+    for bad_profile in ('legacy-v1', 'content-plan-v2'):
+        with pytest.raises(ContextBuildError):
+            build_application(
+                settings=AppSettings(
+                    llm=LLMSettings(model='fake-model', api_key='nonworking-test-key', staged_analysis=False),
+                    storage=StorageSettings(data_root=str(tmp_path / bad_profile)),
+                ),
+                llm_client=FakeLLMClient(),
+                content_plan_profile=bad_profile,
+            )
+    client = FakeLLMClient()
+    app = make_app(tmp_path / 'v3', client, story)
+    try:
+        _, section, blocks, _ = import_story(app, story)
+        client.replies = (FakeReply.of_payload(analysis_payload(story, list(range(len(blocks))))),)
+        run(app.analysis.start(BOOK))
+        finish(app)
+        assert client.requests[0].contract_version == 5
+        with app.unit_of_work.transaction() as uow:
+            analysis = uow.analyses.get_for_section(BOOK, section.id)
+        assert analysis.content_plan is not None
+        assert analysis.content_plan.version == 3
+    finally:
+        app.dispose()
 
 
 @pytest.mark.parametrize('level', ['a2', 'b1', 'b2'])

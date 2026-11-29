@@ -384,7 +384,7 @@ async def choose_conditions(
     """Apply the same explicit conditions choice for JSON and HTML forms."""
 
     class Choice(BaseModel):
-        action: Literal["continue_legacy", "reanalyze"]
+        action: Literal["reanalyze"]
         expected_revision: int = Field(ge=0)
         settings_revision: int = Field(ge=0)
         confirmed: bool

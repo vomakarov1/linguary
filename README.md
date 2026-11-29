@@ -34,6 +34,8 @@ Starts the local Web UI at `http://127.0.0.1:8000` (configurable in `[server]`),
 Before analyzing a book, configure an LLM model and API key via the Web UI (`/system/config`), environment variables (`LINGUARY_LLM_MODEL`, `LINGUARY_LLM_API_KEY`), or `~/.linguary/config.toml`. Use `/system/config` (or `cli doctor`) to check readiness and test provider connectivity (`POST /system/config/test`).
 
 > **Local-only default:** Because Linguary stores API keys and full book texts, it binds to `127.0.0.1` by default. Exposing it on another interface requires setting `[server] host` explicitly, which also controls accepted `Host` headers.
+>
+> **Fresh storage requirement:** Books require a fresh empty storage directory (`[storage] data_root` and, if set explicitly, `database_path`). Continuing historical or legacy books created under older profiles is not supported.
 
 ## CLI Reference
 

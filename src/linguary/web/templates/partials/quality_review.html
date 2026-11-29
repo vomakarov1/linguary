@@ -6,14 +6,11 @@
     <p>Редакция условий: {{ data.conditions.revision }}. Профиль обработки: {{ data.conditions.profile }}.</p>
     <p>Модель анализа: {{ data.conditions.models.analysis }}. Модель обработки: {{ data.conditions.models.processing }}.</p>
     <p>Сохранённый уровень новых запросов: {{ data.conditions.reader_level|upper }}.</p>
-    {% if data.reproducibility == 'legacy_partial' %}<p>Уровень прежних материалов неизвестен; условия воспроизведены частично.</p>{% endif %}
   {% else %}
     <p>Уровень читателя неизвестен. Сохранённые условия отсутствуют.</p>
   {% endif %}
   {% if data.conditions.name_translation_state == 'not_saved' %}
     <p>Условия ещё не сохранены. Способ передачи имён будет закреплён при новом анализе.</p>
-  {% elif data.conditions.name_translation_state == 'legacy' %}
-    <p>Сохранённые условия без способа передачи имён используют прежние правила.</p>
   {% elif data.conditions.name_translation_state == 'configured' %}
     <p>Сохранённый способ передачи имён: {% if data.conditions.name_translation_policy.strategy == 'sound' %}По звучанию{% else %}По смыслу{% endif %}.</p>
   {% endif %}
@@ -48,15 +45,6 @@
 {% endif %}
 {% if not quality_read_only|default(false) %}
 <section class="panel" aria-label="Явные действия с условиями и пределами">
-  {% if quality_ui.legacy %}
-    <p>Продолжение сохранит старые материалы и прежние правила для будущих запросов: текущая общая стратегия имён не применяется. Условия прежних материалов останутся известны не полностью.</p>
-    <form method="post" action="/books/{{ quality_book_id }}/conditions">
-      <input type="hidden" name="action" value="continue_legacy"><input type="hidden" name="expected_revision" value="0">
-      <input type="hidden" name="settings_revision" value="{{ quality_ui.settings_revision }}">
-      <label><input type="checkbox" name="confirmed" value="true" required> Подтверждаю продолжение со старыми материалами</label>
-      <button type="submit">Продолжить со старыми материалами</button>
-    </form>
-  {% endif %}
   <details><summary>{% if quality_ui.llm_ready %}Начать анализ заново{% else %}Повторный анализ недоступен{% endif %}</summary>
     <p>Новый анализ заменит текущий анализ и текущие результаты обработки. Архив версий сохранится. Будут закреплены новые условия; новые запросы оплачиваются отдельно.</p>
     {% if quality_ui.llm_ready %}

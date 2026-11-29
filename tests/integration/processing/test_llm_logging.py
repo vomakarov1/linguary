@@ -1,7 +1,7 @@
 """LLM call log in real composition root."""
 
 from __future__ import annotations
-from test_book_conditions import choose_legacy_fixture
+from test_book_conditions import pin_conditions_fixture
 
 import json
 from collections.abc import Callable, Iterator
@@ -58,7 +58,7 @@ def application(
 async def test_llm_calls_are_logged_per_attempt(application: Application) -> None:
     """Unsuccessful and successful attempts of a single call are logged without payloads."""
     store_processing_book(application.unit_of_work)
-    choose_legacy_fixture(application)
+    pin_conditions_fixture(application)
     await application.processing.start(BOOK_ID)
     finished = await drain_tasks(application)
 
@@ -265,7 +265,7 @@ async def test_reference_pricing_fills_cost_without_provider_cost(tmp_path: Path
     )
     try:
         store_processing_book(built.unit_of_work)
-        choose_legacy_fixture(built)
+        pin_conditions_fixture(built)
         await built.processing.start(BOOK_ID)
         await drain_tasks(built)
         with built.unit_of_work.transaction() as transaction:
@@ -501,7 +501,7 @@ async def test_task_and_llm_log_errors_do_not_contain_key(
         )
         try:
             store_processing_book(built.unit_of_work)
-            choose_legacy_fixture(built)
+            pin_conditions_fixture(built)
             await built.processing.start(BOOK_ID)
             finished = await drain_tasks(built)
             assert len(finished) == 1
@@ -546,7 +546,7 @@ async def test_proxy_secret_not_in_task_llm_logs_or_http_responses(tmp_path, fai
         built = build_application(settings=AppSettings(llm=settings, storage=StorageSettings(data_root=str(tmp_path))), llm_client=llm)
         try:
             store_processing_book(built.unit_of_work)
-            choose_legacy_fixture(built)
+            pin_conditions_fixture(built)
             await built.processing.start(BOOK_ID)
             finished = await drain_tasks(built)
             with built.unit_of_work.transaction() as transaction:

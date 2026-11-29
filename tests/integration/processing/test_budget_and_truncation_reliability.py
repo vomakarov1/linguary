@@ -191,13 +191,13 @@ async def test_scope_limit_reported_when_max_calls_exceeds_max_scope_calls(tmp_p
                 model='pinned-model',
                 api_key='synthetic-secret',
                 proxy_mode='direct',
+                staged_analysis=False,
                 max_attempts=5,
             ),
             recovery=RecoverySettings(max_calls=10, max_scope_calls=2),
             storage=StorageSettings(data_root=str(tmp_path / 'data')),
         ),
         llm_client=fake,
-        content_plan_profile='legacy-v1',
     )
     try:
         _doc, run, _task = await prepare(app, blocks=1)
@@ -316,13 +316,13 @@ async def test_safe_auto_split_on_response_schema_and_mixed_failures_never_on_42
                 model="pinned-model",
                 api_key="synthetic-secret",
                 proxy_mode="direct",
+                staged_analysis=False,
                 max_attempts=10,
             ),
             recovery=RecoverySettings(max_calls=12, max_scope_calls=4),
             storage=StorageSettings(data_root=str(tmp_path / "alt" / "data")),
         ),
         llm_client=fake_alt,
-        content_plan_profile="legacy-v1",
     )
     try:
         doc, run, _task = await prepare(app_alt, blocks=3)
@@ -465,12 +465,11 @@ async def test_scope_limit_preserves_last_error_and_recovers_original_error_from
     ])
     app = build_application(
         settings=AppSettings(
-            llm=LLMSettings(model="pinned-model", api_key="synthetic-secret", proxy_mode="direct", max_attempts=5),
+            llm=LLMSettings(model="pinned-model", api_key="synthetic-secret", proxy_mode="direct", staged_analysis=False, max_attempts=5),
             recovery=RecoverySettings(max_calls=10, max_scope_calls=2),
             storage=StorageSettings(data_root=str(tmp_path / "same_loop")),
         ),
         llm_client=fake,
-        content_plan_profile="legacy-v1",
     )
     try:
         _doc, _run, _task = await prepare(app, blocks=1)

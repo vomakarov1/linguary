@@ -1,5 +1,6 @@
 """Verify optional request body handling for the LLM connection check."""
 
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -18,4 +19,6 @@ def test_config_test_uses_current_settings_without_overrides(
 
     assert response.status_code == 200
     assert response.json() == {"ok": True, "message": "connected", "error": None}
-    check_connection.assert_awaited_once_with(configured_application.settings.llm)
+    check_connection.assert_awaited_once_with(
+        replace(configured_application.settings.llm, staged_analysis=True)
+    )
