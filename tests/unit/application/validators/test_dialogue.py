@@ -89,9 +89,19 @@ def _check(
             id="brand-with-digit-hyphen-without-article",
         ),
         pytest.param(
+            "— «Комета-260»",
+            "'Comet Two Sixty'",
+            id="comet-260-brand",
+        ),
+        pytest.param(
             "— «Ежедневный пророк»!",
             "'The Daily Prophet!'",
             id="title-from-source-article-and-capwords",
+        ),
+        pytest.param(
+            "— «Ежедневный пророк» написал об этом, — сказал он.",
+            "'The Daily Prophet wrote about it,' he said.",
+            id="leading-article-title-followed-by-more-speech",
         ),
         pytest.param(
             "— «Квиддич» — это игра, — сказал он.",
@@ -99,9 +109,19 @@ def _check(
             id="nested-quotes-in-source",
         ),
         pytest.param(
+            "— «Олух! Пузырь! Остаток! Уловка!» — сказал Дамблдор.",
+            "‘“Nitwit! Blubber! Oddment! Tweak!”’ said Dumbledore.",
+            id="dumbledore-nested-quote-with-punctuation",
+        ),
+        pytest.param(
             "— «История магии»!",
             "'*History of Magic*!'",
             id="markdown-italic-in-source-quote",
+        ),
+        pytest.param(
+            "— «История магии» — скучный предмет, — сказал Рон.",
+            "'*History of Magic* is boring,' Ron said.",
+            id="leading-markdown-italic-title-followed-by-more-speech",
         ),
     ],
 )
@@ -127,6 +147,33 @@ def test_dialogue_allows_leading_dash_guillemet_when_source_has_inline_italic_an
             strict_v3=True,
         )
         is None
+    )
+
+
+def test_dialogue_rejects_leading_dash_guillemet_when_inline_italic_is_only_single_emphasis() -> None:
+    source = "'You must come,' he said."
+    italic = InlineAnnotation(
+        type=InlineAnnotationType.ITALIC,
+        start=source.index("must"),
+        end=source.index("must") + len("must"),
+    )
+    assert (
+        _check(
+            "— «Ты должен прийти», — сказал он.",
+            source_text=source,
+            inline_annotations=(italic,),
+            strict_v3=False,
+        )
+        is not None
+    )
+    assert (
+        _check(
+            "— «Ты должен прийти», — сказал он.",
+            source_text=source,
+            inline_annotations=(italic,),
+            strict_v3=True,
+        )
+        is not None
     )
 
 
@@ -157,6 +204,71 @@ def test_dialogue_allows_leading_dash_guillemet_when_source_has_inline_italic_an
             "— «Мальчик!» — крикнул он.",
             '"The boy!" he shouted.',
             id="lowercase-noun-after-article-does-not-excuse-hybrid",
+        ),
+        pytest.param(
+            "— «Кто-нибудь видел мою книгу?» — спросил он.",
+            "'Has anyone seen my book?' he asked.",
+            id="russian-particle-hyphen-with-question-mark",
+        ),
+        pytest.param(
+            "— «Кто-нибудь видел мою книгу», — спросил он.",
+            "'Has anyone seen my book,' he asked.",
+            id="russian-particle-nibud-without-end-punct",
+        ),
+        pytest.param(
+            "— «Всё-таки по-моему это правда», — сказал он.",
+            "'Still, in my opinion it is true,' he said.",
+            id="russian-particles-taki-and-po-prefix",
+        ),
+        pytest.param(
+            "— «Во-первых, нет», — ответил он.",
+            "'First of all, no,' he replied.",
+            id="russian-vo-prefix-hyphen",
+        ),
+        pytest.param(
+            "— «Что-то случилось», — прошептал он.",
+            "'Something happened,' he whispered.",
+            id="russian-to-particle-hyphen",
+        ),
+        pytest.param(
+            "— «Скажи-ка мне», — попросил он.",
+            "'Tell me,' he asked.",
+            id="russian-ka-particle-hyphen",
+        ),
+        pytest.param(
+            "— «Где-либо здесь», — сказал он.",
+            "'Somewhere here,' he said.",
+            id="russian-libo-particle-hyphen",
+        ),
+        pytest.param(
+            "— «Мистер Дёрсли пришёл», — сказал он.",
+            "'Mr Dursley came,' he said.",
+            id="plain-dialogue-sentence-with-attribution",
+        ),
+        pytest.param(
+            "— «Я вчера видел Дурслей», — сказал Гарри.",
+            "'I saw the Dursleys yesterday,' Harry said.",
+            id="mid-sentence-the-dursleys-must-not-excuse-hybrid",
+        ),
+        pytest.param(
+            "— «Дурсли пришли сюда», — сказал Гарри.",
+            "'The Dursleys came here,' Harry said.",
+            id="leading-the-dursleys-single-proper-noun-must-not-excuse-hybrid",
+        ),
+        pytest.param(
+            "— «Ежедневный пророк пришёл», — сказал он.",
+            "'The Daily Prophet came,' he said.",
+            id="article-title-plus-verb-wrapped-as-full-speech-hybrid",
+        ),
+        pytest.param(
+            "— «Ты должен прийти», — сказал он.",
+            "'You *must* come,' he said.",
+            id="mid-sentence-markdown-italic-emphasis-must-not-excuse-hybrid",
+        ),
+        pytest.param(
+            "— «Ты должен прийти», — сказал он.",
+            "'*You* must come,' he said.",
+            id="leading-single-word-italic-emphasis-must-not-excuse-hybrid",
         ),
     ],
 )

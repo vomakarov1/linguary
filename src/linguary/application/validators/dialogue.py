@@ -89,9 +89,30 @@ _HYBRID_DASH_GUILLEMET_ATTRIBUTION = re.compile(
     rf"[—–]\s*«([^«»\n]+)»(?:\s*,\s*[—–]\s*|\s+[—–]\s*){_PREFIX_WORDS}{_SPOKEN_VERB_ALT}\b",
     re.IGNORECASE,
 )
-_TITLE_DIGIT_OR_HYPHEN = re.compile(r"[\d\u2010\u2011-]")
+_MAX_QUOTED_TITLE_WORDS = 6
+_MAX_QUOTED_TITLE_CHARS = 60
+_SENTENCE_END_PUNCT = re.compile(r"[.!?…]")
+_WORD_TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9]+(?:['’\u2010\u2011-][A-Za-zА-Яа-яЁё0-9]+)*")
+_RUSSIAN_HYPHEN_PARTICLE = re.compile(
+    r"(?:"
+    r"^(?:по|во|кое|из|в)[\u2010\u2011-]"
+    r"|[\u2010\u2011-](?:то|либо|нибудь|таки|ка|де|тка|с)$"
+    r")",
+    re.IGNORECASE,
+)
+_BRAND_MODEL_DIGIT = re.compile(
+    r"(?<!\w)[А-ЯЁA-Z][А-ЯЁа-яёA-Za-z]*(?:[\u2010\u2011-]|\s+)\d+[А-ЯЁа-яёA-Za-z0-9]*(?!\w)"
+)
+_BRAND_CAPITALIZED_HYPHEN = re.compile(
+    r"(?<!\w)[А-ЯЁA-Z][А-ЯЁа-яёA-Za-z]+[\u2010\u2011-][А-ЯЁA-Z][А-ЯЁа-яёA-Za-z]+(?!\w)"
+)
 _SOURCE_ARTICLE_PROPER_TITLE = re.compile(
-    r"\b(?:A|An|The|a|an|the)\s+[A-Z][A-Za-z0-9'-]+(?:\s+[A-Z][A-Za-z0-9'-]+)*"
+    r"^(?:A|An|The|a|an|the)\s+"
+    r"([A-Z][A-Za-z0-9'-]+(?:\s+(?:(?:of|and|the|in|on|for|to|at|by)\s+)?[A-Z][A-Za-z0-9'-]+)+)"
+)
+_TRAILING_ATTRIBUTION_TAIL = re.compile(
+    rf"^\s*(?:[,!?…]|\.\.\.)?\s*(?:[—–]\s*{_PREFIX_WORDS}{_SPOKEN_VERB_ALT}\b.*)?$",
+    re.IGNORECASE,
 )
 _MARKDOWN_ITALIC = re.compile(r"\*[^*\n]+\*|(?<!\w)_[^_\n]+_(?!\w)")
 _ITALIC_ANNOTATION_TYPES = frozenset(
@@ -261,8 +282,12 @@ def _has_dialogue_hybrid(
         span = _GUILLEMET_SPAN.match(text, match.end() - 1)
         if span is None or "\n" in span.group(1):
             return True
+        line_tail = text[span.end() :].split("\n", 1)[0]
         if not _is_allowed_leading_quoted_title(
-            span.group(1), source_text=source_text, source_block=source_block
+            span.group(1),
+            source_text=source_text,
+            source_block=source_block,
+            wraps_full_speech=_tail_has_no_further_speech(line_tail),
         ):
             return True
     has_nested_quotes: bool | None = None
@@ -279,11 +304,36 @@ def _has_dialogue_hybrid(
         line_start = text.rfind("\n", 0, match.start()) + 1
         is_line_leading = not text[line_start : match.start()].strip()
         if is_line_leading and _is_allowed_leading_quoted_title(
-            match.group(1), source_text=source_text, source_block=source_block
+            match.group(1),
+            source_text=source_text,
+            source_block=source_block,
+            wraps_full_speech=True,
         ):
             continue
         return True
     return False
+
+
+def _tail_has_no_further_speech(line_tail: str) -> bool:
+    """Whether `line_tail` after `»` contains only punctuation or author attribution (no more speech)."""
+    return _TRAILING_ATTRIBUTION_TAIL.match(line_tail) is not None
+
+
+def _word_count(text: str) -> int:
+    return len(_WORD_TOKEN_RE.findall(text))
+
+
+def _is_brand_or_model_span(inner: str) -> bool:
+    """Whether a short quoted span looks like a brand/model name (e.g. `Нимбус-2000`, `Комета-260`)."""
+    stripped = inner.strip()
+    words = _WORD_TOKEN_RE.findall(stripped)
+    if not words or len(words) > 3:
+        return False
+    if any(_RUSSIAN_HYPHEN_PARTICLE.search(word) for word in words):
+        return False
+    return bool(
+        _BRAND_MODEL_DIGIT.search(stripped) or _BRAND_CAPITALIZED_HYPHEN.search(stripped)
+    )
 
 
 def _source_quote_inners(source_text: str) -> list[tuple[int, int, str]]:
@@ -304,41 +354,95 @@ def _source_has_nested_quotes(source_text: str | None) -> bool:
     )
 
 
-def _source_has_italics(
-    source_text: str | None, source_block: DocumentBlock | None
+def _italic_span_matches_quoted_title(
+    prefix: str,
+    italic_text: str,
+    remainder: str,
+    *,
+    inner_words: int,
+    wraps_full_speech: bool,
 ) -> bool:
-    """Whether `source_text` or `source_block` marks italics inside a quote (or block if unquoted)."""
+    if any(ch.isalnum() for ch in prefix):
+        return False
+    italic_words = _word_count(italic_text)
+    if italic_words == 0 or inner_words > italic_words + 1:
+        return False
+    covers_whole_quote = not any(ch.isalnum() for ch in remainder)
+    if wraps_full_speech:
+        return covers_whole_quote
+    return italic_words >= 2 or inner_words == 1
+
+
+def _source_has_matching_italics(
+    source_text: str | None,
+    source_block: DocumentBlock | None,
+    *,
+    inner_words: int,
+    wraps_full_speech: bool,
+) -> bool:
+    """Whether `source_text` or `source_block` marks a proportionate leading italic title/quote."""
     if not source_text:
         return False
     quote_inners = _source_quote_inners(source_text)
-    if quote_inners:
-        if any(_MARKDOWN_ITALIC.search(inner) is not None for _s, _e, inner in quote_inners):
-            return True
+    spans = (
+        [(start + 1, inner) for start, _end, inner in quote_inners]
+        if quote_inners
+        else [(0, source_text)]
+    )
+    for base_offset, inner in spans:
+        for match in _MARKDOWN_ITALIC.finditer(inner):
+            if _italic_span_matches_quoted_title(
+                inner[: match.start()],
+                match.group(0)[1:-1],
+                inner[match.end() :],
+                inner_words=inner_words,
+                wraps_full_speech=wraps_full_speech,
+            ):
+                return True
         if source_block is not None:
-            return any(
-                ann.type in _ITALIC_ANNOTATION_TYPES
-                and any(ann.start < end and ann.end > start for start, end, _inner in quote_inners)
-                for ann in source_block.inline_annotations
-            )
-        return False
-    if _MARKDOWN_ITALIC.search(source_text) is not None:
-        return True
-    if source_block is not None:
-        return any(ann.type in _ITALIC_ANNOTATION_TYPES for ann in source_block.inline_annotations)
+            inner_end = base_offset + len(inner)
+            for ann in source_block.inline_annotations:
+                if ann.type not in _ITALIC_ANNOTATION_TYPES:
+                    continue
+                if ann.end <= base_offset or ann.start >= inner_end:
+                    continue
+                rel_start = max(0, ann.start - base_offset)
+                rel_end = min(len(inner), ann.end - base_offset)
+                if _italic_span_matches_quoted_title(
+                    inner[:rel_start],
+                    inner[rel_start:rel_end],
+                    inner[rel_end:],
+                    inner_words=inner_words,
+                    wraps_full_speech=wraps_full_speech,
+                ):
+                    return True
     return False
 
 
-def _source_has_article_proper_title(source_text: str | None) -> bool:
-    """Whether `source_text` contains an article followed by a capitalized title (`A Nimbus Two Thousand`)."""
+def _source_has_article_proper_title(
+    source_text: str | None,
+    *,
+    inner_words: int,
+    wraps_full_speech: bool,
+) -> bool:
+    """Whether `source_text` starts a quote with an article + multi-word capitalized title proportionate to `inner`."""
     if not source_text:
         return False
     quote_inners = _source_quote_inners(source_text)
-    if quote_inners:
-        return any(
-            _SOURCE_ARTICLE_PROPER_TITLE.search(inner) is not None
-            for _s, _e, inner in quote_inners
-        )
-    return _SOURCE_ARTICLE_PROPER_TITLE.search(source_text) is not None
+    candidates = [inner for _s, _e, inner in quote_inners] if quote_inners else [source_text]
+    for candidate in candidates:
+        cleaned = candidate.lstrip(" \t\u00a0—–-….,:;!?")
+        match = _SOURCE_ARTICLE_PROPER_TITLE.match(cleaned)
+        if match is None:
+            continue
+        title_words = _word_count(match.group(1))
+        if inner_words > title_words + 1:
+            continue
+        covers_whole_quote = not any(ch.isalnum() for ch in cleaned[match.end() :])
+        if wraps_full_speech and not covers_whole_quote:
+            continue
+        return True
+    return False
 
 
 def _is_allowed_leading_quoted_title(
@@ -346,13 +450,32 @@ def _is_allowed_leading_quoted_title(
     *,
     source_text: str | None,
     source_block: DocumentBlock | None,
+    wraps_full_speech: bool = True,
 ) -> bool:
     """Whether `— «inner»` is an allowed brand, title, or nested quote rather than a dialogue hybrid."""
+    if _source_has_nested_quotes(source_text):
+        return True
+    stripped = inner.strip()
+    if not stripped or len(stripped) > _MAX_QUOTED_TITLE_CHARS:
+        return False
+    if _SENTENCE_END_PUNCT.search(stripped):
+        return False
+    inner_words = _word_count(stripped)
+    if inner_words == 0 or inner_words > _MAX_QUOTED_TITLE_WORDS:
+        return False
     return bool(
-        _TITLE_DIGIT_OR_HYPHEN.search(inner)
-        or _source_has_nested_quotes(source_text)
-        or _source_has_italics(source_text, source_block)
-        or _source_has_article_proper_title(source_text)
+        _is_brand_or_model_span(stripped)
+        or _source_has_matching_italics(
+            source_text,
+            source_block,
+            inner_words=inner_words,
+            wraps_full_speech=wraps_full_speech,
+        )
+        or _source_has_article_proper_title(
+            source_text,
+            inner_words=inner_words,
+            wraps_full_speech=wraps_full_speech,
+        )
     )
 
 

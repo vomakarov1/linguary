@@ -3718,9 +3718,12 @@ def test_llm_chapter_analysis_filters_instructions_without_shifting_context_sha2
     assert direct_filtered["translation_instructions"] == "1. Сохранять живой тон."
 
 
-def test_head_noun_glossary_alias_matches_in_correction_inputs_and_llm_filter():
+def test_head_noun_glossary_alias_preserves_context_sha256_and_filters_llm_context():
     from linguary.application.correction import matches_glossary_entry_in_text
-    from linguary.application.use_cases.correct_chapter import _filter_llm_run_glossary
+    from linguary.application.use_cases.correct_chapter import (
+        _filter_llm_run_glossary,
+        _filtered_chapter_context,
+    )
     from linguary.domain import ConceptType, GlossarySnapshotEntry, TermStatus
 
     stone_approved = GlossarySnapshotEntry(
@@ -3735,8 +3738,17 @@ def test_head_noun_glossary_alias_matches_in_correction_inputs_and_llm_filter():
         type=ConceptType.TERM,
         status=TermStatus.SUGGESTED,
     )
+    person_approved = GlossarySnapshotEntry(
+        source_text="James Potter",
+        translation="Джеймс Поттер",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+    )
     section = make_analysis_section(
-        texts=("Harry knew Snape was trying to steal the Stone.", "He also saw the Wand.")
+        texts=(
+            "Harry knew Snape was trying to steal the Stone.",
+            "He also saw the Wand and met the Potter boy.",
+        )
     )
     doc = make_analysis_document((section,))
     b1, b2 = section.blocks
@@ -3752,41 +3764,82 @@ def test_head_noun_glossary_alias_matches_in_correction_inputs_and_llm_filter():
         chapter_summary="",
         expected_block_ids=(b1.id, b2.id),
     )
+    results = {
+        b1.id: BlockProcessingResult(b1.id, BlockTreatment.TRANSLATE, "Гарри знал про Камень."),
+        b2.id: BlockProcessingResult(b2.id, BlockTreatment.TRANSLATE, "Он видел палочку и мальчика."),
+    }
+    baseline_inputs = CorrectionInputs(
+        document=doc,
+        section=section,
+        analysis=analysis,
+        run=SimpleNamespace(id="run-1", glossary_snapshot=GlossarySnapshot(entries=())),
+        conditions=SimpleNamespace(payload={"schema_version": 1}),
+        snapshot=SimpleNamespace(to_payload=lambda: {"model": "correction"}),
+        blocks=section.blocks,
+        results=results,
+        bindings={b1.id: None, b2.id: None},
+    )
     inputs = CorrectionInputs(
         document=doc,
         section=section,
         analysis=analysis,
         run=SimpleNamespace(
             id="run-1",
-            glossary_snapshot=GlossarySnapshot(entries=(stone_approved, stone_suggested)),
+            glossary_snapshot=GlossarySnapshot(
+                entries=(stone_approved, stone_suggested, person_approved)
+            ),
         ),
         conditions=SimpleNamespace(payload={"schema_version": 1}),
         snapshot=SimpleNamespace(to_payload=lambda: {"model": "correction"}),
         blocks=section.blocks,
-        results={
-            b1.id: BlockProcessingResult(b1.id, BlockTreatment.TRANSLATE, "Гарри знал про Камень."),
-            b2.id: BlockProcessingResult(b2.id, BlockTreatment.TRANSLATE, "Он видел палочку."),
-        },
+        results=results,
         bindings={b1.id: None, b2.id: None},
     )
-    # CorrectionInputs.__post_init__ includes approved head-noun "the Stone" -> "Philosopher's Stone",
-    # but NOT suggested "the Wand" -> "Dark Wand".
-    assert [e["source_text"] for e in inputs.context["run_glossary"]["entries"]] == [
+    # CorrectionInputs.__post_init__ disables head_noun_alias so existing DB checksums never drift.
+    assert inputs.context["run_glossary"]["entries"] == []
+    assert inputs.context_sha256 == baseline_inputs.context_sha256
+    assert inputs.checksums == baseline_inputs.checksums
+
+    # LLM context (_filtered_chapter_context) uses full run glossary with allow_head_noun_alias=True,
+    # pulling approved TERM "Philosopher's Stone" on "the Stone", while excluding suggested "Dark Wand"
+    # and ConceptType.PERSON "James Potter" on "the Potter boy".
+    filtered_window = _filtered_chapter_context(inputs, (b1.id,))
+    assert [e["source_text"] for e in filtered_window["run_glossary"]["entries"]] == [
+        "Philosopher's Stone"
+    ]
+    filtered_full = _filtered_chapter_context(inputs)
+    assert [e["source_text"] for e in filtered_full["run_glossary"]["entries"]] == [
         "Philosopher's Stone"
     ]
 
-    # _filter_llm_run_glossary uses the same matcher: capitalized "the Stone" matches, lowercase "the stone" does not.
+    # Direct matcher and _filter_llm_run_glossary checks.
+    assert (
+        matches_glossary_entry_in_text(
+            stone_approved, "He guarded the Stone.", set(), allow_head_noun_alias=False
+        )
+        is False
+    )
+    assert (
+        matches_glossary_entry_in_text(
+            stone_approved, "He guarded the Stone.", set(), allow_head_noun_alias=True
+        )
+        is True
+    )
+    assert matches_glossary_entry_in_text(stone_approved, "He tripped over the stone.", set()) is False
+    assert (
+        matches_glossary_entry_in_text(
+            person_approved, "He watched the Potter boy.", set(), allow_head_noun_alias=True
+        )
+        is False
+    )
     filtered_hit = _filter_llm_run_glossary(
-        inputs.context["run_glossary"], "Snape wants the Stone tonight."
+        filtered_full["run_glossary"], "Snape wants the Stone tonight."
     )
     assert [e["source_text"] for e in filtered_hit["entries"]] == ["Philosopher's Stone"]
-
     filtered_lower = _filter_llm_run_glossary(
-        inputs.context["run_glossary"], "He tripped over the stone on the path."
+        filtered_full["run_glossary"], "He tripped over the stone on the path."
     )
     assert filtered_lower["entries"] == []
-    assert matches_glossary_entry_in_text(stone_approved, "He tripped over the stone.", set()) is False
-    assert matches_glossary_entry_in_text(stone_approved, "He guarded the Stone.", set()) is True
 
 
 def test_compact_llm_scenes_uses_bisect_left_and_skips_intermediate_scenes():
@@ -4109,6 +4162,81 @@ def test_restrict_proposal_to_issue_fields_prefix_and_dependent_translated_excer
     assert len(restricted_note0.glossary_hints) == 1
     assert restricted_note0.language_notes[0].note == "Обновлённая заметка 0."
     assert restricted_note0.language_notes[1].note == "Остаётся прежней."
+
+
+def test_restrict_proposal_to_issue_fields_supports_zero_based_segment_fallback():
+    from linguary.application.correction_dto import (
+        CorrectionIssue,
+        CurrentQuoteEvidence,
+        ProposedBlockResponse,
+    )
+    from linguary.application.llm_dto import SegmentTranslationResponse
+    from linguary.application.use_cases.correct_chapter import _restrict_proposal_to_issue_fields
+
+    issue_seg0 = CorrectionIssue(
+        field_path="segments.0.translated_text",
+        source_quote="First sentence.",
+        current_evidence=CurrentQuoteEvidence(
+            field_path="segments.0.translated_text", quote="Старый первый."
+        ),
+        problem="Неточность",
+        minimal_fix_reason="Поправить",
+    )
+
+    # Case 1: 1-based segments (1, 2) where issue cites 0-based segments.0.translated_text.
+    previous = BlockProcessingResult(
+        block_id="blk-multi",
+        treatment=BlockTreatment.TRANSLATE,
+        translated_text="Старый первый. Старый второй.",
+        segment_treatments=(BlockTreatment.TRANSLATE, BlockTreatment.TRANSLATE),
+        segment_translations=("Старый первый.", "Старый второй."),
+    )
+    proposal = ProposedBlockResponse(
+        block_id="blk-multi",
+        translated_text=None,
+        segments=(
+            SegmentTranslationResponse(1, "Новый первый."),
+            SegmentTranslationResponse(2, "Несанкц. второй."),
+        ),
+        issues=(issue_seg0,),
+    )
+    restricted = _restrict_proposal_to_issue_fields(
+        proposal, previous, {"segments.0.translated_text"}
+    )
+    assert restricted.segments == (
+        SegmentTranslationResponse(1, "Новый первый."),
+        SegmentTranslationResponse(2, "Старый второй."),
+    )
+
+    # Case 2: segment 1 is READ_AS_IS (empty), so first translatable segment is index 2;
+    # bracket syntax segments[0] maps to min(prev_seg_map) == 2 while keeping segment 3 reverted.
+    previous_offset = BlockProcessingResult(
+        block_id="blk-multi-offset",
+        treatment=BlockTreatment.TRANSLATE,
+        translated_text="Второй старый. Третий старый.",
+        segment_treatments=(
+            BlockTreatment.READ_AS_IS,
+            BlockTreatment.TRANSLATE,
+            BlockTreatment.TRANSLATE,
+        ),
+        segment_translations=(None, "Второй старый.", "Третий старый."),
+    )
+    proposal_offset = ProposedBlockResponse(
+        block_id="blk-multi-offset",
+        translated_text=None,
+        segments=(
+            SegmentTranslationResponse(2, "Второй новый."),
+            SegmentTranslationResponse(3, "Третий несанкц."),
+        ),
+        issues=(issue_seg0,),
+    )
+    restricted_offset = _restrict_proposal_to_issue_fields(
+        proposal_offset, previous_offset, {"segments[0]"}
+    )
+    assert restricted_offset.segments == (
+        SegmentTranslationResponse(2, "Второй новый."),
+        SegmentTranslationResponse(3, "Третий старый."),
+    )
 
 
 @pytest.mark.asyncio

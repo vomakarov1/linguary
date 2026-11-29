@@ -398,6 +398,9 @@ class CanonicalDocument:
     target_language: str
     sections: tuple[DocumentSection, ...] = ()
     resources: tuple[DocumentResource, ...] = ()
+    _section_roles_cache: Mapping[str, SectionRole] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if not self.id.strip():
@@ -1035,9 +1038,7 @@ def _is_promo_insert(section: DocumentSection, *, at_boundary: bool) -> bool:
 
     if at_boundary:
         has_boundary_cta = bool(_BOUNDARY_CTA_RE.search(all_text)) and (
-            has_url
-            or bool(_BOUNDARY_CTA_CONTEXT_RE.search(all_text))
-            or not headings
+            has_url or bool(_BOUNDARY_CTA_CONTEXT_RE.search(all_text))
         )
         return (
             has_promo_filename
@@ -1312,12 +1313,22 @@ def _standalone_section_role(section: DocumentSection) -> SectionRole:
     return SectionRole.STORY_CHAPTER
 
 
+def _document_section_roles(document: CanonicalDocument) -> Mapping[str, SectionRole]:
+    cached = getattr(document, "_section_roles_cache", None)
+    if cached is not None:
+        return cached
+    roles = MappingProxyType(_classify_document_sections(document))
+    if isinstance(document, CanonicalDocument):
+        object.__setattr__(document, "_section_roles_cache", roles)
+    return roles
+
+
 def section_role(
     section: DocumentSection, document: CanonicalDocument | None = None
 ) -> SectionRole:
     """Classifies `section` into a semantic `SectionRole`."""
     if document is not None:
-        roles = _classify_document_sections(document)
+        roles = _document_section_roles(document)
         found = roles.get(section.id)
         if found is not None:
             return found
@@ -1343,7 +1354,7 @@ def is_front_matter(
     while excluding trailing back matter, trailing promos and preview excerpts.
     """
     if document is not None:
-        roles = _classify_document_sections(document)
+        roles = _document_section_roles(document)
         role = roles.get(section.id, _standalone_section_role(section))
         if role in (SectionRole.COVER, SectionRole.FRONT_MATTER, SectionRole.PART_DIVIDER):
             return True

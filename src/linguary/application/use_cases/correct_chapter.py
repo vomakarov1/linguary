@@ -23,6 +23,7 @@ from linguary.application.block_processing import (
 from linguary.application.chapter_instructions import instructions_respecting_glossary
 from linguary.application.context_builder import _extract_word_stems
 from linguary.application.correction import (
+    _glossary_snapshot_payload,
     correction_inputs, reconcile_corrections, task_matches_inputs, unchecked_blocks,
     current_correction_candidates, candidate_is_current, model_correction_blocks,
     correction_input_fingerprint, matches_glossary_entry_in_text, merge_corrected_segments,
@@ -152,6 +153,7 @@ def _filter_llm_run_glossary(glossary: Any, window_text: str) -> Any:
             window_text,
             word_stems,
             normalized_text=normalized_window,
+            allow_head_noun_alias=True,
         )
 
     if isinstance(glossary, Mapping):
@@ -182,8 +184,19 @@ def _filtered_chapter_context(
     section = getattr(inputs, 'section', None)
     if section is not None and 'section_id' not in context and getattr(section, 'id', None) is not None:
         context['section_id'] = section.id
+    run = getattr(inputs, 'run', None)
+    run_glossary_snapshot = getattr(run, 'glossary_snapshot', None) if run is not None else None
+    use_full_run_glossary = bool(
+        run_glossary_snapshot is not None
+        and getattr(run_glossary_snapshot, 'entries', None)
+    )
     if 'run_glossary' in context and context['run_glossary'] is not None:
-        context['run_glossary'] = _llm_run_glossary(context['run_glossary'])
+        if use_full_run_glossary:
+            context['run_glossary'] = _llm_run_glossary(
+                _glossary_snapshot_payload(run_glossary_snapshot)
+            )
+        else:
+            context['run_glossary'] = _llm_run_glossary(context['run_glossary'])
     aliases = getattr(inputs, 'block_aliases', {})
     window_block_ids: set[str] | None = None
     blocks = getattr(inputs, 'blocks', ())
@@ -224,7 +237,7 @@ def _filtered_chapter_context(
                 cb for cb in context['chapter_blocks']
                 if isinstance(cb, Mapping) and cb.get('block_id') in window_aliases
             ]
-    if target_set and 'run_glossary' in context and context['run_glossary'] is not None:
+    if (target_set or use_full_run_glossary) and 'run_glossary' in context and context['run_glossary'] is not None:
         if isinstance(context.get('chapter_blocks'), (list, tuple)):
             window_texts = [
                 cb['text']
@@ -239,7 +252,11 @@ def _filtered_chapter_context(
             active_ids = (
                 window_block_ids
                 if window_block_ids is not None
-                else ({b.id for b in ordered_blocks} & target_set or {b.id for b in ordered_blocks})
+                else (
+                    ({b.id for b in ordered_blocks} & target_set or {b.id for b in ordered_blocks})
+                    if target_set
+                    else {b.id for b in ordered_blocks}
+                )
             )
             window_texts = [
                 b.text
@@ -254,11 +271,9 @@ def _filtered_chapter_context(
         block_order: dict[str, int] = {
             b.id: idx for idx, b in enumerate(ordered_blocks) if hasattr(b, 'id')
         }
-        run = getattr(inputs, 'run', None)
-        run_glossary = getattr(run, 'glossary_snapshot', None) if run is not None else None
         mandatory_glossary = (
-            tuple(getattr(run_glossary, 'mandatory_entries', ()) or ())
-            if run_glossary is not None
+            tuple(getattr(run_glossary_snapshot, 'mandatory_entries', ()) or ())
+            if run_glossary_snapshot is not None
             else ()
         )
         analysis_obj = getattr(inputs, 'analysis', None)
@@ -1139,10 +1154,21 @@ def _restrict_proposal_to_issue_fields(
             if isinstance(text, str) and text.strip()
         }
         prop_seg_map = {seg.index: seg.translated_text for seg in proposal.segments}
+        first_seg_idx = (
+            min(prev_seg_map)
+            if prev_seg_map
+            else (min(prop_seg_map) if prop_seg_map else None)
+        )
+        allow_first_via_zero = (
+            first_seg_idx is not None
+            and _field_path_allowed('segments.0.translated_text', normalized_allowed)
+        )
         restricted_segs: list[SegmentTranslationResponse] = []
         for seg_idx in sorted(set(prev_seg_map) | set(prop_seg_map)):
             seg_path = f'segments.{seg_idx}.translated_text'
-            if _field_path_allowed(seg_path, normalized_allowed):
+            if _field_path_allowed(seg_path, normalized_allowed) or (
+                allow_first_via_zero and seg_idx == first_seg_idx
+            ):
                 if seg_idx in prop_seg_map:
                     restricted_segs.append(SegmentTranslationResponse(seg_idx, prop_seg_map[seg_idx]))
             elif seg_idx in prev_seg_map:

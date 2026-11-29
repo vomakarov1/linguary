@@ -103,6 +103,29 @@ def _default_exported_sections(request: EpubWriteRequest) -> tuple[DocumentSecti
     )
 
 
+def _layout_visible_ipa_by_block(
+    request: EpubWriteRequest,
+    sections: Sequence[DocumentSection],
+) -> dict[str, set[tuple[str, str | None]]]:
+    """Return `block_id -> {(display_ipa, variant)}` for blocks projected in `request.layout`."""
+    layout = request.layout
+    if layout is None:
+        return {}
+    visible: dict[str, set[tuple[str, str | None]]] = {}
+    for section in sections:
+        chapter = layout.chapters.get(section.id)
+        if chapter is None:
+            continue
+        for block_id, units in chapter.units.items():
+            visible[block_id] = {
+                (numbered.note.ipa, numbered.note.variant)
+                for unit in units
+                for numbered in unit.notes
+                if numbered.note.ipa
+            }
+    return visible
+
+
 def pronunciation_notice_bundle(
     request: EpubWriteRequest,
     *,
@@ -116,17 +139,21 @@ def pronunciation_notice_bundle(
          item.source_ref, item.source_label): item.ipa
         for item in project_pronunciations(blocks, request.block_results)
     }
+    layout_visible = _layout_visible_ipa_by_block(request, selected)
     entries: dict[tuple[str, str], dict[str, str | None]] = {}
     for block in blocks:
         result = request.block_results.get(block.id)
         if result is None or result.block_id != block.id:
             continue
+        block_layout_ipa = layout_visible.get(block.id)
         for item in result.pronunciation_assistances:
             evidence = item.evidence
             key = (item.anchor.block_id, item.anchor.start, item.anchor.end, item.anchor.quote,
                    item.variant, evidence.entry_id, evidence.attribution)
             display_ipa = visible_display.get(key)
             if evidence.kind != 'lexicon_form' or item.anchor.block_id != block.id or display_ipa is None:
+                continue
+            if block_layout_ipa is not None and (display_ipa, item.variant) not in block_layout_ipa:
                 continue
             if evidence.source_id != 'ipa-dict' or evidence.source_version != SOURCE_VERSION:
                 raise ValueError('pronunciation source notices are unavailable')

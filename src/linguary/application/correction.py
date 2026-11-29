@@ -19,8 +19,9 @@ from linguary.application.context_builder import (
 from linguary.application.correction_dto import CorrectionSnapshot, CorrectionSnapshotV2, parse_correction_snapshot
 from linguary.application.llm_dto import SegmentTranslationResponse
 from linguary.domain import (
-    BlockProcessingResult, BlockTreatment, BookStatus, CanonicalDocument, ChapterAnalysis, DocumentBlock,
-    DocumentSection, DomainError, ProcessingRun, ProcessingTask, TaskStatus, TaskType, glossary_key,
+    BlockProcessingResult, BlockTreatment, BookStatus, CanonicalDocument, ChapterAnalysis,
+    ConceptType, DocumentBlock, DocumentSection, DomainError, ProcessingRun, ProcessingTask,
+    TaskStatus, TaskType, glossary_key,
 )
 from linguary.domain.book_conditions import BookConditions, WorkStateError, thaw
 from linguary.domain.content_plan import canonical_sha
@@ -135,7 +136,14 @@ def _is_approved_or_locked(entry: Any) -> bool:
     return value in {'approved', 'locked'}
 
 
-def _matches_head_noun_alias(term: str, text: str) -> bool:
+def _matches_head_noun_alias(
+    term: str,
+    text: str,
+    *,
+    entry_type: Any = None,
+) -> bool:
+    if getattr(entry_type, 'value', entry_type) == ConceptType.PERSON.value:
+        return False
     tokens = _TERM_TOKEN_RE.findall(term)
     while tokens and tokens[0].casefold() in {'the', 'a', 'an'}:
         tokens = tokens[1:]
@@ -153,8 +161,9 @@ def matches_glossary_entry_in_text(
     word_stems: set[str],
     *,
     normalized_text: str | None = None,
+    allow_head_noun_alias: bool = True,
 ) -> bool:
-    """Match a glossary entry (domain object or mapping) against text, including aliases and 'the <Head>'."""
+    """Match a glossary entry (domain object or mapping) against text, including aliases and optional 'the <Head>'."""
     terms = _entry_candidate_terms(entry)
     if not terms:
         return isinstance(entry, Mapping)
@@ -164,8 +173,12 @@ def matches_glossary_entry_in_text(
         for term in terms
     ):
         return True
-    if _is_approved_or_locked(entry):
-        return any(_matches_head_noun_alias(term, text) for term in terms)
+    if allow_head_noun_alias and _is_approved_or_locked(entry):
+        entry_type = entry.get('type') if isinstance(entry, Mapping) else getattr(entry, 'type', None)
+        return any(
+            _matches_head_noun_alias(term, text, entry_type=entry_type)
+            for term in terms
+        )
     return False
 
 
@@ -252,6 +265,7 @@ class CorrectionInputs:
                 chapter_text,
                 word_stems,
                 normalized_text=normalized_chapter_text,
+                allow_head_noun_alias=False,
             )
         )
         filtered_glossary = replace(self.run.glossary_snapshot, entries=filtered_entries)

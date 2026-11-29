@@ -378,3 +378,70 @@ def test_notes_section_is_not_non_story_section() -> None:
     assert section_role(notes, doc) is SectionRole.NOTES
     assert doc.is_non_story_section(notes) is False
     assert doc.is_front_matter(notes) is False
+
+
+def test_short_headingless_boundary_epigraph_or_note_with_visit_discover_is_not_promo_insert() -> None:
+    """Short headingless boundary epigraphs/notes containing 'discover'/'visit'/'shop' are preserved, not PROMO_INSERT."""
+    epigraph = _section(
+        "sec-epigraph",
+        "",
+        0,
+        "intro01.xhtml",
+        ("To all who seek to discover what lies beyond the veil.",),
+    )
+    ch1 = _story_chapter("sec-ch1", "Chapter One", 1, "ch01.xhtml")
+    ch2 = _story_chapter("sec-ch2", "Chapter Two", 2, "ch02.xhtml")
+    postscript = _section(
+        "sec-postscript",
+        "",
+        3,
+        "after01.xhtml",
+        (
+            "We went back to visit the old shop one last time before winter came.",
+            "The bell above the door still rang the same way.",
+            "Nothing else in the street had changed.",
+        ),
+    )
+    doc = _doc(epigraph, ch1, ch2, postscript, title="Quiet Novel")
+
+    assert doc.section_role(epigraph) is SectionRole.FRONT_MATTER
+    assert doc.section_role(epigraph) is not SectionRole.PROMO_INSERT
+    assert doc.section_role(postscript) is SectionRole.STORY_CHAPTER
+    assert doc.section_role(postscript) is not SectionRole.PROMO_INSERT
+
+
+def test_canonical_document_caches_section_role_classification(monkeypatch) -> None:
+    """Calling section_role/is_non_story_section/is_front_matter repeatedly classifies the document once."""
+    from dataclasses import replace
+
+    import linguary.domain.document as doc_mod
+
+    cover = _section("sec-cover", "Cover", 0, "cover.xhtml", has_image=True)
+    ch1 = _story_chapter("sec-ch1", "Chapter One", 1, "ch01.xhtml")
+    ch2 = _story_chapter("sec-ch2", "Chapter Two", 2, "ch02.xhtml")
+    doc = _doc(cover, ch1, ch2)
+
+    calls = 0
+    original = doc_mod._classify_document_sections
+
+    def _counting(document: CanonicalDocument) -> dict[str, SectionRole]:
+        nonlocal calls
+        calls += 1
+        return original(document)
+
+    monkeypatch.setattr(doc_mod, "_classify_document_sections", _counting)
+
+    for sec in (cover, ch1, ch2):
+        _ = doc.section_role(sec)
+        _ = doc.is_non_story_section(sec)
+        _ = doc.is_front_matter(sec)
+        _ = section_role(sec, doc)
+        _ = is_non_story_section(sec, doc)
+        _ = is_front_matter(sec, doc)
+
+    assert calls == 1
+
+    # Replacing sections creates a new CanonicalDocument with a fresh cache.
+    doc2 = replace(doc, sections=(ch1, ch2))
+    assert doc2.section_role(ch1) is SectionRole.STORY_CHAPTER
+    assert calls == 2
