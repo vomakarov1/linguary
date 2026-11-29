@@ -39,6 +39,36 @@ class WorkerSettings:
             raise ValueError("пауза опроса очереди не может быть отрицательной")
 
 
+class _DrainState:
+    """Coordination state shared by `_drain_worker` coroutines during one `drain()` call."""
+
+    __slots__ = ("active", "done", "has_wakeup", "loop", "wake", "wakeup_gen")
+
+    def __init__(
+        self,
+        concurrency: int,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        has_wakeup: bool,
+    ) -> None:
+        self.wake = asyncio.Event()
+        self.active = concurrency
+        self.wakeup_gen = 0
+        self.done = False
+        self.has_wakeup = has_wakeup
+        self.loop = loop
+
+    def wake_all(self) -> None:
+        self.wakeup_gen += 1
+        self.wake.set()
+
+    def notify_threadsafe(self) -> None:
+        if self.done or self.loop.is_closed():
+            return
+        with suppress(RuntimeError):
+            self.loop.call_soon_threadsafe(self.wake_all)
+
+
 class TaskWorkerPool:
     """Worker pool managing a TaskRunner with concurrency limits."""
 
@@ -86,23 +116,42 @@ class TaskWorkerPool:
                 wake.set()
 
     async def drain(self) -> tuple[ProcessingTask, ...]:
-        """Executes tasks until queue is empty and returns completed tasks.
+        """Executes tasks until queue is empty and all in-flight tasks settle.
 
-        Batch run mode: used by CLI and tests where waiting for new tasks is unnecessary.
+        Idle workers wait while any sibling worker is still active so tasks enqueued
+        mid-execution (for example, pipelined `analyze_chapter` waves) run concurrently.
         """
         finished: list[ProcessingTask] = []
+        queue = getattr(self._runner, "_queue", None)
+        subscribe = getattr(queue, "subscribe_wakeup", None)
+        unsubscribe = getattr(queue, "unsubscribe_wakeup", None)
+        has_wakeup = callable(subscribe)
+        state = _DrainState(
+            self._concurrency,
+            asyncio.get_running_loop(),
+            has_wakeup=has_wakeup,
+        )
+        if has_wakeup:
+            subscribe(state.notify_threadsafe)
         workers = [
-            asyncio.create_task(self._drain_worker(finished))
+            asyncio.create_task(self._drain_worker(finished, state))
             for _ in range(self._concurrency)
         ]
         try:
             await asyncio.gather(*workers)
         except BaseException:
+            state.done = True
+            state.wake_all()
             for worker in workers:
                 if not worker.done():
                     worker.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
             raise
+        finally:
+            state.done = True
+            state.wake_all()
+            if callable(unsubscribe):
+                unsubscribe(state.notify_threadsafe)
         return tuple(finished)
 
     @property
@@ -168,11 +217,16 @@ class TaskWorkerPool:
         for wake in self._worker_wakes.values():
             wake.set()
 
-    async def _drain_worker(self, finished: list[ProcessingTask]) -> None:
-        """Drain worker coroutine: processes tasks while the queue has work."""
+    async def _drain_worker(
+        self,
+        finished: list[ProcessingTask],
+        state: _DrainState,
+    ) -> None:
+        """Drain worker coroutine: processes tasks and waits while siblings may enqueue more."""
         consecutive_locks = 0
         lock_wait_started: float | None = None
         while True:
+            gen_before = state.wakeup_gen
             try:
                 task = await self._runner.run_next()
                 consecutive_locks = 0
@@ -191,9 +245,30 @@ class TaskWorkerPool:
                     raise
                 await asyncio.sleep(min(0.05 * consecutive_locks, 0.5))
                 continue
-            if task is None:
+            if task is not None:
+                finished.append(task)
+                state.wake_all()
+                continue
+            if state.wakeup_gen != gen_before:
+                continue
+            state.active -= 1
+            if state.active == 0:
+                state.done = True
+                state.wake_all()
                 return
-            finished.append(task)
+            if state.done:
+                return
+            state.wake.clear()
+            fallback_timeout = (
+                max(self._settings.idle_delay_seconds, 0.5)
+                if state.has_wakeup
+                else min(max(self._settings.idle_delay_seconds, 0.01), 0.1)
+            )
+            with suppress(TimeoutError):
+                await asyncio.wait_for(state.wake.wait(), timeout=fallback_timeout)
+            if state.done:
+                return
+            state.active += 1
 
     async def _polling_worker(self, slot: int, wake: asyncio.Event) -> None:
         """Slot index is retained until completion of an already claimed task."""
