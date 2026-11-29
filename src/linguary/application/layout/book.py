@@ -35,7 +35,10 @@ from linguary.application.layout.parts import LayoutPart, compose_parts
 from linguary.application.layout.review import ReviewEntry
 from linguary.application.layout.units import LayoutUnit, _whole_block_translation, block_units
 from linguary.application.layout.who_is_who import WhoEntry, _content_chapter_numbers
-from linguary.application.pronunciation_projection import project_pronunciations
+from linguary.application.pronunciation_projection import (
+    PronunciationOccurrence,
+    project_pronunciations,
+)
 from linguary.application.verse import detect_verse_stanza_runs
 from linguary.domain import (
     BlockProcessingResult,
@@ -56,6 +59,9 @@ from linguary.domain.content_plan import (
     HelpEvidence,
     SourceAnchor,
 )
+from linguary.domain.pronunciation_normalize import pronunciation_lemma_key
+
+MAX_STANDALONE_IPA_PER_CHAPTER = 15
 
 _SHOWN_CERTAINTY = frozenset({"explicit", "inferred"})
 _UNIT_SPEAKER_CERTAINTY = frozenset({"inferred"})
@@ -279,32 +285,33 @@ _GRAMMAR_PATTERN_RULES: tuple[tuple[str, re.Pattern[str], int, int], ...] = (
         _GRAMMAR_MIN_CHAPTER_GAP,
     ),
     (
-        "modal_must_have",
-        re.compile(r"\bmust(?:\s+not|n't)?(?:\s+have|'ve)\b", re.IGNORECASE),
-        3,
+        "had_better",
+        re.compile(r"\b(?:had|'d)\s+better\b", re.IGNORECASE),
+        2,
         _GRAMMAR_MIN_CHAPTER_GAP,
     ),
     (
-        "modal_would_have",
-        re.compile(r"\bwould(?:\s+not|n't)?(?:\s+have|'ve)\b", re.IGNORECASE),
-        3,
+        "cant_help_ing",
+        re.compile(
+            r"\b(?:can't|cannot|can\s+not|couldn't|could\s+not)\s+help\b"
+            r"(?:\s*\+\s*(?:v-?ing|-?ing|герунд)|\s+[a-z]{2,}ing\b)",
+            re.IGNORECASE,
+        ),
+        2,
         _GRAMMAR_MIN_CHAPTER_GAP,
     ),
     (
-        "modal_could_have",
-        re.compile(r"\bcould(?:\s+not|n't)?(?:\s+have|'ve)\b", re.IGNORECASE),
-        3,
+        "would_rather",
+        re.compile(r"\b(?:would|'d)\s+rather\b", re.IGNORECASE),
+        2,
         _GRAMMAR_MIN_CHAPTER_GAP,
     ),
     (
-        "modal_should_have",
-        re.compile(r"\bshould(?:\s+not|n't)?(?:\s+have|'ve)\b", re.IGNORECASE),
-        3,
-        _GRAMMAR_MIN_CHAPTER_GAP,
-    ),
-    (
-        "modal_might_have",
-        re.compile(r"\bmight(?:\s+not|n't)?(?:\s+have|'ve)\b", re.IGNORECASE),
+        "modal_perfect",
+        re.compile(
+            r"\b(?:must|would|could|should|might|may)(?:\s+not|n't)?(?:\s+have|'ve)\b",
+            re.IGNORECASE,
+        ),
         3,
         _GRAMMAR_MIN_CHAPTER_GAP,
     ),
@@ -485,9 +492,27 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
     chapters: dict[str, ChapterLayout] = {}
     hint_history: dict[str, _HintSeen] = {}
     grammar_history: dict[str, _GrammarSeen] = {}
+    seen_standalone_lemmas: set[str] = set()
     block_seq = 0
     current_chapter_num = 0
     for section in document.ordered_sections:
+        chapter_standalone_ipa_count = 0
+
+        def _accept_standalone_ipa(occ: PronunciationOccurrence) -> bool:
+            nonlocal chapter_standalone_ipa_count
+            if not occ.is_primary:
+                return False
+            lemma = pronunciation_lemma_key(occ.quote)
+            if not lemma or lemma in seen_standalone_lemmas:
+                return False
+            if is_trivial_a1_hint(occ.quote) or is_trivial_a1_hint(lemma):
+                return False
+            if chapter_standalone_ipa_count >= MAX_STANDALONE_IPA_PER_CHAPTER:
+                return False
+            seen_standalone_lemmas.add(lemma)
+            chapter_standalone_ipa_count += 1
+            return True
+
         section_number = numbers.get(section.id)
         if section_number is not None:
             current_chapter_num = section_number
@@ -533,6 +558,7 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                     suppressed_hint_indices=suppressed_hints,
                     stripped_hint_indices=stripped_hints,
                     suppressed_note_indices=suppressed_notes,
+                    standalone_ipa_filter=_accept_standalone_ipa,
                 )
             block_seq += 1
             block_facts = inferred_by_block.get(block.id, ())
@@ -870,8 +896,13 @@ def _speaker_index(
             for name in needed_names
         }
         running = {name: 0 for name in needed_names}
+        is_non_story = getattr(
+            document,
+            "is_non_story_section",
+            getattr(document, "is_front_matter", lambda _s: False),
+        )
         for section in document.ordered_sections:
-            if document.is_front_matter(section) or section.is_notes_only:
+            if is_non_story(section) or section.is_notes_only:
                 continue
             for block in section.ordered_blocks:
                 if not block.text:
@@ -1178,11 +1209,16 @@ def _sort_joint_speakers(
                 current_section = sec
                 break
         if current_section is not None:
+            is_non_story = getattr(
+                document,
+                "is_non_story_section",
+                getattr(document, "is_front_matter", lambda _s: False),
+            )
             earlier_sections = [
                 sec
                 for sec in document.ordered_sections
                 if sec.order < current_section.order
-                and not document.is_front_matter(sec)
+                and not is_non_story(sec)
                 and not sec.is_notes_only
             ]
 
@@ -1466,10 +1502,15 @@ def _content_section_ids(document: CanonicalDocument | None) -> frozenset[str] |
     """Content section ids, or none when the document was not passed in."""
     if document is None:
         return None
+    is_non_story = getattr(
+        document,
+        "is_non_story_section",
+        getattr(document, "is_front_matter", lambda _s: False),
+    )
     return frozenset(
         section.id
         for section in document.ordered_sections
-        if not document.is_front_matter(section) and not section.is_notes_only
+        if not is_non_story(section) and not section.is_notes_only
     )
 
 
@@ -2324,10 +2365,15 @@ def _features(
         analysis.before_you_read and analysis.section_id in content_ids for analysis in analyses
     ):
         sections.add("before_you_read")
+    is_non_story = getattr(
+        document,
+        "is_non_story_section",
+        getattr(document, "is_front_matter", lambda _s: False),
+    )
     content_sections = tuple(
         section
         for section in document.ordered_sections
-        if not document.is_front_matter(section) and not section.is_notes_only
+        if not is_non_story(section) and not section.is_notes_only
     )
     is_a2_translation_book = (
         isinstance(reader_level, str)
@@ -2343,15 +2389,54 @@ def _features(
         if is_a2_translation_book and len(content_sections) >= 2
         else 0
     )
-    fades_translation = (
+    def _chapter_translation_share(chapter_group: Sequence[ChapterLayout]) -> tuple[int, int]:
+        section_by_id = {section.id: section for section in document.ordered_sections}
+        translated_words = 0
+        total_words = 0
+        for chapter in chapter_group:
+            section = section_by_id.get(chapter.section_id)
+            if section is None:
+                continue
+            block_by_id = {block.id: block for block in section.ordered_blocks}
+            for block_id, grouped_units in chapter.units.items():
+                block = block_by_id.get(block_id)
+                if block is None:
+                    continue
+                for unit in grouped_units:
+                    words = len(_WORD_TOKEN_RE.findall(block.text[unit.start : unit.end]))
+                    total_words += words
+                    if unit.translation and unit.translation.strip():
+                        translated_words += words
+        return translated_words, total_words
+
+    fades_translation = False
+    if (
         is_a2_translation_book
-        and len(content_sections) >= 2
+        and len(ordered_content) >= 2
         and words_before_last >= _FADING_PROGRESSION_WORDS_THRESHOLD
+    ):
+        split = len(ordered_content) // 2
+        early_tr, early_total = _chapter_translation_share(ordered_content[:split])
+        late_tr, late_total = _chapter_translation_share(ordered_content[split:])
+        if early_total > 0 and late_total > 0:
+            early_ratio = early_tr / early_total
+            late_ratio = late_tr / late_total
+            fades_translation = early_ratio > 0 and (early_ratio - late_ratio) >= 0.10
+
+    ipa_variants = frozenset(
+        note.variant.strip().lower()
+        for note in notes
+        if note.ipa and note.variant and note.variant.strip()
     )
     return LayoutFeatures(
         has_translation=any(unit.translation for unit in units),
         has_notes=any(item.number is not None for unit in units for item in unit.notes),
-        labels=frozenset(label for note in notes for label in note.labels),
+        labels=frozenset(
+            label
+            for note in notes
+            if not note.is_standalone_ipa
+            for label in note.labels
+        ),
         has_ipa=any(note.ipa for note in notes),
         has_poems=any(unit.lines for unit in units),
         has_speakers=any(
@@ -2359,6 +2444,8 @@ def _features(
         ),
         sections=frozenset(sections),
         fades_translation=fades_translation,
+        ipa_variants=ipa_variants,
+        has_standalone_ipa=any(note.is_standalone_ipa for note in notes),
     )
 
 

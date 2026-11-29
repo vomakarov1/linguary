@@ -321,9 +321,9 @@ async def test_review_group_persists_checks_for_unchanged_and_accepted_when_peer
                         candidate_id=cand3.candidate_id,
                         proposal_sha256=cand3.proposal_sha256,
                         verdict="needs_human",
-                        error_supported=False,
+                        error_supported=True,
                         evidence_valid=True,
-                        minimal=True,
+                        minimal=False,
                         no_semantic_loss=True,
                         reason="Спорно.",
                     ),
@@ -2434,11 +2434,16 @@ async def test_correct_chapter_v2_materializes_null_lists_and_compacts_archive_p
     reviewed_cand = candidates_store[cand.candidate_id]
     assert reviewed_cand.state == "auto_applied"
 
-    # Review request filtered run_glossary to window around b2 (b1..b4) and preserved original.
+    # Review request filtered run_glossary to window around b2 (b1..b4) and omitted duplicate original/proposed_result.
     review_req = captured_requests[1]
     review_input = json.loads(review_req.input_text)
     assert [e["source_text"] for e in review_input["run_glossary"]["entries"]] == ["Lantern"]
-    assert review_input["candidates"][0]["original"] == thaw(cand.payload["original"])
+    assert "original" not in review_input["candidates"][0]
+    assert "proposed_result" not in review_input["candidates"][0]
+    assert any(
+        cb["block_id"] == "b2" and cb["text"] == b2.text
+        for cb in review_input["chapter_blocks"]
+    )
 
     # Verify compact archive structure for both proposal and review artifacts.
     proposal_art = next(a for a in archived_items if a["kind"] == "correction_proposal")
@@ -3435,7 +3440,7 @@ def test_candidate_changes_compact_diff_newlines_segments_and_review_request():
     assert len(long_changes) == 1
     assert long_changes[0]["kind"] == "modified"
     assert "before" not in long_changes[0]
-    assert "after" not in long_changes[0]
+    assert long_changes[0]["after"] == long_after
     assert " … " in long_changes[0]["diff"]
     assert "[-два десятка-][+две дюжины+]" in long_changes[0]["diff"]
     assert "[-починённый.-][+починенный.+]" in long_changes[0]["diff"]
@@ -3638,6 +3643,951 @@ def test_candidate_changes_compact_diff_newlines_segments_and_review_request():
     assert "двадесятка" not in nbsp_diff
     nbsp_to_space = _compact_text_diff("два\u00a0десятка", "два десятка")
     assert "[-\u00a0-][+ +]" in nbsp_to_space
+
+
+def test_llm_chapter_analysis_filters_instructions_without_shifting_context_sha256():
+    from linguary.application.use_cases.correct_chapter import (
+        _filtered_chapter_context,
+        _llm_chapter_analysis,
+    )
+    from linguary.domain import ConceptType, GlossarySnapshotEntry, TermStatus
+
+    section = make_analysis_section(texts=("Hagrid called him a Muggle.",))
+    doc = make_analysis_document((section,))
+    (b1,) = section.blocks
+    plan = TreatmentPlan.of_treatments(section.id, ((b1.id, BlockTreatment.TRANSLATE),))
+    raw_instructions = (
+        "1. Сохранять живой тон.\n"
+        "2. Хагрид обращается к Гарри на «ты».\n"
+        "3. Термин Muggle писать с заглавной буквы."
+    )
+    analysis = ChapterAnalysis.create(
+        id="analysis-ctx-sha",
+        section_id=section.id,
+        treatment_plan=plan,
+        translation_instructions=raw_instructions,
+        chapter_summary="Summary.",
+        expected_block_ids=(b1.id,),
+    )
+    glossary = GlossarySnapshot(
+        entries=(
+            GlossarySnapshotEntry(
+                source_text="Hagrid",
+                translation="Хагрид",
+                type=ConceptType.PERSON,
+                status=TermStatus.APPROVED,
+                note="Обращение на «вы».",
+            ),
+            GlossarySnapshotEntry(
+                source_text="Muggle",
+                translation="магл",
+                type=ConceptType.TERM,
+                status=TermStatus.APPROVED,
+            ),
+        )
+    )
+    res1 = BlockProcessingResult(
+        block_id=b1.id,
+        treatment=BlockTreatment.TRANSLATE,
+        translated_text="Хагрид назвал его маглом.",
+    )
+    inputs_with_glossary = CorrectionInputs(
+        document=doc,
+        section=section,
+        analysis=analysis,
+        run=SimpleNamespace(id="run-1", glossary_snapshot=glossary),
+        conditions=SimpleNamespace(payload={"schema_version": 1}),
+        snapshot=SimpleNamespace(to_payload=lambda: {"model": "correction"}),
+        blocks=section.blocks,
+        results={b1.id: res1},
+        bindings={b1.id: None},
+    )
+    # CorrectionInputs.context MUST keep raw translation_instructions unchanged (0 context_sha256 drift).
+    assert inputs_with_glossary.context["chapter_analysis"]["translation_instructions"] == raw_instructions
+
+    # Filtering happens only in _llm_chapter_analysis / _filtered_chapter_context.
+    filtered_ctx = _filtered_chapter_context(inputs_with_glossary, (b1.id,))
+    assert filtered_ctx["chapter_analysis"]["translation_instructions"] == "1. Сохранять живой тон."
+
+    direct_filtered = _llm_chapter_analysis(
+        inputs_with_glossary.context["chapter_analysis"],
+        inputs_with_glossary.block_aliases,
+        mandatory_glossary=glossary.mandatory_entries,
+    )
+    assert direct_filtered is not None
+    assert direct_filtered["translation_instructions"] == "1. Сохранять живой тон."
+
+
+def test_head_noun_glossary_alias_preserves_context_sha256_and_filters_llm_context():
+    from linguary.application.correction import matches_glossary_entry_in_text
+    from linguary.application.use_cases.correct_chapter import (
+        _filter_llm_run_glossary,
+        _filtered_chapter_context,
+    )
+    from linguary.domain import ConceptType, GlossarySnapshotEntry, TermStatus
+
+    stone_approved = GlossarySnapshotEntry(
+        source_text="Philosopher's Stone",
+        translation="Философский камень",
+        type=ConceptType.TERM,
+        status=TermStatus.APPROVED,
+    )
+    stone_suggested = GlossarySnapshotEntry(
+        source_text="Dark Wand",
+        translation="Тёмная палочка",
+        type=ConceptType.TERM,
+        status=TermStatus.SUGGESTED,
+    )
+    person_approved = GlossarySnapshotEntry(
+        source_text="James Potter",
+        translation="Джеймс Поттер",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+    )
+    section = make_analysis_section(
+        texts=(
+            "Harry knew Snape was trying to steal the Stone.",
+            "He also saw the Wand and met the Potter boy.",
+        )
+    )
+    doc = make_analysis_document((section,))
+    b1, b2 = section.blocks
+    plan = TreatmentPlan.of_treatments(
+        section.id,
+        ((b1.id, BlockTreatment.TRANSLATE), (b2.id, BlockTreatment.TRANSLATE)),
+    )
+    analysis = ChapterAnalysis.create(
+        id="analysis-head-noun",
+        section_id=section.id,
+        treatment_plan=plan,
+        translation_instructions="",
+        chapter_summary="",
+        expected_block_ids=(b1.id, b2.id),
+    )
+    results = {
+        b1.id: BlockProcessingResult(b1.id, BlockTreatment.TRANSLATE, "Гарри знал про Камень."),
+        b2.id: BlockProcessingResult(b2.id, BlockTreatment.TRANSLATE, "Он видел палочку и мальчика."),
+    }
+    baseline_inputs = CorrectionInputs(
+        document=doc,
+        section=section,
+        analysis=analysis,
+        run=SimpleNamespace(id="run-1", glossary_snapshot=GlossarySnapshot(entries=())),
+        conditions=SimpleNamespace(payload={"schema_version": 1}),
+        snapshot=SimpleNamespace(to_payload=lambda: {"model": "correction"}),
+        blocks=section.blocks,
+        results=results,
+        bindings={b1.id: None, b2.id: None},
+    )
+    inputs = CorrectionInputs(
+        document=doc,
+        section=section,
+        analysis=analysis,
+        run=SimpleNamespace(
+            id="run-1",
+            glossary_snapshot=GlossarySnapshot(
+                entries=(stone_approved, stone_suggested, person_approved)
+            ),
+        ),
+        conditions=SimpleNamespace(payload={"schema_version": 1}),
+        snapshot=SimpleNamespace(to_payload=lambda: {"model": "correction"}),
+        blocks=section.blocks,
+        results=results,
+        bindings={b1.id: None, b2.id: None},
+    )
+    # CorrectionInputs.__post_init__ disables head_noun_alias so existing DB checksums never drift.
+    assert inputs.context["run_glossary"]["entries"] == []
+    assert inputs.context_sha256 == baseline_inputs.context_sha256
+    assert inputs.checksums == baseline_inputs.checksums
+
+    # LLM context (_filtered_chapter_context) uses full run glossary with allow_head_noun_alias=True,
+    # pulling approved TERM "Philosopher's Stone" on "the Stone", while excluding suggested "Dark Wand"
+    # and ConceptType.PERSON "James Potter" on "the Potter boy".
+    filtered_window = _filtered_chapter_context(inputs, (b1.id,))
+    assert [e["source_text"] for e in filtered_window["run_glossary"]["entries"]] == [
+        "Philosopher's Stone"
+    ]
+    filtered_full = _filtered_chapter_context(inputs)
+    assert [e["source_text"] for e in filtered_full["run_glossary"]["entries"]] == [
+        "Philosopher's Stone"
+    ]
+
+    # Direct matcher and _filter_llm_run_glossary checks.
+    assert (
+        matches_glossary_entry_in_text(
+            stone_approved, "He guarded the Stone.", set(), allow_head_noun_alias=False
+        )
+        is False
+    )
+    assert (
+        matches_glossary_entry_in_text(
+            stone_approved, "He guarded the Stone.", set(), allow_head_noun_alias=True
+        )
+        is True
+    )
+    assert matches_glossary_entry_in_text(stone_approved, "He tripped over the stone.", set()) is False
+    assert (
+        matches_glossary_entry_in_text(
+            person_approved, "He watched the Potter boy.", set(), allow_head_noun_alias=True
+        )
+        is False
+    )
+    filtered_hit = _filter_llm_run_glossary(
+        filtered_full["run_glossary"], "Snape wants the Stone tonight."
+    )
+    assert [e["source_text"] for e in filtered_hit["entries"]] == ["Philosopher's Stone"]
+    filtered_lower = _filter_llm_run_glossary(
+        filtered_full["run_glossary"], "He tripped over the stone on the path."
+    )
+    assert filtered_lower["entries"] == []
+
+
+def test_compact_llm_scenes_uses_bisect_left_and_skips_intermediate_scenes():
+    from linguary.application.use_cases.correct_chapter import _compact_llm_scenes
+
+    block_ids = [f"blk-{i}" for i in range(1, 21)]
+    aliases = {bid: f"b{i}" for i, bid in enumerate(block_ids, start=1)}
+    block_order = {bid: i for i, bid in enumerate(block_ids)}
+    scenes = [
+        {"start_block_id": "blk-1", "end_block_id": "blk-4", "summary": "Scene 1", "location": "A", "participants": []},
+        {"start_block_id": "blk-5", "end_block_id": "blk-10", "summary": "Scene 2 middle", "location": "B", "participants": []},
+        {"start_block_id": "blk-11", "end_block_id": "blk-15", "summary": "Scene 3 middle", "location": "C", "participants": []},
+        {"start_block_id": "blk-16", "end_block_id": "blk-20", "summary": "Scene 4", "location": "D", "participants": []},
+    ]
+    # Distant candidates at blk-2 and blk-19 (windows blk-1..blk-4 and blk-17..blk-20).
+    allowed = {"blk-1", "blk-2", "blk-3", "blk-4", "blk-17", "blk-18", "blk-19", "blk-20"}
+    compacted = _compact_llm_scenes(
+        scenes,
+        aliases,
+        allowed_block_ids=allowed,
+        allowed_with_aliases=allowed | {aliases[b] for b in allowed},
+        block_order=block_order,
+    )
+    assert [s["summary"] for s in compacted] == ["Scene 1", "Scene 4"]
+
+
+def test_review_request_compact_payload_full_after_neighbor_translations_and_lightweight_refs():
+    from linguary.domain.content_plan import ContentPlan, Scene
+
+    texts = tuple(f"Sentence number {i} in the chapter." for i in range(1, 13))
+    section = make_analysis_section(texts=texts)
+    doc = make_analysis_document((section,))
+    blocks = section.blocks
+    plan = TreatmentPlan.of_treatments(
+        section.id,
+        tuple((b.id, BlockTreatment.TRANSLATE) for b in blocks),
+    )
+    content_plan = ContentPlan(
+        version=3,
+        profile="content-plan-v3",
+        scenes=(
+            Scene(
+                id="s1",
+                order=1,
+                start_block_id=blocks[0].id,
+                end_block_id=blocks[4].id,
+                summary="Opening scene",
+                location="Hall",
+                participants=("Harry",),
+            ),
+            Scene(
+                id="s2",
+                order=2,
+                start_block_id=blocks[5].id,
+                end_block_id=blocks[8].id,
+                summary="Middle scene",
+                location="Corridor",
+                participants=("Ron",),
+            ),
+            Scene(
+                id="s3",
+                order=3,
+                start_block_id=blocks[9].id,
+                end_block_id=blocks[11].id,
+                summary="Distant scene",
+                location="Tower",
+                participants=("Hermione",),
+            ),
+        ),
+    )
+    analysis = ChapterAnalysis.create(
+        id="analysis-rev-compact",
+        section_id=section.id,
+        treatment_plan=plan,
+        translation_instructions="",
+        chapter_summary="Summary.",
+        expected_block_ids=tuple(b.id for b in blocks),
+        content_plan=content_plan,
+    )
+    long_filler = " ".join(f"слово{i}" for i in range(1, 30))
+    long_before = f"Два десятка {long_filler} конец."
+    long_after = f"Две дюжины {long_filler} конец."
+    assert len(long_before) > 120 and len(long_after) > 120
+
+    results = {
+        b.id: BlockProcessingResult(
+            block_id=b.id,
+            treatment=BlockTreatment.TRANSLATE,
+            translated_text=long_before if i == 2 else f"Перевод блока {i + 1}.",
+        )
+        for i, b in enumerate(blocks)
+    }
+    inputs = CorrectionInputs(
+        document=doc,
+        section=section,
+        analysis=analysis,
+        run=SimpleNamespace(id="run-1", glossary_snapshot=GlossarySnapshot()),
+        conditions=SimpleNamespace(payload={"schema_version": 1}),
+        snapshot=SimpleNamespace(to_payload=lambda: {"model": "correction"}),
+        blocks=blocks,
+        results=results,
+        bindings={b.id: None for b in blocks},
+    )
+    b3 = blocks[2]
+    prop_res = replace(results[b3.id], translated_text=long_after)
+    cand_payload = json.loads(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "book_id": doc.id,
+                "run_id": "run-1",
+                "conditions_id": "cond-1",
+                "section_id": section.id,
+                "block_id": b3.id,
+                "input_sha256": inputs.checksums[b3.id],
+                "input_generation": 1,
+                "group_id": "g-1",
+                "proposal_attempt_id": "a-1",
+                "original": {"text": b3.text},
+                "current_result": asdict(results[b3.id]),
+                "result": asdict(prop_res),
+                "proposal": {
+                    "issues": [
+                        {
+                            "field_path": "translated_text",
+                            "source_quote": "Sentence number 3",
+                            "current_evidence": {
+                                "kind": "quote",
+                                "field_path": "translated_text",
+                                "quote": "Два десятка",
+                            },
+                            "problem": "Несогласованность с обращением в b11.",
+                            "minimal_fix_reason": "Уточнить по контексту b11.",
+                        }
+                    ]
+                },
+            }
+        )
+    )
+    cand = CorrectionCandidate(
+        candidate_id="cand-compact-1",
+        book_id=doc.id,
+        run_id="run-1",
+        conditions_id="cond-1",
+        section_id=section.id,
+        block_id=b3.id,
+        input_sha256=inputs.checksums[b3.id],
+        input_generation=1,
+        proposal_sha256=canonical_sha(cand_payload),
+        payload=cand_payload,
+        group_id="g-1",
+        proposal_attempt_id="a-1",
+    )
+    snapshot = SimpleNamespace(
+        prompt="Propose.",
+        review_prompt="Review.",
+        parameters={"max_attempts": 1, "max_output_tokens": None},
+    )
+    req = CorrectChapterV2(
+        unit_of_work=None, llm_client=None, snapshot=snapshot, validator=None
+    )._review_request(
+        inputs, SimpleNamespace(book_id=doc.id, id="t-1", scope_id=section.id), (cand,)
+    )
+    body = json.loads(req.input_text)
+    cand_entry, = body["candidates"]
+
+    # No duplicate original or proposed_result.
+    assert "original" not in cand_entry
+    assert "proposed_result" not in cand_entry
+
+    # changes ALWAYS includes full `after` even for long strings, without duplicating `before`.
+    change_entry, = cand_entry["changes"]
+    assert change_entry["field_path"] == "translated_text"
+    assert change_entry["after"] == long_after
+    assert "before" not in change_entry
+    assert "[-Два десятка-][+Две дюжины+]" in change_entry["diff"]
+
+    # chapter_blocks includes ±2 window (b1..b5) plus lightweight referenced b11 in order.
+    assert [cb["block_id"] for cb in body["chapter_blocks"]] == [
+        "b1", "b2", "b3", "b4", "b5", "b11",
+    ]
+    # neighbor_translations includes ±2 neighbors (b1, b2, b4, b5) + referenced b11, excluding candidate b3.
+    assert body["neighbor_translations"] == {
+        "b1": "Перевод блока 1.",
+        "b2": "Перевод блока 2.",
+        "b4": "Перевод блока 4.",
+        "b5": "Перевод блока 5.",
+        "b11": "Перевод блока 11.",
+    }
+    # Referenced b11 did NOT pull Distant scene or b11 treatment_plan into chapter_analysis!
+    assert [s["summary"] for s in body["chapter_analysis"]["content_plan"]["scenes"]] == [
+        "Opening scene"
+    ]
+    assert [
+        item["block_id"] for item in body["chapter_analysis"]["treatment_plan"]["items"]
+    ] == ["b1", "b2", "b3", "b4", "b5"]
+
+
+def test_restrict_proposal_to_issue_fields_prefix_and_dependent_translated_excerpt():
+    from linguary.application.correction_dto import (
+        CorrectionIssue,
+        CurrentQuoteEvidence,
+        ProposedBlockResponse,
+    )
+    from linguary.application.llm_dto import GlossaryHintResponse, LanguageNoteResponse
+    from linguary.application.use_cases.correct_chapter import _restrict_proposal_to_issue_fields
+    from linguary.domain import GlossaryHint, LanguageNote
+
+    previous = BlockProcessingResult(
+        block_id="blk-1",
+        treatment=BlockTreatment.TRANSLATE,
+        translated_text="Он купил два десятка сов и ушёл.",
+        glossary_hints=(
+            GlossaryHint(original="two dozen", translation="два десятка", note="Старое примечание."),
+        ),
+        language_notes=(
+            LanguageNote(
+                id="ln-1",
+                block_id="blk-1",
+                original_excerpt="two dozen",
+                translated_excerpt="два десятка",
+                note="Буквально две дюжины.",
+            ),
+            LanguageNote(
+                id="ln-2",
+                block_id="blk-1",
+                original_excerpt="and left",
+                translated_excerpt="и ушёл",
+                note="Остаётся прежней.",
+            ),
+        ),
+    )
+    issue_text = CorrectionIssue(
+        field_path="translated_text",
+        source_quote="two dozen",
+        current_evidence=CurrentQuoteEvidence(field_path="translated_text", quote="два десятка"),
+        problem="Ошибка числа",
+        minimal_fix_reason="Исправить число",
+    )
+
+    # 1. Allowed translated_text: reverts unauthorized glossary_hints edit/addition and note body edit,
+    #    ALLOWS dependent language_notes.0.translated_excerpt update (old gone, new present),
+    #    REVERTS language_notes.1.translated_excerpt (old "и ушёл" is still in new translation!).
+    proposal = ProposedBlockResponse(
+        block_id="blk-1",
+        translated_text="Он купил две дюжины сов и ушёл.",
+        glossary_hints=(
+            GlossaryHintResponse(original="two dozen", translation="две дюжины", note="Несанкц."),
+            GlossaryHintResponse(original="owl", translation="сова", note=None),
+        ),
+        language_notes=(
+            LanguageNoteResponse(
+                source_block_id="blk-1",
+                original_excerpt="two dozen",
+                translated_excerpt="две дюжины",
+                note="Несанкц. правка текста заметки.",
+            ),
+            LanguageNoteResponse(
+                source_block_id="blk-1",
+                original_excerpt="and left",
+                translated_excerpt="ушёл",
+                note="Остаётся прежней.",
+            ),
+            LanguageNoteResponse(
+                source_block_id="blk-1",
+                original_excerpt="extra",
+                translated_excerpt=None,
+                note="Лишняя добавленная заметка.",
+            ),
+        ),
+        issues=(issue_text,),
+    )
+    restricted = _restrict_proposal_to_issue_fields(proposal, previous, {"translated_text"})
+    assert restricted.translated_text == "Он купил две дюжины сов и ушёл."
+    # Unauthorized hint edit and addition reverted.
+    assert restricted.glossary_hints == (
+        GlossaryHintResponse(original="two dozen", translation="два десятка", note="Старое примечание."),
+    )
+    # Unauthorized note addition dropped; note 0 dependent translated_excerpt kept, note body reverted;
+    # note 1 translated_excerpt reverted because old excerpt "и ушёл" is still in new translation.
+    assert len(restricted.language_notes) == 2
+    assert restricted.language_notes[0] == LanguageNoteResponse(
+        source_block_id="blk-1",
+        original_excerpt="two dozen",
+        translated_excerpt="две дюжины",
+        note="Буквально две дюжины.",
+    )
+    assert restricted.language_notes[1] == LanguageNoteResponse(
+        source_block_id="blk-1",
+        original_excerpt="and left",
+        translated_excerpt="и ушёл",
+        note="Остаётся прежней.",
+    )
+
+    # 2. Prefix matching: language_notes[0] allows language_notes.0.note, reverts translated_text & note 1.
+    proposal_note0 = ProposedBlockResponse(
+        block_id="blk-1",
+        translated_text="Несанкционированная правка перевода.",
+        glossary_hints=(),  # unauthorized removal of glossary_hints[0]
+        language_notes=(
+            LanguageNoteResponse(
+                source_block_id="blk-1",
+                original_excerpt="two dozen",
+                translated_excerpt="два десятка",
+                note="Обновлённая заметка 0.",
+            ),
+            LanguageNoteResponse(
+                source_block_id="blk-1",
+                original_excerpt="and left",
+                translated_excerpt="и ушёл",
+                note="Несанкц. правка заметки 1.",
+            ),
+        ),
+        issues=(issue_text,),
+    )
+    restricted_note0 = _restrict_proposal_to_issue_fields(
+        proposal_note0, previous, {"language_notes[0]"}
+    )
+    assert restricted_note0.translated_text == previous.translated_text
+    assert len(restricted_note0.glossary_hints) == 1
+    assert restricted_note0.language_notes[0].note == "Обновлённая заметка 0."
+    assert restricted_note0.language_notes[1].note == "Остаётся прежней."
+
+
+def test_restrict_proposal_to_issue_fields_supports_zero_based_segment_fallback():
+    from linguary.application.correction_dto import (
+        CorrectionIssue,
+        CurrentQuoteEvidence,
+        ProposedBlockResponse,
+    )
+    from linguary.application.llm_dto import SegmentTranslationResponse
+    from linguary.application.use_cases.correct_chapter import _restrict_proposal_to_issue_fields
+
+    issue_seg0 = CorrectionIssue(
+        field_path="segments.0.translated_text",
+        source_quote="First sentence.",
+        current_evidence=CurrentQuoteEvidence(
+            field_path="segments.0.translated_text", quote="Старый первый."
+        ),
+        problem="Неточность",
+        minimal_fix_reason="Поправить",
+    )
+
+    # Case 1: 1-based segments (1, 2) where issue cites 0-based segments.0.translated_text.
+    previous = BlockProcessingResult(
+        block_id="blk-multi",
+        treatment=BlockTreatment.TRANSLATE,
+        translated_text="Старый первый. Старый второй.",
+        segment_treatments=(BlockTreatment.TRANSLATE, BlockTreatment.TRANSLATE),
+        segment_translations=("Старый первый.", "Старый второй."),
+    )
+    proposal = ProposedBlockResponse(
+        block_id="blk-multi",
+        translated_text=None,
+        segments=(
+            SegmentTranslationResponse(1, "Новый первый."),
+            SegmentTranslationResponse(2, "Несанкц. второй."),
+        ),
+        issues=(issue_seg0,),
+    )
+    restricted = _restrict_proposal_to_issue_fields(
+        proposal, previous, {"segments.0.translated_text"}
+    )
+    assert restricted.segments == (
+        SegmentTranslationResponse(1, "Новый первый."),
+        SegmentTranslationResponse(2, "Старый второй."),
+    )
+
+    # Case 2: segment 1 is READ_AS_IS (empty), so first translatable segment is index 2;
+    # bracket syntax segments[0] maps to min(prev_seg_map) == 2 while keeping segment 3 reverted.
+    previous_offset = BlockProcessingResult(
+        block_id="blk-multi-offset",
+        treatment=BlockTreatment.TRANSLATE,
+        translated_text="Второй старый. Третий старый.",
+        segment_treatments=(
+            BlockTreatment.READ_AS_IS,
+            BlockTreatment.TRANSLATE,
+            BlockTreatment.TRANSLATE,
+        ),
+        segment_translations=(None, "Второй старый.", "Третий старый."),
+    )
+    proposal_offset = ProposedBlockResponse(
+        block_id="blk-multi-offset",
+        translated_text=None,
+        segments=(
+            SegmentTranslationResponse(2, "Второй новый."),
+            SegmentTranslationResponse(3, "Третий несанкц."),
+        ),
+        issues=(issue_seg0,),
+    )
+    restricted_offset = _restrict_proposal_to_issue_fields(
+        proposal_offset, previous_offset, {"segments[0]"}
+    )
+    assert restricted_offset.segments == (
+        SegmentTranslationResponse(2, "Второй новый."),
+        SegmentTranslationResponse(3, "Третий старый."),
+    )
+
+
+@pytest.mark.asyncio
+async def test_review_group_auto_rejects_unsupported_error_with_rejected_check():
+    from typing import Any
+    from linguary.domain.correction import CorrectionCheck
+
+    section = make_analysis_section(texts=("First unchanged.", "Second unsupported."))
+    doc = make_analysis_document((section,))
+    b1, b2 = section.blocks
+    plan = TreatmentPlan.of_treatments(
+        section.id,
+        ((b1.id, BlockTreatment.TRANSLATE), (b2.id, BlockTreatment.TRANSLATE)),
+    )
+    analysis = ChapterAnalysis.create(
+        id="analysis-auto-rej",
+        section_id=section.id,
+        treatment_plan=plan,
+        translation_instructions="",
+        chapter_summary="",
+        expected_block_ids=(b1.id, b2.id),
+    )
+    snapshot = CorrectionSnapshotV2(
+        model="gpt-test",
+        route={"provider": "openai_compatible", "base_url": "https://example.test/v1", "proxy": "", "route_id": "r1"},
+        parameters={
+            "temperature": 0.0,
+            "max_output_tokens": 1000,
+            "timeout_seconds": 30,
+            "max_attempts": 1,
+            "max_unit_source_chars": 8000,
+            "input_price_per_mtok": 0,
+            "output_price_per_mtok": 0,
+        },
+        prompt="Propose.",
+        review_prompt="Review.",
+        versions=CORRECTION_VERSIONS_V2,
+    )
+    res1 = BlockProcessingResult(block_id=b1.id, treatment=BlockTreatment.TRANSLATE, translated_text="Первый.")
+    res2 = BlockProcessingResult(block_id=b2.id, treatment=BlockTreatment.TRANSLATE, translated_text="Второй старый.")
+    results = {b1.id: res1, b2.id: res2}
+    cond_id, run_id, task_id, group_id = str(uuid4()), str(uuid4()), str(uuid4()), str(uuid4())
+    bindings = {
+        b.id: {
+            "book_id": doc.id,
+            "conditions_id": cond_id,
+            "attempt_id": str(uuid4()),
+            "artifact_revision_id": str(uuid4()),
+        }
+        for b in section.blocks
+    }
+    generations = {b1.id: 1, b2.id: 1}
+    run = SimpleNamespace(id=run_id, glossary_snapshot=GlossarySnapshot())
+    conditions = SimpleNamespace(id=cond_id, payload={"schema_version": 1, "versions": {"validators": 3}})
+
+    def build_inputs():
+        return CorrectionInputs(
+            document=doc,
+            section=section,
+            analysis=analysis,
+            run=run,
+            conditions=conditions,
+            snapshot=snapshot,
+            blocks=section.blocks,
+            results=dict(results),
+            bindings=dict(bindings),
+            input_generations=dict(generations),
+        )
+
+    initial_inputs = build_inputs()
+    proposed_res = replace(res2, translated_text="Второй вариант.")
+    cand_id = str(uuid4())
+    cand_payload = json.loads(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "book_id": doc.id,
+                "run_id": run.id,
+                "conditions_id": conditions.id,
+                "section_id": section.id,
+                "block_id": b2.id,
+                "input_sha256": initial_inputs.checksums[b2.id],
+                "input_generation": 1,
+                "group_id": group_id,
+                "proposal_attempt_id": group_id,
+                "context_sha256": initial_inputs.context_sha256,
+                "source_binding": bindings[b2.id],
+                "original": {"text": b2.text},
+                "current_result": asdict(res2),
+                "result": asdict(proposed_res),
+                "proposal": {
+                    "block_id": b2.id,
+                    "status": "corrected",
+                    "translated_text": "Второй вариант.",
+                    "glossary_hints": [],
+                    "language_notes": [],
+                    "issues": [
+                        {
+                            "field_path": "translated_text",
+                            "source_quote": "Second",
+                            "current_evidence": {"kind": "quote", "field_path": "translated_text", "quote": "Второй"},
+                            "problem": "Неточность",
+                            "minimal_fix_reason": "Правка",
+                        }
+                    ],
+                },
+                "evidence_valid": True,
+            }
+        )
+    )
+    cand2 = CorrectionCandidate(
+        candidate_id=cand_id,
+        book_id=doc.id,
+        run_id=run.id,
+        conditions_id=conditions.id,
+        section_id=section.id,
+        block_id=b2.id,
+        input_sha256=initial_inputs.checksums[b2.id],
+        input_generation=1,
+        proposal_sha256=canonical_sha(cand_payload),
+        payload=cand_payload,
+        group_id=group_id,
+        proposal_attempt_id=group_id,
+    )
+    identity = correction_task_identity(
+        book_id=doc.id,
+        run_id=run.id,
+        section_id=section.id,
+        input_generation="gen-1",
+        policy_version=snapshot.policy_version,
+    )
+    task = SimpleNamespace(
+        id=task_id,
+        book_id=doc.id,
+        task_type=TaskType.CHAPTER_CORRECTION,
+        scope_id=section.id,
+        status=TaskStatus.RUNNING,
+        attempts=1,
+        operation_id=identity.operation_id,
+        identity=identity,
+    )
+    task_binding = {
+        "book_id": doc.id,
+        "conditions_id": cond_id,
+        "payload_json": {
+            "run_id": run.id,
+            "section_id": section.id,
+            "input_generation": "gen-1",
+            "manifest": initial_inputs.manifest,
+        },
+    }
+    group_binding = {
+        "book_id": doc.id,
+        "conditions_id": cond_id,
+        "payload_json": {
+            "run_id": run.id,
+            "section_id": section.id,
+            "manifest": initial_inputs.manifest,
+            "block_ids": [b1.id, b2.id],
+            "unchanged_block_ids": [b1.id],
+            "candidate_ids": [cand2.candidate_id],
+        },
+    }
+    bindings_store: dict[tuple[str, str], dict] = {
+        ("task", task.id): task_binding,
+        ("correction_group", group_id): group_binding,
+    }
+    attempts_store: dict[str, Any] = {}
+    verdicts_recorded: dict[str, str] = {}
+    saved_checks: list[CorrectionCheck] = []
+    candidates_store = {cand2.candidate_id: cand2}
+
+    class FakeWork:
+        def get_binding(self, kind, entity_id):
+            return bindings_store.get((kind, entity_id))
+
+        def bind(self, kind, entity_id, *, book_id, conditions_id, payload=None, **kwargs):
+            bindings_store[(kind, entity_id)] = {
+                "book_id": book_id,
+                "conditions_id": conditions_id,
+                "payload_json": payload,
+            }
+
+        def get_correction_candidate(self, cid):
+            return candidates_store.get(cid)
+
+        def get_attempt(self, aid):
+            return attempts_store.get(aid)
+
+        def archive_artifacts(self, items):
+            return tuple(str(uuid4()) for _ in items)
+
+        def transition_attempt(self, aid, state, *, expected_state):
+            attempts_store[aid].state = state
+
+        def record_correction_verdict(self, candidate_id, *, state, **kwargs):
+            verdicts_recorded[candidate_id] = state
+            candidates_store[candidate_id] = replace(candidates_store[candidate_id], state=state)
+
+        def replace_correction_checks(self, run_id_arg, section_id_arg, checks):
+            saved_checks.extend(checks)
+
+    fake_tx = SimpleNamespace(tasks=SimpleNamespace(get=lambda tid: task), work=FakeWork())
+    import linguary.application.use_cases.correct_chapter as module
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(module, "correction_inputs", lambda tx, bid, sid: build_inputs())
+    monkeypatch.setattr(module, "task_matches_inputs", lambda *a, **kw: True)
+    monkeypatch.setattr(module, "finalize_response", lambda *a, **kw: None)
+
+    class FakeClient:
+        async def generate(self, request):
+            ctx = request.call_context
+            attempts_store[ctx.attempt_id] = SimpleNamespace(
+                id=ctx.attempt_id,
+                state="validated",
+                task_id=task.id,
+                run_id=run.id,
+                conditions_id=cond_id,
+                context={**ctx.to_dict(), "task_attempt": task.attempts, "operation_id": task.operation_id},
+            )
+            payload = ChapterCorrectionReviewResponse(
+                candidates=(
+                    CorrectionVerdict(
+                        candidate_id=cand2.candidate_id,
+                        proposal_sha256=cand2.proposal_sha256,
+                        verdict="needs_human",
+                        error_supported=False,
+                        evidence_valid=True,
+                        minimal=True,
+                        no_semantic_loss=True,
+                        reason="Ошибка не подтверждена оригиналом.",
+                    ),
+                )
+            )
+            return LLMResponse(
+                payload=payload, raw_content="{}", provider="test", model="gpt-test", call_context=ctx
+            )
+
+    try:
+        handler = CorrectChapterV2(
+            unit_of_work=SimpleNamespace(transaction=lambda: nullcontext(fake_tx)),
+            llm_client=FakeClient(),
+            snapshot=snapshot,
+            validator=make_validator(),
+        )
+        count = await handler._review_group(
+            CorrectChapterCommand(doc.id, section.id, task.id),
+            (cand2.candidate_id,),
+        )
+        assert count == 1
+        assert verdicts_recorded == {cand2.candidate_id: "auto_rejected"}
+        check_by_block = {c.block_id: c for c in saved_checks}
+        assert set(check_by_block) == {b1.id, b2.id}
+        assert check_by_block[b1.id].basis == "unchanged"
+        assert check_by_block[b2.id].basis == "rejected"
+        assert check_by_block[b2.id].candidate_id == cand2.candidate_id
+    finally:
+        monkeypatch.undo()
+
+
+def test_validate_response_forwards_covering_glossary_suppressing_subterm_warning() -> None:
+    """WP3+WP5 wiring: `_validate_response` passes `covering_glossary` so a longer suggested term covers a shorter mandatory one."""
+    from linguary.application.correction_dto import ChapterCorrectionResponse, CorrectedBlockResponse
+    from linguary.domain import ConceptType, GlossarySnapshotEntry, TermStatus
+
+    section = make_analysis_section(texts=("Hagrid is the Keeper of the Keys at Hogwarts.",))
+    doc = make_analysis_document((section,))
+    (b1,) = section.blocks
+    plan = TreatmentPlan.of_treatments(section.id, ((b1.id, BlockTreatment.TRANSLATE),))
+    analysis = ChapterAnalysis.create(
+        id="analysis-cov",
+        section_id=section.id,
+        treatment_plan=plan,
+        translation_instructions="",
+        chapter_summary="",
+        expected_block_ids=(b1.id,),
+    )
+    prev = BlockProcessingResult(
+        block_id=b1.id,
+        treatment=BlockTreatment.TRANSLATE,
+        translated_text="Хагрид — хранитель ключей в Хогвартсе.",
+    )
+    keeper = GlossarySnapshotEntry(
+        source_text="Keeper",
+        translation="Вратарь",
+        type=ConceptType.TERM,
+        status=TermStatus.APPROVED,
+    )
+    keeper_of_keys = GlossarySnapshotEntry(
+        source_text="Keeper of the Keys",
+        translation="Хранитель ключей",
+        type=ConceptType.TERM,
+        status=TermStatus.SUGGESTED,
+    )
+    snapshot = CorrectionSnapshotV2(
+        model="gpt-test",
+        route={"provider": "openai_compatible", "base_url": "https://example.test/v1", "proxy": "", "route_id": "r1"},
+        parameters={
+            "temperature": 0.0,
+            "max_output_tokens": 1000,
+            "timeout_seconds": 30,
+            "max_attempts": 1,
+            "max_unit_source_chars": 8000,
+            "input_price_per_mtok": 0,
+            "output_price_per_mtok": 0,
+        },
+        prompt="Propose.",
+        review_prompt="Review.",
+        versions=CORRECTION_VERSIONS_V2,
+    )
+    inputs = CorrectionInputs(
+        document=doc,
+        section=section,
+        analysis=analysis,
+        run=SimpleNamespace(
+            id="run-cov",
+            glossary_snapshot=GlossarySnapshot(entries=(keeper, keeper_of_keys)),
+        ),
+        conditions=SimpleNamespace(
+            id="cond-cov",
+            payload={"schema_version": 1, "versions": {"validators": 3}, "reader_level": "a2"},
+        ),
+        snapshot=snapshot,
+        blocks=section.blocks,
+        results={b1.id: prev},
+        bindings={b1.id: None},
+    )
+    handler = CorrectChapterV2(
+        unit_of_work=SimpleNamespace(transaction=lambda: nullcontext(None)),
+        llm_client=SimpleNamespace(),
+        snapshot=snapshot,
+        validator=make_validator(),
+    )
+    response = ChapterCorrectionResponse(
+        blocks=(
+            CorrectedBlockResponse(
+                block_id=b1.id,
+                translated_text="Хагрид — хранитель ключей в Хогвартсе.",
+                glossary_hints=(),
+                language_notes=(),
+            ),
+        )
+    )
+    fake_tx = SimpleNamespace(
+        work=SimpleNamespace(list_correction_candidates=lambda *a, **kw: ()),
+    )
+    candidates = handler._candidates(fake_tx, inputs, response, allocate_from_db=False)
+    assert len(candidates) == 1
+    assert candidates[0].warnings == ()
+
 
 
 

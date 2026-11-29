@@ -524,7 +524,9 @@ def test_correct_chapter_v2_review_request_includes_block_alias_and_aliases_note
 
     cand_payload, = body["candidates"]
     assert cand_payload["block_id"] == "b1"
-    assert cand_payload["original"] == {"text": b1.text}
+    assert "original" not in cand_payload
+    assert "proposed_result" not in cand_payload
+    assert any(cb["block_id"] == "b1" and cb["text"] == b1.text for cb in body["chapter_blocks"])
     assert "block_id" not in cand_payload["current_result"]
     assert "warnings" not in cand_payload["current_result"]
     assert "content_evidence" not in cand_payload["current_result"]
@@ -536,14 +538,15 @@ def test_correct_chapter_v2_review_request_includes_block_alias_and_aliases_note
             "translated_excerpt": None,
         }
     ]
-    assert cand_payload["proposed_result"]["language_notes"] == [
-        {
-            "source_block_id": "b1",
-            "original_excerpt": "First",
-            "note": "Новая заметка",
-            "translated_excerpt": None,
-        }
-    ]
+    changes_by_path = {item["field_path"]: item for item in cand_payload["changes"]}
+    assert changes_by_path["translated_text"]["after"] == "Первый блок уточнён."
+    assert changes_by_path["language_notes.0.note"] == {
+        "field_path": "language_notes.0.note",
+        "kind": "modified",
+        "diff": "[-Старая-][+Новая+] заметка",
+        "before": "Старая заметка",
+        "after": "Новая заметка",
+    }
     assert b1.id not in request.input_text
     assert b2.id not in request.input_text
 
@@ -1014,7 +1017,11 @@ def test_correction_requests_place_static_chapter_prefix_before_blocks_and_candi
         "chapter_blocks",
     ]
     assert list(json.loads(propose_req.input_text).keys()) == [*expected_prefix_keys, "blocks"]
-    assert list(json.loads(review_req.input_text).keys()) == [*expected_prefix_keys, "candidates"]
+    assert list(json.loads(review_req.input_text).keys()) == [
+        *expected_prefix_keys,
+        "neighbor_translations",
+        "candidates",
+    ]
     assert propose_req.input_text.index('"chapter_blocks":') < propose_req.input_text.index('"blocks":')
     assert review_req.input_text.index('"chapter_blocks":') < review_req.input_text.index('"candidates":')
 
@@ -1532,7 +1539,8 @@ def test_correct_chapter_omits_duplicate_original_and_aliases_plan_ids():
     review_body = json.loads(review_req.input_text)
     assert review_body["candidates"][0]["candidate_id"] == "c1"
     assert review_body["candidates"][0]["current_result"]["fragment_assistances"][0]["difficulty_id"] == "d1"
-    assert review_body["candidates"][0]["proposed_result"]["fragment_assistances"][0]["difficulty_id"] == "d1"
+    assert "proposed_result" not in review_body["candidates"][0]
+    assert "original" not in review_body["candidates"][0]
     assert long_diff_id not in review_req.input_text
     assert long_fact_id not in review_req.input_text
 
@@ -2474,15 +2482,15 @@ def test_llm_block_result_serializes_note_source_block_id_preserving_checksums()
     correct_v2 = CorrectChapterV2(unit_of_work=None, llm_client=None, snapshot=snapshot, validator=None)
     rev_req = correct_v2._review_request(inputs, task, (candidate,))
     rev_body = json.loads(rev_req.input_text)
-    for field_name in ("current_result", "proposed_result"):
-        assert rev_body["candidates"][0][field_name]["language_notes"] == [
-            {
-                "source_block_id": "b1",
-                "original_excerpt": "First",
-                "note": "Заметка.",
-                "translated_excerpt": "Первое",
-            }
-        ]
+    assert "proposed_result" not in rev_body["candidates"][0]
+    assert rev_body["candidates"][0]["current_result"]["language_notes"] == [
+        {
+            "source_block_id": "b1",
+            "original_excerpt": "First",
+            "note": "Заметка.",
+            "translated_excerpt": "Первое",
+        }
+    ]
 
     assert inputs.checksums == checksums_before
     assert inputs.context_sha256 == expected_context_sha
@@ -3363,7 +3371,7 @@ async def test_correct_chapter_v2_batches_candidates_across_groups_and_checks_un
                     candidate_id=cid,
                     proposal_sha256=sha,
                     verdict="needs_human",
-                    error_supported=False,
+                    error_supported=True,
                     evidence_valid=True,
                     minimal=False,
                     no_semantic_loss=True,

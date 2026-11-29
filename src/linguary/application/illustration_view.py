@@ -251,9 +251,14 @@ def _make_pagination(*, offset: int, limit: int, total: int) -> IllustrationPagi
 
 
 def _is_content_section(document: CanonicalDocument, section: DocumentSection) -> bool:
+    is_non_story = getattr(
+        document,
+        "is_non_story_section",
+        getattr(document, "is_front_matter", lambda _s: False),
+    )
     return (
         bool(textual_blocks(section))
-        and not document.is_front_matter(section)
+        and not is_non_story(section)
         and not getattr(section, "is_notes_only", False)
     )
 

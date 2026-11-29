@@ -305,10 +305,16 @@ class ProcessChapter:
                 for d in plan.difficulties
             )
         )
+        is_non_story = getattr(
+            work.document,
+            "is_non_story_section",
+            getattr(work.document, "is_front_matter", lambda _s: False),
+        )
+        pronunciation_enabled = work.pronunciation_help_enabled and not is_non_story(work.section)
         if (
             all_read_as_is
             and not has_uncovered_owned_difficulties
-            and not work.pronunciation_help_enabled
+            and not pronunciation_enabled
         ):
             byr_by_block = (
                 {
@@ -609,7 +615,12 @@ class ProcessChapter:
                 else None
             )
             call = getattr(self, "_call", None)
-            pronunciation_help_enabled = bool(
+            is_non_story = getattr(
+                document,
+                "is_non_story_section",
+                getattr(document, "is_front_matter", lambda _s: False),
+            )
+            pronunciation_help_enabled = not is_non_story(section) and bool(
                 (conditions and conditions.payload.get("pronunciation_help_enabled"))
                 or getattr(call, "_pronunciation_enabled", False)
             )

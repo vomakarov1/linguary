@@ -408,3 +408,130 @@ def test_replace_rejected_glossary_variants_updates_petunya_in_required_points()
         )
         == "Дом Дурсли. К Дурсли пришли. С Дурсли спорили. О Дурсли говорили."
     )
+
+
+@pytest.mark.parametrize(
+    ("decision", "item"),
+    [
+        pytest.param(
+            GlossarySnapshotEntry(
+                source_text="Hagrid",
+                translation="Хагрид",
+                type=ConceptType.PERSON,
+                status=TermStatus.APPROVED,
+                note="В диалогах с Гарри обращение на «вы».",
+            ),
+            "2. Хагрид обращается к Гарри на «ты».",
+            id="ty-contradicts-vy-decision",
+        ),
+        pytest.param(
+            GlossarySnapshotEntry(
+                source_text="Hagrid",
+                translation="Хагрид",
+                type=ConceptType.PERSON,
+                status=TermStatus.APPROVED,
+                note="Обращение на «ты».",
+            ),
+            "2. Хагрид говорит со всеми на вы.",
+            id="vy-contradicts-ty-decision",
+        ),
+        pytest.param(
+            GlossarySnapshotEntry(
+                source_text="Muggle",
+                translation="магл",
+                type=ConceptType.TERM,
+                status=TermStatus.APPROVED,
+            ),
+            "2. Термин Muggle писать с заглавной буквы.",
+            id="uppercase-directive-contradicts-lowercase-decision",
+        ),
+        pytest.param(
+            GlossarySnapshotEntry(
+                source_text="Muggle",
+                translation="магл",
+                type=ConceptType.TERM,
+                status=TermStatus.APPROVED,
+            ),
+            "2. Слово Muggle переводить как «Магл».",
+            id="quoted-uppercase-contradicts-lowercase-decision",
+        ),
+        pytest.param(
+            GlossarySnapshotEntry(
+                source_text="Philosopher's Stone",
+                translation="Философский камень",
+                type=ConceptType.TERM,
+                status=TermStatus.APPROVED,
+            ),
+            "2. Philosopher's Stone писать со строчной буквы.",
+            id="lowercase-directive-contradicts-capitalized-decision",
+        ),
+        pytest.param(
+            GlossarySnapshotEntry(
+                source_text="Philosopher's Stone",
+                translation="Философский камень",
+                type=ConceptType.TERM,
+                status=TermStatus.APPROVED,
+            ),
+            "2. Переводить Philosopher's Stone как «философский камень».",
+            id="quoted-lowercase-contradicts-capitalized-decision",
+        ),
+        pytest.param(
+            GlossarySnapshotEntry(
+                source_text="Philosopher's Stone",
+                translation="Философский камень",
+                type=ConceptType.TERM,
+                status=TermStatus.APPROVED,
+            ),
+            "2. Писать «Философский Камень» — оба слова с заглавной буквы.",
+            id="all-caps-contradicts-sentence-case-decision",
+        ),
+    ],
+)
+def test_instructions_drop_address_register_and_case_contradictions(
+    decision: GlossarySnapshotEntry, item: str
+) -> None:
+    instructions = f"1. Сохранять иронию рассказчика.\n{item}"
+    assert kept(instructions, decision) == "1. Сохранять иронию рассказчика."
+
+
+@pytest.mark.parametrize(
+    ("decision", "item"),
+    [
+        pytest.param(
+            GlossarySnapshotEntry(
+                source_text="Hagrid",
+                translation="Хагрид",
+                type=ConceptType.PERSON,
+                status=TermStatus.APPROVED,
+                note="В диалогах обращение на «вы».",
+            ),
+            "2. Хагрид обращается на «вы».",
+            id="matching-vy-kept",
+        ),
+        pytest.param(
+            GlossarySnapshotEntry(
+                source_text="Muggle",
+                translation="магл",
+                type=ConceptType.TERM,
+                status=TermStatus.APPROVED,
+            ),
+            "2. Термин Muggle писать со строчной буквы, не с заглавной.",
+            id="matching-lowercase-with-negation-kept",
+        ),
+        pytest.param(
+            GlossarySnapshotEntry(
+                source_text="Philosopher's Stone",
+                translation="Философский камень",
+                type=ConceptType.TERM,
+                status=TermStatus.APPROVED,
+            ),
+            "2. Термин «Философский камень» писать с заглавной буквы.",
+            id="matching-capitalized-kept",
+        ),
+    ],
+)
+def test_instructions_keep_matching_address_register_and_case(
+    decision: GlossarySnapshotEntry, item: str
+) -> None:
+    instructions = f"1. Сохранять иронию рассказчика.\n{item}"
+    assert kept(instructions, decision) == instructions

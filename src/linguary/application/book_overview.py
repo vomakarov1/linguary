@@ -798,7 +798,11 @@ def _stage_estimate(
             for section in document.ordered_sections
             if section.id not in analyzed_ids
             and textual_blocks(section)
-            and not document.is_front_matter(section)
+            and not getattr(
+                document,
+                "is_non_story_section",
+                getattr(document, "is_front_matter", lambda _s: False),
+            )(section)
             and not section.is_notes_only
         ]
         section_blocks = [(section, textual_blocks(section)) for section in remaining_sections]
@@ -1228,8 +1232,12 @@ def book_result(
     if document is not None:
         for number, section in selected_sections:
             analysis = analyses_by_section.get(section.id)
-            is_front = document.is_front_matter(section)
-            is_notes_or_front = section.is_notes_only or is_front
+            is_non_story = getattr(
+                document,
+                "is_non_story_section",
+                getattr(document, "is_front_matter", lambda _s: False),
+            )(section)
+            is_notes_or_front = section.is_notes_only or is_non_story
             coverage, unresolved_count = _reading_support_coverage(analysis, section, results,
                 english_help=reading_support['english_help'])
             chapters.append(ResultChapterSummary(
@@ -1282,11 +1290,9 @@ def _prior_pronunciation_hints(
     target_section_ids: set[str],
     pronunciations_by_block: Mapping[str, Sequence],
 ) -> dict[tuple[str, str, str], str]:
-    """Map `(normalized_form, variant, ipa) -> first hint_id` from preceding non-target sections."""
-    from linguary.application.validators.pronunciation import (
-        is_complete_pronunciation_form,
-        pronunciation_identity,
-    )
+    """Map `(lemma_key, variant, display_ipa_bare) -> first hint_id` from preceding non-target sections."""
+    from linguary.application.pronunciation_projection import pronunciation_projection_key
+    from linguary.application.validators.pronunciation import is_complete_pronunciation_form
 
     prior: dict[tuple[str, str, str], str] = {}
     seen_any: set[tuple[str, str, str]] = set()
@@ -1312,8 +1318,7 @@ def _prior_pronunciation_hints(
                 valid_items.append(item)
             valid_items.sort(key=lambda item: (item.anchor.start, item.anchor.end))
             for item in valid_items:
-                norm_form, norm_ipa, variant = pronunciation_identity(item)
-                key = (norm_form, variant, norm_ipa)
+                key = pronunciation_projection_key(item)
                 if in_target:
                     seen_any.add(key)
                 elif key not in seen_any:

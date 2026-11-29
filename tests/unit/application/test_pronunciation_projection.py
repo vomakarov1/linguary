@@ -72,3 +72,27 @@ def test_pronunciation_failure_does_not_restore_partial_word(unavailable):
     selection = PronunciationSelection(unavailable=unavailable,
         unavailable_anchors=() if unavailable else (partial.anchor, whole.anchor))
     assert preserve_unavailable(selection, (partial, whole), texts={'first': 'azorp zorp'}, variant='uk') == (whole,)
+
+
+def test_pronunciation_projection_normalizes_display_ipa_and_matches_initial_seen():
+    from linguary.application.pronunciation_projection import pronunciation_projection_key
+
+    b1 = block('b1', 0, 'The colonel laughed.')
+    colonel = PronunciationAssistance(
+        SourceAnchor('b1', 4, 11, 'colonel'), 'colonel', 'kˈɜːnəl', 'uk', 'h-col',
+        PronunciationEvidence('synthetic', 'v1', 'e-col', 's-1', 'noun', 'colonel', 'kˈɜːnəl', 'Synthetic'),
+    )
+    laughed = PronunciationAssistance(
+        SourceAnchor('b1', 12, 19, 'laughed'), 'laughed', 'lˈɑːfd', 'uk', 'h-laugh',
+        PronunciationEvidence('synthetic', 'v1', 'e-laugh', 's-1', 'verb', 'laughed', 'lˈɑːfd', 'Synthetic'),
+    )
+    projected = project_pronunciations([b1], {'b1': result('b1', colonel, laughed)})
+    assert [(p.quote, p.ipa, p.is_primary) for p in projected] == [
+        ('colonel', '/ˈkɜːnəl/', True),
+        ('laughed', '/lɑːft/', True),
+    ]
+    key = pronunciation_projection_key(colonel)
+    assert key == ('colonel', 'uk', 'ˈkɜːnəl')
+    reprojected = project_pronunciations([b1], {'b1': result('b1', colonel)}, initial_seen={key: 'prior-col'})
+    assert reprojected[0].hint_id == 'prior-col'
+    assert reprojected[0].is_primary is False

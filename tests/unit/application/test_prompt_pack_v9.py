@@ -562,7 +562,7 @@ def test_wp3_analysis_v9_budgets_and_invariants() -> None:
 
     # A2 reader_chapter_summary fixed tense rule & no BYR leak
     assert "reader_chapter_summary" in ped_a2
-    assert "события, случившиеся до текущей сцены, передавай в прошедшем времени" in ped_a2
+    assert "строго в прошедшем времени (Past Simple)" in ped_a2
     assert "без переносов строк (\\n)" in ped_a2
     assert "before_you_read: []" in ped_a2
     assert "BYR" not in ped_a2

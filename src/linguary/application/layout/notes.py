@@ -8,7 +8,7 @@ without one keep their original order after the notes that have one.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from linguary.application.explained_expressions import _same_word, expression_words
@@ -41,6 +41,7 @@ KIND_LABELS: Mapping[str, str | None] = {
     "parody": "Пародия.",
     "vocabulary": None,
 }
+STANDALONE_IPA_LABEL = "Произношение."
 
 _REFERENCE_COLON = "Языковая справка:"
 _REFERENCE = "Языковая справка"
@@ -524,6 +525,8 @@ class LayoutNote:
     marker_end: int | None
     origin: str
     difficulty_kinds: tuple[str, ...]
+    ipa_form: str | None = None
+    is_standalone_ipa: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -539,6 +542,9 @@ class _Draft:
     marker_end: int | None
     origin: str
     anchors: tuple[SourceAnchor, ...] | None
+    ipa_form: str | None = None
+    explicit_labels: tuple[str, ...] = ()
+    is_standalone_ipa: bool = False
 
 
 def block_notes(
@@ -552,6 +558,7 @@ def block_notes(
     suppressed_hint_indices: frozenset[int] = frozenset(),
     stripped_hint_indices: frozenset[int] = frozenset(),
     suppressed_note_indices: frozenset[int] = frozenset(),
+    standalone_ipa_filter: Callable[[PronunciationOccurrence], bool] | None = None,
 ) -> tuple[LayoutNote, ...]:
     """Project help for `block` into notes ordered by marker.
 
@@ -630,7 +637,10 @@ def block_notes(
         drafts.append(
             _assistance_draft(assistance, block.id, known, english_help=english_help)
         )
-    drafts.extend(_pronunciation_draft(item) for item in unmatched)
+    for item in unmatched:
+        if standalone_ipa_filter is not None and not standalone_ipa_filter(item):
+            continue
+        drafts.append(_pronunciation_draft(item))
     notes = [
         note
         for note in _collapse(drafts, plan)
@@ -1201,6 +1211,11 @@ def _hint_draft(
         parts = [translation]
         if kept_note:
             parts.append(kept_note)
+    ipa_form = (
+        None
+        if pronunciation is None or term is None
+        else _mismatching_ipa_form(term, pronunciation.quote)
+    )
     return _Draft(
         label_ids=ids,
         kind_ids=ids,
@@ -1211,7 +1226,20 @@ def _hint_draft(
         marker_end=marker_end,
         origin="glossary_hint",
         anchors=_shared_anchors(ids, known),
+        ipa_form=ipa_form,
     )
+
+
+def _mismatching_ipa_form(term: str, surface_form: str) -> str | None:
+    """Return `surface_form` when it differs from `term` (ignoring a leading `to `)."""
+    quote_text = surface_form.strip()
+    if not quote_text:
+        return None
+    term_folded = term.strip().casefold()
+    base_term = term_folded[3:].strip() if term_folded.startswith("to ") else term_folded
+    if quote_text.casefold() in {term_folded, base_term}:
+        return None
+    return quote_text
 
 
 def _note_draft(
@@ -1278,6 +1306,8 @@ def _pronunciation_draft(item: PronunciationOccurrence) -> _Draft:
         marker_end=item.end,
         origin="pronunciation",
         anchors=None,
+        explicit_labels=(STANDALONE_IPA_LABEL,),
+        is_standalone_ipa=True,
     )
 
 
@@ -2066,20 +2096,74 @@ def _collapse(drafts: Sequence[_Draft], plan: ContentPlan | None) -> list[Layout
     return notes
 
 
+def _strip_duplicate_kind_prefixes(
+    body: tuple[str, ...],
+    labels: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Remove leading `KIND_LABELS` prefix duplicated inside note body (`Речь персонажа: ...`)."""
+    if not body or not labels:
+        return body
+    stems = tuple(
+        dict.fromkeys(
+            label.strip().rstrip(".:").casefold()
+            for label in labels
+            if label and label.strip()
+        )
+    )
+    if not stems:
+        return body
+    cleaned_pieces: list[str] = []
+    for index, raw in enumerate(body):
+        text = raw
+        if index == 0:
+            changed = True
+            while changed:
+                changed = False
+                stripped = text.lstrip()
+                folded = stripped.casefold()
+                for stem in stems:
+                    for sep in (":", "."):
+                        prefix = f"{stem}{sep}"
+                        if folded.startswith(prefix):
+                            rest = stripped[len(prefix) :].lstrip()
+                            if rest:
+                                if "а" <= rest[0] <= "я" or rest[0] == "ё":
+                                    rest = rest[0].upper() + rest[1:]
+                                text = rest
+                                changed = True
+                                break
+                    if changed:
+                        break
+        cleaned_pieces.append(text)
+    return tuple(cleaned_pieces)
+
+
 def _note_from(drafts: Sequence[_Draft], plan: ContentPlan | None) -> LayoutNote:
     """One note. Labels follow plan order; body pieces keep source order."""
     label_ids = [item_id for draft in drafts for item_id in draft.label_ids]
     kind_ids = [item_id for draft in drafts for item_id in draft.kind_ids]
     labels, kinds = _project(label_ids, kind_ids, plan)
+    extra_labels = tuple(
+        dict.fromkeys(
+            label
+            for draft in drafts
+            for label in draft.explicit_labels
+            if label not in labels
+        )
+    )
+    all_labels = (*labels, *extra_labels)
+    raw_body = tuple(piece for draft in drafts for piece in draft.body)
     return LayoutNote(
-        labels=labels,
+        labels=all_labels,
         term=_first(draft.term for draft in drafts),
         ipa=_first(draft.ipa for draft in drafts),
         variant=_first(draft.variant for draft in drafts),
-        body=tuple(piece for draft in drafts for piece in draft.body),
+        body=_strip_duplicate_kind_prefixes(raw_body, all_labels),
         marker_end=_earliest(drafts),
         origin=drafts[0].origin,
         difficulty_kinds=kinds,
+        ipa_form=_first(draft.ipa_form for draft in drafts),
+        is_standalone_ipa=any(draft.is_standalone_ipa for draft in drafts),
     )
 
 
@@ -2101,7 +2185,7 @@ def _project(
         if difficulty.id not in labeled:
             continue
         label = KIND_LABELS.get(difficulty.kind)
-        if label is not None:
+        if label is not None and label not in labels:
             labels.append(label)
     return tuple(labels), tuple(difficulty_kinds)
 

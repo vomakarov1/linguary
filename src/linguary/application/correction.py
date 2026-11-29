@@ -6,6 +6,8 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, fields, replace
 from hashlib import sha256
 import json
+import re
+from typing import Any
 from uuid import uuid4
 
 from linguary.application.block_processing import note_numbering_from_binding
@@ -17,8 +19,9 @@ from linguary.application.context_builder import (
 from linguary.application.correction_dto import CorrectionSnapshot, CorrectionSnapshotV2, parse_correction_snapshot
 from linguary.application.llm_dto import SegmentTranslationResponse
 from linguary.domain import (
-    BlockProcessingResult, BlockTreatment, BookStatus, CanonicalDocument, ChapterAnalysis, DocumentBlock,
-    DocumentSection, DomainError, ProcessingRun, ProcessingTask, TaskStatus, TaskType,
+    BlockProcessingResult, BlockTreatment, BookStatus, CanonicalDocument, ChapterAnalysis,
+    ConceptType, DocumentBlock, DocumentSection, DomainError, ProcessingRun, ProcessingTask,
+    TaskStatus, TaskType, glossary_key,
 )
 from linguary.domain.book_conditions import BookConditions, WorkStateError, thaw
 from linguary.domain.content_plan import canonical_sha
@@ -91,6 +94,111 @@ def translation_covers_anchor(result, anchor, block) -> bool:
     return bool(getattr(result, 'translated_text', None))
 
 
+_HEAD_NOUN_STOP_WORDS = frozenset({
+    'a', 'an', 'the', 'of', 'in', 'on', 'at', 'to', 'for', 'and', 'or', 'by', 'with', 'from',
+})
+_TERM_TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9'’-]*")
+
+
+def _entry_candidate_terms(entry: Any) -> list[str]:
+    if isinstance(entry, Mapping):
+        terms: list[str] = []
+        for key in ('source_text', 'canonical_source_text', 'term', 'original'):
+            value = entry.get(key)
+            if isinstance(value, str) and value.strip():
+                terms.append(value.strip())
+        for list_key in ('surface_forms', 'source_variants', 'variants', 'spellings', 'aliases'):
+            values = entry.get(list_key)
+            if isinstance(values, (list, tuple)):
+                for item in values:
+                    if isinstance(item, str) and item.strip():
+                        terms.append(item.strip())
+                    elif isinstance(item, Mapping):
+                        for subkey in ('source_text', 'text', 'form'):
+                            subval = item.get(subkey)
+                            if isinstance(subval, str) and subval.strip():
+                                terms.append(subval.strip())
+        return terms
+    terms = []
+    source_text = getattr(entry, 'source_text', None)
+    if isinstance(source_text, str) and source_text.strip():
+        terms.append(source_text.strip())
+    aliases = getattr(entry, 'aliases', ()) or ()
+    for alias in aliases:
+        if isinstance(alias, str) and alias.strip():
+            terms.append(alias.strip())
+    return terms
+
+
+def _is_approved_or_locked(entry: Any) -> bool:
+    status = entry.get('status') if isinstance(entry, Mapping) else getattr(entry, 'status', None)
+    value = getattr(status, 'value', status)
+    return value in {'approved', 'locked'}
+
+
+def _matches_head_noun_alias(
+    term: str,
+    text: str,
+    *,
+    entry_type: Any = None,
+) -> bool:
+    if getattr(entry_type, 'value', entry_type) == ConceptType.PERSON.value:
+        return False
+    tokens = _TERM_TOKEN_RE.findall(term)
+    while tokens and tokens[0].casefold() in {'the', 'a', 'an'}:
+        tokens = tokens[1:]
+    if len(tokens) < 2:
+        return False
+    head = tokens[-1]
+    if len(head) < 3 or not head[:1].isupper() or head.casefold() in _HEAD_NOUN_STOP_WORDS:
+        return False
+    return re.search(rf"\b[Tt]he\s+{re.escape(head)}\b", text) is not None
+
+
+def matches_glossary_entry_in_text(
+    entry: Any,
+    text: str,
+    word_stems: set[str],
+    *,
+    normalized_text: str | None = None,
+    allow_head_noun_alias: bool = True,
+) -> bool:
+    """Match a glossary entry (domain object or mapping) against text, including aliases and optional 'the <Head>'."""
+    terms = _entry_candidate_terms(entry)
+    if not terms:
+        return isinstance(entry, Mapping)
+    norm = glossary_key(text) if normalized_text is None else normalized_text
+    if any(
+        _matches_chapter_text(term, text, word_stems, normalized_blocks_text=norm)
+        for term in terms
+    ):
+        return True
+    if allow_head_noun_alias and _is_approved_or_locked(entry):
+        entry_type = entry.get('type') if isinstance(entry, Mapping) else getattr(entry, 'type', None)
+        return any(
+            _matches_head_noun_alias(term, text, entry_type=entry_type)
+            for term in terms
+        )
+    return False
+
+
+def _glossary_snapshot_payload(glossary: Any) -> dict[str, Any]:
+    """Serialize glossary snapshot preserving legacy JSON byte-identity when `aliases` is empty."""
+    return {
+        "entries": [
+            {
+                "source_text": entry.source_text,
+                "translation": entry.translation,
+                "type": entry.type,
+                "status": entry.status,
+                "note": entry.note,
+                **({"aliases": entry.aliases} if entry.aliases else {}),
+            }
+            for entry in glossary.entries
+        ]
+    }
+
+
 def _encoded_json_bytes(value) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
 
@@ -149,9 +257,16 @@ class CorrectionInputs:
         ]
         chapter_text = " ".join(block.text for block in self.section.ordered_blocks)
         word_stems = _extract_word_stems(chapter_text)
+        normalized_chapter_text = glossary_key(chapter_text)
         filtered_entries = tuple(
             entry for entry in self.run.glossary_snapshot.entries
-            if _matches_chapter_text(entry.source_text, chapter_text, word_stems)
+            if matches_glossary_entry_in_text(
+                entry,
+                chapter_text,
+                word_stems,
+                normalized_text=normalized_chapter_text,
+                allow_head_noun_alias=False,
+            )
         )
         filtered_glossary = replace(self.run.glossary_snapshot, entries=filtered_entries)
 
@@ -163,7 +278,7 @@ class CorrectionInputs:
             section_id=self.section.id,
             chapter_blocks=chapter_blocks,
             chapter_analysis=None if self.analysis is None else asdict(self.analysis),
-            run_glossary=asdict(filtered_glossary),
+            run_glossary=_glossary_snapshot_payload(filtered_glossary),
         )
 
         context_bytes = _encoded_json_bytes(context)
@@ -518,10 +633,15 @@ def unchecked_blocks(tx, inputs):
                             or payload.get('manifest', {}).get('bindings', {}).get(check.block_id) != inputs.bindings[check.block_id]
                             or payload.get('manifest', {}).get('input_generations', {}).get(check.block_id) != inputs.input_generations[check.block_id]):
                         continue
-                elif check.basis in {'confirmed', 'human'}:
+                elif check.basis in {'confirmed', 'human', 'rejected'}:
                     candidate = tx.work.get_correction_candidate(check.candidate_id)
+                    expected_states = (
+                        {'auto_applied'}
+                        if check.basis == 'confirmed'
+                        else ({'auto_rejected'} if check.basis == 'rejected' else {'accepted', 'kept'})
+                    )
                     if (candidate is None or not candidate_is_current(tx, inputs, candidate)
-                            or candidate.state not in {'auto_applied', 'accepted', 'kept'}
+                            or candidate.state not in expected_states
                             or candidate.proposal_attempt_id != check.attempt_id):
                         continue
                 else:
@@ -541,7 +661,7 @@ def candidate_is_current(tx, inputs, candidate):
             or candidate.payload.get('context_sha256') != inputs.context_sha256):
         return False
     binding = inputs.bindings[candidate.block_id]
-    if candidate.state in {'awaiting_review', 'awaiting_human', 'kept'}:
+    if candidate.state in {'awaiting_review', 'awaiting_human', 'auto_rejected', 'kept'}:
         return (candidate.input_sha256 == inputs.checksums[candidate.block_id]
                 and thaw(candidate.payload['source_binding']) == binding)
     if candidate.state not in {'auto_applied', 'accepted'} or binding is None:
@@ -557,7 +677,7 @@ def current_correction_candidates(tx, inputs, *, states=None):
     if not isinstance(inputs.snapshot, CorrectionSnapshotV2):
         return ()
     return tuple(c for c in tx.work.list_correction_candidates(inputs.run.id, section_id=inputs.section.id,
-        states=states if states is not None else {'awaiting_review', 'awaiting_human', 'auto_applied', 'accepted', 'kept'})
+        states=states if states is not None else {'awaiting_review', 'awaiting_human', 'auto_applied', 'auto_rejected', 'accepted', 'kept'})
         if candidate_is_current(tx, inputs, c))
 
 
@@ -588,17 +708,22 @@ def _restore_correction_checks(tx, inputs, tasks):
     if not isinstance(inputs.snapshot, CorrectionSnapshotV2):
         return
     candidates = tx.work.list_correction_candidates(inputs.run.id, section_id=inputs.section.id,
-        states={'awaiting_review', 'awaiting_human', 'auto_applied', 'accepted', 'kept'})
+        states={'awaiting_review', 'awaiting_human', 'auto_applied', 'auto_rejected', 'accepted', 'kept'})
     checks = []
     for candidate in candidates:
         if not candidate_is_current(tx, inputs, candidate):
             if candidate.state != 'stale':
                 tx.work.stale_correction_candidates(inputs.run.id, candidate_ids=(candidate.candidate_id,))
             continue
-        if candidate.state in {'auto_applied', 'accepted', 'kept'}:
+        if candidate.state in {'auto_applied', 'auto_rejected', 'accepted', 'kept'}:
+            basis = (
+                'confirmed'
+                if candidate.state == 'auto_applied'
+                else ('rejected' if candidate.state == 'auto_rejected' else 'human')
+            )
             checks.append(CorrectionCheck(inputs.run.id, candidate.block_id, inputs.section.id,
                 inputs.checksums[candidate.block_id], candidate.proposal_attempt_id,
-                'confirmed' if candidate.state == 'auto_applied' else 'human', candidate.candidate_id))
+                basis, candidate.candidate_id))
     for task in tasks:
         if task.task_type != TaskType.CHAPTER_CORRECTION or task.scope_id != inputs.section.id:
             continue
@@ -697,9 +822,14 @@ def correction_coverage_complete(
         document = tx.documents.get(book_id)
     if document is None:
         return False
+    is_non_story = getattr(
+        document,
+        "is_non_story_section",
+        getattr(document, "is_front_matter", lambda _s: False),
+    )
     sections = tuple(
         section for section in document.ordered_sections
-        if not document.is_front_matter(section) and not section.is_notes_only
+        if not is_non_story(section) and not section.is_notes_only
     )
     if not sections:
         return True
@@ -781,9 +911,14 @@ def reconcile_corrections(tx, book_id, *, section_id: str | None = None):
     document = tx.documents.get(book_id)
     if document is None:
         return ()
+    is_non_story = getattr(
+        document,
+        "is_non_story_section",
+        getattr(document, "is_front_matter", lambda _s: False),
+    )
     sections = tuple(
         section for section in document.ordered_sections
-        if not document.is_front_matter(section) and not section.is_notes_only
+        if not is_non_story(section) and not section.is_notes_only
     )
     if effective_section_id is not None:
         matched = tuple(section for section in sections if section.id == effective_section_id)

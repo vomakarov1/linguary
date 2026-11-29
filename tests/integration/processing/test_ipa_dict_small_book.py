@@ -29,6 +29,10 @@ EXPECTED = {
     'uk': {'colonel': 'kˈɜːnəl', 'queue': 'kjˈuː', 'quay': 'kˈiː'},
     'us': {'colonel': 'ˈkɝnəɫ', 'queue': 'ˈkju'},
 }
+EXPECTED_DISPLAY = {
+    'uk': {'colonel': '/ˈkɜːnəl/', 'queue': '/kjuː/', 'quay': '/kiː/'},
+    'us': {'colonel': '/ˈkɝnəl/', 'queue': '/kju/'},
+}
 
 
 def _candidates(text):
@@ -90,7 +94,8 @@ async def _assert_small_book(tmp_path, monkeypatch, variant):
                 assert archive['body']['result']['pronunciation_assistances'] == [asdict(item) for item in result.pronunciation_assistances]
         projected = project_pronunciations(blocks, stored)
         expected = EXPECTED[variant]
-        assert {item.quote: item.ipa for item in projected} == expected
+        expected_display = EXPECTED_DISPLAY[variant]
+        assert {item.quote: item.ipa for item in projected} == expected_display
         assert len(projected) == (5 if variant == 'uk' else 4)
         assert all(item.variant == variant and item.quote not in ('read', 'the', 'Xyzzy') for item in projected)
         queues = [item for item in projected if item.quote == 'queue']
@@ -122,10 +127,17 @@ async def _assert_small_book(tmp_path, monkeypatch, variant):
             provenance, = [json.loads(archive.read(name)) for name in archive.namelist() if name.endswith('pronunciation-sources.json')]
         references = [node for root in roots for node in root.iter() if 'lg-ref' in (node.get('class') or '').split()]
         notes = [node for root in roots for node in root.iter() if 'lg-ipa' in (node.get('class') or '').split()]
-        assert len(references) == len(projected) and len(notes) == len(projected)
+        # Standalone IPA deduplicates repeated lemmas (`queue` shown once across the book).
+        assert len(references) == len(expected) and len(notes) == len(expected)
         assert sum(node.get('{http://www.idpf.org/2007/ops}type') == 'backlink' for root in roots for node in root.iter()) == 0
+        assert provenance['schema_version'] == 2
         assert {entry['form']: entry['ipa'] for entry in provenance['entries']} == expected
-        assert all(entry['license_id'] == ('GPL-3.0' if variant == 'uk' else 'MIT') for entry in provenance['entries'])
+        assert {entry['form']: entry['display_ipa'] for entry in provenance['entries']} == expected_display
+        sources = provenance['sources']
+        assert all(
+            sources[entry['source_idx']]['license_id'] == ('GPL-3.0' if variant == 'uk' else 'MIT')
+            for entry in provenance['entries']
+        )
         for request in fake.requests:
             outgoing = request.instructions + request.input_text
             assert SOURCE_VERSION not in outgoing and 'raw.githubusercontent.com' not in outgoing

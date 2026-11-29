@@ -46,14 +46,19 @@ from linguary.web.schemas import ResultBlockResponse
 
 
 def _plain_source(node) -> str:
-    """Reading-unit source with marker links removed and line breaks kept."""
+    """Reading-unit source with marker links and separators removed and line breaks kept."""
     parts: list[str] = []
     if node.text:
         parts.append(node.text)
     for child in node:
+        classes = (child.get("class") or "").split()
         if child.tag == "br":
             parts.append("\n")
-        elif child.tag != "a" or "lg-ref" not in (child.get("class") or "").split():
+        elif child.tag == "a" and "lg-ref" in classes:
+            pass
+        elif child.tag == "sup" and "lg-ref-sep" in classes:
+            pass
+        else:
             parts.append(_plain_source(child))
         if child.tail:
             parts.append(child.tail)
@@ -795,9 +800,11 @@ def test_result_api_returns_units_per_block(client: TestClient, application: App
             "labels": [],
             "term": None,
             "ipa": None,
+            "ipa_form": None,
             "variant": None,
             "body": ["Пояснение."],
             "marker_end": hello + len("hello"),
+            "is_standalone_ipa": False,
         }],
         "continues": False,
         "ends_paragraph": True,
@@ -1327,10 +1334,11 @@ def test_pronunciation_groups_refresh_restores_each_blocks_own_ipa_note(client, 
         tx.results.replace_results(scenario.run_id, list(results))
     after = _groups_tree(client, scenario)
     notes = after.xpath('.//span[@class="lg-ipa"]')
-    assert len(notes) == 2
+    # Restoring chapter 1 makes chapter 1 the single book-wide standalone IPA for `zorp`.
+    assert len(notes) == 1
     assert not after.xpath('.//a[@class="pronunciation-repeat"]')
     assert [note.xpath('ancestor::article')[0].get('id') for note in notes] == [
-        f'block-{scenario.block_ids()[0]}', f'block-{scenario.block_ids(1)[0]}',
+        f'block-{scenario.block_ids()[0]}',
     ]
 
 
@@ -1347,10 +1355,10 @@ def test_pronunciation_groups_refresh_shows_a_changed_ipa_on_its_own_note(client
             updated.append(result)
         tx.results.replace_results(scenario.run_id, updated)
     after = _groups_tree(client, scenario)
-    assert len(after.xpath('.//span[@class="lg-ipa"]')) == 2
-    assert len(set(after.xpath('//ol[@class="lg-notes"]/li/@id'))) == 2
+    # Book-wide lemma deduplication keeps chapter 1's updated IPA note for `zorp`.
+    assert len(after.xpath('.//span[@class="lg-ipa"]')) == 1
     assert not after.xpath('.//a[@class="pronunciation-repeat"]')
-    assert '/zɒp/' in after.text_content() and '/zɔːp/' in after.text_content()
+    assert '/zɒp/' in after.text_content()
 
 
 def test_result_groups_fragment_keeps_group_members_and_tasks(client, application):
@@ -2311,8 +2319,8 @@ def test_pending_corrections_filter_recomputes_primary_pronunciations_and_preser
         headers={"accept": "text/html"},
     )
     assert filtered_html.status_code == 200
-    assert filtered_html.text.count('class="lg-ipa"') == 2
-    assert "/ˈkɜː.nəl/" in filtered_html.text
+    # Chapter 1 already showed standalone `colonel`, so chapter 2 repeats are deduplicated in HTML layout.
+    assert filtered_html.text.count('class="lg-ipa"') == 0
     assert 'class="pronunciation-repeat"' not in filtered_html.text
     assert "ph-ch2-colonel" not in filtered_html.text
     assert "ph-ch1-colonel" not in filtered_html.text

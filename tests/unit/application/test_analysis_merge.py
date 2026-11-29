@@ -5171,11 +5171,11 @@ def test_select_staged_a2_summary_excludes_ubiquitous_stems_and_splits_abbreviat
     )
 
 
-def test_merged_instructions_deduplicates_canonical_english_terms_and_caps_at_20() -> None:
-    """Same English term deduplicates only when register and polarity match; result is capped at 20 items."""
+def test_merged_instructions_deduplicates_canonical_english_terms_and_caps_at_12() -> None:
+    """Same English term deduplicates only when register and polarity match; result is capped at 12 items."""
     from linguary.application.analysis_merge import MAX_MERGED_INSTRUCTIONS
 
-    assert MAX_MERGED_INSTRUCTIONS == 20
+    assert MAX_MERGED_INSTRUCTIONS == 12
 
     expected = block_ids(4)
     merged = merge(
@@ -5239,9 +5239,9 @@ def test_merged_instructions_deduplicates_canonical_english_terms_and_caps_at_20
         expected=expected[:1],
     )
     capped_lines = capped.translation_instructions.splitlines()
-    assert len(capped_lines) == 20
+    assert len(capped_lines) == 12
     assert capped_lines[0] == "1. Образ «альбом» передавать с мягкой интонацией."
-    assert capped_lines[-1] == "20. Образ «фонарь» передавать с мягкой интонацией."
+    assert capped_lines[-1] == "12. Образ «море» передавать с мягкой интонацией."
 
 
 def test_edge_apostrophe_dialect_regex_in_stoplist_and_dialogue_needs_translation() -> None:

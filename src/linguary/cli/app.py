@@ -91,19 +91,31 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _parser() -> argparse.ArgumentParser:
     """Command-line argument parser."""
-    reader_parent = argparse.ArgumentParser(add_help=False)
-    reader_parent.add_argument(
+    common_parent = argparse.ArgumentParser(add_help=False)
+    common_parent.add_argument(
+        "--config",
+        default=argparse.SUPPRESS,
+        help="path to TOML configuration file",
+    )
+    common_parent.add_argument(
         "--reader-level",
         choices=sorted(SUPPORTED_READER_LEVELS),
+        default=argparse.SUPPRESS,
         help="reader level (a2, b1, b2, c1)",
     )
 
-    parser = argparse.ArgumentParser(prog="linguary", parents=[reader_parent])
-    parser.add_argument("--config", help="path to TOML configuration file")
+    parser = argparse.ArgumentParser(prog="linguary")
+    parser.add_argument("--config", default=None, help="path to TOML configuration file")
+    parser.add_argument(
+        "--reader-level",
+        choices=sorted(SUPPORTED_READER_LEVELS),
+        default=None,
+        help="reader level (a2, b1, b2, c1)",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     serve = subparsers.add_parser(
-        "serve", parents=[reader_parent], help="run local Web UI"
+        "serve", parents=[common_parent], help="run local Web UI"
     )
     serve.add_argument(
         "--reload",
@@ -113,12 +125,19 @@ def _parser() -> argparse.ArgumentParser:
     serve.set_defaults(handler=_serve)
 
     doctor = subparsers.add_parser(
-        "doctor", parents=[reader_parent], help="check local configuration"
+        "doctor", parents=[common_parent], help="check local configuration"
     )
     doctor.set_defaults(handler=_doctor)
 
+    status = subparsers.add_parser(
+        "status", parents=[common_parent], help="show book status and task progress"
+    )
+    status.add_argument("book_id")
+    status.add_argument("--json", dest="json_output", action="store_true")
+    status.set_defaults(handler=_status)
+
     import_book = subparsers.add_parser(
-        "import", parents=[reader_parent], help="import EPUB and enqueue import task"
+        "import", parents=[common_parent], help="import EPUB and enqueue import task"
     )
     import_book.add_argument("epub", help="path to EPUB file")
     import_book.add_argument("--book-id", help="book identifier")
@@ -127,7 +146,7 @@ def _parser() -> argparse.ArgumentParser:
     import_book.set_defaults(handler=_import)
 
     analyze = subparsers.add_parser(
-        "analyze", parents=[reader_parent], help="enqueue book analysis tasks"
+        "analyze", parents=[common_parent], help="enqueue book analysis tasks"
     )
     analyze.add_argument("book_id")
     analyze.add_argument(
@@ -160,26 +179,26 @@ def _parser() -> argparse.ArgumentParser:
     analyze.set_defaults(handler=_analyze)
 
     process = subparsers.add_parser(
-        "process", parents=[reader_parent], help="enqueue book processing tasks"
+        "process", parents=[common_parent], help="enqueue book processing tasks"
     )
     process.add_argument("book_id")
     process.set_defaults(handler=_process)
 
     pause = subparsers.add_parser(
-        "pause", parents=[reader_parent], help="pause claiming queued tasks for a book"
+        "pause", parents=[common_parent], help="pause claiming queued tasks for a book"
     )
     pause.add_argument("book_id")
     pause.set_defaults(handler=_pause)
 
     resume = subparsers.add_parser(
-        "resume", parents=[reader_parent], help="resume claiming queued tasks for a book"
+        "resume", parents=[common_parent], help="resume claiming queued tasks for a book"
     )
     resume.add_argument("book_id")
     resume.set_defaults(handler=_resume)
 
     restart_translation = subparsers.add_parser(
         "restart-translation",
-        parents=[reader_parent],
+        parents=[common_parent],
         help="restart unfinished scopes of a translation recovery root",
     )
     restart_translation.add_argument("book_id")
@@ -198,13 +217,13 @@ def _parser() -> argparse.ArgumentParser:
     restart_translation.set_defaults(handler=_restart_translation)
 
     worker = subparsers.add_parser(
-        "worker", parents=[reader_parent], help="execute local task queue"
+        "worker", parents=[common_parent], help="execute local task queue"
     )
     worker.add_argument("--once", action="store_true", help="drain queue and exit")
     worker.set_defaults(handler=_worker)
 
     retry = subparsers.add_parser(
-        "retry", parents=[reader_parent], help="retry failed task"
+        "retry", parents=[common_parent], help="retry failed task"
     )
     retry.add_argument("task_id")
     retry.add_argument(
@@ -220,7 +239,7 @@ def _parser() -> argparse.ArgumentParser:
     retry.set_defaults(handler=_retry)
 
     export = subparsers.add_parser(
-        "export", parents=[reader_parent], help="assemble book EPUB"
+        "export", parents=[common_parent], help="assemble book EPUB"
     )
     export.add_argument("book_id")
     export.add_argument("--output", required=True, help="output EPUB file path")
@@ -238,11 +257,11 @@ def _parser() -> argparse.ArgumentParser:
     export.set_defaults(handler=_export)
 
     glossary = subparsers.add_parser(
-        "glossary", parents=[reader_parent], help="inspect and approve book glossary items"
+        "glossary", parents=[common_parent], help="inspect and approve book glossary items"
     )
     glossary_actions = glossary.add_subparsers(dest="glossary_action", required=True)
     glossary_list = glossary_actions.add_parser(
-        "list", parents=[reader_parent], help="list glossary review items"
+        "list", parents=[common_parent], help="list glossary review items"
     )
     glossary_list.add_argument("book_id")
     glossary_list.add_argument(
@@ -255,7 +274,7 @@ def _parser() -> argparse.ArgumentParser:
 
     glossary_accept_all = glossary_actions.add_parser(
         "accept-all",
-        parents=[reader_parent],
+        parents=[common_parent],
         help="accept all unresolved glossary items requiring review",
     )
     glossary_accept_all.add_argument("book_id")
@@ -263,11 +282,11 @@ def _parser() -> argparse.ArgumentParser:
     glossary_accept_all.set_defaults(handler=_glossary_accept_all)
 
     corrections = subparsers.add_parser(
-        "corrections", parents=[reader_parent], help="inspect and resolve chapter correction candidates"
+        "corrections", parents=[common_parent], help="inspect and resolve chapter correction candidates"
     )
     corrections_actions = corrections.add_subparsers(dest="corrections_action", required=True)
     corrections_list = corrections_actions.add_parser(
-        "list", parents=[reader_parent], help="list correction candidates for active run"
+        "list", parents=[common_parent], help="list correction candidates for active run"
     )
     corrections_list.add_argument("book_id")
     corrections_list.add_argument(
@@ -280,7 +299,7 @@ def _parser() -> argparse.ArgumentParser:
 
     corrections_resolve = corrections_actions.add_parser(
         "resolve",
-        parents=[reader_parent],
+        parents=[common_parent],
         help="accept or keep a correction candidate awaiting human review",
     )
     corrections_resolve.add_argument("book_id")
@@ -296,27 +315,31 @@ def _parser() -> argparse.ArgumentParser:
     corrections_resolve.add_argument("--input-sha256", default=None)
     corrections_resolve.add_argument("--json", dest="json_output", action="store_true")
     corrections_resolve.set_defaults(handler=_corrections_resolve)
-    diagnostics = subparsers.add_parser('diagnostics', help='local diagnostic metadata and bodies')
-    actions = diagnostics.add_subparsers(dest='diagnostics_action', required=True)
-    for action in ('list', 'show', 'purge'):
-        command = actions.add_parser(action)
-        command.add_argument('book_id')
-        if action == 'show':
-            command.add_argument('call_id')
-        if action == 'purge':
-            command.add_argument('--call-id')
+    diagnostics = subparsers.add_parser(
+        "diagnostics",
+        parents=[common_parent],
+        help="local diagnostic metadata and bodies",
+    )
+    actions = diagnostics.add_subparsers(dest="diagnostics_action", required=True)
+    for action in ("list", "show", "purge"):
+        command = actions.add_parser(action, parents=[common_parent])
+        command.add_argument("book_id")
+        if action == "show":
+            command.add_argument("call_id")
+        if action == "purge":
+            command.add_argument("--call-id")
         command.set_defaults(handler=_diagnostics)
 
     illustrations = subparsers.add_parser(
         "illustrations",
-        parents=[reader_parent],
+        parents=[common_parent],
         help="optional book illustration prompt preparation",
     )
     ill_actions = illustrations.add_subparsers(dest="illustrations_action", required=True)
 
     ill_settings = ill_actions.add_parser(
         "settings",
-        parents=[reader_parent],
+        parents=[common_parent],
         help="update book illustration settings without starting preparation",
     )
     ill_settings.add_argument("book_id")
@@ -332,7 +355,7 @@ def _parser() -> argparse.ArgumentParser:
 
     ill_prepare = ill_actions.add_parser(
         "prepare",
-        parents=[reader_parent],
+        parents=[common_parent],
         help="start or expand illustration preparation for a book or chapter",
     )
     ill_prepare.add_argument("book_id")
@@ -345,7 +368,7 @@ def _parser() -> argparse.ArgumentParser:
 
     ill_retry = ill_actions.add_parser(
         "retry",
-        parents=[reader_parent],
+        parents=[common_parent],
         help="retry failed retryable scopes of the active illustration generation",
     )
     ill_retry.add_argument("book_id")
@@ -357,7 +380,7 @@ def _parser() -> argparse.ArgumentParser:
 
     ill_status = ill_actions.add_parser(
         "status",
-        parents=[reader_parent],
+        parents=[common_parent],
         help="show book illustration preparation status",
     )
     ill_status.add_argument("book_id")
@@ -369,7 +392,7 @@ def _parser() -> argparse.ArgumentParser:
 
     ill_show = ill_actions.add_parser(
         "show",
-        parents=[reader_parent],
+        parents=[common_parent],
         help="show illustration prompts for a single chapter",
     )
     ill_show.add_argument("book_id")
@@ -380,7 +403,7 @@ def _parser() -> argparse.ArgumentParser:
 
     ill_registry = ill_actions.add_parser(
         "registry",
-        parents=[reader_parent],
+        parents=[common_parent],
         help="show read-only book illustration registry entries",
     )
     ill_registry.add_argument("book_id")
@@ -447,6 +470,80 @@ def _doctor(args: argparse.Namespace) -> int:
         print(f"Database: {application.paths.database_path}")
         print(f"Server: {application.settings.server.base_url}")
         print(f"Reader level: {application.settings.reading.normalized_level}")
+        return 0
+    finally:
+        asyncio.run(application.aclose())
+
+
+def _status(args: argparse.Namespace) -> int:
+    """Print concise book status, section progress, tasks, corrections, and warnings."""
+    application = _application(args)
+    try:
+        overview = book_overview(application.unit_of_work, args.book_id)
+        with application.unit_of_work.read_transaction() as tx:
+            tasks = tx.tasks.list_for_book(args.book_id)
+        tasks_by_type_and_status: dict[str, dict[str, int]] = {}
+        tasks_by_status: dict[str, int] = {}
+        for task in tasks:
+            type_bucket = tasks_by_type_and_status.setdefault(task.task_type.value, {})
+            status_key = task.status.value
+            type_bucket[status_key] = type_bucket.get(status_key, 0) + 1
+            tasks_by_status[status_key] = tasks_by_status.get(status_key, 0) + 1
+        tasks_summary = {
+            task_type: dict(sorted(counts.items()))
+            for task_type, counts in sorted(tasks_by_type_and_status.items())
+        }
+        sorted_by_status = dict(sorted(tasks_by_status.items()))
+        title = overview.book.metadata.title
+        if getattr(args, "json_output", False):
+            payload = {
+                "book_id": overview.book.id,
+                "title": title,
+                "status": overview.book.status.value,
+                "paused": overview.is_paused,
+                "pause_requested": overview.pause_requested,
+                "epub_ready": overview.epub_ready,
+                "sections": {
+                    "analyzed": overview.progress.analyzed_sections,
+                    "total": overview.progress.total_sections,
+                },
+                "blocks": {
+                    "processed": overview.progress.processed_blocks,
+                    "planned": overview.progress.planned_blocks,
+                    "percent_complete": overview.progress.percent_complete,
+                },
+                "tasks": tasks_summary,
+                "tasks_by_status": sorted_by_status,
+                "pending_tasks": overview.progress.pending_tasks,
+                "running_tasks": overview.progress.running_tasks,
+                "failed_tasks": len(overview.progress.failures),
+                "awaiting_human": overview.pending_corrections,
+                "warnings": overview.warning_count,
+            }
+            print(json.dumps(payload, ensure_ascii=False))
+            return 0
+        print(f"Book: {overview.book.id}")
+        print(f"Title: {title}")
+        print(f"Status: {overview.book.status.value}")
+        if overview.is_paused or overview.pause_requested:
+            print(f"Paused: {overview.is_paused} (requested: {overview.pause_requested})")
+        print(
+            f"Sections: {overview.progress.analyzed_sections}/{overview.progress.total_sections}"
+        )
+        print(
+            f"Blocks: {overview.progress.processed_blocks}/{overview.progress.planned_blocks} "
+            f"({overview.progress.percent_complete}%)"
+        )
+        print(f"Awaiting human: {overview.pending_corrections}")
+        print(f"Warnings: {overview.warning_count}")
+        print(f"EPUB ready: {overview.epub_ready}")
+        if tasks_summary:
+            print("Tasks:")
+            for task_type, counts in tasks_summary.items():
+                counts_text = ", ".join(f"{st}={cnt}" for st, cnt in counts.items())
+                print(f"- {task_type}: {counts_text}")
+        else:
+            print("Tasks: none")
         return 0
     finally:
         asyncio.run(application.aclose())

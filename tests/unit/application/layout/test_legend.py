@@ -29,7 +29,7 @@ _IPA = (
     "UK и US — британское и американское произношение. Ключ к знакам — на следующей странице."
 )
 _SPEAKERS = "В примечании «Говорит …» — кто произносит реплику, если она дана без перевода."
-_POEM = "Перевод стихов в книге — подстрочный, без рифмы: он передаёт смысл каждой строки."
+_POEM = "Стихи и песни в книге переведены цельными строками с сохранением смысла и живого ритма оригинала."
 _LABELS = (
     "Игра слов.",
     "Ложный друг.",
@@ -43,20 +43,20 @@ _SECTIONS = (
     ("before_you_read", "«Before You Read» — трудные места главы"),
 )
 _MOCKUP_SIGNS = (
-    ("ˈ", "/ˈweɪskəʊt/", "ударение на следующем слоге"),
+    ("ˈ", "about /əˈbaʊt/", "ударение на следующем слоге"),
     ("ː", "see /siː/", "звук долгий"),
     ("ɪ", "sit /sɪt/", "краткий, между «и» и «ы»"),
     ("æ", "cat /kæt/", "между «э» и «а», рот открыт шире"),
     ("ʌ", "cup /kʌp/", "краткое «а»"),
     ("ɜː", "bird /bɜːd/", "похоже на «ё» без «й», губы не округлять"),
     ("ə", "about /əˈbaʊt/", "безударный неясный звук"),
-    ("eɪ", "tale /teɪl/", "«эй»"),
+    ("eɪ", "day /deɪ/", "«эй»"),
     ("əʊ", "go /ɡəʊ/ (UK)", "от неясного звука к «у»; в US — /oʊ/"),
     ("θ", "think /θɪŋk/", "глухой: кончик языка между зубами"),
     ("ð", "this /ðɪs/", "то же, но звонкий"),
     ("ŋ", "sing /sɪŋ/", "«н» задней частью языка, без «г»"),
     ("w", "well /wel/", "губы трубочкой, краткое «у»"),
-    ("tʃ", "Cheshire /ˈtʃeʃə/", "твёрдое «ч»"),
+    ("tʃ", "chair /tʃeə/", "твёрдое «ч»"),
 )
 
 
@@ -135,7 +135,7 @@ def test_multichar_symbols_matched_greedily() -> None:
     assert "e" not in _symbols(["/teɪl/"])
     assert "ɪ" not in _symbols(["/teɪl/"])
     assert _symbols(["/bɜːd/"]) == ("ɜː",)
-    assert _symbols(["/ɡəʊ/"]) == ("əʊ",)
+    assert _symbols(["/ɡəʊ/"]) == ("əʊ", "ɡ")
     assert "ʊ" not in _symbols(["/əˈbaʊt/"])
     assert "aʊ" in _symbols(["/əˈbaʊt/"])
     assert _symbols(["/maɪ/"]) == ("aɪ",)
@@ -143,11 +143,11 @@ def test_multichar_symbols_matched_greedily() -> None:
     assert "ɪ" not in _symbols(["/nɪə/"])
     assert "ə" not in _symbols(["/nɪə/"])
 
-    both = _symbols(["/teɪl/", "/sɪt/", "/siː/"])
-    assert "eɪ" in both and "ɪ" in both and "ː" in both and "t" in both
+    both = _symbols(["/teɪl/", "/sɪt/", "/siː/", "/eː/"])
+    assert "eɪ" in both and "ɪ" in both and "iː" in both and "ː" in both and "t" in both
     assert both.index("eɪ") < both.index("ɪ")
     assert both.index("eɪ") < both.index("ː")
-    combined = _symbols(["/bɜːd siː/"])
+    combined = _symbols(["/bɜːd eː/"])
     assert combined.index("ɜː") < combined.index("ː")
     assert _symbols(["xɪ"]) == ("ɪ",)
 
@@ -297,3 +297,42 @@ def test_legend_label_punctuation_section_period_and_fades_translation() -> None
     assert "Старайтесь сначала прочитать абзац оригинала целиком" in lines[1]
     assert legend_lines(_features(fades_translation=True)) == ()
     assert legend_lines(_features(fades_translation=False)) == ()
+
+
+def test_legend_honest_ipa_variants_and_standalone_ipa_description() -> None:
+    """Legend reports only actual IPA variants (UK/US) and explains standalone `Произношение.` notes."""
+    uk_only = legend_lines(
+        LayoutFeatures(
+            has_translation=False,
+            has_notes=False,
+            labels=frozenset(),
+            has_ipa=True,
+            has_poems=False,
+            has_speakers=False,
+            sections=frozenset(),
+            ipa_variants=frozenset({"uk"}),
+            has_standalone_ipa=True,
+        )
+    )
+    assert len(uk_only) == 2
+    assert "UK — британское произношение." in uk_only[1]
+    assert "US" not in uk_only[1]
+    assert "Произношение." in uk_only[1]
+    assert "Ключ к знакам — на следующей странице." in uk_only[1]
+
+    us_only = legend_lines(
+        LayoutFeatures(
+            has_translation=False,
+            has_notes=False,
+            labels=frozenset(),
+            has_ipa=True,
+            has_poems=False,
+            has_speakers=False,
+            sections=frozenset(),
+            ipa_variants=frozenset({"us"}),
+            has_standalone_ipa=False,
+        )
+    )
+    assert "US — американское произношение." in us_only[1]
+    assert "UK" not in us_only[1]
+    assert "Произношение." not in us_only[1]

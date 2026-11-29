@@ -673,22 +673,15 @@ def _matches_initials_in_text(
     return False
 
 
-def _matches_chapter_text(
+def _matches_single_term_in_text(
     term_source: str,
     blocks_text: str,
     word_stems: set[str],
-    *,
-    normalized_blocks_text: str | None = None,
+    haystack: str,
 ) -> bool:
-    """Checks whether a glossary term or candidate appears in the chapter text (P2.T2, AC-006)."""
     key = glossary_key(term_source)
     if not key:
         return False
-    haystack = (
-        glossary_key(blocks_text)
-        if normalized_blocks_text is None
-        else normalized_blocks_text
-    )
     if key in haystack:
         return True
     term_words = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", term_source.casefold())
@@ -701,6 +694,28 @@ def _matches_chapter_text(
     ):
         return True
     return _matches_initials_in_text(significant_words, blocks_text, word_stems)
+
+
+def _matches_chapter_text(
+    term_source: str,
+    blocks_text: str,
+    word_stems: set[str],
+    *,
+    normalized_blocks_text: str | None = None,
+    aliases: Sequence[str] = (),
+) -> bool:
+    """Checks whether a glossary term (or any of its aliases) appears in the chapter text (P2.T2, AC-006)."""
+    haystack = (
+        glossary_key(blocks_text)
+        if normalized_blocks_text is None
+        else normalized_blocks_text
+    )
+    if _matches_single_term_in_text(term_source, blocks_text, word_stems, haystack):
+        return True
+    return any(
+        _matches_single_term_in_text(alias, blocks_text, word_stems, haystack)
+        for alias in aliases
+    )
 
 
 class ContextBuilder:
@@ -807,7 +822,11 @@ class ContextBuilder:
                 f'а в chapter_summary верни нейтральный заголовок части на языке оригинала '
                 f'({document.source_language}) без выдумывания сюжета.'
             )
-        elif document.is_front_matter(section) or section.is_notes_only:
+        elif getattr(
+            document,
+            "is_non_story_section",
+            getattr(document, "is_front_matter", lambda _s: False),
+        )(section) or section.is_notes_only:
             dynamic_notes.append('Это служебный раздел: верни scenes=[].')
         if fragment is not None and fragment_count > 1:
             dynamic_notes.append(
@@ -885,12 +904,19 @@ class ContextBuilder:
             pedagogical=True,
             extra_match_text=narrative_summary)
         aliases_by_block_id = {b_id: alias for alias, b_id in context.block_ids_by_alias.items()}
-        accepted = '\n\nПринятый повествовательный анализ:\n' + json.dumps(
-            dict(
-                chapter_summary=narrative_summary,
-                context_facts=_pedagogical_context_facts(context_facts, aliases_by_block_id),
-            ),
-            ensure_ascii=False, sort_keys=True)
+        accepted = (
+            '\n\nПринятый повествовательный анализ '
+            '(context_facts: b=блок, kind=тип, cert=уверенность, val=значение, q=цитата, joint=связанные блоки):\n'
+            + json.dumps(
+                dict(
+                    chapter_summary=narrative_summary,
+                    context_facts=_pedagogical_context_facts(context_facts, aliases_by_block_id),
+                ),
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(',', ':'),
+            )
+        )
         cleaned_narrative_instructions = narrative_instructions.strip()
         if cleaned_narrative_instructions:
             accepted += f'\nУказания переводчику:\n{cleaned_narrative_instructions}'
@@ -1380,6 +1406,7 @@ class ContextBuilder:
                 target_text,
                 word_stems,
                 normalized_blocks_text=normalized_target_text,
+                aliases=entry.aliases,
             )
         )
         filtered_suggested = self._suggested_entries(
@@ -1469,7 +1496,11 @@ class ContextBuilder:
             current_idx = next((i for i, s in enumerate(ordered) if s.id == section.id), None)
             if current_idx is not None and current_idx > 0:
                 for prev_sec in reversed(ordered[:current_idx]):
-                    if not prev_sec.is_notes_only and not document.is_front_matter(prev_sec):
+                    if not prev_sec.is_notes_only and not getattr(
+                        document,
+                        "is_non_story_section",
+                        getattr(document, "is_front_matter", lambda _s: False),
+                    )(prev_sec):
                         prev_blocks = textual_blocks(prev_sec)
                         if prev_blocks:
                             extra = list(prev_blocks[-needed:])
@@ -1521,6 +1552,7 @@ class ContextBuilder:
                     blocks_text,
                     word_stems,
                     normalized_blocks_text=normalized_blocks_text,
+                    aliases=entry.aliases,
                 )
             )
         return suggested[: self._max_accumulated_candidates]
@@ -2986,20 +3018,22 @@ def _pedagogical_context_facts(
     aliases_by_block_id: Mapping[str, str],
 ) -> list[dict[str, object]]:
     facts: list[dict[str, object]] = []
-    related: dict[str, str] = {}
     for fact in context_facts:
-        if fact.subject_anchor.block_id not in aliases_by_block_id:
+        block_alias = aliases_by_block_id.get(fact.subject_anchor.block_id)
+        if block_alias is None:
             continue
-        value = fact.to_dict()
-        value["id"] = f"f{len(facts) + 1}"
-        for anchor in (*value["anchors"], value["subject_anchor"]):
-            source_id = anchor["block_id"]
-            if source_id not in aliases_by_block_id:
-                related.setdefault(source_id, f"related-source-{len(related) + 1}")
-            anchor["block_id"] = aliases_by_block_id.get(source_id, related.get(source_id))
-            anchor.pop("start", None)
-            anchor.pop("end", None)
-        facts.append(value)
+        entry: dict[str, object] = {
+            "b": block_alias,
+            "kind": fact.kind,
+            "cert": fact.certainty,
+        }
+        if fact.certainty != "unknown" and fact.value is not None:
+            entry["val"] = fact.value
+        if fact.subject_anchor.quote:
+            entry["q"] = fact.subject_anchor.quote
+        if fact.joint:
+            entry["joint"] = True
+        facts.append(entry)
     return facts
 
 

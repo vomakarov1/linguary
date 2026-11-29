@@ -23,6 +23,9 @@ _ASCII_ELLIPSIS = re.compile(r"(?<![.?!])\.{3}(?!\.)")
 _INTERRUPTED_DASH = re.compile(
     r"(?<=[А-Яа-яЁёA-Za-z])[–—](?=[ \t\u00a0]*(?:$|\n|[»”\"“])|,|[ \t\u00a0]+—)"
 )
+_TRAILING_DANGLING_DASH = re.compile(
+    r"(?<=[А-Яа-яЁёA-Za-z0-9])[ \t\u00a0]+[–—][ \t\u00a0]*(?=$|\n)"
+)
 _SPACE_BEFORE_ELLIPSIS = re.compile(r"(?<=[\w«(\[])[ \t\u00a0]+…")
 _MULTI_SPACE_AFTER_DASH_ELLIPSIS = re.compile(r"(?<=—)[ \t\u00a0]{2,}(?=…)")
 _SPACE_AFTER_ELLIPSIS_CLOSING = re.compile(r"…[ \t\u00a0]+(?=[»)\],;:?!])")
@@ -388,6 +391,7 @@ def _normalize_display_translation(text: str, target_language: str | None) -> st
         cleaned = _normalize_outer_german_quotes(cleaned)
         cleaned = _ASCII_ELLIPSIS.sub("…", cleaned)
         cleaned = _INTERRUPTED_DASH.sub("…", cleaned)
+        cleaned = _TRAILING_DANGLING_DASH.sub("…", cleaned)
         cleaned = _normalize_ellipsis_spacing(cleaned)
     return cleaned
 

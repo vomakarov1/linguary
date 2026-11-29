@@ -75,6 +75,7 @@ _IRREGULAR_RUSSIAN_FORMS: dict[str, str] = {
     "что": "(?:что|чего|чему|чем|ч[её]м)",
     "тот": "(?:тот|того|тому|тем|том|та|ту|той|то|те|тех|теми)",
 }
+_RUSSIAN_CONSONANTS = frozenset("бвгджзйклмнпрстфхцчшщ")
 
 
 def language_violation(
@@ -108,6 +109,7 @@ def translation_quality_warnings(
     unit: TranslationUnit,
     target_language: str,
     mandatory_glossary: Sequence[GlossarySnapshotEntry] = (),
+    covering_glossary: Sequence[GlossarySnapshotEntry] = (),
 ) -> tuple[str, ...]:
     """Non-blocking Russian translation quality warnings (P2.T1).
 
@@ -174,6 +176,7 @@ def translation_quality_warnings(
                     source_text=source_text,
                     translated_text=translated_text,
                     mandatory_glossary=mandatory_glossary,
+                    covering_glossary=covering_glossary,
                 ):
                     add(glossary_warning)
 
@@ -262,28 +265,60 @@ def _calque_initial_warnings(
     return warnings
 
 
+def _person_alias_expected_translation(expected_translation: str) -> str:
+    """Surname expectation when a PERSON entry is matched via a shorter/titled alias."""
+    cleaned = _PARENS.sub(" ", expected_translation)
+    alternatives = [part.strip() for part in cleaned.split("/") if part.strip()]
+    surnames: list[str] = []
+    for alternative in alternatives:
+        words = _TERM_WORD.findall(alternative)
+        if words:
+            surnames.append(words[-1])
+    return " / ".join(dict.fromkeys(surnames)) if surnames else expected_translation
+
+
 def _glossary_mismatch_warnings(
     *,
     block_id: str,
     source_text: str,
     translated_text: str,
     mandatory_glossary: Sequence[GlossarySnapshotEntry],
+    covering_glossary: Sequence[GlossarySnapshotEntry] = (),
 ) -> list[str]:
     """Flags mandatory glossary terms present in `source_text` but missing from `translated_text`."""
     warnings: list[str] = []
-    ordered_entries = sorted(
-        mandatory_glossary,
-        key=lambda entry: (
-            -len(entry.source_text.strip()),
-            not entry.status.is_user_decision,
-            entry.source_text,
+    tagged_entries: list[tuple[GlossarySnapshotEntry, bool]] = [
+        (entry, True) for entry in mandatory_glossary
+    ]
+    mandatory_keys = {
+        (entry.source_text.strip(), entry.translation, entry.type, entry.status)
+        for entry in mandatory_glossary
+    }
+    for entry in covering_glossary:
+        key = (entry.source_text.strip(), entry.translation, entry.type, entry.status)
+        if key not in mandatory_keys:
+            tagged_entries.append((entry, False))
+    term_candidates: list[tuple[str, GlossarySnapshotEntry, bool, bool]] = []
+    for entry, is_mandatory in tagged_entries:
+        primary = entry.source_text.strip()
+        if primary:
+            term_candidates.append((primary, entry, is_mandatory, False))
+        for raw_alias in getattr(entry, "aliases", ()) or ():
+            alias = raw_alias.strip()
+            if alias and alias != primary:
+                term_candidates.append((alias, entry, is_mandatory, True))
+    ordered_terms = sorted(
+        term_candidates,
+        key=lambda item: (
+            -len(item[0]),
+            not item[2],
+            item[3],
+            not item[1].status.is_user_decision,
+            item[0],
         ),
     )
     covered_spans: list[tuple[int, int]] = []
-    for entry in ordered_entries:
-        source_term = entry.source_text.strip()
-        if not source_term:
-            continue
+    for source_term, entry, is_mandatory, is_alias in ordered_terms:
         spans = _source_term_spans(source_text, source_term, entry_type=entry.type)
         uncovered = [
             span
@@ -296,7 +331,14 @@ def _glossary_mismatch_warnings(
         if not uncovered:
             continue
         covered_spans.extend(uncovered)
-        if not _translation_contains_term(translated_text, entry.translation):
+        if not is_mandatory:
+            continue
+        expected = (
+            _person_alias_expected_translation(entry.translation)
+            if is_alias and entry.type is ConceptType.PERSON
+            else entry.translation
+        )
+        if not _translation_contains_term(translated_text, expected):
             glossary_kind = (
                 "обязательным глоссарием"
                 if entry.status.is_user_decision
@@ -384,6 +426,13 @@ def _word_stem_pattern(word: str) -> str:
         prefix = _escape_yo(stem[:-2])
         vowel = "[её]?" if stem[-2] in "её" else f"{re.escape(stem[-2])}?"
         return f"{prefix}{vowel}{re.escape(stem[-1])}[а-яё]*"
+    if (
+        len(stem) >= 4
+        and stem[-2] in _RUSSIAN_CONSONANTS
+        and stem[-1] in _RUSSIAN_CONSONANTS
+        and stem[-2:] not in ("ст", "зд")
+    ):
+        return f"{_escape_yo(stem[:-1])}[еёоь]?{re.escape(stem[-1])}[а-яё]*"
     return f"{_escape_yo(stem)}[а-яё]*"
 
 

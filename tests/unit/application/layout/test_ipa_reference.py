@@ -1,0 +1,58 @@
+"""Coverage and neutrality tests for `IPA_REFERENCE` and `ipa_key`."""
+
+from __future__ import annotations
+
+from importlib import resources
+
+from linguary.adapters.pronunciation.source import SNAPSHOT
+from linguary.application.layout.ipa_reference import IPA_REFERENCE, ipa_key
+from linguary.domain.pronunciation_normalize import normalize_display_ipa
+
+
+def test_ipa_reference_uses_book_neutral_examples() -> None:
+    examples = " ".join(item.example for item in IPA_REFERENCE)
+    assert "Cheshire" not in examples
+    assert "waistcoat" not in examples
+    assert "weɪskəʊt" not in examples
+
+
+def test_ipa_reference_covers_100_percent_of_normalized_en_uk_and_en_us() -> None:
+    """Every non-ASCII symbol across all 65,119 UK + 125,927 US rows is covered."""
+    data_dir = resources.files("linguary.adapters.pronunciation").joinpath("data", SNAPSHOT)
+    by_length = tuple(sorted((item.symbol for item in IPA_REFERENCE), key=len, reverse=True))
+    uncovered: set[str] = set()
+    total_rows = 0
+
+    for filename, variant in (("en_UK.txt", "uk"), ("en_US.txt", "us")):
+        text = data_dir.joinpath(filename).read_text(encoding="utf-8")
+        lines = text.splitlines()
+        total_rows += len(lines)
+        for line in lines:
+            form, ipa_field = line.split("\t", 1)
+            for part in ipa_field.split(","):
+                stripped = part.strip()
+                if not stripped:
+                    continue
+                display = normalize_display_ipa(stripped, variant=variant, form=form)
+                index = 0
+                while index < len(display):
+                    matched = None
+                    for symbol in by_length:
+                        if display.startswith(symbol, index):
+                            matched = symbol
+                            break
+                    if matched is not None:
+                        index += len(matched)
+                        continue
+                    char = display[index]
+                    if ord(char) > 127:
+                        uncovered.add(char)
+                    index += 1
+
+    assert total_rows == 65119 + 125927
+    assert uncovered == set(), f"Uncovered non-ASCII IPA symbols: {sorted(uncovered)}"
+
+
+def test_ipa_key_handles_normalized_diphthongs_and_long_vowels() -> None:
+    symbols = {item.symbol for item in ipa_key(("/ˈkɜːnəl/", "/nɪə/", "/skweə/", "/kjʊə/", "/ˌɑːftəˈnuːn/"))}
+    assert {"ˈ", "ˌ", "ɜː", "ə", "ɪə", "eə", "ʊə", "ɑː", "uː"} <= symbols

@@ -27,12 +27,17 @@ _NOTES = (
     "Слово жирным через тире — быстрый перевод; текст без тире — пояснение выражения или грамматики. "
     "Не пытайтесь заучивать все подсказки подряд: достаточно понять смысл и читать дальше."
 )
-_IPA = (
-    "Транскрипция дана в косых чертах. "
-    "UK и US — британское и американское произношение. Ключ к знакам — на следующей странице."
+_IPA_PREFIX = "Транскрипция дана в косых чертах."
+_IPA_UK_ONLY = "UK — британское произношение."
+_IPA_US_ONLY = "US — американское произношение."
+_IPA_BOTH = "UK и US — британское и американское произношение."
+_IPA_STANDALONE = (
+    "Отдельные сноски с пометкой «Произношение.» подсказывают только чтение слова — без перевода."
 )
+_IPA_KEY_TAIL = "Ключ к знакам — на следующей странице."
+_IPA = f"{_IPA_PREFIX} {_IPA_BOTH} {_IPA_KEY_TAIL}"
 _SPEAKERS = "В примечании «Говорит …» — кто произносит реплику, если она дана без перевода."
-_POEM = "Перевод стихов в книге — подстрочный, без рифмы: он передаёт смысл каждой строки."
+_POEM = "Стихи и песни в книге переведены цельными строками с сохранением смысла и живого ритма оригинала."
 _LABEL_ORDER: tuple[tuple[str, str], ...] = (
     ("wordplay", "Игра слов."),
     ("false_friend", "Ложный друг."),
@@ -64,6 +69,8 @@ class LayoutFeatures:
     has_speakers: bool
     sections: frozenset[str]
     fades_translation: bool = True
+    ipa_variants: frozenset[str] = frozenset()
+    has_standalone_ipa: bool = False
 
 
 def legend_lines(features: LayoutFeatures) -> tuple[str, ...]:
@@ -100,7 +107,7 @@ def legend_lines(features: LayoutFeatures) -> tuple[str, ...]:
             f"{listed} Примечание без такой пометки объясняет слово, выражение или устройство фразы."
         )
     if features.has_ipa:
-        lines.append(_IPA)
+        lines.append(_ipa_line(features))
     if features.has_speakers:
         lines.append(_SPEAKERS)
     if features.has_poems:
@@ -108,6 +115,22 @@ def legend_lines(features: LayoutFeatures) -> tuple[str, ...]:
     if sections:
         lines.append("Перед главой: " + "; ".join(sections) + ".")
     return tuple(lines)
+
+
+def _ipa_line(features: LayoutFeatures) -> str:
+    """Honest IPA legend line reflecting active pronunciation variants and standalone IPA notes."""
+    variants = {item.strip().lower() for item in features.ipa_variants if item and item.strip()}
+    parts = [_IPA_PREFIX]
+    if variants == {"uk"}:
+        parts.append(_IPA_UK_ONLY)
+    elif variants == {"us"}:
+        parts.append(_IPA_US_ONLY)
+    else:
+        parts.append(_IPA_BOTH)
+    if features.has_standalone_ipa:
+        parts.append(_IPA_STANDALONE)
+    parts.append(_IPA_KEY_TAIL)
+    return " ".join(parts)
 
 
 def _labels(selected: frozenset[str]) -> tuple[str, ...]:

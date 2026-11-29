@@ -778,7 +778,7 @@ def _source_text(element: etree._Element) -> str:
     if element.text:
         parts.append(element.text)
     for child in element:
-        if _has_class(child, "lg-ref"):
+        if _has_class(child, "lg-ref") or _has_class(child, "lg-ref-sep"):
             if child.tail:
                 parts.append(child.tail)
             continue

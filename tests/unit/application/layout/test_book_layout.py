@@ -1168,7 +1168,7 @@ def test_features_collected_for_legend() -> None:
     poem = _block("one", 0, "Twinkle, twinkle, little bat.", kind=BlockType.POEM)
     grammar_block = _block("one", 1, "She had a curious dream.")
     wordplay_block = _block("one", 2, "The mouse's tale was long.")
-    pronounced = _block("one", 3, "The cat sat.")
+    pronounced = _block("one", 3, "The colonel sat.")
     speaker_block = _block("one", 4, "“Hello,” she said.")
     hinted = _block("one", 5, "Past prose.")
     current = _block("two", 0, "She saw a lantern.")
@@ -1186,19 +1186,19 @@ def test_features_collected_for_legend() -> None:
     )
     second = _section("two", 1, "Chapter 2", (current,))
     pronunciation = PronunciationAssistance(
-        _anchor(pronounced, "cat"),
-        "cat",
-        "kæt",
+        _anchor(pronounced, "colonel"),
+        "colonel",
+        "kˈɜːnəl",
         "uk",
-        "hint-cat",
+        "hint-colonel",
         PronunciationEvidence(
             "synthetic-private",
             "private-version",
             "entry-1",
             "private-sense",
             "noun",
-            "cat",
-            "kæt",
+            "colonel",
+            "kˈɜːnəl",
             "Invented test data",
         ),
     )
@@ -1273,7 +1273,7 @@ def test_features_collected_for_legend() -> None:
     assert grammar_notes[0].difficulty_kinds == ("grammar",)
     assert grammar_notes[0].body == ("странное время",)
     assert _labels(layout, wordplay_block.id) == ()
-    assert any(note.ipa == "kæt" for note in _notes(layout, pronounced.id))
+    assert any(note.ipa == "/ˈkɜːnəl/" for note in _notes(layout, pronounced.id))
     assert layout.features == LayoutFeatures(
         has_translation=True,
         has_notes=True,
@@ -1283,13 +1283,15 @@ def test_features_collected_for_legend() -> None:
         has_speakers=False,
         sections=frozenset({"previously", "before_you_read"}),
         fades_translation=False,
+        ipa_variants=frozenset({"uk"}),
+        has_standalone_ipa=True,
     )
     assert "previously" in layout.features.sections
     assert "review" not in layout.features.sections
     assert layout.legend[0] == "Абзац оригинала всегда идёт первым."
     assert "короткое напоминание на языке оригинала перед главой" in "\n".join(layout.legend)
     assert "Говорит" not in "\n".join(layout.legend)
-    assert layout.ipa_key == ipa_key(("kæt",))
+    assert layout.ipa_key == ipa_key(("/ˈkɜːnəl/",))
     assert layout.legend == legend_lines(layout.features)
     assert layout.who_is_who == ()
     assert layout.chapters[first.id].who_is_who == ()
@@ -1872,14 +1874,14 @@ def test_book_layout_three_stage_vocabulary_deduplication_and_11_grammar_caps() 
     ch7_blocks = [_block("c7", 0, "Quiet chapter seven.")]
     ch8_blocks = [_block("c8", 0, "The cloak appeared again after a long break.")]
 
-    # Attach grammar language notes across chapters 1, 2, 3, 5, 7 to test all 11 closed regex keys.
+    # Attach grammar language notes across chapters 1, 2, 3, 5, 7 to test closed regex keys
+    # (cap-2 keys: used_to, had_better, cant_help_ing, would_rather; cap-3 keys: unified modal_perfect and others).
     grammar_cases = (
         ("used_to", "used to live", "Конструкция used to обозначает привычку в прошлом."),
-        ("modal_must_have", "must have been", "Модальный глагол must have + V3: наверняка был."),
-        ("modal_would_have", "would have done", "would have + V3: сделал бы в прошлом."),
-        ("modal_could_have", "could have sworn", "could have + V3: мог бы поклясться."),
-        ("modal_should_have", "should have known", "should have + V3: следовало знать."),
-        ("modal_might_have", "might have heard", "might have + V3: возможно, слышал."),
+        ("had_better", "had better leave", "Конструкция had better: лучше бы уйти."),
+        ("cant_help_ing", "couldn't help smiling", "Конструкция couldn't help + -ing: не мог не улыбнуться."),
+        ("would_rather", "would rather stay", "Конструкция would rather: предпочёл бы остаться."),
+        ("modal_perfect", "must have been", "Модальный глагол must have + V3: наверняка был."),
         ("past_perfect", "had already left", "Past Perfect: действие случилось раньше в прошлом."),
         ("wish_past", "I wish I were", "После wish используется прошедшее время were."),
         ("passive_infinitive", "to be seen", "Пассивный инфинитив to be + V3: быть увиденным."),
@@ -2048,18 +2050,20 @@ def test_book_layout_three_stage_vocabulary_deduplication_and_11_grammar_caps() 
     assert results[c2_gl_block.id].glossary_hints == (cloak_hint_2_gl,)
     assert results[ch2_blocks[0].id].glossary_hints == (cloak_hint_2_tr,)
 
-    # --- 11 Grammar keys assertions ---
+    # --- Grammar keys assertions ---
     # Same-chapter duplicate of used_to is suppressed.
     assert _notes(layout, same_ch_used_to.id) == ()
-    # used_to: cap 2, min gap 2 -> shown in ch1 (1), suppressed ch2, shown ch3 (2), suppressed ch5 & ch7.
-    assert len(_notes(layout, grammar_blocks[(1, "used_to")].id)) == 1
-    assert len(_notes(layout, grammar_blocks[(2, "used_to")].id)) == 0
-    assert len(_notes(layout, grammar_blocks[(3, "used_to")].id)) == 1
-    assert len(_notes(layout, grammar_blocks[(5, "used_to")].id)) == 0
-    assert len(_notes(layout, grammar_blocks[(7, "used_to")].id)) == 0
-    # All other 10 keys (including 5 distinct modal perfects): cap 3, min gap 2 ->
+    # Cap-2 keys (used_to, had_better, cant_help_ing, would_rather): min gap 2 ->
+    # shown in ch1 (1), suppressed ch2, shown ch3 (2), suppressed ch5 & ch7.
+    for g_key, _, _ in grammar_cases[:4]:
+        assert len(_notes(layout, grammar_blocks[(1, g_key)].id)) == 1, g_key
+        assert len(_notes(layout, grammar_blocks[(2, g_key)].id)) == 0, g_key
+        assert len(_notes(layout, grammar_blocks[(3, g_key)].id)) == 1, g_key
+        assert len(_notes(layout, grammar_blocks[(5, g_key)].id)) == 0, g_key
+        assert len(_notes(layout, grammar_blocks[(7, g_key)].id)) == 0, g_key
+    # Cap-3 keys (unified modal_perfect and remaining 5 keys): min gap 2 ->
     # shown in ch1 (1), suppressed ch2 (gap 1), shown ch3 (2), shown ch5 (3), suppressed ch7 (cap 3).
-    for g_key, _, _ in grammar_cases[1:]:
+    for g_key, _, _ in grammar_cases[4:]:
         assert len(_notes(layout, grammar_blocks[(1, g_key)].id)) == 1, g_key
         assert len(_notes(layout, grammar_blocks[(2, g_key)].id)) == 0, g_key
         assert len(_notes(layout, grammar_blocks[(3, g_key)].id)) == 1, g_key
@@ -2437,13 +2441,107 @@ def test_fades_translation_threshold_by_content_word_count() -> None:
     ch2_small = _section("ch2", 3, "Chapter 2", (_block("ch2", 0, ten_words),))
     assert _build((front, ch1_small, notes, ch2_small)).features.fades_translation is False
 
-    # Exactly 25_000 words across ch1 + ch2 before ch3 (last) -> True for A2 without english_help
+    # Exactly 25_000 words across ch1 + ch2 before ch3 (last) -> True when translation fades
     ch1_15k = _section("ch1", 0, "Chapter 1", (_block("ch1", 0, big_block_15k),))
     ch2_10k = _section("ch2", 1, "Chapter 2", (_block("ch2", 0, big_block_10k),))
     ch3_last = _section("ch3", 2, "Chapter 3", (_block("ch3", 0, ten_words),))
     assert _build((ch1_15k, ch2_10k, ch3_last)).features.fades_translation is True
     assert _build((ch1_15k, ch2_10k, ch3_last), reader_level="b2").features.fades_translation is False
     assert _build((ch1_15k, ch2_10k, ch3_last), english_help=True).features.fades_translation is False
+
+    # Uniform 100% translation across early and late chapters -> False (honest legend!)
+    uniform_results = {
+        sec.ordered_blocks[0].id: BlockProcessingResult(
+            sec.ordered_blocks[0].id, BlockTreatment.TRANSLATE, translated_text="слово"
+        )
+        for sec in (ch1_15k, ch2_10k, ch3_last)
+    }
+    uniform_layout = build_book_layout(
+        _inputs(_document((ch1_15k, ch2_10k, ch3_last)), uniform_results, reader_level="a2")
+    )
+    assert uniform_layout.features.fades_translation is False
+
+
+def test_wp6_strip_duplicate_kind_label_dangling_dash_and_unified_modal_perfect() -> None:
+    """WP6: strips duplicated KIND_LABELS prefix, converts trailing dangling dash to ellipsis, and unifies modal_perfect."""
+    from linguary.domain import LanguageNote
+    from linguary.domain.content_plan import ContentEvidence, HelpEvidence, artifact_key
+
+    b_speech = _block("c1", 0, "‘Yeh’re a wizard, Harry.’")
+    b_dash = _block("c1", 1, "‘Wait, I was going to—’")
+    b_modal_1 = _block("c1", 2, "He must have known about the stone.")
+    b_modal_2 = _block("c1", 3, "She could have told him earlier.")
+    d_speech = _difficulty(b_speech, "Yeh’re", "speech_style", "d-speech")
+    plan = _plan(d_speech)
+    ln_speech = LanguageNote(
+        "ln-speech",
+        b_speech.id,
+        "Yeh’re",
+        "Речь персонажа: разговорное сокращение от «you are».",
+    )
+    ev = ContentEvidence(
+        plan.sha256,
+        (
+            HelpEvidence(
+                d_speech.id,
+                d_speech.required_points[0].id,
+                "language_note.note",
+                b_speech.id,
+                artifact_key(
+                    "language_note.note",
+                    b_speech.id,
+                    {
+                        "original_excerpt": ln_speech.original_excerpt,
+                        "note": ln_speech.note,
+                        "translated_excerpt": ln_speech.translated_excerpt,
+                    },
+                ),
+                ln_speech.note,
+            ),
+        ),
+    )
+    results = {
+        b_speech.id: BlockProcessingResult(
+            b_speech.id,
+            BlockTreatment.READ_AS_IS,
+            language_notes=(ln_speech,),
+            content_evidence=ev,
+        ),
+        b_dash.id: BlockProcessingResult(
+            b_dash.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="— Подожди, я хотел сказать —",
+        ),
+        b_modal_1.id: BlockProcessingResult(
+            b_modal_1.id,
+            BlockTreatment.READ_AS_IS,
+            language_notes=(
+                LanguageNote("ln-m1", b_modal_1.id, "must have known", "must have + V3: наверняка знал."),
+            ),
+        ),
+        b_modal_2.id: BlockProcessingResult(
+            b_modal_2.id,
+            BlockTreatment.READ_AS_IS,
+            language_notes=(
+                LanguageNote("ln-m2", b_modal_2.id, "could have told", "could have + V3: могла бы сказать."),
+            ),
+        ),
+    }
+    sec = _section("c1", 0, "Chapter 1", (b_speech, b_dash, b_modal_1, b_modal_2))
+    layout = build_book_layout(
+        _inputs(_document((sec,)), results, (_analysis("a1", "c1", plan=plan),), reader_level="a2")
+    )
+
+    speech_note = _notes(layout, b_speech.id)[0]
+    assert speech_note.labels == ("Речь персонажа.",)
+    assert speech_note.body == ("Разговорное сокращение от «you are».",)
+
+    dash_unit = layout.chapters[sec.id].units[b_dash.id][0]
+    assert dash_unit.translation == "— Подожди, я хотел сказать…"
+
+    # Unified modal_perfect: second modal perfect in the same chapter is suppressed.
+    assert len(_notes(layout, b_modal_1.id)) == 1
+    assert _notes(layout, b_modal_2.id) == ()
 
 
 def test_a2_dedup_filters_trivial_a1_hints_per_segment_with_fallbacks_and_protections() -> None:
@@ -3825,6 +3923,118 @@ def test_wp5_explicitly_named_speaker_suppresses_redundant_note_with_counterexam
     assert units[b_preposition.id][0].notes[0].note.body == ("Говорит Дадли",)
     assert units[b_quoted_apos.id][0].speaker == "Вернон Дёрсли"
     assert units[b_quoted_apos.id][0].notes[0].note.body == ("Говорит Вернон Дёрсли",)
+
+
+def test_standalone_ipa_lemma_dedup_a1_filter_and_chapter_budget() -> None:
+    """WP1: standalone IPA deduplicates by lemma, skips trivial A1, caps at 15/ch; attached bypasses."""
+    from linguary.application.layout.book import MAX_STANDALONE_IPA_PER_CHAPTER
+
+    assert MAX_STANDALONE_IPA_PER_CHAPTER == 15
+
+    words = [f"quux{chr(ord('a') + idx)}" for idx in range(18)]
+    b_ch1_lemma = _block("one", 0, "He would whisper, whispered, whispering softly.")
+    b_ch1_a1 = _block("one", 1, "The cat read a book.")
+    b_ch1_attached = _block("one", 2, "The cat yawned loudly.")
+    b_ch1_budget = tuple(_block("one", 3 + i, f"Rare {w} appeared.") for i, w in enumerate(words))
+    b_ch2 = _block("two", 0, f"Another whisper and {words[16]} and {words[17]} arrived.")
+
+    sec1 = _section("one", 0, "Chapter 1", (b_ch1_lemma, b_ch1_a1, b_ch1_attached, *b_ch1_budget))
+    sec2 = _section("two", 1, "Chapter 2", (b_ch2,))
+
+    def _p(blk: DocumentBlock, word: str, ipa: str, hint_id: str) -> PronunciationAssistance:
+        start = blk.text.index(word)
+        return PronunciationAssistance(
+            SourceAnchor(blk.id, start, start + len(word), word),
+            word,
+            ipa,
+            "uk",
+            hint_id,
+            PronunciationEvidence(
+                "synthetic", "v1", f"e-{hint_id}", "s-1", "noun", word, ipa, "Synthetic"
+            ),
+        )
+
+    results: dict[str, BlockProcessingResult] = {
+        b_ch1_lemma.id: BlockProcessingResult(
+            b_ch1_lemma.id,
+            BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(
+                _p(b_ch1_lemma, "whisper", "wˈɪspɐ", "h-wh1"),
+                _p(b_ch1_lemma, "whispered", "wˈɪspəd", "h-wh2"),
+                _p(b_ch1_lemma, "whispering", "wˈɪspəɹɪŋ", "h-wh3"),
+            ),
+        ),
+        b_ch1_a1.id: BlockProcessingResult(
+            b_ch1_a1.id,
+            BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(
+                _p(b_ch1_a1, "cat", "kˈæt", "h-cat"),
+                _p(b_ch1_a1, "book", "bˈʊk", "h-book"),
+            ),
+        ),
+        b_ch1_attached.id: BlockProcessingResult(
+            b_ch1_attached.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(
+                GlossaryHint("cat", "кот"),
+                GlossaryHint("to yawn", "зевать"),
+            ),
+            pronunciation_assistances=(
+                _p(b_ch1_attached, "cat", "kˈæt", "h-cat-att"),
+                _p(b_ch1_attached, "yawned", "jˈɔːnd", "h-yawn-att"),
+            ),
+        ),
+    }
+    for idx, (blk, w) in enumerate(zip(b_ch1_budget, words, strict=True)):
+        results[blk.id] = BlockProcessingResult(
+            blk.id,
+            BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(_p(blk, w, "kˈɜːnəl", f"h-q{idx}"),),
+        )
+    results[b_ch2.id] = BlockProcessingResult(
+        b_ch2.id,
+        BlockTreatment.READ_AS_IS,
+        pronunciation_assistances=(
+            _p(b_ch2, "whisper", "wˈɪspɐ", "h-wh-ch2"),
+            _p(b_ch2, words[16], "kˈɜːnəl", "h-q16-ch2"),
+            _p(b_ch2, words[17], "kˈɜːnəl", "h-q17-ch2"),
+        ),
+    )
+
+    layout = build_book_layout(_inputs(_document((sec1, sec2)), results=results))
+
+    # Only the first inflection of whisper is kept, labeled Произношение.
+    lemma_notes = _notes(layout, b_ch1_lemma.id)
+    assert len(lemma_notes) == 1
+    assert lemma_notes[0].term == "whisper"
+    assert lemma_notes[0].ipa == "/ˈwɪspə/"
+    assert lemma_notes[0].labels == ("Произношение.",)
+    assert lemma_notes[0].is_standalone_ipa is True
+
+    # Trivial A1 standalone IPA notes are dropped.
+    assert _notes(layout, b_ch1_a1.id) == ()
+
+    # Attached IPA on hints bypasses A1 stoplist and records ipa_form when inflected.
+    attached_notes = _notes(layout, b_ch1_attached.id)
+    assert len(attached_notes) == 2
+    assert attached_notes[0].term == "cat" and attached_notes[0].ipa == "/kæt/"
+    assert attached_notes[0].ipa_form is None and attached_notes[0].is_standalone_ipa is False
+    assert attached_notes[1].term == "to yawn" and attached_notes[1].ipa == "/jɔːnd/"
+    assert attached_notes[1].ipa_form == "yawned" and attached_notes[1].is_standalone_ipa is False
+
+    # Chapter 1 standalone total is capped at MAX_STANDALONE_IPA_PER_CHAPTER = 15 (1 whisper + 14 quux).
+    ch1_standalone = [
+        item.note
+        for grouped in layout.chapters[sec1.id].units.values()
+        for unit in grouped
+        for item in unit.notes
+        if item.note.is_standalone_ipa
+    ]
+    assert len(ch1_standalone) == MAX_STANDALONE_IPA_PER_CHAPTER
+
+    # Chapter 2 skips whisper (already seen in ch1) and quux16/quux17 (non-primary repeats in ch2).
+    assert _notes(layout, b_ch2.id) == ()
+
 
 
 

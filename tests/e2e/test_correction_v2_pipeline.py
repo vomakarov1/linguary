@@ -120,11 +120,11 @@ class MixedVerdictCorrectionFake(SceneFake):
                             "candidate_id": cid,
                             "proposal_sha256": sha,
                             "verdict": "needs_human",
-                            "error_supported": False,
+                            "error_supported": True,
                             "evidence_valid": True,
                             "minimal": False,
                             "no_semantic_loss": True,
-                            "reason": "Стилистическое предпочтение, решение за человеком.",
+                            "reason": "Исправление избыточно, решение за человеком.",
                         }
                     )
             reply = FakeReply.of_payload({"candidates": verdicts})

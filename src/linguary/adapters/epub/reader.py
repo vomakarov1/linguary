@@ -46,6 +46,7 @@ from linguary.adapters.epub.resources import (
 )
 from linguary.adapters.epub.splitting import segment_text
 from linguary.adapters.epub.support_matrix import (
+    BookEmptyDecorationLog,
     DroppedBlockLog,
     DropReason,
     block_support_status,
@@ -250,6 +251,7 @@ class EbookLibEpubReader(EpubReader):
         manifest_paths = frozenset(resource.source_path for resource in resources)
 
         sections: list[DocumentSection] = []
+        empty_decorations = BookEmptyDecorationLog()
         for order, document in enumerate(documents):
             section, section_warnings = _build_section(
                 document=document,
@@ -257,9 +259,13 @@ class EbookLibEpubReader(EpubReader):
                 book_id=request.book_id,
                 toc_titles=toc_titles,
                 manifest_paths=manifest_paths,
+                empty_decorations=empty_decorations,
             )
             sections.append(section)
             warnings.extend(section_warnings)
+        empty_decoration_warning = empty_decorations.warning()
+        if empty_decoration_warning is not None:
+            warnings.append(empty_decoration_warning)
 
         return ImportedBook(
             document=CanonicalDocument(
@@ -584,6 +590,7 @@ def _build_section(
     book_id: str,
     toc_titles: Mapping[str, tuple[str, ...]],
     manifest_paths: frozenset[str],
+    empty_decorations: BookEmptyDecorationLog | None = None,
 ) -> tuple[DocumentSection, list[BookImportWarning]]:
     """Builds a book section from a single reading-order document."""
     root = _parse_document(document)
@@ -610,6 +617,15 @@ def _build_section(
         source_resource_path=document.resource_path,
         blocks=blocks,
     )
+    if empty_decorations is not None:
+        empty_decorations.add_section(
+            section_id=builder.section_id,
+            resource_path=document.resource_path,
+            paths=builder.dropped_paths(DropReason.EMPTY_DECORATION),
+        )
+        return section, builder.import_warnings(
+            exclude_drop_reasons=(DropReason.EMPTY_DECORATION,)
+        )
     return section, builder.import_warnings()
 
 
@@ -705,9 +721,15 @@ class _SectionBuilder:
             resource_path=resource_path, section_id=section_id
         )
 
-    def import_warnings(self) -> list[BookImportWarning]:
+    def dropped_paths(self, reason: DropReason) -> tuple[str, ...]:
+        """Structural paths dropped in this section for `reason`."""
+        return self._drops.paths_for(reason)
+
+    def import_warnings(
+        self, *, exclude_drop_reasons: Sequence[DropReason] = ()
+    ) -> list[BookImportWarning]:
         """Section warnings: missing resources and dropped constructs."""
-        return [*self.warnings, *self._drops.warnings()]
+        return [*self.warnings, *self._drops.warnings(exclude=exclude_drop_reasons)]
 
     def walk(self, container: etree._Element, context: _BlockContext) -> None:
         """Traverses container contents while preserving document order.

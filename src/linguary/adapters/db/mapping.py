@@ -528,6 +528,7 @@ def to_run_row(run: ProcessingRun, created_at: datetime) -> ProcessingRunRow:
                 "type": entry.type.value,
                 "status": entry.status.value,
                 "note": entry.note,
+                **({"aliases": list(entry.aliases)} if entry.aliases else {}),
             }
             for entry in run.glossary_snapshot.entries
         ],
@@ -555,6 +556,7 @@ def to_run(row: ProcessingRunRow) -> ProcessingRun:
                     type=ConceptType(entry["type"]),
                     status=TermStatus(entry["status"]),
                     note=entry.get("note", ""),
+                    aliases=tuple(entry.get("aliases") or ()),
                 )
                 for entry in row.glossary_snapshot_json
             )

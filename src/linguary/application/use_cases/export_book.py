@@ -526,7 +526,12 @@ def _validate_content_plans(document, analyses, results, *, english_help=False, 
     fallback_blocks: tuple | None = None
     for analysis in analyses:
         section = sections[analysis.section_id]
-        if getattr(document, "is_front_matter", lambda s: False)(section) or getattr(section, "is_notes_only", False):
+        is_non_story = getattr(
+            document,
+            "is_non_story_section",
+            getattr(document, "is_front_matter", lambda s: False),
+        )
+        if is_non_story(section) or getattr(section, "is_notes_only", False):
             continue
         plan = analysis.content_plan
         if plan is None:

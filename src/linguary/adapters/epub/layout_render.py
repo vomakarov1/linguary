@@ -98,6 +98,123 @@ def source_only_unit(block: DocumentBlock) -> LayoutUnit:
     )
 
 
+def render_verse_stanza(
+    host: etree._Element,
+    stanza: Sequence[tuple[DocumentBlock, LayoutUnit]],
+    *,
+    state: _SectionState,
+    source_language: str,
+    target_language: str,
+) -> None:
+    """Render a contiguous multi-block verse stanza as a single ``div.lg-unit.lg-poem``."""
+    if not stanza:
+        return
+    if len(stanza) == 1:
+        block, unit = stanza[0]
+        render_unit(
+            host,
+            block,
+            unit,
+            state=state,
+            source_language=source_language,
+            target_language=target_language,
+        )
+        return
+
+    classes = ["lg-unit", "lg-end", "lg-poem"]
+    total_chars = sum(
+        (unit.end - unit.start)
+        + (len(unit.translation) if unit.translation else 0)
+        + sum(len(part) for numbered in unit.notes for part in numbered.note.body)
+        for _block, unit in stanza
+    )
+    if total_chars > _LONG_UNIT_CHAR_LIMIT:
+        classes.append("lg-unit-long")
+
+    reading = _sub(host, "div", {"class": " ".join(classes)})
+    for block, _unit in stanza:
+        _place_anchors(reading, block, state)
+
+    # Renumber notes sequentially 1..k across the stanza before placing markers.
+    line_prepared: list[list[tuple[NumberedNote, tuple[str, ...], str]]] = [
+        [] for _ in stanza
+    ]
+    all_prepared: list[tuple[NumberedNote, tuple[str, ...], str]] = []
+    next_number = 0
+    for line_index, (_block, unit) in enumerate(stanza):
+        for numbered in unit.notes:
+            body = _visible_body(numbered.note)
+            if not (numbered.note.labels or numbered.note.term or numbered.note.ipa or body):
+                continue
+            if numbered.number is not None:
+                next_number += 1
+                renumbered = replace(numbered, number=next_number)
+            else:
+                renumbered = numbered
+            state.notes += 1
+            if state.number >= 1:
+                candidate = build_language_note_id(
+                    chapter_number=state.number, ordinal=state.notes
+                )
+            else:
+                candidate = f"lg-n{state.notes}"
+            note_id = _unique_id(candidate, state.used_ids)
+            entry = (renumbered, body, note_id)
+            line_prepared[line_index].append(entry)
+            all_prepared.append(entry)
+
+    source = _sub(reading, "p", {"class": "lg-src", "lang": source_language})
+    for line_index, (block, unit) in enumerate(stanza):
+        if line_index > 0:
+            _sub(source, "br")
+        temp = _element("p")
+        _append_replaced_content(temp, block, unit)
+        _append_range(
+            temp,
+            block.text,
+            _clipped(block.inline_annotations, unit.start, unit.end),
+            start=unit.start,
+            end=unit.end,
+            state=state,
+        )
+        _insert_markers(temp, unit, line_prepared[line_index])
+        if temp.text:
+            if len(source):
+                source[-1].tail = (source[-1].tail or "") + temp.text
+            else:
+                source.text = (source.text or "") + temp.text
+        for child in list(temp):
+            source.append(child)
+
+    translated_lines = [
+        (block, unit)
+        for block, unit in stanza
+        if unit.translation and unit.translation.strip()
+    ]
+    if translated_lines:
+        paragraph = _sub(
+            reading, "p", {"class": "lg-tr", "lang": target_language}
+        )
+        for line_index, (block, unit) in enumerate(translated_lines):
+            if line_index > 0:
+                _sub(paragraph, "br")
+            assert unit.translation is not None
+            for segment in translation_segments(unit.translation, block):
+                if isinstance(segment, str):
+                    _append_text(paragraph, segment)
+                    continue
+                link = _sub(paragraph, "a", _target_attributes(segment, state))
+                link.text = block.text[segment.start : segment.end]
+
+    if all_prepared:
+        _append_notes(
+            reading,
+            all_prepared,
+            source_language=source_language,
+            target_language=target_language,
+        )
+
+
 def render_unit(
     host: etree._Element,
     block: DocumentBlock,
@@ -300,14 +417,38 @@ def _append_notes(
             kind = _sub(item, "span", {"class": "lg-kind"})
             kind.text = label
             kind.tail = " "
+        has_ipa_form = bool(
+            note.term
+            and note.ipa
+            and note.ipa_form
+            and note.ipa_form.strip().casefold() != note.term.strip().casefold()
+        )
         if note.term:
             term = _sub(item, "span", {"class": "lg-term", "lang": source_language})
             term.text = note.term
-            term.tail = " " if note.ipa or not body else " — "
+            if has_ipa_form:
+                term.tail = " ("
+            else:
+                term.tail = " " if note.ipa or not body else " — "
         if note.ipa:
+            if has_ipa_form:
+                ipa_form_el = _sub(
+                    item, "span", {"class": "lg-ipa-form", "lang": source_language}
+                )
+                ipa_form_el.text = note.ipa_form
+                ipa_form_el.tail = " "
             pronunciation = _sub(item, "span", {"class": "lg-ipa"})
             pronunciation.text = _slashed(note.ipa)
-            if note.term and body:
+            if has_ipa_form:
+                if body:
+                    pronunciation.tail = (
+                        f") ({note.variant.upper()}) — " if note.variant else ") — "
+                    )
+                else:
+                    pronunciation.tail = (
+                        f") ({note.variant.upper()})" if note.variant else ")"
+                    )
+            elif note.term and body:
                 pronunciation.tail = (
                     f" ({note.variant.upper()}) — " if note.variant else " — "
                 )
@@ -338,38 +479,56 @@ def _insert_markers(
     prepared: Sequence[tuple[NumberedNote, tuple[str, ...], str]],
 ) -> None:
     """Digit links after each numbered marker that falls inside this slice."""
-    grouped: dict[int, list[tuple[int, int, str]]] = {}
+    grouped: dict[int, list[tuple[int, int, str, bool]]] = {}
     for index, (numbered, _, note_id) in enumerate(prepared):
         number = numbered.number
         if number is None or numbered.note.marker_end is None:
             continue
         offset = numbered.note.marker_end
         if unit.start < offset <= unit.end:
-            grouped.setdefault(offset, []).append((index, number, note_id))
+            grouped.setdefault(offset, []).append(
+                (index, number, note_id, numbered.note.is_standalone_ipa)
+            )
     for offset in sorted(grouped, reverse=True):
         group = tuple(
-            (number, note_id)
-            for _, number, note_id in sorted(grouped[offset], key=lambda item: item[0])
+            (number, note_id, is_standalone_ipa)
+            for _, number, note_id, is_standalone_ipa in sorted(
+                grouped[offset], key=lambda item: item[0]
+            )
         )
         _insert_marker_group(source, offset - unit.start, group)
+    _separate_adjacent_markers(source)
 
 
-def _marker_link(number: int, note_id: str) -> etree._Element:
-    """Build one footnote reference link ``<a class="lg-ref"><sup>N</sup></a>``."""
-    link = _element("a", {"class": "lg-ref", "href": f"#{note_id}"})
+def _marker_link(
+    number: int, note_id: str, *, is_standalone_ipa: bool = False
+) -> etree._Element:
+    """Build one footnote reference link ``<a class="lg-ref[ lg-ref-ipa]"><sup>N</sup></a>``."""
+    css_class = "lg-ref lg-ref-ipa" if is_standalone_ipa else "lg-ref"
+    link = _element("a", {"class": css_class, "href": f"#{note_id}"})
     _sub(link, "sup").text = str(number)
     return link
+
+
+def _marker_separator() -> etree._Element:
+    """Build separator ``<sup class="lg-ref-sep">,</sup>`` between adjacent markers."""
+    sep = _element("sup", {"class": "lg-ref-sep"})
+    sep.text = ","
+    return sep
 
 
 def _insert_marker_group(
     source: etree._Element,
     position: int,
-    group: Sequence[tuple[int, str]],
+    group: Sequence[tuple[int, str, bool]],
 ) -> None:
     """Place a group of ``a.lg-ref`` links at ``position`` without nesting inside a link."""
     if not group:
         return
-    links = [_marker_link(number, note_id) for number, note_id in group]
+    links = [
+        _marker_link(number, note_id, is_standalone_ipa=is_standalone_ipa)
+        for number, note_id, is_standalone_ipa in group
+    ]
     slots, length = _text_slots(source)
     if position >= length:
         for link in links:
@@ -392,6 +551,41 @@ def _insert_marker_group(
         return
     for link in links:
         source.append(link)
+
+
+def _is_ref_link(node: etree._Element) -> bool:
+    return local_name(node) == "a" and "lg-ref" in (node.get("class") or "").split()
+
+
+def _ends_with_ref_link(node: etree._Element) -> bool:
+    if _is_ref_link(node):
+        return True
+    if len(node) == 0:
+        return False
+    last = node[-1]
+    return not last.tail and _ends_with_ref_link(last)
+
+
+def _starts_with_ref_link(node: etree._Element) -> bool:
+    if _is_ref_link(node):
+        return True
+    if node.text or len(node) == 0:
+        return False
+    return _starts_with_ref_link(node[0])
+
+
+def _separate_adjacent_markers(element: etree._Element) -> None:
+    """Insert ``<sup class="lg-ref-sep">,</sup>`` between adjacent ``a.lg-ref`` markers."""
+    for child in list(element):
+        if not _is_marker(child):
+            _separate_adjacent_markers(child)
+        if child.tail:
+            continue
+        nxt = child.getnext()
+        if nxt is None:
+            continue
+        if _ends_with_ref_link(child) and _starts_with_ref_link(nxt):
+            child.addnext(_marker_separator())
 
 
 def _split_insert_group(
@@ -468,4 +662,5 @@ def _text_slots(
 
 
 def _is_marker(node: etree._Element) -> bool:
-    return "lg-ref" in (node.get("class") or "").split()
+    classes = (node.get("class") or "").split()
+    return "lg-ref" in classes or "lg-ref-sep" in classes

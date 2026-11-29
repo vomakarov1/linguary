@@ -64,6 +64,30 @@ _WORD = re.compile(r"\w+(?:['’-]\w+)*")
 #: Grammatical gender in guidance: "мужской род", "женский род".
 _GENDER = re.compile(r"\b(мужск|женск|средн)\w*\s+род\w*", re.IGNORECASE)
 
+#: Address register in guidance: "на «ты»", "на вы", "обращение на «вы»", "«ты»".
+_ADDRESS_FORM = re.compile(
+    r"(?:\bна\s+[«\"„“']?(ты|вы)[»\"“”']?"
+    r"|\b(?:обращени\w*|обраща\w*|форма|форме|местоимени\w*)\s+(?:на\s+)?[«\"„“']?(ты|вы)[»\"“”']?"
+    r"|[«\"„“](ты|вы)[»\"“”])"
+    r"(?![А-Яа-яЁёA-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+#: Explicit capitalization directives in instructions.
+_UPPER_CASE_DIRECTIVE = re.compile(
+    r"\b(?:с\s+(?:заглавн\w*|прописн\w*|больш\w*)|(?:заглавн\w*|прописн\w*)\s+букв\w*)",
+    re.IGNORECASE,
+)
+_LOWER_CASE_DIRECTIVE = re.compile(
+    r"\b(?:со?\s+(?:строчн\w*|маленьк\w*)|(?:строчн\w*|маленьк\w*)\s+букв\w*)",
+    re.IGNORECASE,
+)
+_ALL_UPPER_DIRECTIVE = re.compile(
+    r"\b(?:оба|все)\s+слов\w*\s+(?:с\s+)?(?:заглавн\w*|прописн\w*|больш\w*)",
+    re.IGNORECASE,
+)
+_NEGATED_PREFIX = re.compile(r"\bне\s+$", re.IGNORECASE)
+
 #: Salutations and honorifics not considered part of a name.
 _TITLES = frozenset(
     {
@@ -87,10 +111,12 @@ class _Decision:
 
     mentions: tuple[tuple[str, ...], ...]
     translation: tuple[str, ...]
+    raw_translation: tuple[str, ...]
     source_key: str
     rejected: frozenset[str]
     rejected_words: tuple[tuple[str, ...], ...]
     genders: frozenset[str]
+    address_forms: frozenset[str]
 
 
 def instructions_respecting_glossary(
@@ -231,6 +257,7 @@ def _prepare(
             _Decision(
                 mentions=tuple(mention for mention in mentions if mention),
                 translation=_words(entry.translation),
+                raw_translation=tuple(_WORD.findall(entry.translation)),
                 source_key=key,
                 rejected=frozenset(rejected),
                 rejected_words=tuple(
@@ -241,6 +268,7 @@ def _prepare(
                     and not _is_form_of(words, _words(entry.translation))
                 ),
                 genders=_genders(entry.note),
+                address_forms=_address_forms(entry.note),
             )
         )
     return tuple(prepared)
@@ -269,6 +297,7 @@ def _contradicts(item: str, decisions: Sequence[_Decision]) -> bool:
     """Whether an instruction item contradicts any user decision."""
     words = _words(item)
     genders = _genders(item)
+    address_forms = _address_forms(item)
     quoted = tuple(
         next(group for group in match.groups() if group is not None)
         for match in _QUOTED.finditer(item)
@@ -277,6 +306,10 @@ def _contradicts(item: str, decisions: Sequence[_Decision]) -> bool:
         if not any(_contains(words, mention) for mention in decision.mentions):
             continue
         if decision.genders and genders and not genders <= decision.genders:
+            return True
+        if decision.address_forms and address_forms and not address_forms <= decision.address_forms:
+            return True
+        if _contradicts_case(item, decision):
             return True
         if any(_other_translation(text, decision) for text in quoted):
             return True
@@ -291,13 +324,50 @@ def _other_translation(quoted: str, decision: _Decision) -> bool:
     if key in decision.rejected:
         return True
     words = _words(quoted)
-    if not words or _is_form_of(words, decision.translation):
+    if not words:
+        return False
+    if _is_form_of(words, decision.translation):
+        raw_quoted = _WORD.findall(quoted)
+        if (
+            len(raw_quoted) == len(decision.raw_translation)
+            and any(
+                q_word[:1].isupper() != t_word[:1].isupper()
+                for q_word, t_word in zip(raw_quoted, decision.raw_translation, strict=True)
+            )
+        ):
+            return True
         return False
     return any(
         _shared_prefix(word, other) >= _MIN_SHARED_PREFIX and not _same_word(word, other)
         for word in words
         for other in decision.translation
     )
+
+
+def _has_positive_directive(pattern: re.Pattern[str], item: str) -> bool:
+    return any(
+        _NEGATED_PREFIX.search(item[: match.start()]) is None
+        for match in pattern.finditer(item)
+    )
+
+
+def _contradicts_case(item: str, decision: _Decision) -> bool:
+    """Whether an explicit capitalization directive conflicts with decision spelling."""
+    raw = decision.raw_translation
+    if not raw:
+        return False
+    if _has_positive_directive(_ALL_UPPER_DIRECTIVE, item):
+        if len(raw) >= 2 and not all(word[:1].isupper() for word in raw):
+            return True
+    has_upper_directive = _has_positive_directive(_UPPER_CASE_DIRECTIVE, item)
+    has_lower_directive = _has_positive_directive(_LOWER_CASE_DIRECTIVE, item)
+    if has_upper_directive and not has_lower_directive:
+        if not any(word[:1].isupper() for word in raw):
+            return True
+    if has_lower_directive and not has_upper_directive:
+        if raw[0][:1].isupper():
+            return True
+    return False
 
 
 def _is_form_of(words: Sequence[str], translation: Sequence[str]) -> bool:
@@ -350,6 +420,16 @@ def _words(text: str) -> tuple[str, ...]:
 def _genders(text: str) -> frozenset[str]:
     """Grammatical genders mentioned in text."""
     return frozenset(match.group(1).casefold() for match in _GENDER.finditer(text))
+
+
+def _address_forms(text: str) -> frozenset[str]:
+    """Explicit Russian address register ('ты' / 'вы') mentioned in text."""
+    forms: set[str] = set()
+    for match in _ADDRESS_FORM.finditer(text):
+        form = next((group for group in match.groups() if group is not None), None)
+        if form is not None:
+            forms.add(form.casefold())
+    return frozenset(forms)
 
 
 # Case slots recognized on rejected name stems and transferred to the approved paradigm.
