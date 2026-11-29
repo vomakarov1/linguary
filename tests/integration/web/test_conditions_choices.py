@@ -107,6 +107,12 @@ def test_continue_legacy_form_is_absent_and_post_returns_422(configured_client, 
     rejected = choice(configured_client, scenario, 'continue_legacy')
     assert rejected.status_code == 422
     assert rejected.json()['detail'] == 'invalid_conditions_choice'
+    rejected_html = configured_client.post(
+        f'/books/{scenario.book_id}/conditions',
+        data={'action': 'continue_legacy', 'expected_revision': '0'},
+        headers={'Accept': 'text/html'},
+    )
+    assert rejected_html.status_code == 422
 
 
 def test_saved_book_mode_differs_from_global(configured_client, configured_application):

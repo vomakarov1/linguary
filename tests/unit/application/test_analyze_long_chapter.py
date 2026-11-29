@@ -120,7 +120,9 @@ async def test_whole_chapter_analysis_strips_block_labels() -> None:
     )
     client = FakeLLMClient.replying([bad_summary, clean_summary])
     scenario, _ = make_analyze_chapter(four_block_book(), client, max_fragment_blocks=4)
-    analysis = (await scenario(command())).analysis
+    result = await scenario(command())
+    analysis = result.analysis
+    assert result.attempts == 2
     assert "b3" not in analysis.chapter_summary
     assert "b4" not in analysis.translation_instructions
 
@@ -136,7 +138,9 @@ async def test_whole_chapter_before_you_read_capped() -> None:
         analysis_reply(aliases=("b1", "b2", "b3", "b4"), before_you_read=entries[:10]),
     ])
     scenario, _ = make_analyze_chapter(four_block_book(), client, max_fragment_blocks=4)
-    assert len((await scenario(command())).analysis.before_you_read) == 10
+    result = await scenario(command())
+    assert result.attempts == 2
+    assert len(result.analysis.before_you_read) == 10
 
 
 async def test_fragment_request_carries_only_its_own_blocks() -> None:

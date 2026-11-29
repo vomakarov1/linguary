@@ -73,8 +73,8 @@ def test_recovery_limit_explained(configured_client, configured_application):
     assert 'не запускает повтор автоматически' in response.text
 
 
-def test_production_v3_env_is_explicit_before_http_analysis(settings, monkeypatch):
-    monkeypatch.setenv('LINGUARY_CONTENT_PLAN_PROFILE', 'content-plan-v3')
+def test_production_v3_default_is_pinned_before_http_analysis(settings, monkeypatch):
+    monkeypatch.delenv('LINGUARY_CONTENT_PLAN_PROFILE', raising=False)
     app = build_application(settings=replace(settings, llm=replace(settings.llm, model='fake', api_key='synthetic')),
         llm_client=FakeLLMClient())
     try:

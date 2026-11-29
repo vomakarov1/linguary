@@ -169,7 +169,7 @@ def _seed_book_and_conditions(
     sequential_analysis: bool = True,
     seed_first_chapter: bool = False,
     prompts_version: int | None = None,
-    continue_legacy: bool = False,
+    force_monolithic_payload: bool = False,
 ) -> tuple[BookRecord, CanonicalDocument, BookConditions, str]:
     epub_path, digest = _write_epub(tmp_path, f"{book_id}.epub")
     document = doc or _make_doc(book_id)
@@ -200,7 +200,7 @@ def _seed_book_and_conditions(
     )
     payload = conditions_payload(book, settings, revision=1, profile=profile)
     payload["source_sha256"] = digest
-    if continue_legacy:
+    if force_monolithic_payload:
         payload["staged_analysis"] = False
         payload["llm_parameters"]["staged_analysis"] = False
     if prompts_version is not None:
@@ -880,7 +880,7 @@ async def test_manifest_order_stable(tmp_path: Path) -> None:
         assert [e.section_id for e in s1.entries] == ["sec-1", "sec-2"]
 
 
-def test_fresh_non_staged_continue_legacy_and_mixed_analysis_needs_explicit_reanalysis(
+def test_fresh_non_staged_monolithic_and_mixed_analysis_needs_explicit_reanalysis(
     tmp_path: Path,
 ) -> None:
     # 1. Fresh non-staged book (0 ChapterAnalysis) -> needs_analysis / source_incompatible
@@ -903,10 +903,10 @@ def test_fresh_non_staged_continue_legacy_and_mixed_analysis_needs_explicit_rean
     assert view1.state == "needs_analysis"
     assert view1.reason_code == IllustrationReasonCode.SOURCE_INCOMPATIBLE.value
 
-    # 2. continue_legacy -> source_incompatible
+    # 2. Monolithic conditions payload (staged_analysis=False) -> source_incompatible
     (tmp_path / "case2").mkdir(exist_ok=True)
     uow2 = _make_uow(tmp_path / "case2")
-    _seed_book_and_conditions(uow2, tmp_path / "case2", continue_legacy=True)
+    _seed_book_and_conditions(uow2, tmp_path / "case2", force_monolithic_payload=True)
     with uow2.read_transaction() as tx:
         assert source.snapshot(tx, "book-1").reason_code == IllustrationReasonCode.SOURCE_INCOMPATIBLE.value
 

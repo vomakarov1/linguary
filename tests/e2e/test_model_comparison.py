@@ -1,4 +1,5 @@
 import json
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from linguary.adapters.validation import EpubCheckValidator
 from linguary.application.context_builder import textual_blocks
 from linguary.comparison.protocol import file_hash
 from linguary.adapters.llm import FakeLLMClient
+from linguary.domain import TaskType
 from linguary.comparison.protocol import draft_protocol
 from linguary.comparison.runner import run_comparison
 from linguary.comparison.workspace import prepare_workspace
@@ -127,11 +129,17 @@ async def test_four_variants_reuse_two_analysis_artifacts(tmp_path):
         if spec.analysis_model != spec.processing_model:
             assert snapshot.model != spec.analysis_model
             mixed_checked += 1
-        with sqlite3.connect(branch.workspace.database_path) as db:
-            correction_tasks = db.execute(
-                "SELECT COUNT(*) FROM processing_tasks WHERE task_type = 'correct_chapter'"
-            ).fetchone()[0]
-            assert correction_tasks == 0
+        with closing(sqlite3.connect(branch.workspace.database_path)) as db:
+            task_types = {
+                row[0]
+                for row in db.execute("SELECT DISTINCT task_type FROM processing_tasks").fetchall()
+            }
+            assert TaskType.CHAPTER_CORRECTION.value not in task_types
+            assert task_types <= {
+                TaskType.IMPORT_BOOK.value,
+                TaskType.ANALYZE_CHAPTER.value,
+                TaskType.PROCESS_TRANSLATION_UNIT.value,
+            }
     assert mixed_checked == 2
     assert result.simulated
 

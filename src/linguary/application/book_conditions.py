@@ -60,7 +60,7 @@ def effective_content_plan_profile(conditions) -> str:
     supported = supported_condition_versions(
         profile,
         reader_level=payload.get('reader_level'),
-        english_help=bool(payload.get('english_help', False)),
+        english_help=payload.get('english_help', False),
         analysis_contract_version=marker,
     )
     if (

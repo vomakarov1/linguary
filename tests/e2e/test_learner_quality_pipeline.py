@@ -43,23 +43,21 @@ def network_forbidden(monkeypatch):
     monkeypatch.setattr(socket.socket, 'connect', forbidden)
     monkeypatch.setattr(httpx.Client, 'send', forbidden)
     monkeypatch.setattr(httpx.AsyncClient, 'send', forbidden)
-    monkeypatch.delenv('LINGUARY_CONTENT_PLAN_PROFILE', raising=False)
     monkeypatch.delenv('LINGUARY_QUALITY_ROUTES', raising=False)
 
 
 def analysis_for(profile, *, indivisible=False):
-    payload = analysis_payload(STORY, list(range(len(STORY['blocks']))), candidate=profile != 'legacy-v1')
+    payload = analysis_payload(STORY, list(range(len(STORY['blocks']))), candidate=True)
     payload['chapter_summary'] = 'Independent synthetic scene.'
-    if profile == 'content-plan-v3':
-        lamp_text = STORY['blocks'][1]
-        lamp_start, it_start = lamp_text.index('lamp'), lamp_text.index('It')
-        payload['content_plan'].update(version=3, profile=profile, context_facts=[dict(id='gender', kind='gender',
-            anchors=[dict(block_id='b1', start=0, end=4, quote='Mara')],
-            subject_anchor=dict(block_id='b1', start=0, end=4, quote='Mara'), value='female', certainty='explicit'),
-            dict(id='speaker', kind='speaker', anchors=[dict(block_id='b1', start=0, end=9, quote='Mara said')],
-                subject_anchor=dict(block_id='b1', start=0, end=4, quote='Mara'), value='Mara', certainty='explicit'),
-            dict(id='referent', kind='pronoun_referent', anchors=[dict(block_id='b2', start=lamp_start, end=lamp_start + 4, quote='lamp')],
-                subject_anchor=dict(block_id='b2', start=it_start, end=it_start + 2, quote='It'), value='lamp', certainty='explicit')])
+    lamp_text = STORY['blocks'][1]
+    lamp_start, it_start = lamp_text.index('lamp'), lamp_text.index('It')
+    payload['content_plan'].update(version=3, profile=profile, context_facts=[dict(id='gender', kind='gender',
+        anchors=[dict(block_id='b1', start=0, end=4, quote='Mara')],
+        subject_anchor=dict(block_id='b1', start=0, end=4, quote='Mara'), value='female', certainty='explicit'),
+        dict(id='speaker', kind='speaker', anchors=[dict(block_id='b1', start=0, end=9, quote='Mara said')],
+            subject_anchor=dict(block_id='b1', start=0, end=4, quote='Mara'), value='Mara', certainty='explicit'),
+        dict(id='referent', kind='pronoun_referent', anchors=[dict(block_id='b2', start=lamp_start, end=lamp_start + 4, quote='lamp')],
+            subject_anchor=dict(block_id='b2', start=it_start, end=it_start + 2, quote='It'), value='lamp', certainty='explicit')])
     if indivisible:
         payload['content_plan']['difficulties'][3]['anchors'].append(dict(block_id='b1', start=0, end=9, quote='Mara said'))
     return payload
@@ -91,16 +89,7 @@ class SceneFake(FakeLLMClient):
             self.default = FakeReply.of_payload(analysis_for(self.profile, indivisible=self.indivisible))
         else:
             indices = [i for i, b in enumerate(self.blocks) if b.id in request.ordered_block_ids]
-            if self.profile == 'legacy-v1':
-                payload = dict(blocks=[dict(source_block_id=f'b{j}', treatment='TRANSLATE',
-                    translated_text=STORY['translations'][i], glossary_hints=[]) for j, i in enumerate(indices, 1)], language_notes=[])
-            else:
-                payload = processing_payload(STORY, self.blocks, self.plan, indices=indices)
-                if self.profile == 'content-plan-v2':
-                    for note in payload['language_notes']:
-                        note['note'] = note['note'].removeprefix('[b17] ')
-                    for evidence in payload['content_evidence']:
-                        evidence['body_excerpt'] = evidence['body_excerpt'].removeprefix('[b17] ')
+            payload = processing_payload(STORY, self.blocks, self.plan, indices=indices)
             if self.reject and len(indices) > 1:
                 payload['blocks'][-1]['translated_text'] = '«Незаконченная цитата.'
             if self.defect == 'erased_help':
@@ -126,7 +115,7 @@ def route():
 
 
 def make_app(path, fake, profile='content-plan-v3', reader_level=None):
-    level = reader_level or ('b1' if profile == 'legacy-v1' else 'a2')
+    level = reader_level or 'a2'
     return build_application(settings=AppSettings(llm=LLMSettings(model='fake-source', api_key='nonworking-test-key',
         proxy_mode='direct', max_attempts=2), reading=ReadingSettings(reader_level=level),
         storage=StorageSettings(data_root=str(path))), llm_client=fake, content_plan_profile=profile,
