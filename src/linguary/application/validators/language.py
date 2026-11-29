@@ -75,6 +75,7 @@ _IRREGULAR_RUSSIAN_FORMS: dict[str, str] = {
     "что": "(?:что|чего|чему|чем|ч[её]м)",
     "тот": "(?:тот|того|тому|тем|том|та|ту|той|то|те|тех|теми)",
 }
+_RUSSIAN_CONSONANTS = frozenset("бвгджзйклмнпрстфхцчшщ")
 
 
 def language_violation(
@@ -108,6 +109,7 @@ def translation_quality_warnings(
     unit: TranslationUnit,
     target_language: str,
     mandatory_glossary: Sequence[GlossarySnapshotEntry] = (),
+    covering_glossary: Sequence[GlossarySnapshotEntry] = (),
 ) -> tuple[str, ...]:
     """Non-blocking Russian translation quality warnings (P2.T1).
 
@@ -174,6 +176,7 @@ def translation_quality_warnings(
                     source_text=source_text,
                     translated_text=translated_text,
                     mandatory_glossary=mandatory_glossary,
+                    covering_glossary=covering_glossary,
                 ):
                     add(glossary_warning)
 
@@ -268,19 +271,32 @@ def _glossary_mismatch_warnings(
     source_text: str,
     translated_text: str,
     mandatory_glossary: Sequence[GlossarySnapshotEntry],
+    covering_glossary: Sequence[GlossarySnapshotEntry] = (),
 ) -> list[str]:
     """Flags mandatory glossary terms present in `source_text` but missing from `translated_text`."""
     warnings: list[str] = []
+    tagged_entries: list[tuple[GlossarySnapshotEntry, bool]] = [
+        (entry, True) for entry in mandatory_glossary
+    ]
+    mandatory_keys = {
+        (entry.source_text.strip(), entry.translation, entry.type, entry.status)
+        for entry in mandatory_glossary
+    }
+    for entry in covering_glossary:
+        key = (entry.source_text.strip(), entry.translation, entry.type, entry.status)
+        if key not in mandatory_keys:
+            tagged_entries.append((entry, False))
     ordered_entries = sorted(
-        mandatory_glossary,
-        key=lambda entry: (
-            -len(entry.source_text.strip()),
-            not entry.status.is_user_decision,
-            entry.source_text,
+        tagged_entries,
+        key=lambda item: (
+            -len(item[0].source_text.strip()),
+            not item[1],
+            not item[0].status.is_user_decision,
+            item[0].source_text,
         ),
     )
     covered_spans: list[tuple[int, int]] = []
-    for entry in ordered_entries:
+    for entry, is_mandatory in ordered_entries:
         source_term = entry.source_text.strip()
         if not source_term:
             continue
@@ -296,6 +312,8 @@ def _glossary_mismatch_warnings(
         if not uncovered:
             continue
         covered_spans.extend(uncovered)
+        if not is_mandatory:
+            continue
         if not _translation_contains_term(translated_text, entry.translation):
             glossary_kind = (
                 "обязательным глоссарием"
@@ -384,6 +402,13 @@ def _word_stem_pattern(word: str) -> str:
         prefix = _escape_yo(stem[:-2])
         vowel = "[её]?" if stem[-2] in "её" else f"{re.escape(stem[-2])}?"
         return f"{prefix}{vowel}{re.escape(stem[-1])}[а-яё]*"
+    if (
+        len(stem) >= 4
+        and stem[-2] in _RUSSIAN_CONSONANTS
+        and stem[-1] in _RUSSIAN_CONSONANTS
+        and stem[-2:] not in ("ст", "зд")
+    ):
+        return f"{_escape_yo(stem[:-1])}[еёоь]?{re.escape(stem[-1])}[а-яё]*"
     return f"{_escape_yo(stem)}[а-яё]*"
 
 

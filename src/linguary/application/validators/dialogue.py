@@ -28,7 +28,13 @@ from linguary.application.validators.quotes import (
     has_unclosed_british_quote,
 )
 from linguary.application.validators.treatment import joined_segment_translation
-from linguary.domain import BlockType, TranslationUnit, TranslationUnitItem
+from linguary.domain import (
+    BlockType,
+    DocumentBlock,
+    InlineAnnotationType,
+    TranslationUnit,
+    TranslationUnitItem,
+)
 
 #: Spoken-aloud speech/dialogue verbs (explicitly excluding internal-thought verbs).
 _SPOKEN_VERB_ALT = (
@@ -78,10 +84,18 @@ _PREFIX_WORDS = rf"(?:(?:(?!{_NON_PREFIX_WORD}\b)[А-ЯЁа-яё-]+\s+){{0,2}})"
 #: (a) Dialogue hybrid patterns combining dashes and guillemets.
 _HYBRID_GUILLEMET_DASH = re.compile(r"«\s*[—–]")
 _HYBRID_LEADING_DASH_GUILLEMET = re.compile(r"(?:^|\n)\s*[—–]\s*«")
-_HYBRID_PUNCT_DASH_GUILLEMET = re.compile(r"[:.,!?…]\s*[—–]\s*«")
+_HYBRID_PUNCT_DASH_GUILLEMET = re.compile(r"([:.,!?…])\s*[—–]\s*«")
 _HYBRID_DASH_GUILLEMET_ATTRIBUTION = re.compile(
-    rf"[—–]\s*«[^«»\n]+»(?:\s*,\s*[—–]\s*|\s+[—–]\s*){_PREFIX_WORDS}{_SPOKEN_VERB_ALT}\b",
+    rf"[—–]\s*«([^«»\n]+)»(?:\s*,\s*[—–]\s*|\s+[—–]\s*){_PREFIX_WORDS}{_SPOKEN_VERB_ALT}\b",
     re.IGNORECASE,
+)
+_TITLE_DIGIT_OR_HYPHEN = re.compile(r"[\d\u2010\u2011-]")
+_SOURCE_ARTICLE_PROPER_TITLE = re.compile(
+    r"\b(?:A|An|The|a|an|the)\s+[A-Z][A-Za-z0-9'-]+(?:\s+[A-Z][A-Za-z0-9'-]+)*"
+)
+_MARKDOWN_ITALIC = re.compile(r"\*[^*\n]+\*|(?<!\w)_[^_\n]+_(?!\w)")
+_ITALIC_ANNOTATION_TYPES = frozenset(
+    {InlineAnnotationType.ITALIC, InlineAnnotationType.EMPHASIS}
 )
 
 #: (c) Matched `«…»` span and spoken author-attribution dash inside it.
@@ -139,7 +153,7 @@ def dialogue_violation(
             source_text=source_text,
             strict_v3=strict_v3,
             block=block if strict_v3 else None,
-            item=item if strict_v3 else None,
+            item=item,
         )
         if violation is not None:
             return violation
@@ -161,7 +175,8 @@ def _text_dialogue_violation(
     item: TranslationUnitItem | None = None,
 ) -> str | None:
     """Applies rules (a)–(e) and strict v3 checks to one translated Russian block."""
-    if _has_dialogue_hybrid(text):
+    source_block = item.block if item is not None else None
+    if _has_dialogue_hybrid(text, source_text=source_text, source_block=source_block):
         return (
             f"в переводе блока {block_id} смешаны тире и кавычки-ёлочки (гибрид «—» и ««»»): "
             "используй для прямой речи тире без ёлочек"
@@ -233,14 +248,132 @@ def _segmented_monologue_violation(
     return None
 
 
-def _has_dialogue_hybrid(text: str) -> bool:
-    """Rule (a): detects `— «` and `«—` dialogue hybrids without flagging prose dashes before titles."""
-    return bool(
-        _HYBRID_GUILLEMET_DASH.search(text)
-        or _HYBRID_LEADING_DASH_GUILLEMET.search(text)
-        or _HYBRID_PUNCT_DASH_GUILLEMET.search(text)
-        or _HYBRID_DASH_GUILLEMET_ATTRIBUTION.search(text)
+def _has_dialogue_hybrid(
+    text: str,
+    *,
+    source_text: str | None = None,
+    source_block: DocumentBlock | None = None,
+) -> bool:
+    """Rule (a): detects `— «` and `«—` dialogue hybrids without flagging quoted titles or parenthetical dashes."""
+    if _HYBRID_GUILLEMET_DASH.search(text):
+        return True
+    for match in _HYBRID_LEADING_DASH_GUILLEMET.finditer(text):
+        span = _GUILLEMET_SPAN.match(text, match.end() - 1)
+        if span is None or "\n" in span.group(1):
+            return True
+        if not _is_allowed_leading_quoted_title(
+            span.group(1), source_text=source_text, source_block=source_block
+        ):
+            return True
+    has_nested_quotes: bool | None = None
+    for match in _HYBRID_PUNCT_DASH_GUILLEMET.finditer(text):
+        punct = match.group(1)
+        if punct == ":":
+            return True
+        has_opening_parenthetical_dash = _has_opening_parenthetical_dash(text, match.start())
+        if has_nested_quotes is None:
+            has_nested_quotes = _source_has_nested_quotes(source_text)
+        if not (punct != ":" and (has_opening_parenthetical_dash or has_nested_quotes)):
+            return True
+    for match in _HYBRID_DASH_GUILLEMET_ATTRIBUTION.finditer(text):
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        is_line_leading = not text[line_start : match.start()].strip()
+        if is_line_leading and _is_allowed_leading_quoted_title(
+            match.group(1), source_text=source_text, source_block=source_block
+        ):
+            continue
+        return True
+    return False
+
+
+def _source_quote_inners(source_text: str) -> list[tuple[int, int, str]]:
+    """Return `(start, end, inner_text)` for each top-level quote span in `source_text`."""
+    result: list[tuple[int, int, str]] = []
+    for start, end in _top_level_quote_spans(source_text):
+        inner_end = end - 1 if end > start + 1 and source_text[end - 1] in _QUOTE_CHARS else end
+        result.append((start, end, source_text[start + 1 : inner_end]))
+    return result
+
+
+def _source_has_nested_quotes(source_text: str | None) -> bool:
+    """Whether `source_text` contains nested quotes inside a top-level direct-speech quote."""
+    if not source_text:
+        return False
+    return any(
+        has_direct_speech_quotes(inner) for _start, _end, inner in _source_quote_inners(source_text)
     )
+
+
+def _source_has_italics(
+    source_text: str | None, source_block: DocumentBlock | None
+) -> bool:
+    """Whether `source_text` or `source_block` marks italics inside a quote (or block if unquoted)."""
+    if not source_text:
+        return False
+    quote_inners = _source_quote_inners(source_text)
+    if quote_inners:
+        if any(_MARKDOWN_ITALIC.search(inner) is not None for _s, _e, inner in quote_inners):
+            return True
+        if source_block is not None:
+            return any(
+                ann.type in _ITALIC_ANNOTATION_TYPES
+                and any(ann.start < end and ann.end > start for start, end, _inner in quote_inners)
+                for ann in source_block.inline_annotations
+            )
+        return False
+    if _MARKDOWN_ITALIC.search(source_text) is not None:
+        return True
+    if source_block is not None:
+        return any(ann.type in _ITALIC_ANNOTATION_TYPES for ann in source_block.inline_annotations)
+    return False
+
+
+def _source_has_article_proper_title(source_text: str | None) -> bool:
+    """Whether `source_text` contains an article followed by a capitalized title (`A Nimbus Two Thousand`)."""
+    if not source_text:
+        return False
+    quote_inners = _source_quote_inners(source_text)
+    if quote_inners:
+        return any(
+            _SOURCE_ARTICLE_PROPER_TITLE.search(inner) is not None
+            for _s, _e, inner in quote_inners
+        )
+    return _SOURCE_ARTICLE_PROPER_TITLE.search(source_text) is not None
+
+
+def _is_allowed_leading_quoted_title(
+    inner: str,
+    *,
+    source_text: str | None,
+    source_block: DocumentBlock | None,
+) -> bool:
+    """Whether `— «inner»` is an allowed brand, title, or nested quote rather than a dialogue hybrid."""
+    return bool(
+        _TITLE_DIGIT_OR_HYPHEN.search(inner)
+        or _source_has_nested_quotes(source_text)
+        or _source_has_italics(source_text, source_block)
+        or _source_has_article_proper_title(source_text)
+    )
+
+
+def _has_opening_parenthetical_dash(text: str, match_start: int) -> bool:
+    """Whether an opening parenthetical dash precedes `match_start` on the same line."""
+    line_start = text.rfind("\n", 0, match_start) + 1
+    prefix = text[line_start:match_start]
+    dash_pos = max(prefix.rfind("—"), prefix.rfind("–"))
+    if dash_pos < 0:
+        return False
+    before_dash = prefix[:dash_pos].rstrip()
+    after_dash = prefix[dash_pos + 1 :].strip()
+    if not after_dash:
+        return False
+    if _SPOKEN_ATTRIBUTION_START.match(after_dash):
+        return False
+    if not before_dash:
+        return after_dash[0].islower()
+    if prefix.lstrip().startswith(("—", "–")) and before_dash[-1] in ",.!?…":
+        return False
+    return before_dash[-1] not in ".!?…:"
 
 
 def _has_unmatched_guillemets(text: str, *, source_text: str | None) -> bool:

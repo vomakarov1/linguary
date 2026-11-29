@@ -362,6 +362,9 @@ class TranslationCall:
                     truncated=response.truncated,
                     expectation=context.expectation,
                     mandatory_glossary=effective_glossary,
+                    covering_glossary=(
+                        () if resolved_glossary is None else resolved_glossary.entries
+                    ),
                     validation_policy=validation_policy,
                     protected_quotes=() if unit is None else source_quote_fragments(
                         item.block.text for item in unit.items

@@ -88,9 +88,11 @@ _MARKED_SPAN = re.compile(
     r"|`([^`\n]+)`"
 )
 
-#: Parenthetical glosses and grammar formula tails (`+ инфинитив`) allowed inside quoted patterns.
+#: Parenthetical glosses and grammar/formula tails (`+ инфинитив`, `P + 1-го`) allowed inside quoted patterns.
 _PARENTHETICAL_GLOSS = re.compile(r"\([^)]*\)")
-_FORMULA_CYRILLIC_TAIL = re.compile(r"\+\s*[А-ЯЁа-яё-]+")
+_FORMULA_CYRILLIC_TAIL = re.compile(
+    r"\s+\+\s+(?:\d+[-\u2010\u2011][А-ЯЁа-яё]+|[А-ЯЁа-яё-]+)(?:\s+[А-ЯЁа-яё-]+)*"
+)
 
 #: Normalization table for matching verbatim multi-word source quotes in Russian notes.
 _SOURCE_MATCH_NORM = str.maketrans(

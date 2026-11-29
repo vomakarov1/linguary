@@ -131,6 +131,7 @@ class TranslationResultValidator:
         truncated: bool = False,
         expectation: ResultExpectation | None = None,
         mandatory_glossary: Sequence[GlossarySnapshotEntry] = (),
+        covering_glossary: Sequence[GlossarySnapshotEntry] = (),
         historical: bool = False,
         validation_policy: str = "v1",
         protected_quotes: Sequence[str] = (),
@@ -345,6 +346,7 @@ class TranslationResultValidator:
                 unit=unit,
                 target_language=target_language,
                 mandatory_glossary=mandatory_glossary,
+                covering_glossary=covering_glossary,
                 notes=normalized_payload.notes_for(block.source_block_id),
                 note_id_factory=note_id_factory,
             )
@@ -361,6 +363,7 @@ class TranslationResultValidator:
         unit: TranslationUnit,
         target_language: str,
         mandatory_glossary: Sequence[GlossarySnapshotEntry],
+        covering_glossary: Sequence[GlossarySnapshotEntry] = (),
         notes: Sequence[LanguageNoteResponse],
         note_id_factory: Callable[[], str],
     ) -> BlockProcessingResult:
@@ -418,6 +421,7 @@ class TranslationResultValidator:
                 unit=unit,
                 target_language=target_language,
                 mandatory_glossary=mandatory_glossary,
+                covering_glossary=covering_glossary,
             ),
             segment_treatments=modes,
             segment_translations=segment_translations,
@@ -432,6 +436,7 @@ class TranslationResultValidator:
         unit: TranslationUnit,
         target_language: str,
         mandatory_glossary: Sequence[GlossarySnapshotEntry],
+        covering_glossary: Sequence[GlossarySnapshotEntry] = (),
     ) -> tuple[ResultWarning, ...]:
         """Non-blocking warnings for a block result (PRD § 15)."""
         warnings: list[ResultWarning] = []
@@ -452,6 +457,7 @@ class TranslationResultValidator:
             unit=unit,
             target_language=target_language,
             mandatory_glossary=mandatory_glossary,
+            covering_glossary=covering_glossary,
         ):
             warnings.append(
                 ResultWarning(kind=ResultWarningKind.QUALITY, message=message)

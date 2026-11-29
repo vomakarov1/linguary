@@ -875,3 +875,100 @@ async def test_translation_call_v3_checks_translated_excerpt_only_under_policy_l
     ]
     mixed_res = await _run_call(CURRENT_TRANSLATION_POLICY, note_in_glossary_only)
     assert len(mixed_res.results[0].language_notes) == 1
+
+
+@pytest.mark.asyncio
+async def test_translation_call_passes_covering_glossary_from_run_snapshot() -> None:
+    """`TranslationCall` forwards all snapshot entries as `covering_glossary` to avoid false warnings."""
+    from linguary.domain import ConceptType, GlossarySnapshotEntry, TermStatus
+
+    source_text = "Hagrid was Keeper of the Keys and brought Magical Drafts and Potions."
+    block = _doc_block("ch1", 0, source_text)
+    section = _doc_section("ch1", 0, "Chapter 1", (block,))
+    document = _book_document((section,))
+    plan = TreatmentPlan.of_treatments(section.id, ((block.id, BlockTreatment.TRANSLATE),))
+    analysis = ChapterAnalysis.create(
+        id="an-cover",
+        section_id=section.id,
+        treatment_plan=plan,
+        translation_instructions="",
+        chapter_summary="",
+        expected_block_ids=(block.id,),
+    )
+    unit = TranslationUnit.of_blocks(id="u-cover", blocks=(block,), plan=plan)
+    snapshot = GlossarySnapshot(
+        entries=(
+            GlossarySnapshotEntry(
+                source_text="Keeper",
+                translation="вратарь",
+                type=ConceptType.TERM,
+                status=TermStatus.APPROVED,
+            ),
+            GlossarySnapshotEntry(
+                source_text="Keeper of the Keys",
+                translation="Хранитель ключей",
+                type=ConceptType.TERM,
+                status=TermStatus.SUGGESTED,
+            ),
+            GlossarySnapshotEntry(
+                source_text="Potions",
+                translation="Зельеварение",
+                type=ConceptType.TERM,
+                status=TermStatus.APPROVED,
+            ),
+            GlossarySnapshotEntry(
+                source_text="Magical Drafts and Potions",
+                translation="Магические отвары и зелья",
+                type=ConceptType.TERM,
+                status=TermStatus.SUGGESTED,
+            ),
+        )
+    )
+    run = replace(_make_run(), glossary_snapshot=snapshot)
+    uow = _InMemoryNoteNumberingUow(document, {section.id: analysis}, run, run_binding=None)
+    ctx = ContextBuilder().for_translation_unit(
+        document=document,
+        section=section,
+        unit=unit,
+        analysis=analysis,
+        glossary=snapshot,
+    )
+    ctx = replace(
+        ctx,
+        request=ctx.request.with_logging(book_id=BOOK_ID, stage=LLMCallStage.TRANSLATION_UNIT),
+    )
+
+    class _ReplyClient:
+        async def generate(self, request):
+            reply = FakeReply.of_payload(
+                {
+                    "blocks": [
+                        {
+                            "source_block_id": "b1",
+                            "treatment": "TRANSLATE",
+                            "translated_text": (
+                                "Хагрид был Хранителем ключей и принёс «Магические отвары и зелья»."
+                            ),
+                            "glossary_hints": [],
+                        }
+                    ],
+                    "language_notes": [],
+                }
+            )
+            resp = await FakeLLMClient([reply]).generate(request)
+            return replace(resp, call_context=request.call_context)
+
+    call = TranslationCall(
+        unit_of_work=uow,  # type: ignore[arg-type]
+        llm_client=_ReplyClient(),  # type: ignore[arg-type]
+        retry_policy=RetryPolicy(max_attempts=1),
+        validator=make_validator(),
+        sleep=lambda _: None,  # type: ignore[arg-type]
+    )
+    result = await call.request(
+        ctx,
+        unit=unit,
+        target_language="ru",
+        note_ids=lambda: "ln-ch01-001",
+    )
+    assert result.results[0].warnings == ()
