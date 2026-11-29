@@ -16,8 +16,10 @@ and rejected requests are permanent. The provider API key is never exposed in er
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import math
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
@@ -138,6 +140,7 @@ class OpenAICompatibleLLMClient(LLMClient):
     ) -> LLMResponse[PayloadT]:
         """Executes request and returns parsed structured response."""
         explicit_cache = self._uses_explicit_prompt_cache(self._settings)
+        extra_headers = _loopback_correlation_headers(request, self._settings)
         try:
             if request.max_request_bytes is not None:
                 include_openrouter = _is_openrouter_url(self._settings.base_url)
@@ -154,19 +157,30 @@ class OpenAICompatibleLLMClient(LLMClient):
                         max_bytes=request.max_request_bytes,
                     )
                 if isinstance(self._http, httpx.AsyncClient):
-                    document = await self._post_bytes(wire_bytes)
+                    if extra_headers:
+                        document = await self._post_bytes(
+                            wire_bytes, extra_headers=extra_headers
+                        )
+                    else:
+                        document = await self._post_bytes(wire_bytes)
                 else:
-                    document = await self._post(
-                        _body(request, settings=self._settings, explicit_cache=explicit_cache)
+                    body = _body(
+                        request, settings=self._settings, explicit_cache=explicit_cache
                     )
+                    if extra_headers:
+                        document = await self._post(body, extra_headers=extra_headers)
+                    else:
+                        document = await self._post(body)
             else:
-                document = await self._post(
-                    _body(
-                        request,
-                        settings=self._settings,
-                        explicit_cache=explicit_cache,
-                    )
+                body = _body(
+                    request,
+                    settings=self._settings,
+                    explicit_cache=explicit_cache,
                 )
+                if extra_headers:
+                    document = await self._post(body, extra_headers=extra_headers)
+                else:
+                    document = await self._post(body)
         except LLMContextCapacityError as error:
             error.provider = self._settings.provider
             error.model = self._safe(self._settings.model)
@@ -334,7 +348,12 @@ class OpenAICompatibleLLMClient(LLMClient):
     async def __aexit__(self, *exc_info: object) -> None:
         await self.aclose()
 
-    async def _post(self, body: dict[str, Any]) -> dict[str, Any]:
+    async def _post(
+        self,
+        body: dict[str, Any],
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
         """Sends request to provider and returns parsed JSON body on success."""
         if _is_openrouter_url(self._settings.base_url) and isinstance(self._http, httpx.AsyncClient):
             body = {**body, "provider": {"require_parameters": True}}
@@ -346,7 +365,7 @@ class OpenAICompatibleLLMClient(LLMClient):
                 response = await self._http.post(
                     _endpoint(self._settings.base_url),
                     json=body,
-                    headers=_headers(self._settings),
+                    headers=_headers(self._settings, extra_headers=extra_headers),
                     timeout=self._settings.timeout_seconds,
                 )
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as error:
@@ -376,7 +395,12 @@ class OpenAICompatibleLLMClient(LLMClient):
         )
         return document
 
-    async def _post_bytes(self, wire_bytes: bytes) -> dict[str, Any]:
+    async def _post_bytes(
+        self,
+        wire_bytes: bytes,
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
         """Sends pre-serialized UTF-8 JSON bytes over `httpx.AsyncClient`."""
         hard_timeout = self._settings.timeout_seconds + min(
             0.5, max(0.05, self._settings.timeout_seconds * 0.2)
@@ -386,7 +410,7 @@ class OpenAICompatibleLLMClient(LLMClient):
                 response = await self._http.post(
                     _endpoint(self._settings.base_url),
                     content=wire_bytes,
-                    headers=_headers(self._settings),
+                    headers=_headers(self._settings, extra_headers=extra_headers),
                     timeout=self._settings.timeout_seconds,
                 )
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as error:
@@ -464,12 +488,66 @@ def _endpoint(base_url: str) -> str:
     return f"{base_url.rstrip('/')}/{_COMPLETIONS_PATH}"
 
 
-def _headers(settings: LLMSettings) -> dict[str, str]:
+def is_loopback_url(base_url: str) -> bool:
+    """Whether the configured base URL targets a local loopback host."""
+    try:
+        host = (urlsplit(base_url.strip()).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_loopback or (
+        isinstance(address, ipaddress.IPv6Address)
+        and address.ipv4_mapped is not None
+        and address.ipv4_mapped.is_loopback
+    )
+
+
+def _loopback_correlation_headers(
+    request: LLMRequest[Any],
+    settings: LLMSettings,
+) -> dict[str, str] | None:
+    """Correlation headers forwarded strictly to local loopback endpoints."""
+    if not is_loopback_url(settings.base_url):
+        return None
+    context = request.call_context
+    if context is None:
+        return None
+    headers: dict[str, str] = {}
+    for header_name, raw_value in (
+        ("X-Linguary-Attempt-Id", getattr(context, "attempt_id", None)),
+        ("X-Linguary-Scope-Id", getattr(context, "scope_id", None)),
+        ("X-Linguary-Stage", getattr(context, "stage", None)),
+    ):
+        if isinstance(raw_value, str):
+            value = raw_value.strip()
+            if value and "\r" not in value and "\n" not in value:
+                headers[header_name] = value
+    return headers or None
+
+
+def _headers(
+    settings: LLMSettings,
+    *,
+    extra_headers: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     """Request headers including provider authorization token."""
-    return {
+    headers = {
         "Authorization": f"Bearer {settings.api_key}",
         "Content-Type": "application/json",
     }
+    if extra_headers:
+        for key, value in extra_headers.items():
+            if key.lower() in {"authorization", "content-type"}:
+                continue
+            headers[key] = value
+    return headers
 
 
 def _cached_text_content(text: str) -> list[dict[str, Any]]:
