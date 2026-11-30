@@ -55,8 +55,8 @@ _MOCKUP_SIGNS = (
     ("θ", "think /θɪŋk/", "глухой: кончик языка между зубами"),
     ("ð", "this /ðɪs/", "звонкий: кончик языка между зубами"),
     ("ŋ", "sing /sɪŋ/", "«н» задней частью языка, без «г»"),
-    ("j", "yes /jes/", "«й» (как в «йод», не «дж»)"),
-    ("w", "well /wel/", "губы трубочкой, краткое «у»"),
+    ("j", "yes /jɛs/", "«й» (как в «йод», не «дж»)"),
+    ("w", "well /wɛl/", "губы трубочкой, краткое «у»"),
     ("tʃ", "chair /tʃeə/", "твёрдое «ч»"),
 )
 
@@ -108,12 +108,22 @@ def test_ipa_key_lists_only_used_symbols() -> None:
     for symbol, example, description in _MOCKUP_SIGNS:
         assert by_symbol[symbol] == IpaSymbol(symbol, example, description)
     order = tuple(item.symbol for item in IPA_REFERENCE)
-    for longer, shorter in (("tʃ", "t"), ("tʃ", "ʃ"), ("eɪ", "e"), ("eɪ", "ɪ"),
-                            ("ɜː", "ɜ"), ("ɜː", "ː"), ("əʊ", "ə"), ("əʊ", "ʊ")):
+    for longer, shorter in (
+        ("tʃ", "ʃ"),
+        ("dʒ", "ʒ"),
+        ("eɪ", "e"),
+        ("eɪ", "ɪ"),
+        ("iː", "i"),
+        ("ɜː", "ɜ"),
+        ("ɜː", "ː"),
+        ("əʊ", "ə"),
+        ("əʊ", "ʊ"),
+    ):
         assert order.index(longer) < order.index(shorter)
 
     used = _symbols(["/ˈweɪskəʊt/", "/kæt/", "/ˈweɪskəʊt/"])
-    assert used == tuple(symbol for symbol in order if symbol in {"ˈ", "w", "eɪ", "əʊ", "æ", "t"})
+    assert used == tuple(symbol for symbol in order if symbol in {"ˈ", "w", "eɪ", "əʊ", "æ"})
+    assert "t" not in used
     assert "θ" not in used
     assert "ɪ" not in used
     assert "ə" not in used
@@ -132,7 +142,13 @@ def test_multichar_symbols_matched_greedily() -> None:
     assert "e" in cheshire
     assert cheshire == tuple(symbol for symbol in order if symbol in set(cheshire))
 
-    assert _symbols(["/teɪl/"]) == tuple(symbol for symbol in order if symbol in {"t", "eɪ"})
+    assert _symbols(["/dʒʌmp/"]) == tuple(symbol for symbol in order if symbol in {"dʒ", "ʌ"})
+    assert "ʒ" not in _symbols(["/dʒʌmp/"])
+    assert _symbols(["/siː/"]) == ("iː",)
+    assert "i" not in _symbols(["/siː/"])
+    assert _symbols(["/ˈhæpi/"]) == tuple(symbol for symbol in order if symbol in {"ˈ", "æ", "i"})
+
+    assert _symbols(["/teɪl/"]) == ("eɪ",)
     assert "e" not in _symbols(["/teɪl/"])
     assert "ɪ" not in _symbols(["/teɪl/"])
     assert _symbols(["/bɜːd/"]) == ("ɜː",)
@@ -145,7 +161,8 @@ def test_multichar_symbols_matched_greedily() -> None:
     assert "ə" not in _symbols(["/nɪə/"])
 
     both = _symbols(["/teɪl/", "/sɪt/", "/siː/", "/eː/"])
-    assert "eɪ" in both and "ɪ" in both and "iː" in both and "ː" in both and "t" in both
+    assert "eɪ" in both and "ɪ" in both and "iː" in both and "ː" in both
+    assert "t" not in both
     assert both.index("eɪ") < both.index("ɪ")
     assert both.index("eɪ") < both.index("ː")
     combined = _symbols(["/bɜːd eː/"])

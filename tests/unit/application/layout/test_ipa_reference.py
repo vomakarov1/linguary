@@ -67,3 +67,24 @@ def test_ipa_key_includes_j_and_self_contained_eth_without_theta() -> None:
     assert "кончик языка" in by_symbol["ð"].description.casefold()
     assert "j" in by_symbol
     assert "«й»" in by_symbol["j"].description
+
+
+def test_ipa_reference_drops_t_adds_i_and_uses_epsilon_examples() -> None:
+    by_symbol = {item.symbol: item for item in IPA_REFERENCE}
+    assert "t" not in by_symbol
+
+    assert "i" in by_symbol
+    assert by_symbol["i"].example == "happy /ˈhæpi/"
+    assert "UK" in by_symbol["i"].description
+    assert "US" in by_symbol["i"].description
+
+    happy_symbols = {item.symbol for item in ipa_key(("/ˈhæpi/",))}
+    assert "i" in happy_symbols
+    assert "iː" not in happy_symbols
+
+    see_symbols = {item.symbol for item in ipa_key(("/siː/",))}
+    assert "iː" in see_symbols
+    assert "i" not in see_symbols
+
+    assert by_symbol["j"].example == "yes /jɛs/"
+    assert by_symbol["w"].example == "well /wɛl/"

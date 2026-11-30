@@ -2,11 +2,47 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import re
 
 _ED_VOICELESS_RE = re.compile(r"([pkfʃ]|tʃ)d$")
 _S_VOICELESS_RE = re.compile(r"([pkftθ])z$")
 _POSSESSIVE_SUFFIX_RE = re.compile(r"['’]s$")
+_UK_WEAK_FINAL_SEC_STRESS_RE = re.compile(r"ˌ(i|iz|ɪvz?)$")
+
+_UK_DISPLAY_ERRATA: Mapping[str, str] = {
+    "monkshood": "ˈmʌŋkshʊd",
+    "chorused": "ˈkɔːrəst",
+    "callused": "ˈkæləst",
+    "trouser": "ˈtraʊzə",
+    "trousers": "ˈtraʊzəz",
+    "paisley": "ˈpeɪzli",
+    "handsome": "ˈhænsəm",
+}
+
+_OPAQUE_SPELLING_RE = re.compile(
+    r"ough|augh|eigh|igh|queu|(?:st|ft)le$|sten|bt(?=$|l)"
+    r"|^kn|^wr|^gn|gn$|mb$|mn$|^ps|^pn|^pt|^rh|gue$|que$|gh|ph"
+)
+_SC_SOFT_RE = re.compile(r"sc[eiy]")
+_PALATAL_SPELL_RE = re.compile(r"(?:ti|ci|si)")
+_NON_AFFRICATE_PALATAL_RE = re.compile(r"(?<!t)ʃ|(?<!d)ʒ")
+_MEDIAL_PT_RE = re.compile(r"(?<=.)pt")
+_SILENT_AL_RE = re.compile(r"al[mfk]")
+_RARE_IPA_RE = re.compile(r"(?<!d)ʒ|θ|ð|ɔɪ|eə|ɪə|ʊə")
+_TION_SUFFIX_RE = re.compile(r"(?:ti|si)ons?$")
+_NON_ASCII_LETTER_RE = re.compile(r"[^a-z]")
+_IPA_NON_PHONEME_RE = re.compile(r"[ˈˌː. ,/-]")
+_LOAN_SUFFIXES: tuple[str, ...] = (
+    "ache",
+    "ague",
+    "ique",
+    "oire",
+    "eur",
+    "ette",
+    "eau",
+    "ais",
+)
 
 _VOICED_SD_ED_ERRATA: frozenset[str] = frozenset(
     {
@@ -97,7 +133,7 @@ def normalize_display_ipa(ipa: str, *, variant: str, form: str | None = None) ->
 
     Preserves raw dictionary strings elsewhere; operates purely on the display string.
     """
-    del variant  # Kept in public API for variant-aware extension without signature churn.
+    normalized_variant = variant.strip().lower()
     raw = ipa.strip().strip("/")
     if not raw:
         return ""
@@ -111,7 +147,9 @@ def normalize_display_ipa(ipa: str, *, variant: str, form: str | None = None) ->
         last_index = len(words) - 1
         for index, word in enumerate(words):
             word_form = form if index == last_index else None
-            normalized_words.append(_normalize_token(word, form=word_form))
+            normalized_words.append(
+                _normalize_token(word, variant=normalized_variant, form=word_form)
+            )
         if normalized_words:
             normalized_alternatives.append(" ".join(normalized_words))
     if not normalized_alternatives:
@@ -119,7 +157,7 @@ def normalize_display_ipa(ipa: str, *, variant: str, form: str | None = None) ->
     return f"/{', '.join(normalized_alternatives)}/"
 
 
-def _normalize_token(token: str, *, form: str | None) -> str:
+def _normalize_token(token: str, *, variant: str, form: str | None) -> str:
     text = (
         token.strip("/")
         .replace("ɹ", "r")
@@ -132,13 +170,20 @@ def _normalize_token(token: str, *, form: str | None) -> str:
     )
     if not text:
         return ""
-    if form is not None:
-        folded = form.strip().casefold()
+    folded = form.strip().casefold() if form is not None else None
+    if variant == "uk":
+        if folded is not None and folded in _UK_DISPLAY_ERRATA:
+            return _UK_DISPLAY_ERRATA[folded]
+        text = text.replace("mˈʌnk", "mˈʌŋk").replace("mʌnk", "mʌŋk")
+        text = text.replace("ʃjˈɔː", "ˈʃɔː")
+        if "ˈ" in text and text.rfind("ˌ") > text.rfind("ˈ"):
+            text = _UK_WEAK_FINAL_SEC_STRESS_RE.sub(r"\1", text)
+    if folded is not None:
         if folded.endswith("ed"):
             text = _fix_ed_voicing(text, folded)
         elif folded.endswith("s"):
             text = _S_VOICELESS_RE.sub(r"\1s", text)
-    text = _shift_stress_to_onset(text)
+    text = _shift_stress_to_onset(text, form=form)
     if "ˌ" not in text and _count_syllable_nuclei(text) <= 1:
         text = text.replace("ˈ", "")
     return text
@@ -159,7 +204,32 @@ def _fix_ed_voicing(token: str, folded_form: str) -> str:
     return token
 
 
-def _shift_stress_to_onset(token: str) -> str:
+def _prefix_onset_barrier(token: str, form: str | None) -> int:
+    folded = (form or "").strip().casefold()
+    if folded.startswith("un"):
+        if token.startswith("ʌn"):
+            return 2
+        if token.startswith("ˌʌn"):
+            return 3
+    elif folded.startswith("dis"):
+        if token.startswith("dɪs"):
+            return 3
+        if token.startswith(("dˌɪs", "ˌdɪs")):
+            return 4
+    elif (
+        folded.startswith("mis")
+        and len(folded) >= 5
+        and not folded.startswith(("misce", "miss"))
+    ):
+        if token.startswith("mɪs"):
+            return 3
+        if token.startswith(("mˌɪs", "ˌmɪs")):
+            return 4
+    return 0
+
+
+def _shift_stress_to_onset(token: str, *, form: str | None = None) -> str:
+    barrier = _prefix_onset_barrier(token, form)
     chars = list(token)
     index = 0
     while index < len(chars):
@@ -171,12 +241,13 @@ def _shift_stress_to_onset(token: str) -> str:
             and chars[index + 1] in _VOWEL_CHARS
             and chars[index - 1] not in _NON_CONSONANT_CHARS
         ):
+            min_start = barrier if index >= barrier else 0
             start = index
-            while start > 0 and chars[start - 1] not in _NON_CONSONANT_CHARS:
+            while start > min_start and chars[start - 1] not in _NON_CONSONANT_CHARS:
                 start -= 1
             consonants = "".join(chars[start:index])
             onset_len = _longest_onset_suffix(consonants)
-            target = index - onset_len
+            target = max(min_start, index - onset_len)
             chars.pop(index)
             chars.insert(target, mark)
         index += 1
@@ -184,6 +255,8 @@ def _shift_stress_to_onset(token: str) -> str:
 
 
 def _longest_onset_suffix(consonants: str) -> int:
+    if not consonants:
+        return 0
     if len(consonants) >= 3 and consonants[-3:] in _ONSET_CLUSTERS_3:
         return 3
     if len(consonants) >= 2 and consonants[-2:] in _ONSET_CLUSTERS_2:
@@ -193,6 +266,55 @@ def _longest_onset_suffix(consonants: str) -> int:
 
 def _count_syllable_nuclei(token: str) -> int:
     return len(_NUCLEUS_RE.findall(token))
+
+
+def phonetic_difficulty_score(form: str, display_ipa: str) -> int:
+    """Estimate spelling-to-sound opacity for ranking standalone IPA candidates."""
+    folded = form.strip().casefold()
+    letters = _NON_ASCII_LETTER_RE.sub("", folded)
+    ipa_clean = display_ipa.strip().strip("/").split(",", 1)[0].strip()
+    phonemes = _IPA_NON_PHONEME_RE.sub("", ipa_clean)
+    stem_no_tion = _TION_SUFFIX_RE.sub("", letters)
+
+    score = 0
+    if _has_opaque_spelling(letters, stem_no_tion, ipa_clean):
+        score += 3
+    if (
+        len(letters) - len(phonemes) >= 2
+        or _RARE_IPA_RE.search(ipa_clean) is not None
+        or letters.endswith(_LOAN_SUFFIXES)
+    ):
+        score += 2
+    stress_index = ipa_clean.find("ˈ")
+    if stress_index > 0 and _count_syllable_nuclei(ipa_clean[:stress_index]) >= 1:
+        score += 2
+    if _count_syllable_nuclei(ipa_clean) >= 3:
+        score += 1
+    return score
+
+
+def _has_opaque_spelling(letters: str, stem_no_tion: str, ipa_clean: str) -> bool:
+    return (
+        _OPAQUE_SPELLING_RE.search(letters) is not None
+        or ("ch" in letters and "tʃ" not in ipa_clean)
+        or (
+            _SC_SOFT_RE.search(letters) is not None
+            and "s" in ipa_clean
+            and "sk" not in ipa_clean
+        )
+        or (
+            _PALATAL_SPELL_RE.search(stem_no_tion) is not None
+            and _NON_AFFRICATE_PALATAL_RE.search(ipa_clean) is not None
+        )
+        or ("isl" in letters and "s" not in ipa_clean and "z" not in ipa_clean)
+        or ("sw" in letters and "w" not in ipa_clean)
+        or ("pb" in letters and "p" not in ipa_clean)
+        or (_MEDIAL_PT_RE.search(letters) is not None and "p" not in ipa_clean)
+        or ("ui" in letters and "ɪ" in ipa_clean)
+        or (_SILENT_AL_RE.search(letters) is not None and "l" not in ipa_clean)
+        or ("ol" in letters and "ɜː" in ipa_clean)
+        or ("bu" in letters and "ɛ" in ipa_clean)
+    )
 
 
 def _has_ascii_vowel(stem: str) -> bool:
