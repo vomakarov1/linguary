@@ -470,3 +470,385 @@ def test_normalize_outer_note_quotes_only_in_russian_display_notes() -> None:
     en_units = block_units(block, result, treatments, (note,), {}, target_language="en")
     assert en_units[0].notes[0].note == note
 
+
+def test_long_monolithic_translated_paragraph_splits_into_balanced_contiguous_units() -> None:
+    """Monolithic translated paragraph (`src >= 400`, 4 EN <-> 4 RU) splits into 2 balanced units."""
+    en_text = (
+        "Mr Dursley was the director of a firm called Grunnings, which made drills. "
+        "He was a big, beefy man with hardly any neck, although he did have a very large moustache. "
+        "Mrs Dursley was thin and blonde and had nearly twice the usual amount of neck, "
+        "which came in very useful as she spent so much of her time craning over garden fences, "
+        "spying on the neighbours. "
+        "The Dursleys had a small son called Dudley and in their opinion there was no finer boy anywhere."
+    )
+    assert len(en_text) >= 400
+    ru_text = (
+        "Мистер Дурсль был директором фирмы «Граннингс», которая производила дрели. "
+        "Это был крупный мясистый мужчина почти без шеи, зато с очень пышными усами. "
+        "Миссис Дурсль была худой блондинкой с шеей почти вдвое длиннее обычной, "
+        "что оказывалось весьма кстати, поскольку она подолгу вытягивала её поверх садовых заборов, "
+        "шпионя за соседями. "
+        "У Дурслей был маленький сын по имени Дадли, и, по их мнению, лучшего мальчика на свете не было."
+    )
+    block = _block(en_text)
+    treatments = (BlockTreatment.TRANSLATE,)
+    result = BlockProcessingResult(block.id, BlockTreatment.TRANSLATE, translated_text=ru_text)
+
+    first_cut = en_text.index("Mrs Dursley")
+    # Include a note inside part 0, a note right at the cut boundary, and a note inside part 1.
+    note_p0 = _note(en_text.index("drills") + len("drills"), "дрели")
+    note_boundary = _note(first_cut, "граница")
+    note_p1 = _note(en_text.index("neighbours") + len("neighbours"), "соседи")
+
+    units = block_units(
+        block,
+        result,
+        treatments,
+        (note_p0, note_boundary, note_p1),
+        {},
+        source_language="en",
+        target_language="ru",
+    )
+
+    assert len(units) == 2
+    assert units[0].start == 0
+    assert units[0].end == units[1].start
+    assert units[1].end == len(en_text)
+    assert units[0].continues is False and units[0].ends_paragraph is False
+    assert units[1].continues is True and units[1].ends_paragraph is True
+    assert units[0].translation is not None and "усами." in units[0].translation
+    assert units[1].translation is not None and units[1].translation.startswith("Миссис Дурсль")
+    assert [item.note.body[0] for item in units[0].notes] == ["дрели", "граница"]
+    assert [item.number for item in units[0].notes] == [1, 2]
+    assert [item.note.body[0] for item in units[1].notes] == ["соседи"]
+    assert [item.number for item in units[1].notes] == [1]
+
+
+def test_long_paragraph_split_thresholds_rx3() -> None:
+    """RX-3: compact 260-char opening + note (<900, <340) and 355-char block stay whole; 360-char with tot>=900 splits."""
+    # 1. Compact 2-sentence opening (~260 EN + ~301 RU + ~220 note => tot ~781 < 900, src < 340).
+    open_en = (
+        "Mr and Mrs Dursley, of number four, Privet Drive, were proud to say that they were perfectly normal, "
+        "thank you very much. "
+        "They were the last people you'd expect to be involved in anything strange or mysterious, "
+        "because they just didn't hold with such nonsense."
+    )
+    assert 240 <= len(open_en) < 340
+    open_ru = (
+        "Мистер и миссис Дурсль из дома номер четыре по Тисовой улице с гордостью заявляли, "
+        "что они, слава богу, совершенно нормальные люди. "
+        "Они были последними, от кого можно было ожидать участия в чём-то странном или таинственном, "
+        "потому что они просто не терпели никакой подобной ерунды."
+    )
+    open_block = _block(open_en)
+    open_res = BlockProcessingResult(open_block.id, BlockTreatment.TRANSLATE, translated_text=open_ru)
+    open_note = _note(len(open_en) - 1, "Длинная языковая заметка " + "о деталях и стиле " * 11 + ".")
+    open_units = block_units(
+        open_block,
+        open_res,
+        (BlockTreatment.TRANSLATE,),
+        (open_note,),
+        {},
+        source_language="en",
+        target_language="ru",
+    )
+    assert len(open_units) == 1
+
+    # 2. Lively 355-char paragraph (`src < 400`, `tot < 900`) stays whole.
+    lively_en = (
+        "He hurried down the narrow lane while the autumn wind rattled the wooden shutters along every front porch. "
+        "Two bright lanterns flickered beside the iron gate as the carriage rounded the misty corner. "
+        "Inside the warm hall, the guests paused their chatter and listened closely to the footsteps approaching outside."
+    )
+    assert 310 <= len(lively_en) < 400
+    lively_ru = (
+        "Он поспешил вниз по узкому переулку, пока осенний ветер стучал деревянными ставнями вдоль каждого крыльца. "
+        "Два ярких фонаря мерцали у железных ворот, когда карета свернула за туманный угол. "
+        "Внутри тёплого холла гости прервали беседу и прислушались к шагам, приближавшимся снаружи."
+    )
+    assert len(lively_en) + len(lively_ru) < 900
+    lively_block = _block(lively_en)
+    lively_res = BlockProcessingResult(lively_block.id, BlockTreatment.TRANSLATE, translated_text=lively_ru)
+    assert (
+        len(
+            block_units(
+                lively_block,
+                lively_res,
+                (BlockTreatment.TRANSLATE,),
+                (),
+                {},
+                source_language="en",
+                target_language="ru",
+            )
+        )
+        == 1
+    )
+
+    # 3. 360-char EN paragraph (`src >= 340` and `tot >= 900`) splits into 2 units.
+    heavy_en = (
+        "He stood at the quiet window watching the grey rain drift across the empty courtyard and darken the ancient stone walls for nearly an hour before anyone spoke. "
+        "At last the heavy oak door creaked open slowly and a tall figure stepped inside carrying a brass lamp, a leather satchel, and a thick bundle of sealed letters from the northern hills."
+    )
+    assert 340 <= len(heavy_en) < 400
+    heavy_ru = (
+        "Он стоял у тихого окна, наблюдая, как серый дождь тянется над пустым двором и делает тёмными древние каменные стены почти целый час, прежде чем кто-либо произнёс хоть слово. "
+        "Наконец тяжёлая дубовая дверь медленно скрипнула и открылась, и внутрь шагнула высокая фигура с медной лампой, кожаной сумкой и толстой пачкой запечатанных писем с северных холмов."
+    )
+    heavy_note = _note(len(heavy_en) - 1, "Подробное пояснение редкой конструкции и образной лексики " * 5 + ".")
+    assert len(heavy_en) + len(heavy_ru) + len(heavy_note.body[0]) >= 900
+    heavy_block = _block(heavy_en)
+    heavy_res = BlockProcessingResult(heavy_block.id, BlockTreatment.TRANSLATE, translated_text=heavy_ru)
+    heavy_units = block_units(
+        heavy_block,
+        heavy_res,
+        (BlockTreatment.TRANSLATE,),
+        (heavy_note,),
+        {},
+        source_language="en",
+        target_language="ru",
+    )
+    assert len(heavy_units) == 2
+    assert heavy_units[0].end == heavy_units[1].start
+
+
+def test_long_paragraph_split_guards_mismatch_skew_annotations_and_untranslated() -> None:
+    """Aborts split on sentence-count mismatch, share skew, LINK/FOOTNOTE_REFERENCE cut, or untranslated blocks."""
+    from linguary.domain import InlineAnnotation, InlineAnnotationType
+
+    # 1. Sentence count mismatch (`len(en) != len(ru)`).
+    en_3 = (
+        "The first long sentence describes the quiet harbour under pale morning clouds and distant gulls circling overhead. "
+        "The second long sentence describes the wooden boats rocking gently against the mossy granite pier in the rising tide. "
+        "The third long sentence describes the old lighthouse keeper climbing the spiral staircase with his brass oil lantern."
+    )
+    assert len(en_3) >= 340
+    ru_2 = (
+        "Первое длинное предложение описывает тихую гавань под бледными утренними облаками, далёких чаек и деревянные лодки у гранитного пирса. "
+        "Второе длинное предложение описывает старого смотрителя маяка, поднимающегося по винтовой лестнице с медным фонарём."
+    )
+    blk_mis = _block(en_3)
+    res_mis = BlockProcessingResult(blk_mis.id, BlockTreatment.TRANSLATE, translated_text=ru_2)
+    assert (
+        len(
+            block_units(
+                blk_mis,
+                res_mis,
+                (BlockTreatment.TRANSLATE,),
+                (),
+                {},
+                source_language="en",
+                target_language="ru",
+            )
+        )
+        == 1
+    )
+
+    # 2. Proportionality skew (2+1 == 1+2 == 3 sentences, sharp en_cum_share vs ru_cum_share drift).
+    en_skew = (
+        "Short sentence one here. "
+        "Short sentence two here. "
+        "The third sentence is enormously long and carries almost the entire descriptive weight of this four-hundred-character paragraph with vivid details about corridors, flickering torches, echoing footsteps, carved stone arches, and heavy velvet curtains swaying in the cold draft."
+    )
+    # Pad so en_skew >= 400 while sentences 1+2 are tiny and sentence 3 is huge.
+    en_skew = en_skew + " Still more descriptive words trailing off across the dark hall until dawn finally broke over the quiet castle towers."
+    assert len(en_skew) >= 400
+    ru_skew = (
+        "Первое предложение невероятно длинное и перетягивает на себя почти весь объём перевода с множеством подробностей про коридоры, факелы, эхо шагов, резные каменные арки, тяжёлые бархатные занавеси и холодный сквозняк до самого рассвета над тихими башнями замка. "
+        "Короткое второе. "
+        "Короткое третье."
+    )
+    blk_skew = _block(en_skew)
+    res_skew = BlockProcessingResult(blk_skew.id, BlockTreatment.TRANSLATE, translated_text=ru_skew)
+    assert (
+        len(
+            block_units(
+                blk_skew,
+                res_skew,
+                (BlockTreatment.TRANSLATE,),
+                (),
+                {},
+                source_language="en",
+                target_language="ru",
+            )
+        )
+        == 1
+    )
+
+    # 3. LINK / FOOTNOTE_REFERENCE crossing the only possible split boundary.
+    en_2 = (
+        "First sentence is well over two hundred characters long so that splitting between the two sentences would normally produce two clean halves without any trouble at all in this test paragraph. "
+        "Second sentence is also well over two hundred characters long so that splitting between the two sentences would normally produce two clean halves without any trouble at all in this test paragraph."
+    )
+    ru_2_eq = (
+        "Первое предложение также достаточно длинное, более двухсот символов, чтобы разбиение между двумя предложениями в обычном случае без проблем дало две ровные половины этого тестового абзаца. "
+        "Второе предложение также достаточно длинное, более двухсот символов, чтобы разбиение между двумя предложениями в обычном случае без проблем дало две ровные половины этого тестового абзаца."
+    )
+    boundary = en_2.index("Second sentence")
+    for ann_type in (InlineAnnotationType.LINK, InlineAnnotationType.FOOTNOTE_REFERENCE):
+        blk_ann = DocumentBlock.create(
+            document_id="book-1",
+            section_id="section-1",
+            type=BlockType.PARAGRAPH,
+            order=0,
+            text=en_2,
+            source_reference=SourceReference("chapter.xhtml", "/body/p[1]"),
+            inline_annotations=(
+                InlineAnnotation(ann_type, boundary - 10, boundary + 10, "#target"),
+            ),
+        )
+        res_ann = BlockProcessingResult(blk_ann.id, BlockTreatment.TRANSLATE, translated_text=ru_2_eq)
+        assert (
+            len(
+                block_units(
+                    blk_ann,
+                    res_ann,
+                    (BlockTreatment.TRANSLATE,),
+                    (),
+                    {},
+                    source_language="en",
+                    target_language="ru",
+                )
+            )
+            == 1
+        )
+
+    # 4. Long GLOSSARY_ONLY / READ_AS_IS without translation (`>= 400` chars) stays whole.
+    from linguary.domain import GlossaryHint
+
+    for mode in (BlockTreatment.GLOSSARY_ONLY, BlockTreatment.READ_AS_IS):
+        blk_untr = _block(en_2)
+        hints = (GlossaryHint("sentence", "предложение"),) if mode is BlockTreatment.GLOSSARY_ONLY else ()
+        res_untr = BlockProcessingResult(blk_untr.id, mode, glossary_hints=hints)
+        assert (
+            len(
+                block_units(
+                    blk_untr,
+                    res_untr,
+                    (mode,),
+                    (),
+                    {},
+                    source_language="en",
+                    target_language="ru",
+                )
+            )
+            == 1
+        )
+
+
+def test_merge_unbalanced_guillemets_on_multisegment_block_preserves_glossary_only() -> None:
+    """Unclosed `«` across 2 or 3 translated segments merges cleanly; never merges with GLOSSARY_ONLY."""
+    from linguary.domain import GlossaryHint
+
+    # 2-part quote across 2 translated segments.
+    text2, segs2 = _spans(200, 200)
+    blk2 = _block(text2, segs2)
+    tr2 = (BlockTreatment.TRANSLATE, BlockTreatment.TRANSLATE)
+    res2 = _result(blk2, tr2, ("Он сказал: «Первая часть.", "Вторая часть.»"))
+    units2 = block_units(blk2, res2, tr2, (), {}, target_language="ru")
+    assert len(units2) == 1
+    assert units2[0].start == 0 and units2[0].end == 400
+    assert units2[0].translation == "Он сказал: «Первая часть. Вторая часть.»"
+
+    # 3-part quote (`«…` / `середина` / `…»`).
+    text3, segs3 = _spans(200, 200, 200)
+    blk3 = _block(text3, segs3)
+    tr3 = (BlockTreatment.TRANSLATE, BlockTreatment.TRANSLATE, BlockTreatment.TRANSLATE)
+    res3 = _result(blk3, tr3, ("«Начало речи.", "Середина без кавычек.", "Конец речи.»"))
+    units3 = block_units(blk3, res3, tr3, (), {}, target_language="ru")
+    assert len(units3) == 1
+    assert units3[0].start == 0 and units3[0].end == 600
+    assert units3[0].translation == "«Начало речи. Середина без кавычек. Конец речи.»"
+
+    # Unclosed `«` followed by untranslated GLOSSARY_ONLY MUST NOT merge them!
+    text_mix, segs_mix = _spans(200, 200)
+    blk_mix = _block(text_mix, segs_mix)
+    tr_mix = (BlockTreatment.TRANSLATE, BlockTreatment.GLOSSARY_ONLY)
+    res_mix = BlockProcessingResult(
+        blk_mix.id,
+        BlockTreatment.TRANSLATE,
+        translated_text="«Незакрытая реплика.",
+        glossary_hints=(GlossaryHint("aaa", "пример"),),
+        segment_treatments=tr_mix,
+        segment_translations=("«Незакрытая реплика.", None),
+    )
+    units_mix = block_units(blk_mix, res_mix, tr_mix, (), {}, target_language="ru")
+    assert len(units_mix) == 2
+    assert units_mix[0].translation == "«Незакрытая реплика."
+    assert units_mix[1].translation is None
+
+
+def test_normalize_display_note_apostrophes_paired_quotes_and_gloss_period() -> None:
+    """RU notes normalize English apostrophes in term/ipa_form/body, preserve `'dogs'`, strip 2-part gloss `.`, keep non-ru untouched."""
+    block = _block("He tried to pull one's leg near Dursleys' house while rabbitin' about 'dogs'.")
+    treatments = (BlockTreatment.TRANSLATE,)
+    result = _result(block, treatments, ("Перевод.",))
+
+    note = LayoutNote(
+        labels=(),
+        term="to pull one's leg / Dursleys' / rabbitin'",
+        ipa="/ˈrækɪt'/",
+        variant="uk",
+        body=(
+            "сбивать с толку.",
+            "В речи Хагрида rabbitin' и Dursleys' (ср. 'dogs' и 'train', а также one's).",
+        ),
+        marker_end=15,
+        origin="glossary_hint",
+        difficulty_kinds=(),
+        ipa_form="rabbitin'",
+    )
+    short_label_note = LayoutNote(
+        labels=(),
+        term="test",
+        ipa=None,
+        variant=None,
+        body=("тестовая помета",),
+        marker_end=25,
+        origin="glossary_hint",
+        difficulty_kinds=(),
+    )
+    standalone_note = LayoutNote(
+        labels=("Произношение.",),
+        term="Dursleys'",
+        ipa="/ˈdɜːzliz/",
+        variant="uk",
+        body=(),
+        marker_end=35,
+        origin="pronunciation",
+        difficulty_kinds=(),
+        is_standalone_ipa=True,
+    )
+
+    ru_units = block_units(
+        block,
+        result,
+        treatments,
+        (note, short_label_note, standalone_note),
+        {},
+        target_language="ru",
+    )
+    ru_main = ru_units[0].notes[0].note
+    assert ru_main.term == "to pull one’s leg / Dursleys’ / rabbitin’"
+    assert ru_main.ipa_form == "rabbitin’"
+    assert ru_main.ipa == "/ˈrækɪt'/"
+    assert ru_main.body == (
+        "сбивать с толку",
+        "В речи Хагрида rabbitin’ и Dursleys’ (ср. 'dogs' и 'train', а также one’s).",
+    )
+    assert ru_units[0].notes[1].note.body == ("тестовая помета",)
+    assert ru_units[0].notes[2].note.term == "Dursleys’"
+
+    # Non-Russian (`en` / `None`) returns notes completely unchanged, including `one's`.
+    for lang in ("en", None):
+        other_units = block_units(
+            block,
+            result,
+            treatments,
+            (note, short_label_note, standalone_note),
+            {},
+            target_language=lang,
+        )
+        assert other_units[0].notes[0].note == note
+        assert other_units[0].notes[1].note == short_label_note
+        assert other_units[0].notes[2].note == standalone_note
+

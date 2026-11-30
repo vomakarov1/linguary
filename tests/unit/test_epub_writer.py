@@ -2079,8 +2079,16 @@ def test_pronunciation_sources_json_filters_to_layout_visible_ipa(tmp_path) -> N
     exported_forms = {e["form"] for e in provenance["entries"]}
     assert "water" not in exported_forms
     assert len(exported_forms) == MAX_STANDALONE_IPA_PER_CHAPTER
-    expected_kept = {w for w, _ in rare_words[:MAX_STANDALONE_IPA_PER_CHAPTER]}
-    assert exported_forms == expected_kept
+    assert exported_forms <= {w for w, _ in rare_words}
+    layout_visible_forms = {
+        item.note.term
+        for chapter in layout.chapters.values()
+        for grouped in chapter.units.values()
+        for unit in grouped
+        for item in unit.notes
+        if item.note.is_standalone_ipa and item.note.term is not None
+    }
+    assert exported_forms == layout_visible_forms
 
     # Without layout (request.layout is None), fallback keeps all projected pronunciations.
     req_no_layout = EpubWriteRequest(

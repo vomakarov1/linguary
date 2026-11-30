@@ -318,7 +318,7 @@ def test_legend_label_punctuation_section_period_and_fades_translation() -> None
 
 
 def test_legend_honest_ipa_variants_and_standalone_ipa_description() -> None:
-    """Legend reports only actual IPA variants (UK/US) and explains standalone `Произношение.` notes."""
+    """Legend reports only actual IPA variants (UK/US) and explains standalone `Произношение:` notes."""
     uk_only = legend_lines(
         LayoutFeatures(
             has_translation=False,
@@ -333,9 +333,10 @@ def test_legend_honest_ipa_variants_and_standalone_ipa_description() -> None:
         )
     )
     assert len(uk_only) == 2
-    assert "UK — британское произношение." in uk_only[1]
+    assert "Все транскрипции даны в британском варианте (UK)." in uk_only[1]
     assert "US" not in uk_only[1]
-    assert "Произношение." in uk_only[1]
+    assert "Курсивная подчёркнутая цифра" in uk_only[1]
+    assert "Произношение:" in uk_only[1]
     assert "Ключ к знакам — на следующей странице." in uk_only[1]
 
     us_only = legend_lines(
@@ -351,6 +352,24 @@ def test_legend_honest_ipa_variants_and_standalone_ipa_description() -> None:
             has_standalone_ipa=False,
         )
     )
-    assert "US — американское произношение." in us_only[1]
+    assert "Все транскрипции даны в американском варианте (US)." in us_only[1]
     assert "UK" not in us_only[1]
-    assert "Произношение." not in us_only[1]
+    assert "Произношение:" not in us_only[1]
+
+
+def test_layout_features_show_ipa_variant() -> None:
+    """`show_ipa_variant` hides the variant tag iff exactly one normalized variant is active."""
+    base = dict(
+        has_translation=False,
+        has_notes=False,
+        labels=frozenset(),
+        has_ipa=True,
+        has_poems=False,
+        has_speakers=False,
+        sections=frozenset(),
+    )
+    assert LayoutFeatures(**base, ipa_variants=frozenset({"uk"})).show_ipa_variant is False
+    assert LayoutFeatures(**base, ipa_variants=frozenset({"us"})).show_ipa_variant is False
+    assert LayoutFeatures(**base, ipa_variants=frozenset({"UK", "uk"})).show_ipa_variant is False
+    assert LayoutFeatures(**base, ipa_variants=frozenset({"uk", "us"})).show_ipa_variant is True
+    assert LayoutFeatures(**base, ipa_variants=frozenset()).show_ipa_variant is True

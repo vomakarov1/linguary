@@ -12,22 +12,28 @@ from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 
-from linguary.application.a2_core_vocab import is_trivial_a1_hint
+from linguary.application.a2_core_vocab import is_core_a2_word, is_trivial_a1_hint
 from linguary.application.context_builder import textual_blocks
 from linguary.application.errors import ApplicationError
 from linguary.application.explained_expressions import expression_words
 from linguary.application.layout.ipa_reference import IpaSymbol, ipa_key
 from linguary.application.layout.legend import LayoutFeatures, legend_lines
 from linguary.application.layout.notes import (
+    LayoutNote,
+    _body,
     _evidences,
     _hint_anchor_spans,
     _hint_evidence_keys,
     _hint_only_dropped,
     _ids_for,
+    _last_anchor_end,
     _note_evidence_key,
     _note_only_dropped,
+    _note_span_in_block,
     _preferred_hint_spans,
-    block_notes,
+    _trim_terminal_punctuation,
+    collect_block_notes_and_standalone_candidates,
+    finalize_block_notes_with_standalone,
     find_hint_marker_end,
     vocabulary_dedup_key,
 )
@@ -59,9 +65,13 @@ from linguary.domain.content_plan import (
     HelpEvidence,
     SourceAnchor,
 )
-from linguary.domain.pronunciation_normalize import pronunciation_lemma_key
+from linguary.domain.pronunciation_normalize import (
+    phonetic_difficulty_score,
+    pronunciation_lemma_key,
+)
 
 MAX_STANDALONE_IPA_PER_CHAPTER = 15
+_STANDALONE_IPA_BUCKETS = 5
 
 _SHOWN_CERTAINTY = frozenset({"explicit", "inferred"})
 _UNIT_SPEAKER_CERTAINTY = frozenset({"inferred"})
@@ -276,6 +286,8 @@ _SPEECH_STYLE_STOPWORDS = frozenset(
 )
 _HINT_LOCAL_WINDOW_BLOCKS = 20
 _HINT_REINTRODUCE_CHAPTER_GAP = 3
+_HINT_MAX_REINTRODUCTIONS = 1
+_LATE_CHAPTER_CORE_A2_START = 6
 _GRAMMAR_MIN_CHAPTER_GAP = 2
 _GRAMMAR_PATTERN_RULES: tuple[tuple[str, re.Pattern[str], int, int], ...] = (
     (
@@ -384,6 +396,25 @@ class _HintSeen:
     last_shown_block: int
     last_shown_chapter: int
     last_counted_block: int
+    reintroductions: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _StandaloneCandidate:
+    block_index: int
+    block_id: str
+    occ: PronunciationOccurrence
+    lemma: str
+    score: int
+
+
+@dataclass(frozen=True, slots=True)
+class _StagedBlock:
+    block: DocumentBlock
+    result: BlockProcessingResult | None
+    treatments: tuple[BlockTreatment | None, ...]
+    base_notes: tuple[LayoutNote, ...]
+    speakers: Mapping[tuple[int, int], str | tuple[str, ...]]
 
 
 @dataclass(slots=True)
@@ -458,6 +489,51 @@ def build_layout_inputs(unit_of_work, book_id: str) -> LayoutInputs:
     return LayoutInputs(document, results, analyses, concepts, reader_level, english_help)
 
 
+def _select_chapter_standalone_ipa(
+    candidates: Sequence[_StandaloneCandidate],
+    *,
+    total_blocks: int,
+    limit: int = MAX_STANDALONE_IPA_PER_CHAPTER,
+) -> set[tuple[str, int, int]]:
+    """Select up to `limit` standalone IPA occurrences evenly across 5 chapter quintiles."""
+    if limit <= 0 or not candidates:
+        return set()
+    if len(candidates) <= limit:
+        return {(cand.block_id, cand.occ.start, cand.occ.end) for cand in candidates}
+
+    buckets: list[list[_StandaloneCandidate]] = [
+        [] for _ in range(_STANDALONE_IPA_BUCKETS)
+    ]
+    denom = max(1, total_blocks)
+    for cand in candidates:
+        bucket = min(
+            _STANDALONE_IPA_BUCKETS - 1,
+            (cand.block_index * _STANDALONE_IPA_BUCKETS) // denom,
+        )
+        buckets[bucket].append(cand)
+
+    def _rank(cand: _StandaloneCandidate) -> tuple[int, int, int]:
+        return (-cand.score, cand.block_index, cand.occ.start)
+
+    base_quota = limit // _STANDALONE_IPA_BUCKETS
+    chosen_keys: set[tuple[str, int, int]] = set()
+    for bucket_items in buckets:
+        bucket_items.sort(key=_rank)
+        for cand in bucket_items[:base_quota]:
+            chosen_keys.add((cand.block_id, cand.occ.start, cand.occ.end))
+
+    if len(chosen_keys) < limit:
+        remaining = [
+            cand
+            for cand in candidates
+            if (cand.block_id, cand.occ.start, cand.occ.end) not in chosen_keys
+        ]
+        remaining.sort(key=_rank)
+        for cand in remaining[: limit - len(chosen_keys)]:
+            chosen_keys.add((cand.block_id, cand.occ.start, cand.occ.end))
+    return chosen_keys
+
+
 def build_book_layout(inputs: LayoutInputs) -> BookLayout:
     """Project `inputs` into chapters, legend lines, and the book-level lists.
 
@@ -465,12 +541,14 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
     count explicit and inferred facts: the first 2 speech-style difficulties
     in a speaker's first scene/chapter and later difficulties with non-overlapping
     dialect lexemes are kept; repeated ones are removed from the plan copy and
-    passed to `block_notes` as `dropped_difficulty_ids`. Glossary hints undergo
-    book-wide 3-stage deduplication and grammar `language_notes` are capped by
-    11 closed regex patterns via suppression/stripping index sets without
-    mutating stored results. `previously` is included in `features.sections`
-    when there are >= 2 content chapters and a non-last content chapter has a
-    non-empty summary. Chapter review and the book who-is-who list stay empty.
+    passed to `collect_block_notes_and_standalone_candidates` as `dropped_difficulty_ids`.
+    Glossary hints undergo book-wide 3-stage deduplication and grammar `language_notes`
+    are capped by 11 closed regex patterns via suppression/stripping index sets without
+    mutating stored results. Standalone IPA candidates are selected in a chapter-wide
+    second pass across 5 quintiles ranked by `phonetic_difficulty_score`. `previously`
+    is included in `features.sections` when there are >= 2 content chapters and a
+    non-last content chapter has a non-empty summary. Chapter review and the book
+    who-is-who list stay empty.
     """
     document = inputs.document
     numbers = _content_chapter_numbers(document)
@@ -496,23 +574,6 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
     block_seq = 0
     current_chapter_num = 0
     for section in document.ordered_sections:
-        chapter_standalone_ipa_count = 0
-
-        def _accept_standalone_ipa(occ: PronunciationOccurrence) -> bool:
-            nonlocal chapter_standalone_ipa_count
-            if not occ.is_primary:
-                return False
-            lemma = pronunciation_lemma_key(occ.quote)
-            if not lemma or lemma in seen_standalone_lemmas:
-                return False
-            if is_trivial_a1_hint(occ.quote) or is_trivial_a1_hint(lemma):
-                return False
-            if chapter_standalone_ipa_count >= MAX_STANDALONE_IPA_PER_CHAPTER:
-                return False
-            seen_standalone_lemmas.add(lemma)
-            chapter_standalone_ipa_count += 1
-            return True
-
         section_number = numbers.get(section.id)
         if section_number is not None:
             current_chapter_num = section_number
@@ -523,22 +584,15 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
             for run in detect_verse_stanza_runs(section.ordered_blocks)
             for poem_block in run
         }
-        units: dict[str, tuple[LayoutUnit, ...]] = {}
-        for block in section.ordered_blocks:
+        staged_blocks: list[_StagedBlock] = []
+        chapter_candidates: list[_StandaloneCandidate] = []
+        chapter_seen_lemmas: set[str] = set()
+        # Pass 1: deduplicate notes/hints, collect base notes and chapter standalone IPA candidates.
+        for block_index, block in enumerate(section.ordered_blocks):
             result = inputs.results.get(block.id)
             treatments = _treatments(block, result)
-            notes = ()
+            base_notes: tuple[LayoutNote, ...] = ()
             if result is not None:
-                suppressed_hints, stripped_hints = _deduplicate_glossary_hints(
-                    block,
-                    result,
-                    dropped_difficulty_ids=dropped,
-                    block_seq=block_seq,
-                    chapter_num=current_chapter_num,
-                    history=hint_history,
-                    plan=plan,
-                    reader_level=inputs.reader_level,
-                )
                 suppressed_notes = _deduplicate_grammar_notes(
                     result,
                     dropped_difficulty_ids=dropped,
@@ -548,7 +602,18 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                     hint_history=hint_history,
                     block_seq=block_seq,
                 )
-                notes = block_notes(
+                suppressed_hints, stripped_hints = _deduplicate_glossary_hints(
+                    block,
+                    result,
+                    dropped_difficulty_ids=dropped,
+                    block_seq=block_seq,
+                    chapter_num=current_chapter_num,
+                    history=hint_history,
+                    plan=plan,
+                    reader_level=inputs.reader_level,
+                    suppressed_note_indices=suppressed_notes,
+                )
+                base_notes, unmatched = collect_block_notes_and_standalone_candidates(
                     block,
                     result,
                     plan,
@@ -558,8 +623,29 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                     suppressed_hint_indices=suppressed_hints,
                     stripped_hint_indices=stripped_hints,
                     suppressed_note_indices=suppressed_notes,
-                    standalone_ipa_filter=_accept_standalone_ipa,
                 )
+                for occ in unmatched:
+                    if not occ.is_primary:
+                        continue
+                    lemma = pronunciation_lemma_key(occ.quote)
+                    if (
+                        not lemma
+                        or lemma in seen_standalone_lemmas
+                        or lemma in chapter_seen_lemmas
+                    ):
+                        continue
+                    if is_trivial_a1_hint(occ.quote) or is_trivial_a1_hint(lemma):
+                        continue
+                    chapter_seen_lemmas.add(lemma)
+                    chapter_candidates.append(
+                        _StandaloneCandidate(
+                            block_index=block_index,
+                            block_id=block.id,
+                            occ=occ,
+                            lemma=lemma,
+                            score=phonetic_difficulty_score(occ.quote, occ.ipa),
+                        )
+                    )
             block_seq += 1
             block_facts = inferred_by_block.get(block.id, ())
             speakers = (
@@ -578,14 +664,42 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                 if block_facts
                 else {}
             )
-            units[block.id] = block_units(
-                block,
-                result,
-                treatments,
-                notes,
-                speakers,
+            staged_blocks.append(
+                _StagedBlock(
+                    block=block,
+                    result=result,
+                    treatments=treatments,
+                    base_notes=base_notes,
+                    speakers=speakers,
+                )
+            )
+        # Pass 2: select chapter standalone IPA across 5 quintiles and build block units.
+        chosen_keys = _select_chapter_standalone_ipa(
+            chapter_candidates,
+            total_blocks=len(section.ordered_blocks),
+        )
+        selected_by_block: dict[str, list[PronunciationOccurrence]] = {}
+        for cand in chapter_candidates:
+            if (cand.block_id, cand.occ.start, cand.occ.end) in chosen_keys:
+                seen_standalone_lemmas.add(cand.lemma)
+                selected_by_block.setdefault(cand.block_id, []).append(cand.occ)
+        units: dict[str, tuple[LayoutUnit, ...]] = {}
+        for staged in staged_blocks:
+            final_notes: tuple[LayoutNote, ...] = ()
+            if staged.result is not None:
+                final_notes = finalize_block_notes_with_standalone(
+                    staged.base_notes,
+                    selected_by_block.get(staged.block.id, ()),
+                )
+            units[staged.block.id] = block_units(
+                staged.block,
+                staged.result,
+                staged.treatments,
+                final_notes,
+                staged.speakers,
+                source_language=document.source_language,
                 target_language=document.target_language,
-                is_poem=block.id in poem_block_ids,
+                is_poem=staged.block.id in poem_block_ids,
             )
         chapters[section.id] = ChapterLayout(
             section_id=section.id,
@@ -1854,15 +1968,25 @@ def _a1_pre_suppressed_indices(
     only_dropped_by_index: Mapping[int, bool],
     glossary_only_by_index: Mapping[int, bool],
     bucket_by_index: Mapping[int, int | None],
+    chapter_num: int = 0,
+    history: Mapping[str, _HintSeen] | None = None,
 ) -> set[int]:
-    """Select unprotected trivial A1 hint indices to drop before history/rescue updates."""
+    """Select unprotected trivial A1 (and late-chapter core A2) hint indices to drop before history updates."""
     droppable_a1: dict[int, bool] = {}
     glossary_buckets: dict[int | None, list[int]] = {}
     pre_suppressed: set[int] = set()
     for index, hint in enumerate(result.glossary_hints):
-        is_droppable = is_trivial_a1_hint(hint.original) and not _hint_is_protected_a1(
+        protected = _hint_is_protected_a1(
             hint, result.block_id, evidences, known, dropped_difficulty_ids
         )
+        is_droppable = is_trivial_a1_hint(hint.original) and not protected
+        if not is_droppable and chapter_num >= _LATE_CHAPTER_CORE_A2_START and not protected:
+            key = vocabulary_dedup_key(hint.original)
+            if bool(key) and " " not in key and is_core_a2_word(key):
+                if not glossary_only_by_index[index] or (
+                    history is not None and key in history
+                ):
+                    is_droppable = True
         droppable_a1[index] = is_droppable
         if not glossary_only_by_index[index]:
             if is_droppable and not (only_dropped_by_index[index] and not requires_hints):
@@ -1885,6 +2009,65 @@ def _a1_pre_suppressed_indices(
     return pre_suppressed
 
 
+def _marker_in_bucket(
+    block: DocumentBlock,
+    bucket: int | None,
+    marker: int | None,
+) -> bool:
+    """Whether `marker` falls inside `bucket` (`None` = whole block, `int` = segment index)."""
+    if bucket is None:
+        return True
+    spans = block.segment_spans
+    if bucket < 0 or bucket >= len(spans):
+        return False
+    is_last = bucket == len(spans) - 1
+    if marker is None:
+        return is_last
+    seg = spans[bucket]
+    if seg.start < marker <= seg.end:
+        return True
+    return is_last and not any(span.start < marker <= span.end for span in spans)
+
+
+def _bucket_has_other_visible_help(
+    block: DocumentBlock,
+    result: BlockProcessingResult,
+    bucket: int | None,
+    *,
+    evidences: Sequence[HelpEvidence],
+    known: Mapping[str, Difficulty],
+    dropped_difficulty_ids: frozenset[str],
+    suppressed_note_indices: frozenset[int],
+) -> bool:
+    """True when `bucket` already contains a visible non-empty LanguageNote or FragmentAssistance."""
+    for index, note in enumerate(result.language_notes):
+        if index in suppressed_note_indices:
+            continue
+        if _note_only_dropped(note, evidences, dropped_difficulty_ids):
+            continue
+        if not _body(note.note):
+            continue
+        raw_ids = _ids_for(evidences, {_note_evidence_key(note)})
+        ids = tuple(item_id for item_id in raw_ids if item_id not in dropped_difficulty_ids)
+        span = _note_span_in_block(note, block.text, result.block_id, ids, known)
+        marker = (
+            None
+            if span is None
+            else _trim_terminal_punctuation(block.text, span[0], span[1])
+        )
+        if _marker_in_bucket(block, bucket, marker):
+            return True
+    for assistance in result.fragment_assistances:
+        if not assistance.resolved or assistance.difficulty_id in dropped_difficulty_ids:
+            continue
+        if not _body(assistance.text or ""):
+            continue
+        marker = _last_anchor_end(block.id, assistance.anchors)
+        if _marker_in_bucket(block, bucket, marker):
+            return True
+    return False
+
+
 def _deduplicate_glossary_hints(
     block: DocumentBlock,
     result: BlockProcessingResult,
@@ -1895,17 +2078,22 @@ def _deduplicate_glossary_hints(
     history: dict[str, _HintSeen],
     plan: ContentPlan | None = None,
     reader_level: str | None = None,
+    suppressed_note_indices: frozenset[int] = frozenset(),
 ) -> tuple[frozenset[int], frozenset[int]]:
     """Book-wide 3-stage deduplication for glossary hints without mutating `result`.
 
-    - For `reader_level == "a2"`, unprotected trivial A1 hints are filtered before updating
-      `history` or `glossary_only_rescue`, keeping 1 A1 fallback when a `GLOSSARY_ONLY`
-      block or segment has only A1 hints.
-    - After a gap > 3 chapters since last shown: reset and reintroduce cleanly.
-    - Within a 20-block local window: suppress without inflating occurrence count.
+    - For `reader_level == "a2"`, unprotected trivial A1 hints (and in chapters 6+, single-word
+      core A2 hints unconditionally on `TRANSLATE` or when already in `history` on `GLOSSARY_ONLY`)
+      are filtered before updating `history` or `glossary_only_rescue`, keeping 1 fallback when a
+      `GLOSSARY_ONLY` block or segment has only droppable hints.
+    - After a gap > 3 chapters since last shown: on `GLOSSARY_ONLY`, allow at most 1 single
+      reintroduction (`reintroductions < 1`, keeping `count = 3` so no new 3-show cycle begins);
+      on `TRANSLATE`, never reintroduce.
+    - Within a 20-block local window (or same chapter): suppress without inflating occurrence count.
     - 2nd–3rd occurrences: suppress on `TRANSLATE`, strip explanatory note on `GLOSSARY_ONLY`.
-    - 4th+ occurrences: suppress until a gap > 3 chapters since last shown.
-    - Untranslated `GLOSSARY_ONLY` blocks or segments always retain at least one compact hint.
+    - 4th+ occurrences: suppress unless eligible for the single `GLOSSARY_ONLY` reintroduction.
+    - Untranslated `GLOSSARY_ONLY` blocks or segments retain at least one compact hint unless
+      another visible `LanguageNote` or `FragmentAssistance` already serves that segment.
     """
     if not result.glossary_hints:
         return frozenset(), frozenset()
@@ -1951,6 +2139,8 @@ def _deduplicate_glossary_hints(
             only_dropped_by_index=only_dropped_by_index,
             glossary_only_by_index=glossary_only_by_index,
             bucket_by_index=bucket_by_index,
+            chapter_num=chapter_num,
+            history=history,
         )
         if is_a2
         else set()
@@ -1982,13 +2172,16 @@ def _deduplicate_glossary_hints(
                 last_counted_block=block_seq,
             )
             continue
-        if (chapter_num - state.last_shown_chapter) > _HINT_REINTRODUCE_CHAPTER_GAP:
-            history[key] = _HintSeen(
-                count=1,
-                last_shown_block=block_seq,
-                last_shown_chapter=chapter_num,
-                last_counted_block=block_seq,
-            )
+        if (
+            (chapter_num - state.last_shown_chapter) > _HINT_REINTRODUCE_CHAPTER_GAP
+            and state.reintroductions < _HINT_MAX_REINTRODUCTIONS
+            and hint_glossary_only
+        ):
+            state.count = 3
+            state.reintroductions += 1
+            state.last_shown_block = block_seq
+            state.last_shown_chapter = chapter_num
+            state.last_counted_block = block_seq
             continue
         window_anchor = state.last_shown_block if hint_glossary_only else state.last_counted_block
         if (
@@ -2019,15 +2212,26 @@ def _deduplicate_glossary_hints(
             suppressed.add(index)
     for bucket, bucket_indices in glossary_only_indices_by_bucket.items():
         bucket_rescue = glossary_only_rescue_by_bucket.get(bucket)
-        if bucket_indices and bucket_indices <= suppressed and bucket_rescue:
-            _, _, rescue_index, rescue_key = min(bucket_rescue)
-            suppressed.discard(rescue_index)
-            stripped.add(rescue_index)
-            state = history.get(rescue_key)
-            if state is not None:
-                state.last_shown_block = block_seq
-                state.last_shown_chapter = chapter_num
-                state.last_counted_block = block_seq
+        if not (bucket_indices and bucket_indices <= suppressed and bucket_rescue):
+            continue
+        if _bucket_has_other_visible_help(
+            block,
+            result,
+            bucket,
+            evidences=evidences,
+            known=known,
+            dropped_difficulty_ids=dropped_difficulty_ids,
+            suppressed_note_indices=suppressed_note_indices,
+        ):
+            continue
+        _, _, rescue_index, rescue_key = min(bucket_rescue)
+        suppressed.discard(rescue_index)
+        stripped.add(rescue_index)
+        state = history.get(rescue_key)
+        if state is not None:
+            state.last_shown_block = block_seq
+            state.last_shown_chapter = chapter_num
+            state.last_counted_block = block_seq
     return frozenset(suppressed), frozenset(stripped)
 
 
