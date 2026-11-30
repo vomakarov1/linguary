@@ -110,6 +110,8 @@ _PROPER_NAME_TITLE_STOPLIST: frozenset[str] = frozenset(
         "prince",
         "captain",
         "colonel",
+        "lieutenant",
+        "sergeant",
         "general",
         "madam",
         "father",

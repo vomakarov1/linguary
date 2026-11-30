@@ -31,39 +31,8 @@ class PronunciationSelection:
 
 _WORD_JOINERS = frozenset("'’‘ʼ-‐‑")
 
-_NON_PROPER_CAPITALIZED_WORDS: frozenset[str] = frozenset(
+_CAPITALIZED_TITLE_WORDS: frozenset[str] = frozenset(
     {
-        "monday",
-        "tuesday",
-        "wednesday",
-        "thursday",
-        "friday",
-        "saturday",
-        "sunday",
-        "january",
-        "february",
-        "march",
-        "april",
-        "may",
-        "june",
-        "july",
-        "august",
-        "september",
-        "october",
-        "november",
-        "december",
-        "christmas",
-        "easter",
-        "english",
-        "british",
-        "irish",
-        "scottish",
-        "welsh",
-        "gaelic",
-        "french",
-        "german",
-        "latin",
-        "greek",
         "colonel",
         "lieutenant",
         "sergeant",
@@ -74,12 +43,59 @@ _NON_PROPER_CAPITALIZED_WORDS: frozenset[str] = frozenset(
     }
 )
 
+_NON_PROPER_CAPITALIZED_WORDS: frozenset[str] = (
+    frozenset(
+        {
+            "monday",
+            "tuesday",
+            "wednesday",
+            "thursday",
+            "friday",
+            "saturday",
+            "sunday",
+            "january",
+            "february",
+            "march",
+            "april",
+            "may",
+            "june",
+            "july",
+            "august",
+            "september",
+            "october",
+            "november",
+            "december",
+            "christmas",
+            "easter",
+            "english",
+            "british",
+            "irish",
+            "scottish",
+            "welsh",
+            "gaelic",
+            "french",
+            "german",
+            "latin",
+            "greek",
+        }
+    )
+    | _CAPITALIZED_TITLE_WORDS
+)
+
 _LEXICON_HOMOGRAPH_STOPLIST: frozenset[str] = frozenset(
-    {"row", "entrance", "sewer", "house", "number"}
+    {"row", "rows", "entrance", "entrances", "sewer", "sewers", "house", "number"}
 )
 
 _BLOCK_START_RE = re.compile(r'^[\s"\'“‘«(\[—–-]*$')
 _SENTENCE_START_RE = re.compile(r'[.!?…:\n][\s"\'”’»)\]]*[\s"\'“‘«(\[—–-]*$')
+_DIRECT_SPEECH_COMMA_START_RE = re.compile(
+    r'(?:,\s+["\']|,\s*[“‘«])[\s"\'“‘«(\[—–-]*$'
+)
+_TITLE_ABBREV_BEFORE_DOT_RE = re.compile(
+    r"(?<!\w)(?:mr|mrs|ms|dr|st|prof|rev|col|lt|sgt|capt|gen|hon|no)$",
+    re.IGNORECASE,
+)
+_INITIAL_BEFORE_DOT_RE = re.compile(r"(?<!\w)[A-Za-z]$")
 
 
 def _is_word_char(char: str) -> bool:
@@ -123,7 +139,20 @@ def _compile_phrase_patterns(phrases: Collection[str]) -> tuple[re.Pattern[str],
 
 def _is_sentence_or_block_start(text: str, start: int) -> bool:
     prefix = text[:start]
-    return bool(_BLOCK_START_RE.match(prefix) or _SENTENCE_START_RE.search(prefix))
+    if _BLOCK_START_RE.match(prefix) or _DIRECT_SPEECH_COMMA_START_RE.search(prefix):
+        return True
+    match = _SENTENCE_START_RE.search(prefix)
+    if match is None:
+        return False
+    if prefix[match.start()] == ".":
+        before_dot = prefix[: match.start()]
+        for abbrev_re in (_TITLE_ABBREV_BEFORE_DOT_RE, _INITIAL_BEFORE_DOT_RE):
+            abbrev_match = abbrev_re.search(before_dot)
+            if abbrev_match is not None and _is_word_boundary(
+                before_dot, abbrev_match.start(), abbrev_match.end()
+            ):
+                return False
+    return True
 
 
 def _is_lexicon_proper_name(
@@ -140,7 +169,11 @@ def _is_lexicon_proper_name(
     base_word = norm_quote[:-2] if norm_quote.endswith("'s") else norm_quote
     if norm_quote in proper_name_keys or base_word in proper_name_keys:
         return True
-    if proper_name_patterns:
+    if (
+        proper_name_patterns
+        and norm_quote not in _CAPITALIZED_TITLE_WORDS
+        and base_word not in _CAPITALIZED_TITLE_WORDS
+    ):
         canon_text = canonicalize_pronunciation_apostrophes(text)
         for pattern in proper_name_patterns:
             for match in pattern.finditer(canon_text):
@@ -424,7 +457,7 @@ async def verify_candidates(
 
 def _lexicon_matches(entries, candidate, variant):
     expected_form = canonical_pronunciation_form(candidate.form)
-    if expected_form.casefold() in _LEXICON_HOMOGRAPH_STOPLIST:
+    if expected_form in _LEXICON_HOMOGRAPH_STOPLIST:
         return []
     if candidate.context.is_proper_name or any(
             item.evidence.kind != 'lexicon_form'

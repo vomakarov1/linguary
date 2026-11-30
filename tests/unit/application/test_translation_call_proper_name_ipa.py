@@ -292,6 +292,8 @@ def test_glossary_proper_name_filters_excludes_all_title_stoplist_entries() -> N
         "Prince",
         "Captain",
         "Colonel",
+        "Lieutenant",
+        "Sergeant",
         "General",
         "Madam",
         "Father",
@@ -476,5 +478,88 @@ async def test_translation_call_uses_active_run_glossary_snapshot_with_real_ipa_
     assert {
         skip.candidate.anchor.quote: skip.reason for skip in uk_result.pronunciation_skips
     } == {
+        "Cauldron": "proper_name",
+    }
+
+
+@pytest.mark.asyncio
+async def test_translation_call_accepts_titles_inside_person_phrases_and_rejects_surnames_and_place_nouns() -> None:
+    glossary = GlossarySnapshot(
+        entries=(
+            _entry("Lieutenant Wickham", ConceptType.PERSON),
+            _entry("Sergeant Cuff", ConceptType.PERSON),
+            _entry("Colonel Fitzwilliam", ConceptType.PERSON),
+            _entry("Professor McGonagall", ConceptType.PERSON),
+            _entry("Leaky Cauldron", ConceptType.PLACE),
+        )
+    )
+    block_text = (
+        "Lieutenant Wickham met Sergeant Cuff, Colonel Fitzwilliam, "
+        "and Professor McGonagall at the Leaky Cauldron."
+    )
+    unit, context = _make_unit_and_context((block_text,))
+    payload = TranslationResultResponse(
+        blocks=(BlockResultResponse(source_block_id="b1", treatment=BlockTreatment.READ_AS_IS),),
+        pronunciation_candidates=(
+            _v2_candidate("b1", "Lieutenant"),
+            _v2_candidate("b1", "Wickham"),
+            _v2_candidate("b1", "Sergeant"),
+            _v2_candidate("b1", "Cuff"),
+            _v2_candidate("b1", "Colonel"),
+            _v2_candidate("b1", "Fitzwilliam"),
+            _v2_candidate("b1", "Professor"),
+            _v2_candidate("b1", "McGonagall"),
+            _v2_candidate("b1", "Cauldron"),
+        ),
+    )
+    source = _MappingLexiconSource(
+        (
+            _lexicon_entry("lieutenant", "lɛftˈɛnənt", "uk"),
+            _lexicon_entry("wickham", "wˈɪkəm", "uk"),
+            _lexicon_entry("sergeant", "sˈɑːdʒənt", "uk"),
+            _lexicon_entry("cuff", "kˈʌf", "uk"),
+            _lexicon_entry("colonel", "kˈɜːnəl", "uk"),
+            _lexicon_entry("fitzwilliam", "fɪtswˈɪljəm", "uk"),
+            _lexicon_entry("professor", "pɹəfˈɛsə", "uk"),
+            _lexicon_entry("mcgonagall", "məɡˈɒnəɡəl", "uk"),
+            _lexicon_entry("cauldron", "kˈɔːldɹən", "uk"),
+        )
+    )
+
+    async def _no_sleep(_seconds: float) -> None:
+        return None
+
+    call = TranslationCall(
+        unit_of_work=_StubUnitOfWork(),  # type: ignore[arg-type]
+        llm_client=_StubLLMClient(payload),  # type: ignore[arg-type]
+        retry_policy=RetryPolicy(max_attempts=1),
+        validator=_make_validator(),
+        sleep=_no_sleep,
+        pronunciation_source=source,
+        pronunciation_help_enabled=True,
+        pronunciation_variant="uk",
+    )
+
+    result = await call.request(
+        context,
+        unit=unit,
+        target_language="ru",
+        note_ids=lambda: "ln-1",
+        glossary=glossary,
+    )
+
+    assert [item.anchor.quote for item in result.results[0].pronunciation_assistances] == [
+        "Lieutenant",
+        "Sergeant",
+        "Colonel",
+        "Professor",
+    ]
+    assert {
+        skip.candidate.anchor.quote: skip.reason for skip in result.pronunciation_skips
+    } == {
+        "Wickham": "proper_name",
+        "Cuff": "proper_name",
+        "Fitzwilliam": "proper_name",
+        "McGonagall": "proper_name",
         "Cauldron": "proper_name",
     }

@@ -6,9 +6,12 @@ import pytest
 from llm_payload_factories import as_content, translation_payload
 from pydantic import ValidationError
 
+from linguary.adapters.llm.fake import FakeLLMClient, FakeReply
 from linguary.adapters.llm.json_schema import strict_json_schema
+from linguary.adapters.llm.openai_compatible import _body as openai_request_body
 from linguary.adapters.llm.payloads import _to_dto, parse_payload, schema_for
 from linguary.adapters.llm.schemas import CompactPronunciationCandidateSchema
+from linguary.adapters.config.settings import LLMSettings
 from linguary.application.llm_dto import (
     PronunciationAnchorResponse,
     PronunciationCandidateResponse,
@@ -214,6 +217,7 @@ def test_build_v9_prompt_templates_pronunciation_v2_and_disabled_behavior() -> N
     assert "0–2" in rule
     assert "имена собственные" in rule.lower()
     assert "топоним" in rule.lower()
+    assert "названия организаций" in rule.lower()
     assert "A1" in rule
     for homograph in ("read", "tear", "bow", "wind", "row"):
         assert homograph in rule
@@ -247,3 +251,58 @@ def test_build_v9_prompt_templates_pronunciation_v2_and_disabled_behavior() -> N
                 pronunciation_help_enabled=True,
                 pronunciation_candidates_version=bad_version,  # type: ignore[arg-type]
             )
+
+
+@pytest.mark.parametrize("contract_version", [1, 2, 3, 4])
+def test_openai_compatible_body_wires_compact_pronunciation_v2_schema(
+    contract_version: int,
+) -> None:
+    request = LLMRequest(
+        kind=LLMResponseKind.TRANSLATION_RESULT,
+        instructions="Translate",
+        input_text="Paragraph",
+        contract_version=contract_version,
+        pronunciation_candidates_version=2,
+    )
+    settings = LLMSettings(model="gpt-test", api_key="sk-test")
+
+    body = openai_request_body(request, settings=settings)
+
+    schema = body["response_format"]["json_schema"]["schema"]
+    items = schema["properties"]["pronunciation_candidates"]["items"]
+    ref_name = items["$ref"].rsplit("/", 1)[-1]
+    assert ref_name == "CompactPronunciationCandidateSchema"
+    candidate_def = schema["$defs"][ref_name]
+    assert set(candidate_def["properties"]) == {"block_id", "quote"}
+    assert set(candidate_def["required"]) == {"block_id", "quote"}
+    assert "PronunciationContextSchema" not in schema.get("$defs", {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("contract_version", [1, 2, 3, 4])
+async def test_fake_llm_client_parses_compact_pronunciation_v2_candidates(
+    contract_version: int,
+) -> None:
+    payload = _compact_payload(
+        contract_version,
+        [{"block_id": "b1", "quote": "thoroughly"}],
+    )
+    client = FakeLLMClient([FakeReply.of_payload(payload)])
+    request = LLMRequest(
+        kind=LLMResponseKind.TRANSLATION_RESULT,
+        instructions="Translate",
+        input_text="Paragraph",
+        contract_version=contract_version,
+        pronunciation_candidates_version=2,
+    )
+
+    response = await client.generate(request)
+
+    assert response.payload.pronunciation_candidates == (
+        PronunciationCandidateResponse(
+            anchor=PronunciationAnchorResponse(block_id="b1", quote="thoroughly"),
+            form="thoroughly",
+            context=PronunciationContextResponse(None, None, None, is_proper_name=False),
+            selection_reason="unpredictable_spelling",
+        ),
+    )

@@ -27,6 +27,8 @@ from linguary.application.token_budget import (
 from linguary.application.translation_units import (
     DEFAULT_MAX_UNIT_BLOCKS,
     DEFAULT_MAX_UNIT_SOURCE_CHARS,
+    DEFAULT_READ_AS_IS_BLOCK_WEIGHT,
+    DEFAULT_SCENE_BOUNDARY_MIN_FILL,
 )
 from linguary.domain.correction import DEFAULT_CORRECTION_MAX_REQUEST_BYTES
 from linguary.domain.name_translation import NameTranslationStrategy
@@ -179,8 +181,8 @@ class LLMSettings:
     max_fragment_blocks: int | None = None
     max_unit_blocks: int = DEFAULT_MAX_UNIT_BLOCKS
     max_unit_source_chars: int = DEFAULT_MAX_UNIT_SOURCE_CHARS
-    scene_boundary_min_fill: float = 0.4
-    read_as_is_block_weight: float = 1.0
+    scene_boundary_min_fill: float = DEFAULT_SCENE_BOUNDARY_MIN_FILL
+    read_as_is_block_weight: float = DEFAULT_READ_AS_IS_BLOCK_WEIGHT
     max_correction_request_bytes: int = DEFAULT_CORRECTION_MAX_REQUEST_BYTES
     requests_per_minute: int | None = None
     debug_llm_payloads: bool = False

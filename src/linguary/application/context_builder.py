@@ -65,6 +65,7 @@ from linguary.application.prompts import (
     monolithic_v5_prompt,
     narrative_prompt,
     pedagogical_prompt,
+    pronunciation_candidates_compact_rule,
     pronunciation_candidates_rule,
     translation_prompt,
     translation_reliability_v2_core,
@@ -1248,18 +1249,20 @@ class ContextBuilder:
                 source_dialect=self._pronunciation_variant,
             )
             if pronunciation_version is not None:
-                pron_rule = (
-                    self._prompt_templates.get("pronunciation_processing")
-                    or pronunciation_candidates_rule(self._reader_level)
+                pron_rule = self._prompt_templates.get("pronunciation_processing") or (
+                    pronunciation_candidates_compact_rule(self._reader_level)
+                    if pronunciation_version == 2
+                    else pronunciation_candidates_rule(self._reader_level)
                 )
                 instructions += "\n\n" + pron_rule
             if policy_version != LEGACY_TRANSLATION_POLICY:
                 instructions += "\n\n" + english_help_reliability_v2()
         else:
             if pronunciation_version is not None:
-                pron_rule = (
-                    self._prompt_templates.get("pronunciation_processing")
-                    or pronunciation_candidates_rule(self._reader_level)
+                pron_rule = self._prompt_templates.get("pronunciation_processing") or (
+                    pronunciation_candidates_compact_rule(self._reader_level)
+                    if pronunciation_version == 2
+                    else pronunciation_candidates_rule(self._reader_level)
                 )
                 instructions += "\n\n" + pron_rule
             if policy_version != LEGACY_TRANSLATION_POLICY:

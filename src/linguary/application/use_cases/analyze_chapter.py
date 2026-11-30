@@ -2749,7 +2749,10 @@ class ChapterAnalysisSequence:
         self, document: CanonicalDocument, sections: Sequence[DocumentSection]
     ) -> list[str]:
         """Orders a parallel wave using LPT for story sections while keeping non-story positions fixed."""
-        if len(sections) <= 1 or getattr(self._analyze_chapter, "_max_concurrency", 1) <= 1:
+        if (
+            len(sections) <= 1
+            or int(getattr(self._analyze_chapter, "_max_concurrency", 1) or 1) <= 1
+        ):
             return [section.id for section in sections]
         story_iter = iter(
             sorted(

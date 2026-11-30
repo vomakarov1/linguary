@@ -577,3 +577,92 @@ def test_analysis_note_groups_keeps_weight_one_for_read_as_is_plan() -> None:
 
     assert len(groups) == 3
     assert all(len(group_blocks) == 2 for group_blocks, _ in groups)
+
+
+def test_context_builder_for_block_regeneration_supports_pronunciation_v2() -> None:
+    from linguary.application.translation_policy import CURRENT_TRANSLATION_POLICY
+
+    templates = snapshot_prompt_templates(
+        source_language="en",
+        target_language="ru",
+        reader_level="b2",
+        pronunciation_help_enabled=True,
+        pronunciation_candidates_version=2,
+    )
+    blocks = make_blocks(3, text="A thoroughly curious sentence.")
+    section = _make_section(blocks)
+    full_unit = make_unit(
+        blocks,
+        treatments=(
+            BlockTreatment.TRANSLATE,
+            BlockTreatment.READ_AS_IS,
+            BlockTreatment.TRANSLATE,
+        ),
+    )
+    regen_unit = make_unit(
+        (blocks[1],),
+        treatments=(BlockTreatment.READ_AS_IS,),
+    )
+    analysis = _make_analysis(full_unit)
+    builder = ContextBuilder(reader_level="b2", prompt_templates=templates)
+
+    ctx = builder.for_block_regeneration(
+        document=_make_document(section),
+        section=section,
+        unit=regen_unit,
+        analysis=analysis,
+        glossary=GlossarySnapshot(entries=()),
+        policy_version=CURRENT_TRANSLATION_POLICY,
+    )
+
+    assert ctx.request.pronunciation_candidates_version == 2
+    assert pronunciation_candidates_compact_rule("b2") in ctx.request.instructions
+    assert pronunciation_candidates_rule("b2") not in ctx.request.instructions
+    assert ctx.without_optional_neighbours().request.pronunciation_candidates_version == 2
+    assert "anchor.block_id" not in ctx.request.input_text
+    assert "[b1] режим READ_AS_IS" in ctx.request.input_text
+
+
+def test_book_runtime_settings_for_pins_packing_ratios_for_legacy_and_explicit_snapshots() -> None:
+    live_settings = AppSettings(
+        llm=LLMSettings(
+            provider="openai_compatible",
+            base_url="https://api.example.com/v1",
+            model="gpt-test",
+            api_key="sk-test-1",
+            proxy_mode="direct",
+            scene_boundary_min_fill=0.6,
+            read_as_is_block_weight=0.5,
+        ),
+        checks=CheckSettings(compact_pronunciation_candidates=False),
+    )
+    service, tx, book = _make_book_conditions_service(live_settings)
+    explicit_conditions = service.create(
+        tx,
+        book,
+        1,
+        pronunciation_help_enabled=True,
+        pronunciation_variant="uk",
+    )
+
+    legacy_llm_params = dict(explicit_conditions.payload["llm_parameters"])
+    legacy_llm_params.pop("scene_boundary_min_fill", None)
+    legacy_llm_params.pop("read_as_is_block_weight", None)
+    legacy_conditions = replace(
+        explicit_conditions,
+        payload={
+            **explicit_conditions.payload,
+            "llm_parameters": legacy_llm_params,
+        },
+    )
+
+    runtime = SimpleNamespace(current=SimpleNamespace(settings=live_settings))
+    resolver = BookRuntimeResolver(service, runtime, lambda *a, **kw: None)
+
+    resolved_legacy = resolver.settings_for(legacy_conditions)
+    assert resolved_legacy.llm.scene_boundary_min_fill == pytest.approx(0.4)
+    assert resolved_legacy.llm.read_as_is_block_weight == pytest.approx(1.0)
+
+    resolved_explicit = resolver.settings_for(explicit_conditions)
+    assert resolved_explicit.llm.scene_boundary_min_fill == pytest.approx(0.6)
+    assert resolved_explicit.llm.read_as_is_block_weight == pytest.approx(0.5)

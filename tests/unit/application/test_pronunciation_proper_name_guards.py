@@ -295,18 +295,163 @@ async def test_guard2_rejects_mid_sentence_capitalized_allows_sentence_start_all
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("homograph", ["row", "entrance", "sewer", "house", "number"])
+@pytest.mark.parametrize(
+    "homograph",
+    ["row", "rows", "entrance", "entrances", "sewer", "sewers", "house", "number"],
+)
 async def test_guard3_rejects_single_entry_lexicon_homographs(homograph: str) -> None:
-    source = IpaDictPronunciationSource()
+    lex_source = _MappingSource((_lexicon_entry(homograph, "fˈoʊk", "us"),))
     selection = await verify_candidates(
         [_v2_candidate("b1", homograph)],
-        source=source,
+        source=lex_source,
         texts={"b1": f"The {homograph} was quiet."},
         variant="us",
         scope_id="run-1",
     )
     assert selection.accepted == ()
     assert [skip.reason for skip in selection.skipped] == ["missing_or_ambiguous"]
+
+    # Also confirm real ipa-dict entries for base homographs are rejected.
+    if homograph in {"row", "entrance", "sewer", "house", "number"}:
+        real_selection = await verify_candidates(
+            [_v2_candidate("b1", homograph)],
+            source=IpaDictPronunciationSource(),
+            texts={"b1": f"The {homograph} was quiet."},
+            variant="us",
+            scope_id="run-1",
+        )
+        assert real_selection.accepted == ()
+        assert [skip.reason for skip in real_selection.skipped] == ["missing_or_ambiguous"]
+
+
+@pytest.mark.asyncio
+async def test_guard2_rejects_names_after_title_abbreviations_and_initials_but_accepts_real_sentences() -> None:
+    source = _MappingSource(
+        (
+            _lexicon_entry("beauchamp", "bˈoʊtʃæmp", "us"),
+            _lexicon_entry("bath", "bˈæθ", "us"),
+            _lexicon_entry("hermione", "hɝmˈaɪəni", "us"),
+            _lexicon_entry("potter", "pˈɑtɝ", "us"),
+            _lexicon_entry("through", "θɹˈu", "us"),
+        )
+    )
+    texts = {
+        "b1": "Mr. Beauchamp entered silently.",
+        "b2": "Mrs. Bath arrived early.",
+        "b3": "Dr. Hermione checked the chart.",
+        "b4": "I saw Mr. H. Potter near the gate.",
+        "b5": "He stopped. Through the door came light.",
+        "b6": "Wait... Through the door came light.",
+        "b7": "He didn't. Through the door came light.",
+    }
+    selection = await verify_candidates(
+        [
+            _v2_candidate("b1", "Beauchamp"),
+            _v2_candidate("b2", "Bath"),
+            _v2_candidate("b3", "Hermione"),
+            _v2_candidate("b4", "Potter"),
+            _v2_candidate("b5", "Through"),
+            _v2_candidate("b6", "Through"),
+            _v2_candidate("b7", "Through"),
+        ],
+        source=source,
+        texts=texts,
+        variant="us",
+        scope_id="run-1",
+    )
+    assert [(item.anchor.block_id, item.anchor.quote) for item in selection.accepted] == [
+        ("b5", "Through"),
+        ("b6", "Through"),
+        ("b7", "Through"),
+    ]
+    assert [(skip.candidate.anchor.block_id, skip.reason) for skip in selection.skipped] == [
+        ("b1", "proper_name"),
+        ("b2", "proper_name"),
+        ("b3", "proper_name"),
+        ("b4", "proper_name"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_guard2_accepts_comma_introduced_direct_speech_and_rejects_bare_commas_or_closing_quotes() -> None:
+    source = _MappingSource(
+        (
+            _lexicon_entry("through", "θɹˈuː", "uk"),
+            _lexicon_entry("thoroughly", "θˈʌɹəli", "uk"),
+            _lexicon_entry("hermione", "hɝmiˈoʊni", "uk"),
+            _lexicon_entry("bath", "bˈɑːθ", "uk"),
+        )
+    )
+    texts = {
+        "b1": "He said, “Through the door!”",
+        "b2": "He said, ‘Through the door!’",
+        "b3": 'She whispered, "Thoroughly strange."',
+        "b4": "Harry, Hermione waited outside.",
+        "b5": "They left London, Bath behind.",
+        "b6": '"Hello," Bath said.',
+    }
+    selection = await verify_candidates(
+        [
+            _v2_candidate("b1", "Through"),
+            _v2_candidate("b2", "Through"),
+            _v2_candidate("b3", "Thoroughly"),
+            _v2_candidate("b4", "Hermione"),
+            _v2_candidate("b5", "Bath"),
+            _v2_candidate("b6", "Bath"),
+        ],
+        source=source,
+        texts=texts,
+        variant="uk",
+        scope_id="run-1",
+    )
+    assert [(item.anchor.block_id, item.anchor.quote) for item in selection.accepted] == [
+        ("b1", "Through"),
+        ("b2", "Through"),
+        ("b3", "Thoroughly"),
+    ]
+    assert [(skip.candidate.anchor.block_id, skip.reason) for skip in selection.skipped] == [
+        ("b4", "proper_name"),
+        ("b5", "proper_name"),
+        ("b6", "proper_name"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_guard1_rejects_all_caps_and_possessive_glossary_names_while_allowing_all_caps_normal_word() -> None:
+    source = _MappingSource(
+        (
+            _lexicon_entry("hermione", "hɝmˈaɪəni", "us"),
+            _lexicon_entry("hermione's", "hɝmˈaɪəniz", "us"),
+            _lexicon_entry("potter's", "pˈɑtɝz", "us"),
+            _lexicon_entry("thoroughly", "θˈɝoʊli", "us"),
+        )
+    )
+    texts = {
+        "b1": "HERMIONE! Look at POTTER'S cloak!",
+        "b2": "Hermione’s book lay on the desk.",
+        "b3": "He was THOROUGHLY amazed.",
+    }
+    selection = await verify_candidates(
+        [
+            _v2_candidate("b1", "HERMIONE"),
+            _v2_candidate("b1", "POTTER'S"),
+            _v2_candidate("b2", "Hermione’s"),
+            _v2_candidate("b3", "THOROUGHLY"),
+        ],
+        source=source,
+        texts=texts,
+        variant="us",
+        scope_id="run-1",
+        proper_name_keys={"hermione", "potter"},
+    )
+    assert [(item.anchor.block_id, item.anchor.quote) for item in selection.accepted] == [
+        ("b3", "THOROUGHLY"),
+    ]
+    assert [(skip.candidate.anchor.quote, skip.reason) for skip in selection.skipped] == [
+        ("HERMIONE", "proper_name"),
+        ("POTTER'S", "proper_name"),
+        ("Hermione’s", "proper_name"),
+    ]
 
 
 @pytest.mark.asyncio

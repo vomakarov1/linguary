@@ -425,6 +425,28 @@ def test_chapter_analysis_sequence_lpt_orders_story_sections_only_in_parallel_wa
         "section-1",  # 19
     ]
 
+    # Case 4: sequential_analysis=True with max_concurrency > 1 keeps strict reading order (next section only).
+    uow_seq = FakeUnitOfWork(document=document, book=make_book_record())
+    uow_seq.work = SimpleNamespace(
+        latest_conditions=lambda _: SimpleNamespace(
+            id="cond-seq",
+            payload={"checks": {"seed_first_chapter": False, "sequential_analysis": True}},
+        )
+    )  # type: ignore[attr-defined]
+    uow_seq.analyses.save(BOOK_ID, make_chapter_analysis(id="a-tp", section_id=titlepage.id))
+    uow_seq.analyses.save(BOOK_ID, make_chapter_analysis(id="a-1", section_id=ch1.id))
+    uow_seq.analyses.save(BOOK_ID, make_chapter_analysis(id="a-p2", section_id=part2.id))
+    seq_strict = ChapterAnalysisSequence(
+        unit_of_work=uow_seq,  # type: ignore[arg-type]
+        queue=FakeTaskQueue(),  # type: ignore[arg-type]
+        analyze_chapter=_make_analyzer(uow_seq, FakeLLMClient([]), max_concurrency=4),
+        seed_first_chapter=False,
+        sequential_analysis=True,
+    )
+    assert seq_strict._section_ids_for_wave(BOOK_ID) == ["section-2"]
+    uow_seq.analyses.save(BOOK_ID, make_chapter_analysis(id="a-2", section_id=ch2.id))
+    assert seq_strict._section_ids_for_wave(BOOK_ID) == ["section-3"]
+
 
 def test_sqlite_task_store_prioritizes_chapter_correction_ahead_of_translation_and_illustrations(
     tmp_path: Path,
@@ -483,5 +505,67 @@ def test_sqlite_task_store_prioritizes_chapter_correction_ahead_of_translation_a
             ill_ch.id,
             None,
         ]
+    finally:
+        engine.dispose()
+
+
+def test_sqlite_task_store_paused_book_chapter_correction_does_not_block_unpaused_book_unit(
+    tmp_path: Path,
+) -> None:
+    """A paused book's high-priority CHAPTER_CORRECTION does not block another book's PROCESS_TRANSLATION_UNIT."""
+    from dataclasses import replace
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    from linguary.domain.book_conditions import BookConditions
+
+    engine = create_database_engine(tmp_path / "paused_priority.db")
+    Base.metadata.create_all(engine)
+    uow = SqlAlchemyUnitOfWork.for_engine(engine)
+    store = SqliteTaskStore.for_engine(engine)
+    try:
+        paused_book_id = "book-paused"
+        active_book_id = "book-active"
+        paused_conditions_id = str(uuid4())
+        with uow.transaction() as tx:
+            tx.books.add(replace(make_book_record(), id=paused_book_id))
+            tx.books.add(replace(make_book_record(), id=active_book_id))
+            tx.work.add_conditions(
+                BookConditions(
+                    id=paused_conditions_id,
+                    book_id=paused_book_id,
+                    revision=1,
+                    payload={"schema_version": 1, "source_language": "en"},
+                    created_at=datetime.now(UTC),
+                )
+            )
+            tx.work.set_book_paused(paused_book_id, paused_conditions_id, True)
+
+        paused_correction = store.enqueue(
+            TaskIdentity(
+                book_id=paused_book_id,
+                task_type=TaskType.CHAPTER_CORRECTION,
+                scope_id="section-1",
+            )
+        )
+        active_unit = store.enqueue(
+            TaskIdentity(
+                book_id=active_book_id,
+                task_type=TaskType.PROCESS_TRANSLATION_UNIT,
+                scope_id="section-1:unit-1",
+            )
+        )
+
+        claimed = store.claim_next_pending()
+        assert claimed is not None
+        assert claimed.id == active_unit.id
+        assert store.claim_next_pending() is None
+
+        # Once unpaused, the CHAPTER_CORRECTION becomes claimable.
+        with uow.transaction() as tx:
+            tx.work.set_book_paused(paused_book_id, paused_conditions_id, False)
+        resumed_claim = store.claim_next_pending()
+        assert resumed_claim is not None
+        assert resumed_claim.id == paused_correction.id
     finally:
         engine.dispose()
