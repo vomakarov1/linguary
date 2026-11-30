@@ -161,9 +161,10 @@ _MAX_FRAGMENT_FINDINGS_INSTRUCTIONS_BYTES = 4_000
 _MAX_LAST_SCENE_VISUAL_FACTS = 8
 _MAX_REPAIR_ASSISTANT_BYTES = 20_000
 _MAX_REPAIR_TOTAL_BYTES = 65_000
-DEFAULT_MAX_NARRATIVE_FRAGMENT_CHARS = 28_000
-DEFAULT_MAX_NARRATIVE_FRAGMENT_WEIGHT = 36_000
-DEFAULT_MAX_PEDAGOGICAL_FRAGMENT_WEIGHT = 32_000
+DEFAULT_MAX_NARRATIVE_FRAGMENT_CHARS = 32_000
+DEFAULT_MAX_NARRATIVE_FRAGMENT_WEIGHT = 48_000
+DEFAULT_MAX_PEDAGOGICAL_FRAGMENT_CHARS = 32_000
+DEFAULT_MAX_PEDAGOGICAL_FRAGMENT_WEIGHT = 48_000
 DEFAULT_MAX_PRIOR_GLOSSED_LEMMAS = 120
 _A2_RELATIVE_PROGRESS_MIN_STORY_WORDS = 15_000
 
@@ -542,7 +543,7 @@ class AnalyzeChapter:
         """Maximum blocks per pedagogical fragment scaled by output token budget."""
         if getattr(self._context_builder, "_english_help", False):
             return min(self._max_fragment_blocks, 32, max(24, self._max_output_tokens // 650))
-        return min(self._max_fragment_blocks, 65, max(45, self._max_output_tokens // 380))
+        return min(self._max_fragment_blocks, 100, max(45, self._max_output_tokens // 320))
 
     async def _run_staged_narrative_pass(
         self, command: AnalyzeChapterCommand, document: CanonicalDocument, section: DocumentSection,
@@ -1075,7 +1076,7 @@ class AnalyzeChapter:
                     section_blocks,
                     max_blocks=self._narrative_max_fragment_blocks(),
                     max_chars=DEFAULT_MAX_NARRATIVE_FRAGMENT_CHARS,
-                    block_overhead=220,
+                    block_overhead=120,
                     max_weight=DEFAULT_MAX_NARRATIVE_FRAGMENT_WEIGHT,
                 )
             else:
@@ -1087,13 +1088,23 @@ class AnalyzeChapter:
                     max_weight=DEFAULT_MAX_FRAGMENT_WEIGHT,
                 )
         else:
-            fragments = plan_fragments(
-                section_blocks,
-                max_blocks=self._pedagogical_max_fragment_blocks(),
-                max_chars=DEFAULT_MAX_FRAGMENT_CHARS,
-                block_overhead=240,
-                max_weight=DEFAULT_MAX_PEDAGOGICAL_FRAGMENT_WEIGHT,
-            )
+            is_english_help = bool(getattr(self._context_builder, "_english_help", False))
+            if is_english_help:
+                fragments = plan_fragments(
+                    section_blocks,
+                    max_blocks=self._pedagogical_max_fragment_blocks(),
+                    max_chars=DEFAULT_MAX_FRAGMENT_CHARS,
+                    block_overhead=240,
+                    max_weight=32_000,
+                )
+            else:
+                fragments = plan_fragments(
+                    section_blocks,
+                    max_blocks=self._pedagogical_max_fragment_blocks(),
+                    max_chars=DEFAULT_MAX_PEDAGOGICAL_FRAGMENT_CHARS,
+                    block_overhead=120,
+                    max_weight=DEFAULT_MAX_PEDAGOGICAL_FRAGMENT_WEIGHT,
+                )
         saved_fragment_passes: tuple[AnalysisPassResult, ...] = ()
         with self._unit_of_work.transaction() as tx:
             list_passes = getattr(tx.analyses, 'list_passes_for_section', None)
@@ -2703,13 +2714,13 @@ class ChapterAnalysisSequence:
             )
             return [next_section.id] if next_section is not None else []
         if not seed_active or len(unanalyzed) <= 1:
-            return [section.id for section in unanalyzed]
+            return self._order_parallel_wave(document, unanalyzed)
         has_analyzed_content = any(
             section.id in analyzed and _is_content_section(document, section)
             for section in ordered
         )
         if has_analyzed_content:
-            return [section.id for section in unanalyzed]
+            return self._order_parallel_wave(document, unanalyzed)
         first_content = next(
             (section for section in unanalyzed if _is_content_section(document, section)),
             None,
@@ -2732,6 +2743,26 @@ class ChapterAnalysisSequence:
                 section.order < first_content.order
                 and _is_non_story_section(document, section)
             )
+        ]
+
+    def _order_parallel_wave(
+        self, document: CanonicalDocument, sections: Sequence[DocumentSection]
+    ) -> list[str]:
+        """Orders a parallel wave using LPT for story sections while keeping non-story positions fixed."""
+        if len(sections) <= 1 or getattr(self._analyze_chapter, "_max_concurrency", 1) <= 1:
+            return [section.id for section in sections]
+        story_iter = iter(
+            sorted(
+                (section for section in sections if not _is_non_story_section(document, section)),
+                key=lambda section: (
+                    -sum(len(block.text) for block in textual_blocks(section)),
+                    section.order,
+                ),
+            )
+        )
+        return [
+            section.id if _is_non_story_section(document, section) else next(story_iter).id
+            for section in sections
         ]
 
     def _should_enqueue_remaining_wave(

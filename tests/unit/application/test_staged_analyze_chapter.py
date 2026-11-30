@@ -5072,7 +5072,7 @@ async def test_staged_fragment_cache_preserves_v6_name_policy_and_enforces_fresh
 
 
 async def test_pedagogical_max_fragment_blocks_budget_and_balanced_split(stored_book, monkeypatch):
-    """Pedagogical caps max_blocks at <= 65 (floor 45) with block_overhead=240 and max_weight=32_000."""
+    """Pedagogical caps max_blocks at <= 100 (floor 45) with block_overhead=120 and max_weight=48_000."""
     _, uow, _ = stored_book
     blocks_121 = tuple(
         _block(
@@ -5108,16 +5108,16 @@ async def test_pedagogical_max_fragment_blocks_budget_and_balanced_split(stored_
 
     client = AutoClient()
     ac_default = scenario(uow, client, context=ctx, max_fragment_blocks=160, max_output_tokens=32_768)
-    assert ac_default._pedagogical_max_fragment_blocks() == 65
+    assert ac_default._pedagogical_max_fragment_blocks() == 100
     assert scenario(uow, client, context=ctx, max_fragment_blocks=160, max_output_tokens=10_000)._pedagogical_max_fragment_blocks() == 45
     assert scenario(uow, client, context=ctx, max_fragment_blocks=30, max_output_tokens=32_768)._pedagogical_max_fragment_blocks() == 30
 
     result = await ac_default(COMMAND)
     assert result.analysis.is_complete
-    assert ped_sha_max_blocks == [65]
+    assert ped_sha_max_blocks == [100]
     assert client.pedagogical_sizes == [61, 60]
 
-    # 50 longer blocks (~470 chars each): 50 * (470 + 240) = 35_500 > 32_000 triggers weight split under overhead=240.
+    # 50 longer blocks (~470 chars each): 50 * (470 + 120) = 29_500 <= 48_000 and ~23.5K <= 32_000 chars fits in 1 fragment.
     blocks_50_long = tuple(
         _block(
             i,
@@ -5132,7 +5132,7 @@ async def test_pedagogical_max_fragment_blocks_budget_and_balanced_split(stored_
     ac_50 = scenario(uow, client_50, context=ctx, max_fragment_blocks=160, max_output_tokens=32_768)
     result_50 = await ac_50(COMMAND)
     assert result_50.analysis.is_complete
-    assert client_50.pedagogical_sizes == [25, 25]
+    assert client_50.pedagogical_sizes == [50]
 
 
 async def test_a2_analyze_chapter_lexical_help_channel_omits_byr(stored_book):
