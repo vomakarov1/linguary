@@ -28,7 +28,7 @@ def validate_prompt_pack_version(
 
 _ENGLISH_HELP_LEVEL_GUIDANCE: dict[str, str] = {
     "a2": (
-        "Для A2: только повседневные слова A1–A2 (1 000–1 500 базовых, без редких/книжных); "
+        "Для A2 используй частотные слова A1–A2 (1 000–1 500 базовых, без редких/книжных); "
         "грамматика — Present/Past/Future Simple и can/could/must/should; "
         "запрещены Past Perfect (had + V3 → Past Simple + earlier/before), "
         "3rd Conditional (would/could/might have + V3), if … were, пассивные герундии и фразы >22 слов."
