@@ -262,3 +262,35 @@ def test_pronunciation_sources_parser_edge_cases() -> None:
     assert [_text(p) for p in _elements(license_divs[2], "p")] == [
         "Permission is hereby granted without warranty.",
     ]
+
+
+def test_ipa_key_document_toggles_standalone_ipa_note() -> None:
+    """`ipa_key_document` emits `_IPA_STANDALONE_NOTE` only when `has_standalone_ipa=True`."""
+    from linguary.adapters.epub.book_pages import ipa_key_document
+    from linguary.application.layout.ipa_reference import IpaSymbol
+
+    symbols = (IpaSymbol("ɪ", "sit /sɪt/", "краткий звук"),)
+
+    with_standalone = ipa_key_document(
+        symbols,
+        language="ru",
+        example_language="en",
+        stylesheet="../linguary.css",
+        has_standalone_ipa=True,
+    )
+    with_text = _text(with_standalone)
+    assert "Курсивная подчёркнутая цифра" in with_text
+    assert "Произношение:" in with_text
+
+    without_standalone = ipa_key_document(
+        symbols,
+        language="ru",
+        example_language="en",
+        stylesheet="../linguary.css",
+        has_standalone_ipa=False,
+    )
+    without_text = _text(without_standalone)
+    assert "Здесь только знаки, которые встречаются в этой книге." in without_text
+    assert "Курсивная подчёркнутая цифра" not in without_text
+    assert "Произношение:" not in without_text
+

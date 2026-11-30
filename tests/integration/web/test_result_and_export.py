@@ -968,7 +968,7 @@ def test_result_groups_only_adjacent_parts_and_keeps_exact_occurrences(client, a
         article = page.xpath('//article[@data-result-block]')[index]
         source = article.xpath('.//p[@class="lg-src"]')[0]
         notes = article.xpath('.//ol[@class="lg-notes"]')[0]
-        assert _plain_source(source) == texts[index].rstrip(" \t")
+        assert _plain_source(source) == texts[index].rstrip(" \t\r\n")
         assert f"Help {index}" in notes.text_content()
         assert list(source.getparent()).index(source) < list(notes.getparent()).index(notes)
     for block_id, block in zip(ids[:2], blocks[:2], strict=True):
@@ -998,7 +998,7 @@ def test_unresolved_kind_stays_in_json_and_the_page_omits_the_placeholder(client
     assert 'data-kind="unresolved"' not in page
     assert "Трудность пока не объяснена" not in page
     assert "Help 1" not in second.text_content()
-    assert _plain_source(second.xpath('.//p[@class="lg-src"]')[0]) == scenario.section().ordered_blocks[1].text
+    assert _plain_source(second.xpath('.//p[@class="lg-src"]')[0]) == scenario.section().ordered_blocks[1].text.rstrip(" \t\r\n")
 
 
 @pytest.mark.parametrize("failed", [False, True], ids=["updated", "failed"])
@@ -1011,7 +1011,7 @@ def test_group_polling_preserves_siblings_during_member_regeneration(client, app
     pending = client.post(f"/books/{scenario.book_id}/blocks/{ids[1]}/regenerate", headers=headers)
     assert pending.status_code == 200, pending.text
     pending_tree = html.fromstring(pending.text)
-    assert _plain_source(pending_tree.xpath('.//p[@class="lg-src"]')[0]) == own_text
+    assert _plain_source(pending_tree.xpath('.//p[@class="lg-src"]')[0]) == own_text.rstrip(" \t\r\n")
     assert original not in pending_tree.text_content()
     assert f'id="block-{ids[0]}"' not in pending.text
     assert 'class="fragment-assistance"' not in pending.text
@@ -1032,7 +1032,7 @@ def test_group_polling_preserves_siblings_during_member_regeneration(client, app
         response = client.get(f"/books/{scenario.book_id}/blocks/{block_id}", headers=headers)
         rendered = html.fromstring(response.text)
         assert response.status_code == 200
-        assert _plain_source(rendered.xpath('.//p[@class="lg-src"]')[0]) == block_text.rstrip(" \t")
+        assert _plain_source(rendered.xpath('.//p[@class="lg-src"]')[0]) == block_text.rstrip(" \t\r\n")
         assert original not in rendered.text_content()
         assert 'data-active-task="true"' not in response.text
         assert 'class="fragment-assistance"' not in response.text
@@ -2682,6 +2682,127 @@ def test_result_dto_origin_excluded_show_ipa_variant_on_block_and_unit_trimming(
     assert polled["show_ipa_variant"] is False
     assert "show_ipa_variant" not in polled["units"][0]
     assert "origin" not in polled["units"][0]["notes"][0]
+
+    # `ResultUnitResponse.of_unit` trims `\r\n` for prose (`lines=False`) and keeps `\n` for poems (`lines=True`).
+    nl_text = "Line one.\r\n\nLine two.\r\n"
+    prose_u = LayoutUnit("b-nl", 10, len(nl_text), None, None, (), True, True, False)
+    prose_dto = ResultUnitResponse.of_unit(prose_u, nl_text)
+    assert prose_dto.original == "Line two."
+    poem_u = LayoutUnit("b-nl", 0, len("Line one.\n"), None, None, (), False, True, True)
+    poem_dto = ResultUnitResponse.of_unit(poem_u, "Line one.\n")
+    assert poem_dto.original == "Line one.\n"
+
+
+def test_http_result_and_block_endpoints_render_inline_italics_safely(
+    client: TestClient, application: Application
+) -> None:
+    """End-to-end HTTP `GET /books/{id}/result` and `GET /books/{id}/blocks/{bid}` render valid `<i>…</i>` and escape foreign HTML."""
+    scenario = store_book(
+        application,
+        status=BookStatus.COMPLETED,
+        chapters=(("Never say that.", "Unsafe markup check."),),
+        treatments={0: (BlockTreatment.TRANSLATE, BlockTreatment.TRANSLATE)},
+    )
+    valid_id, unsafe_id = scenario.block_ids()
+    start_run(
+        application,
+        scenario,
+        results=(
+            BlockProcessingResult(
+                valid_id,
+                BlockTreatment.TRANSLATE,
+                translated_text="<i>Никогда</i> не говори <i>так</i> & x < y.",
+            ),
+            BlockProcessingResult(
+                unsafe_id,
+                BlockTreatment.TRANSLATE,
+                translated_text="<i>Опасно</i> и <script>alert(1)</script>.",
+            ),
+        ),
+    )
+
+    # 1. Full HTML result page
+    result_html = client.get(
+        f"/books/{scenario.book_id}/result",
+        headers={"accept": "text/html"},
+    )
+    assert result_html.status_code == 200
+    assert "<i>Никогда</i> не говори <i>так</i> &amp; x &lt; y." in result_html.text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in result_html.text
+    assert "<script>alert(1)</script>" not in result_html.text
+    result_tree = html.fromstring(result_html.text)
+    valid_tr = result_tree.xpath(f'//article[@id="block-{valid_id}"]//p[contains(@class, "lg-tr")]')[0]
+    assert [el.text for el in valid_tr.xpath("./i")] == ["Никогда", "так"]
+    unsafe_tr = result_tree.xpath(f'//article[@id="block-{unsafe_id}"]//p[contains(@class, "lg-tr")]')[0]
+    assert unsafe_tr.xpath(".//script | .//i") == []
+
+    # 2. Single-block HTML fragment endpoint `GET /books/{id}/blocks/{bid}`
+    block_headers = {"accept": "text/html", "x-linguary-fragment": "result-block"}
+    valid_frag = client.get(f"/books/{scenario.book_id}/blocks/{valid_id}", headers=block_headers)
+    assert valid_frag.status_code == 200
+    assert "<i>Никогда</i> не говори <i>так</i> &amp; x &lt; y." in valid_frag.text
+    valid_frag_tree = html.fromstring(valid_frag.text)
+    assert [el.text for el in valid_frag_tree.xpath('.//p[contains(@class, "lg-tr")]/i')] == [
+        "Никогда",
+        "так",
+    ]
+
+    unsafe_frag = client.get(f"/books/{scenario.book_id}/blocks/{unsafe_id}", headers=block_headers)
+    assert unsafe_frag.status_code == 200
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in unsafe_frag.text
+    assert "<script>alert(1)</script>" not in unsafe_frag.text
+    unsafe_frag_tree = html.fromstring(unsafe_frag.text)
+    assert unsafe_frag_tree.xpath('.//p[contains(@class, "lg-tr")]//script') == []
+    assert unsafe_frag_tree.xpath('.//p[contains(@class, "lg-tr")]//i') == []
+
+
+@pytest.mark.parametrize("mode", ["off", "flagged_only"])
+def test_web_ui_exposes_correction_mode_on_detail_and_result_endpoints(
+    client: TestClient, application: Application, mode: str
+) -> None:
+    """Books processed with `correction_mode` (`off` / `flagged_only`) expose `correction_mode` on JSON and render Web UI cleanly."""
+    scenario = store_book(
+        application,
+        book_id=f"book-corr-mode-{mode}",
+        status=BookStatus.READY_TO_EXPORT,
+        treatments={0: (BlockTreatment.TRANSLATE, BlockTreatment.TRANSLATE)},
+    )
+    conditions = pin_conditions(application, scenario.book_id)
+    start_run(
+        application,
+        scenario,
+        results=tuple(translated_result(bid) for bid in scenario.block_ids()),
+    )
+    with application.unit_of_work.transaction() as uow:
+        uow.work.bind(
+            "run",
+            scenario.run_id,
+            book_id=scenario.book_id,
+            conditions_id=conditions.id,
+            payload={
+                "schema_version": 1,
+                "note_numbering": "story-v1",
+                "correction_mode": mode,
+            },
+        )
+
+    detail_json = client.get(f"/books/{scenario.book_id}")
+    assert detail_json.status_code == 200
+    assert detail_json.json()["correction_mode"] == mode
+
+    result_json = client.get(f"/books/{scenario.book_id}/result")
+    assert result_json.status_code == 200
+    assert result_json.json()["correction_mode"] == mode
+
+    detail_html = client.get(f"/books/{scenario.book_id}", headers={"accept": "text/html"})
+    assert detail_html.status_code == 200
+
+    result_html = client.get(
+        f"/books/{scenario.book_id}/result",
+        headers={"accept": "text/html"},
+    )
+    assert result_html.status_code == 200
+
 
 
 

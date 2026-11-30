@@ -27,6 +27,11 @@ from linguary.adapters.epub.writer import (
     _unique_id,
 )
 from linguary.application.layout.notes import LayoutNote
+from linguary.application.layout.sentences import (
+    _WORD_BEFORE_APOSTROPHE_RE,
+    _is_word_final_apostrophe_stem,
+    _right_single_closers_ahead,
+)
 from linguary.application.layout.units import LayoutUnit, NumberedNote
 from linguary.domain import (
     BlockType,
@@ -134,8 +139,39 @@ def _stanza_visual_volume(chunk: Sequence[tuple[DocumentBlock, LayoutUnit]]) -> 
     return src_chars + tr_chars + notes_chars + 40 * notes_count + 45 * line_breaks
 
 
-def _update_quote_state(line: str, state: dict[str, int]) -> None:
+def _is_right_single_british_apostrophe(
+    line: str,
+    idx: int,
+    *,
+    single_depth: int,
+    closers_ahead: int,
+    has_cross_line_lookahead: bool,
+) -> bool:
+    """Return True if `line[idx]` (`’`) acts as an apostrophe rather than a closing quote."""
+    next_ch = line[idx + 1] if idx + 1 < len(line) else ""
+    if next_ch.isalnum():
+        return True
+    if idx == 0 or not line[idx - 1].isalnum():
+        return False
+    word_match = _WORD_BEFORE_APOSTROPHE_RE.search(line[:idx])
+    if word_match is None or not _is_word_final_apostrophe_stem(word_match.group(1)):
+        return False
+    if single_depth == 0:
+        return True
+    if closers_ahead >= single_depth:
+        return True
+    return not has_cross_line_lookahead and single_depth == 1 and next_ch.isspace()
+
+
+def _update_quote_state(
+    line: str,
+    state: dict[str, int],
+    *,
+    closers_ahead: Sequence[int] | None = None,
+) -> None:
     length = len(line)
+    has_cross_line = closers_ahead is not None
+    ahead = closers_ahead if closers_ahead is not None else _right_single_closers_ahead(line)
     for idx, ch in enumerate(line):
         prev_ch = line[idx - 1] if idx > 0 else ""
         next_ch = line[idx + 1] if idx + 1 < length else ""
@@ -146,7 +182,13 @@ def _update_quote_state(line: str, state: dict[str, int]) -> None:
         elif ch == "‘":
             state["single_curly"] += 1
         elif ch == "’":
-            if not (prev_ch.isalnum() and next_ch.isalnum()):
+            if not _is_right_single_british_apostrophe(
+                line,
+                idx,
+                single_depth=state["single_curly"],
+                closers_ahead=ahead[idx],
+                has_cross_line_lookahead=has_cross_line,
+            ):
                 state["single_curly"] = max(0, state["single_curly"] - 1)
         elif ch == "«":
             state["guillemet"] += 1
@@ -176,7 +218,8 @@ def _strip_outer_framing_quotes(lines: list[str]) -> list[str]:
         "double_straight": 0,
         "single_straight": 0,
     }
-    _update_quote_state(lines[0], probe)
+    all_closers = _right_single_closers_ahead("\n".join(lines))
+    _update_quote_state(lines[0], probe, closers_ahead=all_closers[: len(lines[0])])
     if sum(probe.values()) > 0:
         return [lines[0][1:], *lines[1:-1], lines[-1][:-1]]
     return lines
@@ -199,9 +242,17 @@ def _chunk_verse_stanza(
         "double_straight": 0,
         "single_straight": 0,
     }
+    all_closers = _right_single_closers_ahead("\n".join(quote_lines))
     balanced_after: list[bool] = []
+    offset = 0
     for line in quote_lines:
-        _update_quote_state(line, quote_state)
+        line_len = len(line)
+        _update_quote_state(
+            line,
+            quote_state,
+            closers_ahead=all_closers[offset : offset + line_len],
+        )
+        offset += line_len + 1
         balanced_after.append(sum(quote_state.values()) == 0)
 
     strong_end = [bool(_VERSE_STRONG_END_RE.search(line)) for line in raw_lines]
@@ -336,6 +387,8 @@ def render_verse_stanza(
             classes.append("lg-end")
         if _stanza_visual_volume(chunk) > _LONG_UNIT_CHAR_LIMIT:
             classes.append("lg-unit-long")
+        if all(block.attributes.get("align") == "center" for block, _unit in chunk):
+            classes.append("center")
 
         reading = _sub(host, "div", {"class": " ".join(classes)})
         for block, _unit in chunk:
@@ -458,12 +511,13 @@ def render_unit(
         source_attributes["class"] = "lg-src"
     source = _sub(reading, _source_tag(block), source_attributes)
     _append_replaced_content(source, block, unit)
+    trim_chars = " \t" if unit.lines else " \t\r\n"
     render_start = unit.start
     if unit.continues:
-        while render_start < unit.end and block.text[render_start] in " \t":
+        while render_start < unit.end and block.text[render_start] in trim_chars:
             render_start += 1
     render_end = unit.end
-    while render_end > render_start and block.text[render_end - 1] in " \t":
+    while render_end > render_start and block.text[render_end - 1] in trim_chars:
         render_end -= 1
     _append_range(
         source,

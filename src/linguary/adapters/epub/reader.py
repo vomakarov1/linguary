@@ -158,7 +158,7 @@ _CENTER_ALIGN_CLASSES = frozenset(
 
 #: Inline CSS `text-align` declaration extractor.
 _TEXT_ALIGN_STYLE_RE = re.compile(
-    r"(?:^|;)\s*text-align\s*:\s*([a-z-]+)\s*(?:!important\s*)?(?:;|$)",
+    r"(?:^|;)\s*text-align\s*:\s*([a-z-]+)\s*(?:!important\s*)?(?=;|$)",
     re.IGNORECASE,
 )
 

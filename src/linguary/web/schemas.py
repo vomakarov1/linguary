@@ -433,6 +433,7 @@ class BookDetailResponse(BaseModel):
     epub_ready: bool = False
     ordinary_cost: dict = Field(default_factory=dict)
     pending_corrections: int = 0
+    correction_mode: str = "full"
     pause_requested: bool = False
     is_paused: bool = False
     stage_estimate: dict = Field(default_factory=dict)
@@ -453,6 +454,7 @@ class BookDetailResponse(BaseModel):
             recovery=dict(overview.recovery), quality_review=dict(overview.quality_review),
             epub_ready=overview.epub_ready, ordinary_cost=dict(overview.ordinary_cost),
             pending_corrections=overview.pending_corrections,
+            correction_mode=overview.correction_mode,
             pause_requested=overview.pause_requested,
             is_paused=overview.is_paused,
             stage_estimate=dict(overview.stage_estimate),
@@ -746,19 +748,20 @@ class ResultUnitResponse(BaseModel):
     @classmethod
     def of_unit(cls, unit: LayoutUnit, text: str) -> ResultUnitResponse:
         text_len = len(text)
+        trim_chars = " \t" if unit.lines else " \t\r\n"
         render_start = unit.start
         if unit.continues:
             while (
                 render_start < unit.end
                 and render_start < text_len
-                and text[render_start] in " \t"
+                and text[render_start] in trim_chars
             ):
                 render_start += 1
         render_end = unit.end
         while (
             render_end > render_start
             and render_end - 1 < text_len
-            and text[render_end - 1] in " \t"
+            and text[render_end - 1] in trim_chars
         ):
             render_end -= 1
         notes: list[ResultNoteResponse] = []
@@ -955,6 +958,7 @@ class BookResultResponse(BaseModel):
     epub_ready: bool = False
     ordinary_cost: dict = Field(default_factory=dict)
     pending_corrections: int = 0
+    correction_mode: str = "full"
     pause_requested: bool = False
     is_paused: bool = False
     reading_support: dict = Field(default_factory=dict)
@@ -972,6 +976,7 @@ class BookResultResponse(BaseModel):
         return cls(
             book_id=result.book.id,
             pending_corrections=result.pending_corrections,
+            correction_mode=result.correction_mode,
             pause_requested=result.pause_requested,
             is_paused=result.is_paused,
             reading_support={**dict(result.reading_support), 'coverage_label': _READING_SUPPORT_COVERAGE_LABELS[

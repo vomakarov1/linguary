@@ -25,6 +25,7 @@ from linguary.domain import (
     DocumentBlock,
     InlineAnnotationType,
 )
+from linguary.domain.inline_markup import strip_inline_italics
 
 _LAYOUT_SPLIT_MIN_SRC_CHARS = 400
 _LAYOUT_SPLIT_MIN_TOTAL_CHARS = 900
@@ -54,10 +55,10 @@ _INLINE_EN_DASH = re.compile(" – ")
 _GERMAN_QUOTES = re.compile(r"„([^„“”]+)[“”]")
 _ASCII_ELLIPSIS = re.compile(r"(?<![.?!])\.{3}(?!\.)")
 _INTERRUPTED_DASH = re.compile(
-    r"(?<=[А-Яа-яЁёA-Za-z])[–—](?=[ \t\u00a0]*(?:$|\n|[»”\"“])|,|[ \t\u00a0]+—)"
+    r"(?<=[А-Яа-яЁёA-Za-z])[–—](?=(?:[ \t\u00a0]*</i>)?[ \t\u00a0]*(?:$|\n|[»”\"“])|(?:</i>)?(?:,|[ \t\u00a0]+—))"
 )
 _TRAILING_DANGLING_DASH = re.compile(
-    r"(?<=[А-Яа-яЁёA-Za-z0-9])[ \t\u00a0]+[–—][ \t\u00a0]*(?=$|\n)"
+    r"(?<=[А-Яа-яЁёA-Za-z0-9])[ \t\u00a0]+[–—][ \t\u00a0]*(?=(?:</i>)?[ \t\u00a0]*(?:$|\n))"
 )
 _SPACE_BEFORE_ELLIPSIS = re.compile(r"(?<=[\w«(\[])[ \t\u00a0]+…")
 _MULTI_SPACE_AFTER_DASH_ELLIPSIS = re.compile(r"(?<=—)[ \t\u00a0]{2,}(?=…)")
@@ -66,7 +67,9 @@ _SPACE_AFTER_LEADING_ELLIPSIS = re.compile(
     r"((?:^|\n|—[ \t\u00a0]|[«(\[]|[.!?][ \t\u00a0])…)[ \t\u00a0]+(?=\w)"
 )
 _MULTI_SPACE_AFTER_ELLIPSIS = re.compile(r"…[ \t\u00a0]{2,}")
-_TRAILING_SPACE_AFTER_ELLIPSIS = re.compile(r"…[ \t\u00a0]+(?=$|\n)")
+_TRAILING_SPACE_AFTER_ELLIPSIS = re.compile(
+    r"…[ \t\u00a0]+(?=(?:</i>)?[ \t\u00a0]*(?:$|\n))"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,6 +225,7 @@ def _split_long_translated_part(
         return [(part, translation)]
     src_slice = block.text[part.start : part.end]
     src_len = len(src_slice)
+    plain_tr_len = len(strip_inline_italics(translation))
     notes_chars = sum(
         len(note.term or "")
         + len(note.ipa or "")
@@ -229,7 +233,7 @@ def _split_long_translated_part(
         + sum(len(piece) for piece in note.body)
         for note in notes
     )
-    total_chars = src_len + len(translation) + notes_chars
+    total_chars = src_len + plain_tr_len + notes_chars
     if not (
         src_len >= _LAYOUT_SPLIT_MIN_SRC_CHARS
         or (
@@ -249,8 +253,14 @@ def _split_long_translated_part(
         if ann.type in _UNSPLITTABLE_ANNOTATION_TYPES
     )
     total_en = max(1, src_len)
-    total_ru = max(1, len(translation))
-    total_ratio = len(translation) / total_en
+    total_ru = max(1, plain_tr_len)
+    total_ratio = plain_tr_len / total_en
+
+    ru_cum_plain = [0] * (n + 1)
+    for idx, (r_start, r_end) in enumerate(ru_spans):
+        ru_cum_plain[idx + 1] = ru_cum_plain[idx] + len(
+            strip_inline_italics(translation[r_start:r_end])
+        )
 
     valid_cut = [False] * (n + 1)
     valid_cut[0] = True
@@ -260,7 +270,7 @@ def _split_long_translated_part(
         if any(ann.start < abs_cut < ann.end for ann in unsplittable):
             continue
         en_cum_share = en_spans[cut][0] / total_en
-        ru_cum_share = ru_spans[cut][0] / total_ru
+        ru_cum_share = ru_cum_plain[cut] / total_ru
         if abs(en_cum_share - ru_cum_share) > _LAYOUT_SPLIT_MAX_SHARE_DRIFT:
             continue
         valid_cut[cut] = True
@@ -286,11 +296,12 @@ def _split_long_translated_part(
             if end_idx - start_idx > 1 and en_len > _LAYOUT_SPLIT_MAX_PART_CHARS:
                 continue
             ru_chunk = translation[ru_spans[start_idx][0] : ru_spans[end_idx - 1][1]].strip()
-            if not ru_chunk:
+            plain_ru_chunk = strip_inline_italics(ru_chunk).strip()
+            if not plain_ru_chunk:
                 continue
             if not (has_balanced_guillemets(ru_chunk) and has_balanced_italics(ru_chunk)):
                 continue
-            ratio_chunk = len(ru_chunk) / max(1, en_len)
+            ratio_chunk = len(plain_ru_chunk) / max(1, en_len)
             if not (min_ratio <= ratio_chunk <= max_ratio):
                 continue
             cost = start_cost + float((en_len - _LAYOUT_SPLIT_TARGET_CHARS) ** 2)

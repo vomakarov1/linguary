@@ -295,6 +295,7 @@ a.lg-ref-ipa {
 a.lg-ref sup,
 .lg-num {
   font-size: 0.7em;
+  font-style: normal;
   vertical-align: super;
   line-height: 0;
 }
@@ -680,6 +681,7 @@ def _insert_book_pages(
                     example_language=source,
                     stylesheet=_relative_href(pages.ipa, _STYLESHEET_FILE),
                     sources_href=sources_link,
+                    has_standalone_ipa=layout.features.has_standalone_ipa,
                 ),
                 language=target,
             )
@@ -1270,6 +1272,12 @@ def _split_leading_headings(
         if block.type is BlockType.HEADING:
             last_heading = index
         elif block.type is BlockType.IMAGE and not block.text.strip():
+            continue
+        elif (
+            block.type is BlockType.OTHER
+            and block.support_status is not SupportStatus.PRESERVE_OPAQUE
+            and not block.text.strip()
+        ):
             continue
         else:
             break

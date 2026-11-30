@@ -80,9 +80,6 @@ _EN_ABBREVIATIONS = frozenset(
         "gov",
         "sen",
         "rep",
-        "sir",
-        "lord",
-        "lady",
         # Common abbreviations
         "etc",
         "ltd",

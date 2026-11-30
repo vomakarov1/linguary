@@ -656,6 +656,7 @@ a.lg-ref-ipa {
 a.lg-ref sup,
 .lg-num {
   font-size: 0.7em;
+  font-style: normal;
   vertical-align: super;
   line-height: 0;
 }

@@ -694,6 +694,7 @@ def collect_block_notes_and_standalone_candidates(
         pronunciations,
         block.id,
         excluded_hints=excluded_hints_meta,
+        block_text=block.text,
     )
     drafts = [*(target.draft for target in hint_targets), *(target.draft for target in secondary_targets)]
     notes = [
@@ -910,11 +911,20 @@ def _occ_overlaps_target(
     occ: PronunciationOccurrence,
     spans: Sequence[tuple[int, int]],
     marker_end: int | None,
+    *,
+    block_text: str | None = None,
 ) -> bool:
+    if marker_end is not None and occ.end == marker_end:
+        return True
     for start, end in spans:
+        if (
+            block_text is not None
+            and len(expression_words(block_text[start:end])) > _COMPACT_COVERING_NOTE_WORD_LIMIT
+        ):
+            continue
         if (start <= occ.start and occ.end <= end) or (max(start, occ.start) < min(end, occ.end)):
             return True
-    return marker_end is not None and occ.end == marker_end
+    return False
 
 
 def _attach_pronunciations(
@@ -924,13 +934,17 @@ def _attach_pronunciations(
     block_id: str,
     *,
     excluded_hints: Sequence[tuple[GlossaryHint, tuple[int, int] | None, int | None]] = (),
+    block_text: str | None = None,
 ) -> tuple[PronunciationOccurrence, ...]:
     """Attach pronunciations to hints, language notes, and assistances without duplicate notes.
 
     Pass 1 pairs visible glossary hints (by quote match, enclosed span, or marker end),
     consuming extra copies of the same hint so they never leak as standalone IPA.
-    Pass 2 merges remaining overlapping pronunciations into non-empty language notes and
-    fragment assistances (skipping empty-body drafts and absorbing extra overlapping IPA).
+    Pass 2 merges remaining pronunciations into non-empty language notes and fragment
+    assistances (skipping empty-body drafts) only when the target span is compact
+    (`<= 6` words, matching `_suppress_hints_covered_by_notes`) or when `occ.end`
+    matches `target.draft.marker_end`. Non-conflicting candidates inside longer
+    grammar/style notes stay in `unmatched`.
     Pass 3 consumes pronunciations belonging to suppressed/dropped hints.
     """
     local = [item for item in pronunciations if item.block_id == block_id]
@@ -971,7 +985,12 @@ def _attach_pronunciations(
         overlapping = [
             target
             for target in non_empty_secondary
-            if _occ_overlaps_target(occ, target.spans, target.draft.marker_end)
+            if _occ_overlaps_target(
+                occ,
+                target.spans,
+                target.draft.marker_end,
+                block_text=block_text,
+            )
         ]
         if not overlapping:
             continue
@@ -1126,11 +1145,14 @@ def _suppress_hints_covered_by_notes(
     """Suppress glossary hints already covered by an overlapping visible language note.
 
     A hint is eligible for suppression only when an overlapping visible language note
-    (with non-empty cleaned body) either has a compact excerpt (`<= 6` words), shares a
-    `difficulty_id` with the hint, or directly covers the hint's translation.
-    Suppressed hints are NOT added to `excluded_hints`, so matching pronunciations remain
-    available as standalone IPA notes. Every `GLOSSARY_ONLY` segment (or whole block)
-    keeps at least one visible hint/note/assistance inside its bounds.
+    (with non-empty cleaned body) either strictly encloses the hint with a compact
+    excerpt (`<= 6` words), shares a `difficulty_id` with the hint, or directly covers
+    the hint's translation. Suppressed hints are NOT added to `excluded_hints`, so
+    matching pronunciations can merge into a compact covering note (or a note ending
+    at the same `marker_end`) in Pass 2, or remain available as standalone IPA when
+    covered only by a long (`> 6` words) note at a different `marker_end`. Every
+    `GLOSSARY_ONLY` segment (or whole block) keeps at least one visible
+    hint/note/assistance inside its bounds.
     """
     if not visible_hints or not visible_notes:
         return visible_hints

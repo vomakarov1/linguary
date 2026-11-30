@@ -1700,6 +1700,13 @@ def test_stylesheet_e_ink_rules_order_and_cleanups() -> None:
     assert ipa_group_match is not None
     assert "margin-top: 0.25em;" in ipa_group_match.group(1)
 
+    # a.lg-ref sup, .lg-num sets font-style: normal strictly before a.lg-ref-ipa sup
+    ref_sup_match = re.search(
+        r"a\.lg-ref\s+sup,\s*\.lg-num\s*\{([^}]+)\}", _STYLESHEET
+    )
+    assert ref_sup_match is not None
+    assert "font-style: normal;" in ref_sup_match.group(1)
+
     # a.lg-ref-ipa without opacity, crisp solid underline on sup and .lg-ipa-group .lg-num
     ref_ipa_match = re.search(r"(?:^|\n)a\.lg-ref-ipa\s*\{([^}]+)\}", _STYLESHEET)
     assert ref_ipa_match is not None
@@ -1708,6 +1715,7 @@ def test_stylesheet_e_ink_rules_order_and_cleanups() -> None:
         r"a\.lg-ref-ipa\s+sup,\s*\.lg-ipa-group\s+\.lg-num\s*\{([^}]+)\}", _STYLESHEET
     )
     assert ipa_sup_match is not None
+    assert ref_sup_match.end() < ipa_sup_match.start()
     assert "font-style: italic;" in ipa_sup_match.group(1)
     assert "border-bottom: 0.12em solid currentColor;" in ipa_sup_match.group(1)
     assert "padding-bottom: 0.06em;" in ipa_sup_match.group(1)
@@ -1717,5 +1725,99 @@ def test_stylesheet_e_ink_rules_order_and_cleanups() -> None:
     assert ".lg-frontmatter-centered" in _STYLESHEET
     assert ".lg-url" in _STYLESHEET
     assert ".lg-license" in _STYLESHEET
+
+
+def test_update_quote_state_preserves_open_quote_across_british_word_final_apostrophe() -> None:
+    """Word-final British apostrophes (`Dursleys’ `, `rabbitin’ `) do not close an open single quote."""
+    from linguary.adapters.epub.layout_render import _update_quote_state
+
+    state = {
+        "double_curly": 0,
+        "single_curly": 0,
+        "guillemet": 0,
+        "double_straight": 0,
+        "single_straight": 0,
+    }
+    _update_quote_state("‘He visited the Dursleys’ house,", state)
+    assert state["single_curly"] == 1
+    _update_quote_state("And kept rabbitin’ on all night.’", state)
+    assert state["single_curly"] == 0
+
+
+def test_render_unit_trims_newlines_only_for_prose_and_split_leading_headings_skips_empty_other() -> None:
+    """`render_unit` trims `\\r\\n` on prose (`not unit.lines`), preserves `\\n` on poems; `_split_leading_headings` skips empty non-opaque OTHER."""
+    from linguary.adapters.epub.writer import _split_leading_headings
+    from linguary.domain import SupportStatus
+
+    prose = _block("First part.\r\n\nSecond part.\r\n", block_id="b-prose")
+    cut = prose.text.index("Second")
+    u0 = _unit(prose, start=0, end=cut, ends_paragraph=False, lines=False)
+    u1 = _unit(prose, start=cut - 2, end=len(prose.text), continues=True, ends_paragraph=True, lines=False)
+    section = DocumentSection(
+        id="sec-1",
+        document_id="book-1",
+        title="Chapter One",
+        order=0,
+        source_resource_path="chapter.xhtml",
+        blocks=(prose,),
+    )
+    root = _chapter(prose, layout=_layout(section, {prose.id: (u0, u1)}))
+    rendered_units = _units(root)
+    assert _plain(_source(rendered_units[0])) == "First part."
+    assert _plain(_source(rendered_units[1])) == "Second part."
+
+    # Poem unit (`lines=True`) keeps `\n` inside/around boundaries when not `" \t"`.
+    poem = _block("Line one\n", block_id="b-poem", block_type=BlockType.POEM)
+    poem_sec = DocumentSection(
+        id="sec-1",
+        document_id="book-1",
+        title="Poem",
+        order=0,
+        source_resource_path="poem.xhtml",
+        blocks=(poem,),
+    )
+    poem_root = _chapter(
+        poem,
+        layout=_layout(poem_sec, {poem.id: (_unit(poem, lines=True),)}),
+    )
+    assert _elements(_source(_units(poem_root)[0]), "br") != []
+
+    # `_split_leading_headings`: empty non-opaque OTHER before heading is kept in leading prefix;
+    # PRESERVE_OPAQUE OTHER or non-empty OTHER stops scanning.
+    empty_anchor = DocumentBlock(
+        id="other-anchor",
+        section_id="sec-1",
+        type=BlockType.OTHER,
+        order=0,
+        text="",
+        source_reference=SourceReference("ch1.xhtml", "/body/span[1]"),
+        support_status=SupportStatus.SUPPORTED,
+    )
+    heading = _block("Chapter One", block_id="h1", block_type=BlockType.HEADING, order=1)
+    trailing_empty = DocumentBlock(
+        id="other-trail",
+        section_id="sec-1",
+        type=BlockType.OTHER,
+        order=2,
+        text="   ",
+        source_reference=SourceReference("ch1.xhtml", "/body/span[2]"),
+        support_status=SupportStatus.SUPPORTED,
+    )
+    para = _block("Body text.", block_id="p1", order=3)
+    leading, body = _split_leading_headings((empty_anchor, heading, trailing_empty, para))
+    assert leading == (empty_anchor, heading)
+    assert body == (trailing_empty, para)
+
+    opaque_other = DocumentBlock(
+        id="other-hr",
+        section_id="sec-1",
+        type=BlockType.OTHER,
+        order=0,
+        text="",
+        source_reference=SourceReference("ch1.xhtml", "/body/hr[1]"),
+        support_status=SupportStatus.PRESERVE_OPAQUE,
+    )
+    assert _split_leading_headings((opaque_other, heading, para)) == ((), (opaque_other, heading, para))
+
 
 

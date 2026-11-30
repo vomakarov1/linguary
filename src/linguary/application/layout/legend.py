@@ -75,13 +75,13 @@ class LayoutFeatures:
 
     @property
     def show_ipa_variant(self) -> bool:
-        """Show `(UK)`/`(US)` tag unless the whole book uses a single normalized variant."""
+        """Show `(UK)`/`(US)` tag unless the whole book uses only UK or only US."""
         variants = {
             item.strip().lower()
             for item in self.ipa_variants
             if item and item.strip()
         }
-        return len(variants) != 1
+        return variants not in ({"uk"}, {"us"})
 
 
 def legend_lines(features: LayoutFeatures) -> tuple[str, ...]:

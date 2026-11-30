@@ -79,9 +79,6 @@ def test_en_mr_dursley_paragraph_with_us_periods_splits_into_four_sentences() ->
         "Col. Brandon stood silent.",
         "Capt. Hook smiled grimly.",
         "Sgt. Pepper led the band.",
-        "Sir. Walter answered first.",
-        "Lord. Byron wrote verse.",
-        "Lady. Jane stepped forward.",
         "Use tools, e.g. Python or Rust.",
         "That means, i.e. Every single one.",
         "They lived at No. 4 Privet Drive.",
@@ -104,11 +101,30 @@ def test_en_mr_dursley_paragraph_with_us_periods_splits_into_four_sentences() ->
         '"Hello!" said Alice.',
         "‘Wait!’ Harry shouted.",
         "‘Wait!’ Mr. Dursley shouted.",
+        "‘Halt!’ Sir Walter cried.",
+        "‘Come!’ Lord Byron said.",
+        "‘Wait!’ Lady Jane whispered.",
         "‘Stop!’ said Hagrid.",
     ],
 )
 def test_en_protections_do_not_split(text: str) -> None:
     assert len(_slices(text, language="en")) == 1
+
+
+def test_en_full_title_words_split_at_sentence_end() -> None:
+    """Full words `sir`, `lord`, `lady` are not abbreviations and end sentences normally."""
+    assert _slices("Yes, sir. He turned away.", language="en") == [
+        "Yes, sir. ",
+        "He turned away.",
+    ]
+    assert _slices("Yes, my lord. She nodded.", language="en") == [
+        "Yes, my lord. ",
+        "She nodded.",
+    ]
+    assert _slices("Good evening, my lady. He bowed.", language="en") == [
+        "Good evening, my lady. ",
+        "He bowed.",
+    ]
 
 
 def test_en_quotes_british_apostrophes_and_colloquial_in() -> None:

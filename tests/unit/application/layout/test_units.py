@@ -852,3 +852,139 @@ def test_normalize_display_note_apostrophes_paired_quotes_and_gloss_period() -> 
         assert other_units[0].notes[1].note == short_label_note
         assert other_units[0].notes[2].note == standalone_note
 
+
+def test_long_paragraph_split_with_inline_italics_and_footnotes() -> None:
+    """`_split_long_translated_part` uses visual lengths without `<i>`/`</i>` distortion, blocks cross-sentence italics, and preserves `[^1]` inside `<i>…</i>`."""
+    # 1. Tag overhead alone must NOT push a paragraph across the `total_chars >= 900` threshold.
+    en_border = (
+        "He stood at the quiet window watching the grey rain drift across the empty stone courtyard and darken the ancient walls before anyone spoke a single word. "
+        "At last the heavy oak door creaked open slowly and a tall figure stepped inside carrying a brass oil lamp, a satchel, and sealed letters from the northern hills."
+    )
+    assert 310 <= len(en_border) < 400
+    plain_ru_s1 = (
+        "Он стоял у тихого окна, глядя, как серый дождь тянется над пустым каменным двором и "
+        "делает тёмными древние стены, прежде чем кто-либо произнёс слово. "
+    )
+    plain_ru_s2 = (
+        "Наконец тяжёлая дубовая дверь медленно скрипнула, и внутрь шагнула высокая фигура с "
+        "медной лампой, сумкой и запечатанными письмами с северных холмов."
+    )
+    plain_ru = plain_ru_s1 + plain_ru_s2
+    note_border = _note(len(en_border) - 1, "Заметка средней длины для проверки порога. " * 5)
+    plain_total = len(en_border) + len(plain_ru) + len(note_border.body[0])
+    assert plain_total < 900
+    # Wrap individual words in `<i>...</i>` so raw len(translation) pushes raw total > 900.
+    tagged_ru = " ".join(f"<i>{word}</i>" for word in plain_ru_s1.split()) + " " + " ".join(
+        f"<i>{word}</i>" for word in plain_ru_s2.split()
+    )
+    assert len(en_border) + len(tagged_ru) + len(note_border.body[0]) >= 900
+
+    blk_border = _block(en_border)
+    res_border = BlockProcessingResult(
+        blk_border.id, BlockTreatment.TRANSLATE, translated_text=tagged_ru
+    )
+    assert (
+        len(
+            block_units(
+                blk_border,
+                res_border,
+                (BlockTreatment.TRANSLATE,),
+                (note_border,),
+                {},
+                source_language="en",
+                target_language="ru",
+            )
+        )
+        == 1
+    )
+
+    # 2. Genuinely long paragraph (>=400 EN) with dense `<i>…</i>` in sentence 1 splits cleanly
+    #    without `ru_cum_share` / `ratio_chunk` distortion, AND `[^1]` inside `<i>…</i>` stays intact.
+    en_long = (
+        "First sentence describes the quiet harbour under pale clouds and distant gulls circling high above the stone pier in the morning mist. "
+        "Second sentence describes the wooden boats rocking gently against the mossy granite pier while fishermen checked their heavy nets. "
+        "Third sentence describes the old lighthouse keeper climbing the narrow spiral staircase slowly with his bright brass oil lantern in hand."
+    )
+    assert len(en_long) >= 400
+    ru_s1_words = (
+        "Первое предложение описывает тихую гавань под бледными облаками и далёких чаек, "
+        "круживших высоко над каменным пирсом в утреннем тумане."
+    )
+    ru_s1_tagged = " ".join(f"<i>{w}</i>" for w in ru_s1_words.split())
+    ru_s2_with_fn = (
+        "<i>Второе предложение описывает деревянные лодки[^1] у гранитного пирса,</i> "
+        "пока рыбаки проверяли свои тяжёлые сети."
+    )
+    ru_s3_plain = (
+        "Третье предложение описывает старого смотрителя маяка, медленно поднимающегося "
+        "по винтовой лестнице с ярким медным фонарём в руке."
+    )
+    ru_long = f"{ru_s1_tagged} {ru_s2_with_fn} {ru_s3_plain}"
+    blk_long = _block(en_long)
+    res_long = BlockProcessingResult(
+        blk_long.id, BlockTreatment.TRANSLATE, translated_text=ru_long
+    )
+    units_long = block_units(
+        blk_long,
+        res_long,
+        (BlockTreatment.TRANSLATE,),
+        (),
+        {},
+        source_language="en",
+        target_language="ru",
+    )
+    assert len(units_long) == 2
+    assert all(unit.translation is not None for unit in units_long)
+    joined_tr = " ".join(unit.translation or "" for unit in units_long)
+    assert "<i>Второе предложение описывает деревянные лодки[^1] у гранитного пирса,</i>" in joined_tr
+
+    # 3. `<i>…</i>` spanning across sentence boundary prevents splitting across that boundary.
+    ru_cross = f"<i>{ru_s1_words} Второе предложение описывает деревянные лодки у гранитного пирса, пока рыбаки проверяли свои тяжёлые сети. {ru_s3_plain}</i>"
+    res_cross = BlockProcessingResult(
+        blk_long.id, BlockTreatment.TRANSLATE, translated_text=ru_cross
+    )
+    units_cross = block_units(
+        blk_long,
+        res_cross,
+        (BlockTreatment.TRANSLATE,),
+        (),
+        {},
+        source_language="en",
+        target_language="ru",
+    )
+    assert len(units_cross) == 1
+    assert units_cross[0].translation == ru_cross
+
+
+def test_normalize_display_translation_handles_closing_italic_tag() -> None:
+    """`_normalize_display_translation` normalizes cutoff/dangling dashes and trailing ellipsis spaces before `</i>`."""
+    from linguary.application.layout.units import _normalize_display_translation
+
+    assert _normalize_display_translation("<i>Вол—</i>", "ru") == "<i>Вол…</i>"
+    assert _normalize_display_translation("«<i>Вол—</i>»", "ru") == "«<i>Вол…</i>»"
+    assert (
+        _normalize_display_translation("<i>Вол—</i> — перебил его Хагрид.", "ru")
+        == "<i>Вол…</i> — перебил его Хагрид."
+    )
+    assert (
+        _normalize_display_translation("<i>Вол—</i>, он замолчал.", "ru")
+        == "<i>Вол…</i>, он замолчал."
+    )
+    assert _normalize_display_translation("<i>не —</i>", "ru") == "<i>не…</i>"
+    assert _normalize_display_translation("<i>не — </i>", "ru") == "<i>не…</i>"
+    assert _normalize_display_translation("<i>пауза… </i>", "ru") == "<i>пауза…</i>"
+    assert (
+        _normalize_display_translation("<i>пауза… </i>\nСледующая строка", "ru")
+        == "<i>пауза…</i>\nСледующая строка"
+    )
+    # Normal mid-sentence italic followed by other words must NOT trigger cutoff conversion.
+    assert (
+        _normalize_display_translation("<i>слово—</i> другое", "ru")
+        == "<i>слово—</i> другое"
+    )
+    assert (
+        _normalize_display_translation("<i>Он сказал —</i> и ушёл.", "ru")
+        == "<i>Он сказал —</i> и ушёл."
+    )
+
+

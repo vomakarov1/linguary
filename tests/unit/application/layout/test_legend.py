@@ -371,5 +371,6 @@ def test_layout_features_show_ipa_variant() -> None:
     assert LayoutFeatures(**base, ipa_variants=frozenset({"uk"})).show_ipa_variant is False
     assert LayoutFeatures(**base, ipa_variants=frozenset({"us"})).show_ipa_variant is False
     assert LayoutFeatures(**base, ipa_variants=frozenset({"UK", "uk"})).show_ipa_variant is False
+    assert LayoutFeatures(**base, ipa_variants=frozenset({"au"})).show_ipa_variant is True
     assert LayoutFeatures(**base, ipa_variants=frozenset({"uk", "us"})).show_ipa_variant is True
     assert LayoutFeatures(**base, ipa_variants=frozenset()).show_ipa_variant is True

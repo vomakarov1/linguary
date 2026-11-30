@@ -279,6 +279,22 @@ def test_wp5_legend_includes_neutral_english_example_when_translation_or_notes_p
     assert verify_exported_epub(path, expected_spine=spine_hrefs(path)) == ()
 
 
+def test_ipa_key_omits_standalone_note_when_no_standalone_ipa(tmp_path: Path) -> None:
+    """A book with `has_ipa=True, has_standalone_ipa=False` omits `_IPA_STANDALONE_NOTE` from `ipa-key.xhtml`."""
+    path = _export(
+        tmp_path,
+        "ipa-no-standalone",
+        has_ipa=True,
+        has_standalone_ipa=False,
+    )
+    ipa_root = _document(path, "ipa-key.xhtml")
+    ipa_text = "".join(ipa_root.itertext())
+    assert "Здесь только знаки, которые встречаются в этой книге." in ipa_text
+    assert "Курсивная подчёркнутая цифра" not in ipa_text
+    assert "Произношение:" not in ipa_text
+    assert verify_exported_epub(path, expected_spine=spine_hrefs(path)) == ()
+
+
 def row_tag(node) -> str:
     return node.tag.rpartition("}")[2]
 
@@ -293,6 +309,8 @@ def _export(
     feature_sections: frozenset[str] = frozenset({"before_you_read"}),
     has_translation: bool = False,
     has_notes: bool = False,
+    has_ipa: bool = True,
+    has_standalone_ipa: bool = True,
 ) -> Path:
     """Import a small book and export it with an explicit layout."""
     source = build_epub(
@@ -426,7 +444,14 @@ def _export(
         ipa_key=_IPA if ipa_key is None else ipa_key,
         who_is_who=book_who if who is None else who,
         features=LayoutFeatures(
-            has_translation, has_notes, frozenset(), False, False, False, feature_sections
+            has_translation,
+            has_notes,
+            frozenset(),
+            has_ipa,
+            False,
+            False,
+            feature_sections,
+            has_standalone_ipa=has_standalone_ipa,
         ),
     )
     target = tmp_path / f"{name}.epub"

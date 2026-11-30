@@ -148,6 +148,7 @@ def ipa_key_document(
     example_language: str,
     stylesheet: str,
     sources_href: str | None = None,
+    has_standalone_ipa: bool = True,
 ) -> etree._Element:
     """A row per given sign, in that order. No sign is added."""
     root = _xhtml_document(title=IPA_KEY_TITLE, language=language, stylesheet=stylesheet)
@@ -157,7 +158,8 @@ def ipa_key_document(
     )
     _sub(section, "h1").text = IPA_KEY_TITLE
     _sub(section, "p").text = _IPA_INTRO
-    _sub(section, "p").text = _IPA_STANDALONE_NOTE
+    if has_standalone_ipa:
+        _sub(section, "p").text = _IPA_STANDALONE_NOTE
     table = _sub(section, "table", {"class": "lg-key"})
     head = _sub(_sub(table, "thead"), "tr")
     for label in ("Знак", "Пример", "Как звучит"):

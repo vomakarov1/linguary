@@ -523,3 +523,84 @@ def test_chunk_verse_stanza_computes_lg_unit_long_per_chunk(tmp_path: Path) -> N
     assert "lg-unit-long" in (poem_divs[0].get("class") or "").split()
     assert "lg-unit-long" not in (poem_divs[-1].get("class") or "").split()
 
+
+def test_render_verse_stanza_propagates_center_class_only_when_all_chunk_blocks_centered(
+    tmp_path: Path,
+) -> None:
+    """`render_verse_stanza` adds `center` iff every block in a chunk carries `align='center'`."""
+    source_epub = tmp_path / "centered_verse.epub"
+    chapter_xhtml = xhtml_document(
+        """
+        <h1>Chapter 1</h1>
+        <p id="c1" class="center">First centered line,</p>
+        <p id="c2" class="center">Second centered line.</p>
+        <p id="sep">Prose paragraph between stanzas.</p>
+        <p id="m1" class="center">Mixed centered line,</p>
+        <p id="m2">Mixed plain line.</p>
+        """,
+        title="Chapter 1",
+    )
+    build_epub(
+        source_epub,
+        title="Centered Verse",
+        documents={"ch1.xhtml": chapter_xhtml},
+        toc=(("ch1.xhtml", "Chapter 1"),),
+    )
+    read = EbookLibEpubReader().read(
+        EpubReadRequest(book_id="book-center", source_path=str(source_epub), target_language="ru")
+    )
+    document = read.document
+    section = document.ordered_sections[0]
+    updated_blocks = [
+        replace(b, type=BlockType.POEM)
+        if b.source_reference.element_id in {"c1", "c2", "m1", "m2"}
+        else b
+        for b in section.ordered_blocks
+    ]
+    section = replace(section, blocks=tuple(updated_blocks))
+    document = replace(document, sections=(section,))
+
+    out_epub = tmp_path / "centered_verse_out.epub"
+    EpubExportWriter().write(
+        EpubWriteRequest(
+            document=document,
+            source_epub_path=str(source_epub),
+            target_path=str(out_epub),
+            block_results={},
+        )
+    )
+    assert verify_exported_epub(str(out_epub)) == ()
+    root = _read_chapter_xml(out_epub)
+    poem_divs = [
+        el
+        for el in root.iter()
+        if _local(el) == "div" and "lg-poem" in (el.get("class") or "").split()
+    ]
+    assert len(poem_divs) == 2
+    assert "center" in (poem_divs[0].get("class") or "").split()
+    assert "center" not in (poem_divs[1].get("class") or "").split()
+
+
+def test_chunk_verse_stanza_with_british_possessive_apostrophe_in_outer_quotes(
+    tmp_path: Path,
+) -> None:
+    """Outer framing quotes stay recognized when line 1 contains `Dursleys’ ` possessive apostrophe."""
+    lines = [
+        "‘Past the Dursleys’ garden gate,",
+        "Where the owls arrive so late,",
+        "Every letter flies upright,",
+        "Shining silver in the night,",
+        "Through the chimney sparks awake,",
+        "While the shutters start to shake,",
+        "Counting days until the train,",
+        "Calls us back to school again,",
+        "Over hill and misty moor,",
+        "Waiting by the castle door,",
+        "Raise your voices loud and clear,",
+        "Welcome back another year.’",
+    ]
+    _, poem_divs = _export_poem_lines(tmp_path, "dursleys_song", lines)
+    counts = _chunk_line_counts(poem_divs)
+    assert counts in ([4, 4, 4], [8, 4], [4, 8])
+
+

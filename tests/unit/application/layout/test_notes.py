@@ -2348,5 +2348,73 @@ def test_collect_block_notes_and_standalone_candidates_separates_base_and_unmatc
     assert finalized[-1].is_standalone_ipa is True
 
 
+def test_pass2_only_merges_span_overlap_for_compact_notes_or_exact_marker_end() -> None:
+    """Long (>6 words) notes/assistances keep inner IPA in `unmatched`, merging only exact `marker_end`."""
+    from linguary.application.layout.notes import collect_block_notes_and_standalone_candidates
+
+    # 1. Long LanguageNote (9 words > 6): inner IPA (`meadow`) stays unmatched,
+    #    while `marker_end`-aligned IPA (`colonel`) merges cleanly without duplicating the marker.
+    long_phrase = "He walked quickly across the wide meadow toward colonel."
+    block_long = _block(long_phrase)
+    ln_long = LanguageNote("n-long", block_long.id, long_phrase, "Длинная грамматическая заметка.")
+    occ_inner = _pron(block_long, "meadow", "/ˈmɛdəʊ/", "uk")
+    occ_end = _pron(block_long, "colonel", "/ˈkɜːnəl/", "uk")
+    occ_end_dup = _pron(block_long, "colonel", "/ˈkɜːrnəl/", "us")
+    res_long = _result(block_long, notes=(ln_long,))
+
+    base_long, unmatched_long = collect_block_notes_and_standalone_candidates(
+        block_long,
+        res_long,
+        None,
+        (occ_inner, occ_end, occ_end_dup),
+    )
+    assert len(base_long) == 1
+    assert base_long[0].origin == "language_note"
+    assert base_long[0].ipa == "/ˈkɜːnəl/"
+    assert base_long[0].ipa_form == "colonel"
+    assert unmatched_long == (occ_inner,)
+
+    # 2. Long FragmentAssistance (7 words > 6): inner IPA stays in `unmatched` and is not eaten.
+    fa_text = "She calmly walked past the bright cauldron."
+    block_fa = _block(fa_text)
+    long_anchor = _anchor(block_fa, "She calmly walked past the bright cauldron")
+    diff_fa = _difficulty(block_fa.id, (long_anchor,), "grammar", difficulty_id="d-long-fa")
+    assist_long = _assistance(diff_fa, "Пояснение длинной конструкции.")
+    occ_mid = _pron(block_fa, "calmly", "/ˈkɑːmli/", "uk")
+    res_fa = _result(block_fa, assistances=(assist_long,))
+
+    base_fa, unmatched_fa = collect_block_notes_and_standalone_candidates(
+        block_fa,
+        res_fa,
+        _plan(diff_fa),
+        (occ_mid,),
+    )
+    assert len(base_fa) == 1
+    assert base_fa[0].ipa is None
+    assert unmatched_fa == (occ_mid,)
+
+    # 3. Compact 6-word note (`<= 6` words) still merges inner IPA.
+    compact_text = "He saw a very quiet meadow today."
+    block_compact = _block(compact_text)
+    ln_compact = LanguageNote(
+        "n-compact",
+        block_compact.id,
+        "a very quiet meadow today",
+        "Компактная заметка из пяти слов.",
+    )
+    occ_compact = _pron(block_compact, "meadow", "/ˈmɛdəʊ/", "uk")
+    base_compact, unmatched_compact = collect_block_notes_and_standalone_candidates(
+        block_compact,
+        _result(block_compact, notes=(ln_compact,)),
+        None,
+        (occ_compact,),
+    )
+    assert len(base_compact) == 1
+    assert base_compact[0].ipa == "/ˈmɛdəʊ/"
+    assert base_compact[0].ipa_form == "meadow"
+    assert unmatched_compact == ()
+
+
+
 
 

@@ -969,7 +969,7 @@ def test_result_groups_template_keeps_original_and_one_ipa_key(client, applicati
     tree = html.fromstring(client.get(f'/books/{scenario.book_id}/result', headers={
         **HTML_HEADERS, 'x-linguary-fragment': 'result-groups'}).text)
     root, = tree.xpath('//*[@data-result-page]')
-    assert [_plain_source(source) for source in root.xpath('.//p[@class="lg-src"]')] == [original, 'zorp']
+    assert [_plain_source(source) for source in root.xpath('.//p[@class="lg-src"]')] == [original.rstrip(" \t\r\n"), 'zorp']
     assert len(root.xpath('.//table[@class="lg-key"]')) == 1
     assert not root.xpath('.//details[@class="ipa-guide"] | .//a[@class="pronunciation-repeat"]')
     assert len(root.xpath('.//span[@class="lg-ipa"]')) == 1
@@ -1706,6 +1706,12 @@ def test_web_stylesheet_eink_and_epub_parity(client: TestClient) -> None:
 
     assert ".lg-unit.lg-end.lg-unit-compact" in sheet
 
+    ref_sup_match = re.search(
+        r"a\.lg-ref\s+sup,\s*\.lg-num\s*\{([^}]+)\}", sheet
+    )
+    assert ref_sup_match is not None
+    assert "font-style: normal;" in ref_sup_match.group(1)
+
     ref_ipa_match = re.search(r"(?:^|\n)a\.lg-ref-ipa\s*\{([^}]+)\}", sheet)
     assert ref_ipa_match is not None
     assert "opacity" not in ref_ipa_match.group(1).lower()
@@ -1714,6 +1720,7 @@ def test_web_stylesheet_eink_and_epub_parity(client: TestClient) -> None:
         r"a\.lg-ref-ipa\s+sup,\s*\.lg-ipa-group\s+\.lg-num\s*\{([^}]+)\}", sheet
     )
     assert ref_ipa_sup_match is not None
+    assert ref_sup_match.end() < ref_ipa_sup_match.start()
     sup_body = ref_ipa_sup_match.group(1)
     assert "font-style: italic;" in sup_body
     assert "border-bottom: 0.12em solid currentColor;" in sup_body
@@ -1788,3 +1795,46 @@ def test_result_block_renders_inline_italics_safely_and_escapes_foreign_html() -
     assert [el.text for el in mixed_tr.xpath("./i")] == ["Никогда"]
     assert mixed_tr.xpath(".//script") == []
     assert "<i>Никогда</i><br>&lt;script&gt;x&lt;/script&gt;" in mixed_verse_html
+
+
+def test_correction_candidate_partial_renders_inline_italics_safely_and_escapes_foreign_html() -> None:
+    """`partials/correction_candidate.html` renders valid `<i>…</i>` and escapes foreign HTML."""
+    from linguary.web.views import templates
+
+    template = templates.env.get_template("partials/correction_candidate.html")
+    rendered = template.render(
+        book_id="book-corr-italics",
+        result_filter=None,
+        block={
+            "block_id": "sec-1:b1",
+            "correction_candidates": (
+                {
+                    "candidate_id": "cand-1",
+                    "state": "awaiting_human",
+                    "original_text": "Never say that.",
+                    "current_result": {
+                        "translated_text": "<i>Никогда</i> & x < y",
+                        "glossary_hints": (),
+                        "language_notes": (),
+                    },
+                    "proposed_result": {
+                        "translated_text": "<i>Никогда</i> и <script>alert(1)</script>",
+                        "glossary_hints": (),
+                        "language_notes": (),
+                    },
+                    "issues": (),
+                    "evidence_valid": True,
+                    "review_reason": None,
+                    "proposal_sha256": "a" * 64,
+                    "input_sha256": "b" * 64,
+                },
+            ),
+        },
+    )
+    tree = html.fromstring(rendered)
+    assert [el.text for el in tree.xpath("//details//p/i")] == ["Никогда"]
+    assert tree.xpath(".//script") == []
+    assert "<i>Никогда</i> &amp; x &lt; y" in rendered
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered
+    assert "<script>" not in rendered
+

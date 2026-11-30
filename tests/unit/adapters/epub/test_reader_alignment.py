@@ -173,3 +173,21 @@ def test_is_centered_handles_detached_element_and_missing_container() -> None:
     assert _is_centered(detached, container=None, block_type=BlockType.PARAGRAPH) is False
     assert _is_centered(None, container=None, block_type=BlockType.PARAGRAPH) is False
 
+
+def test_multiple_text_align_declarations_use_last_value(tmp_path: Path) -> None:
+    """Adjacent `text-align` rules in one `style` attribute honor the last declaration."""
+    blocks = _read_blocks(
+        tmp_path,
+        '<p style="text-align: center; text-align: left">Override to left</p>'
+        '<p style="text-align: left; text-align: center">Override to center</p>'
+        '<p style="text-align: left;text-align:center;">Compact override to center</p>'
+        '<p style="text-align: center !important; text-align: right">Override to right</p>',
+    )
+    by_text = {block.text: block for block in blocks}
+
+    assert "align" not in by_text["Override to left"].attributes
+    assert by_text["Override to center"].attributes.get("align") == "center"
+    assert by_text["Compact override to center"].attributes.get("align") == "center"
+    assert "align" not in by_text["Override to right"].attributes
+
+
