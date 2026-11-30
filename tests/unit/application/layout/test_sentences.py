@@ -321,6 +321,44 @@ def test_italics_boundaries_and_protection_inside_open_italics() -> None:
         "Третье.",
     ]
 
+    # Footnote markers adjacent to </i> or inside open <i>...</i>
+    assert _slices("<i>Первое предложение.[^1]</i> Второе предложение.", language="ru") == [
+        "<i>Первое предложение.[^1]</i> ",
+        "Второе предложение.",
+    ]
+    assert _slices("<i>Первое предложение.</i>[^1] Второе предложение.", language="ru") == [
+        "<i>Первое предложение.</i>[^1] ",
+        "Второе предложение.",
+    ]
+    assert _slices("<i>Первое.[^1] Второе.</i> Третье.", language="ru") == [
+        "<i>Первое.[^1] Второе.</i> ",
+        "Третье.",
+    ]
+
+    # Dialogue dashes and abbreviations combined with <i>...</i>
+    assert _slices("Первое предложение. <i>— Второе предложение.</i>", language="ru") == [
+        "Первое предложение. ",
+        "<i>— Второе предложение.</i>",
+    ]
+    assert _slices("Первое предложение. — <i>Второе предложение.</i>", language="ru") == [
+        "Первое предложение. ",
+        "— <i>Второе предложение.</i>",
+    ]
+    assert _slices("<i>Привет!</i> — сказал он. Второе предложение.", language="ru") == [
+        "<i>Привет!</i> — сказал он. ",
+        "Второе предложение.",
+    ]
+    assert _slices("<i>Первое предложение</i>. Второе предложение.", language="ru") == [
+        "<i>Первое предложение</i>. ",
+        "Второе предложение.",
+    ]
+    assert _slices("<i>Mr.</i> Dursley went home.", language="en") == [
+        "<i>Mr.</i> Dursley went home."
+    ]
+    assert _slices("<i>г.</i> Лондон был рядом.", language="ru") == [
+        "<i>г.</i> Лондон был рядом."
+    ]
+
 
 def test_ellipses_parentheses_dashes_and_other_languages() -> None:
     assert _slices("Wait... Are you sure?", language="en") == ["Wait... ", "Are you sure?"]

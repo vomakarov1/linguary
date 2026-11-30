@@ -1718,3 +1718,73 @@ def test_web_stylesheet_eink_and_epub_parity(client: TestClient) -> None:
     assert "font-style: italic;" in sup_body
     assert "border-bottom: 0.12em solid currentColor;" in sup_body
     assert "padding-bottom: 0.06em;" in sup_body
+
+
+def test_result_block_renders_inline_italics_safely_and_escapes_foreign_html() -> None:
+    """`result_block.html` renders valid `<i>…</i>` via `render_translation_italics` and escapes foreign HTML."""
+    from linguary.web.views import templates
+
+    template = templates.env.get_template("partials/result_block.html")
+
+    def _render_translation(translation: str, *, lines: bool = False) -> str:
+        return template.render(
+            block={
+                "block_id": "sec-1:b1",
+                "block_type": "poem" if lines else "paragraph",
+                "treatment_label": "Перевод",
+                "regeneration_task": None,
+                "correction_candidates": (),
+                "show_ipa_variant": False,
+                "units": (
+                    {
+                        "start": 0,
+                        "end": 12,
+                        "original": "Never & x < y",
+                        "translation": translation,
+                        "speaker": None,
+                        "continues": False,
+                        "ends_paragraph": True,
+                        "lines": lines,
+                        "notes": (),
+                    },
+                ),
+            },
+            book_id="book-italics",
+        )
+
+    # 1) Valid italics + HTML-special characters (&, <): <i> is rendered, & and < are escaped.
+    valid_html = _render_translation("<i>Никогда</i> & x < y")
+    valid_tree = html.fromstring(valid_html)
+    tr, = valid_tree.xpath('//p[contains(@class, "lg-tr")]')
+    italics = tr.xpath("./i")
+    assert [el.text for el in italics] == ["Никогда"]
+    assert "<i>Никогда</i> &amp; x &lt; y" in valid_html
+
+    # 2) Malicious / foreign HTML or unbalanced italics fail closed with full escaping.
+    for payload, escaped_snippet in (
+        ("<i>Никогда</i> & <script>x</script>", "&lt;script&gt;x&lt;/script&gt;"),
+        ('<i onclick="alert(1)">x</i>', "&lt;i onclick="),
+        ("<b>жирный</b>", "&lt;b&gt;жирный&lt;/b&gt;"),
+        ("<i>незакрытый курсив", "незакрытый курсив"),
+    ):
+        unsafe_html = _render_translation(payload)
+        unsafe_tree = html.fromstring(unsafe_html)
+        unsafe_tr, = unsafe_tree.xpath('//p[contains(@class, "lg-tr")]')
+        assert unsafe_tr.xpath(".//script | .//b | .//i") == []
+        assert "<script>" not in unsafe_html
+        assert escaped_snippet in unsafe_html
+
+    # 3) Multiline verse (`lines=True`): preserves <br> and isolates per-line rendering safely.
+    verse_html = _render_translation("<i>Первая</i>\nВторая & <i>третья</i>", lines=True)
+    verse_tree = html.fromstring(verse_html)
+    verse_tr, = verse_tree.xpath('//p[contains(@class, "lg-tr")]')
+    assert [el.text for el in verse_tr.xpath("./i")] == ["Первая", "третья"]
+    assert len(verse_tr.xpath("./br")) == 1
+    assert "<i>Первая</i><br>Вторая &amp; <i>третья</i>" in verse_html
+
+    mixed_verse_html = _render_translation("<i>Никогда</i>\n<script>x</script>", lines=True)
+    mixed_verse_tree = html.fromstring(mixed_verse_html)
+    mixed_tr, = mixed_verse_tree.xpath('//p[contains(@class, "lg-tr")]')
+    assert [el.text for el in mixed_tr.xpath("./i")] == ["Никогда"]
+    assert mixed_tr.xpath(".//script") == []
+    assert "<i>Никогда</i><br>&lt;script&gt;x&lt;/script&gt;" in mixed_verse_html

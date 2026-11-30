@@ -35,6 +35,10 @@ from linguary.domain import (
     build_language_note_id,
     translation_segments,
 )
+from linguary.domain.inline_markup import (
+    strip_inline_italics,
+    validate_inline_italics,
+)
 
 _REFERENCE_COLON = "Языковая справка:"
 _REFERENCE = "Языковая справка"
@@ -47,6 +51,7 @@ _VERSE_STANZA_MAX_CHARS = 900
 _VERSE_STANZA_MIN_CHUNK_LINES = 3
 _VERSE_STRONG_END_RE = re.compile(r"[.!?…:][’”\"')\]»]*$")
 _VERSE_MEDIUM_END_RE = re.compile(r"[,;—–-][’”\"')\]»]*$")
+_ITALIC_TAG_RE = re.compile(r"</?i>")
 _OUTER_QUOTE_PAIRS: dict[str, str] = {"‘": "’", "“": "”", '"': '"', "'": "'"}
 
 
@@ -73,6 +78,7 @@ def _is_long_unit(block: DocumentBlock, unit: LayoutUnit) -> bool:
     """Whether a translated reading unit is tall enough to allow internal page breaks."""
     if unit.translation is None or not unit.translation.strip():
         return False
+    plain_translation = strip_inline_italics(unit.translation)
     notes_chars = sum(
         len(numbered.note.term or "")
         + len(numbered.note.ipa or "")
@@ -81,11 +87,11 @@ def _is_long_unit(block: DocumentBlock, unit: LayoutUnit) -> bool:
         for numbered in unit.notes
     )
     line_breaks = (
-        block.text[unit.start : unit.end].count("\n") + unit.translation.count("\n")
+        block.text[unit.start : unit.end].count("\n") + plain_translation.count("\n")
     )
     visual_volume = (
         (unit.end - unit.start)
-        + len(unit.translation)
+        + len(plain_translation)
         + notes_chars
         + 40 * len(unit.notes)
         + 45 * line_breaks
@@ -96,7 +102,7 @@ def _is_long_unit(block: DocumentBlock, unit: LayoutUnit) -> bool:
 def _stanza_raw_chars(stanza: Sequence[tuple[DocumentBlock, LayoutUnit]]) -> int:
     return sum(
         (unit.end - unit.start)
-        + (len(unit.translation) if unit.translation else 0)
+        + (len(strip_inline_italics(unit.translation)) if unit.translation else 0)
         + sum(len(part) for numbered in unit.notes for part in numbered.note.body)
         for _block, unit in stanza
     )
@@ -105,7 +111,7 @@ def _stanza_raw_chars(stanza: Sequence[tuple[DocumentBlock, LayoutUnit]]) -> int
 def _stanza_visual_volume(chunk: Sequence[tuple[DocumentBlock, LayoutUnit]]) -> int:
     src_chars = sum(unit.end - unit.start for _block, unit in chunk)
     tr_lines = [
-        unit.translation
+        strip_inline_italics(unit.translation)
         for _block, unit in chunk
         if unit.translation and unit.translation.strip()
     ]
@@ -404,12 +410,9 @@ def render_verse_stanza(
                 if line_index > 0:
                     _sub(paragraph, "br")
                 assert unit.translation is not None
-                for segment in translation_segments(unit.translation, block):
-                    if isinstance(segment, str):
-                        _append_text(paragraph, segment)
-                        continue
-                    link = _sub(paragraph, "a", _target_attributes(segment, state))
-                    link.text = block.text[segment.start : segment.end]
+                _append_translation_segments(
+                    paragraph, unit.translation, block, state=state
+                )
 
         if all_prepared:
             _append_notes(
@@ -593,6 +596,59 @@ def _visible_body(note: LayoutNote) -> tuple[str, ...]:
     return tuple(pieces)
 
 
+def _append_translation_segments(
+    host: etree._Element,
+    text: str,
+    block: DocumentBlock,
+    *,
+    state: _SectionState,
+) -> None:
+    """Append translated text with safe inline ``<i>…</i>`` and footnote reference links.
+
+    Validates the whole translation string once before splitting on footnote markers so
+    ``[^N]`` inside ``<i>…</i>`` keeps flat valid XHTML (``<i>…</i><a>…</a><i>…</i>``).
+    Invalid or foreign HTML fails closed to plain text via ``strip_inline_italics``.
+    """
+    if validate_inline_italics(text) is not None:
+        for segment in translation_segments(text, block):
+            if isinstance(segment, str):
+                _append_text(host, strip_inline_italics(segment))
+                continue
+            link = _sub(host, "a", _target_attributes(segment, state))
+            link.text = block.text[segment.start : segment.end]
+        return
+
+    in_italic = False
+    current_italic: etree._Element | None = None
+    for segment in translation_segments(text, block):
+        if isinstance(segment, str):
+            pos = 0
+            for match in _ITALIC_TAG_RE.finditer(segment):
+                chunk = segment[pos : match.start()]
+                if chunk:
+                    if in_italic:
+                        if current_italic is None:
+                            current_italic = _sub(host, "i")
+                        _append_text(current_italic, chunk)
+                    else:
+                        _append_text(host, chunk)
+                in_italic = match.group(0) == "<i>"
+                current_italic = None
+                pos = match.end()
+            tail_chunk = segment[pos:]
+            if tail_chunk:
+                if in_italic:
+                    if current_italic is None:
+                        current_italic = _sub(host, "i")
+                    _append_text(current_italic, tail_chunk)
+                else:
+                    _append_text(host, tail_chunk)
+            continue
+        current_italic = None
+        link = _sub(host, "a", _target_attributes(segment, state))
+        link.text = block.text[segment.start : segment.end]
+
+
 def _append_translation(
     reading: etree._Element,
     block: DocumentBlock,
@@ -605,12 +661,7 @@ def _append_translation(
     css_class = "lg-tr lg-heading-tr" if block.type is BlockType.HEADING else "lg-tr"
     paragraph = _sub(reading, "p", {"class": css_class, "lang": target_language})
     assert unit.translation is not None
-    for segment in translation_segments(unit.translation, block):
-        if isinstance(segment, str):
-            _append_text(paragraph, segment)
-            continue
-        link = _sub(paragraph, "a", _target_attributes(segment, state))
-        link.text = block.text[segment.start : segment.end]
+    _append_translation_segments(paragraph, unit.translation, block, state=state)
 
 
 def _append_regular_note_item(

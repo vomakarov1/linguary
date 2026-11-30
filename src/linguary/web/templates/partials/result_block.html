@@ -64,7 +64,7 @@
         {%- endfor -%}
         {{ broken(unit.original[cursor.at:], unit.lines) }}</p>
       {% if unit.translation and unit.translation.strip() %}
-        <p class="lg-tr{% if block.block_type == 'heading' %} lg-heading-tr{% endif %}">{{ broken(unit.translation, unit.lines) }}</p>
+        <p class="lg-tr{% if block.block_type == 'heading' %} lg-heading-tr{% endif %}">{{ unit.translation|render_translation_italics(unit.lines) }}</p>
       {% endif %}
       {% if prepared.items %}
         {% set show_variant = block.show_ipa_variant if block.show_ipa_variant is defined else true %}
