@@ -52,7 +52,7 @@ def test_pronunciation_disabled_contract_unchanged():
         parse_payload(LLMResponseKind.TRANSLATION_RESULT, as_content(data | {'pronunciation_candidates': []}))
 
 
-@pytest.mark.parametrize('version', [True, False, 0, 2, '1'])
+@pytest.mark.parametrize('version', [True, False, 0, 3, '1'])
 def test_pronunciation_candidate_mode_rejects_unknown_version(version):
     with pytest.raises(LLMResponseFormatError):
         parse_payload(LLMResponseKind.TRANSLATION_RESULT, '{}', pronunciation_candidates_version=version)

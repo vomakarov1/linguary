@@ -257,6 +257,20 @@ def pronunciation_candidates_rule(reader_level: str | None) -> str:
     )
 
 
+def pronunciation_candidates_compact_rule(reader_level: str | None) -> str:
+    """Compact v9 pronunciation-candidates-v2 instruction block (`{block_id, quote}`)."""
+    level_label = reader_level or "не задан"
+    return "\n".join(
+        [
+            f"Независимый канал произношения (pronunciation-candidates-v2, уровень читателя: {level_label}):",
+            '- Верни pronunciation_candidates (допустим []) по всем целевым блокам b1..bN (включая READ_AS_IS, но не соседние абзацы) в плоском формате {"block_id": "bN", "quote": "слово"} — без других полей.',
+            "- Отбирай избирательно (0–2 слова на абзац) только отдельные целые слова (не словосочетания) с непредсказуемым произношением или ударением (необычная орфография, немые буквы, неочевидное ударение); длина и редкость сами по себе не причина.",
+            "- Запрещено включать: имена собственные, фамилии и топонимы (названия мест и организаций); базовую высокочастотную лексику уровня A1 (one, eight, half, said, were, people, their, would, eye, head, son, walk, world, young, minutes, sure); омографы с контекстно-зависимым произношением (read, tear, bow, wind, row, lead, live, close, minute, wound).",
+            "- Не пиши IPA, транскрипцию, фонетическое ударение, вариант UK/US, hint_id, URL или словарные записи: всё подтверждается локально.",
+        ]
+    )
+
+
 __all__ = [
     "base_language_code",
     "dialogue_and_style_rules",
@@ -264,6 +278,7 @@ __all__ = [
     "english_help_reliability_v2",
     "name_policy_rules",
     "note_discipline_rules",
+    "pronunciation_candidates_compact_rule",
     "pronunciation_candidates_rule",
     "quote_anchor_v5_rule",
     "translation_reliability_v2_core",

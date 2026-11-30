@@ -367,6 +367,15 @@ class _PronunciationCandidatesSchema(_ResponseModel):
     pronunciation_candidates: list[PronunciationCandidateSchema]
 
 
+class CompactPronunciationCandidateSchema(_ResponseModel):
+    block_id: str = Field(min_length=1)
+    quote: Annotated[str, StringConstraints(strip_whitespace=False, min_length=1)]
+
+
+class _CompactPronunciationCandidatesSchema(_ResponseModel):
+    pronunciation_candidates: list[CompactPronunciationCandidateSchema]
+
+
 class RequiredPointSchema(_ResponseModel):
     id: str = Field(min_length=1)
     description: str = Field(min_length=1)
@@ -573,6 +582,22 @@ class TranslationV3WithPronunciationSchema(_PronunciationCandidatesSchema, Trans
 
 
 class TranslationV4WithPronunciationSchema(_PronunciationCandidatesSchema, TranslationResultV4Schema):
+    pass
+
+
+class TranslationWithCompactPronunciationSchema(_CompactPronunciationCandidatesSchema, TranslationResultSchema):
+    pass
+
+
+class TranslationV2WithCompactPronunciationSchema(_CompactPronunciationCandidatesSchema, TranslationResultV2Schema):
+    pass
+
+
+class TranslationV3WithCompactPronunciationSchema(_CompactPronunciationCandidatesSchema, TranslationResultV3Schema):
+    pass
+
+
+class TranslationV4WithCompactPronunciationSchema(_CompactPronunciationCandidatesSchema, TranslationResultV4Schema):
     pass
 
 

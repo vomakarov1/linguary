@@ -269,7 +269,7 @@ class LLMRequest[PayloadT: LLMPayload]:
                 raise LLMError('проверка требует точные идентификаторы и хеши кандидатов')
         if self.pronunciation_candidates_version is not None and (
             type(self.pronunciation_candidates_version) is not int
-            or self.pronunciation_candidates_version != 1
+            or self.pronunciation_candidates_version not in {1, 2}
             or self.kind != LLMResponseKind.TRANSLATION_RESULT
         ):
             raise LLMError('неизвестный режим кандидатов произношения')
