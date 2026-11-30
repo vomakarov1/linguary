@@ -1299,8 +1299,9 @@ def test_ipa_table_rendered_in_web(client: TestClient, application: Application)
     assert len(tree.xpath('//section[contains(concat(" ", @class, " "), " chapter ")]')) == 2
     assert not table.xpath('ancestor::section[contains(concat(" ", @class, " "), " chapter ")]')
     assert [cell.text_content() for cell in table.xpath("./thead//th")] == ["Знак", "Пример", "Как звучит"]
-    body = table.xpath("./tbody/tr")
+    body = table.xpath('./tbody/tr[not(contains(concat(" ", @class, " "), " lg-key-group "))]')
     assert len(body) == len(rows) > 0
+    assert table.xpath('./tbody/tr[contains(concat(" ", @class, " "), " lg-key-group ")]')
     for row, item in zip(body, rows, strict=True):
         cells = [cell.text_content() for cell in row.xpath("./td")]
         assert cells == [item["symbol"], item["example"], item["description"]]

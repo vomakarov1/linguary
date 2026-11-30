@@ -15,7 +15,14 @@
           <tr><th>Знак</th><th>Пример</th><th>Как звучит</th></tr>
         </thead>
         <tbody>
+          {% set ipa_state = namespace(current_group=none) %}
           {% for row in data.ipa_key %}
+            {% set row_group = row.group if row.group is defined else '' %}
+            {% set row_group_label = row.group_label if row.group_label is defined else '' %}
+            {% if row_group_label and row_group != ipa_state.current_group %}
+              {% set ipa_state.current_group = row_group %}
+              <tr class="lg-key-group"><th colspan="3">{{ row_group_label }}</th></tr>
+            {% endif %}
             <tr><td>{{ row.symbol }}</td><td>{{ row.example }}</td><td>{{ row.description }}</td></tr>
           {% endfor %}
         </tbody>

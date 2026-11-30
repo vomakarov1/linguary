@@ -36,7 +36,12 @@ from linguary.application.book_overview import (
 )
 from linguary.application.pronunciation_projection import PronunciationOccurrence, project_pronunciations
 from linguary.application.glossary_review import GlossaryReview, GlossaryReviewItem
-from linguary.application.layout.ipa_reference import IpaSymbol
+from linguary.application.layout.ipa_reference import (
+    IPA_GROUP_LABELS,
+    IPA_REFERENCE,
+    IpaSymbol,
+    ipa_symbol_display,
+)
 from linguary.application.layout.units import LayoutUnit, NumberedNote
 from linguary.application.ports.persistence import BookRecord
 from linguary.application.use_cases.approve_glossary import GlossaryDecision
@@ -711,12 +716,14 @@ class ResultNoteResponse(BaseModel):
     """One note under a reading unit. `labels` stay separate strings."""
 
     number: int | None
+    marker_label: str | None = None
     labels: tuple[str, ...] = ()
     term: str | None = None
     ipa: str | None = None
     ipa_form: str | None = None
     variant: str | None = None
     body: tuple[str, ...] = ()
+    body_language: str | None = None
     marker_end: int | None = None
     is_standalone_ipa: bool = False
     origin: str | None = Field(default=None, exclude=True)
@@ -726,12 +733,14 @@ class ResultNoteResponse(BaseModel):
         note = item.note
         return cls(
             number=item.number,
+            marker_label=item.display_marker,
             labels=tuple(note.labels),
             term=note.term,
             ipa=note.ipa,
             ipa_form=note.ipa_form,
             variant=note.variant,
             body=tuple(note.body),
+            body_language=note.body_language,
             marker_end=note.marker_end,
             is_standalone_ipa=note.is_standalone_ipa,
             origin=note.origin,
@@ -934,16 +943,49 @@ class ResultChapterResponse(BaseModel):
         )
 
 
+_IPA_GROUP_LABEL_BY_ID: dict[str, str] = dict(IPA_GROUP_LABELS)
+_IPA_GROUP_ORDER: dict[str, int] = {
+    group_id: index for index, (group_id, _label) in enumerate(IPA_GROUP_LABELS)
+}
+_IPA_GROUP_BY_SYMBOL: dict[str, str] = {
+    item.symbol: item.group for item in IPA_REFERENCE
+}
+_IPA_FALLBACK_GROUP = "other"
+_IPA_FALLBACK_GROUP_LABEL = "Прочие знаки"
+
+
+def _resolve_ipa_group(item: IpaSymbol) -> tuple[str, str]:
+    raw_group = item.group or _IPA_GROUP_BY_SYMBOL.get(item.symbol, "")
+    if raw_group in _IPA_GROUP_LABEL_BY_ID:
+        return raw_group, _IPA_GROUP_LABEL_BY_ID[raw_group]
+    return _IPA_FALLBACK_GROUP, _IPA_FALLBACK_GROUP_LABEL
+
+
 class IpaKeyEntryResponse(BaseModel):
     """One row of the book IPA key."""
 
     symbol: str
     example: str
     description: str
+    group: str = ""
+    group_label: str = ""
 
     @classmethod
-    def of_symbol(cls, item: IpaSymbol) -> IpaKeyEntryResponse:
-        return cls(symbol=item.symbol, example=item.example, description=item.description)
+    def of_symbol(
+        cls,
+        item: IpaSymbol,
+        *,
+        ipa_variants: frozenset[str] = frozenset(),
+    ) -> IpaKeyEntryResponse:
+        example, description = ipa_symbol_display(item, ipa_variants=ipa_variants)
+        group, group_label = _resolve_ipa_group(item)
+        return cls(
+            symbol=item.symbol,
+            example=example,
+            description=description,
+            group=group,
+            group_label=group_label,
+        )
 
 
 class BookResultResponse(BaseModel):
@@ -981,6 +1023,21 @@ class BookResultResponse(BaseModel):
             tuple(summary.block for summary in summaries),
             {summary.block.id: summary.result for summary in summaries if summary.result is not None},
         )
+        ipa_variants = frozenset(
+            variant
+            for occ in pronunciations
+            if (variant := occ.variant.strip().lower())
+        )
+        if not ipa_variants:
+            cond_variant = result.conditions.get("pronunciation_variant")
+            if isinstance(cond_variant, str) and cond_variant.strip():
+                ipa_variants = frozenset({cond_variant.strip().lower()})
+        ordered_ipa_key = sorted(
+            result.ipa_key,
+            key=lambda item: _IPA_GROUP_ORDER.get(
+                _resolve_ipa_group(item)[0], len(IPA_GROUP_LABELS)
+            ),
+        )
         return cls(
             book_id=result.book.id,
             pending_corrections=result.pending_corrections,
@@ -1007,7 +1064,10 @@ class BookResultResponse(BaseModel):
             ),
             warnings=BookWarningsResponse.of_warnings(result.warnings),
             legend=tuple(result.legend),
-            ipa_key=tuple(IpaKeyEntryResponse.of_symbol(item) for item in result.ipa_key),
+            ipa_key=tuple(
+                IpaKeyEntryResponse.of_symbol(item, ipa_variants=ipa_variants)
+                for item in ordered_ipa_key
+            ),
             chapters=tuple(
                 ResultChapterResponse.of_chapter(chapter, pronunciations=pronunciations)
                 for chapter in result.chapters

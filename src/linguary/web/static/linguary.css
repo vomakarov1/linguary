@@ -681,6 +681,12 @@ sup.lg-ref-sep {
   line-height: 0;
 }
 
+.lg-example-ref-ipa sup {
+  font-style: italic;
+  border-bottom: 0.12em solid currentColor;
+  padding-bottom: 0.06em;
+}
+
 .lg-term {
   font-weight: bold;
 }
@@ -750,6 +756,11 @@ sup.lg-ref-sep {
   vertical-align: top;
   border-bottom: 0.04em solid;
   color: inherit;
+}
+
+.lg-key tr.lg-key-group th {
+  padding-top: 0.7em;
+  font-weight: bold;
 }
 
 .result-block[aria-busy="true"] {
