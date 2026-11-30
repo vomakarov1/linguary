@@ -548,6 +548,7 @@ def test_wp2_translation_v9_prefix_stability_and_lazy_input_preserves_shape() ->
 def test_wp3_analysis_v9_budgets_and_invariants() -> None:
     sound = NameTranslationPolicy(version=1, strategy=NameTranslationStrategy.SOUND)
     narr = narrative_prompt("en", "ru", sound)
+    narr_visual = narrative_prompt("en", "ru", sound, extract_scene_visual_facts=True)
     ped_a2 = pedagogical_prompt("en", "ru", "a2")
     ped_b1 = pedagogical_prompt("en", "ru", "b1")
     ped_b2 = pedagogical_prompt("en", "ru", "b2")
@@ -559,6 +560,7 @@ def test_wp3_analysis_v9_budgets_and_invariants() -> None:
     mono_eh = monolithic_v5_prompt("en", "ru", "a2", scope="fragment", english_help=True, name_policy=sound)
 
     assert len(narr) <= 9_800, f"Narrative too large: {len(narr)}"
+    assert len(narr_visual) <= 9_800, f"Narrative (visual_facts=True) too large: {len(narr_visual)}"
     assert len(ped_a2) <= 9_500, f"Pedagogical A2 too large: {len(ped_a2)}"
     assert len(ped_b1) <= 7_000, f"Pedagogical B1 too large: {len(ped_b1)}"
     assert len(ped_b2) <= 7_000, f"Pedagogical B2 too large: {len(ped_b2)}"
@@ -578,8 +580,10 @@ def test_wp3_analysis_v9_budgets_and_invariants() -> None:
 
     # Narrative validations
     assert "не группу через «and»" in narr
-    assert "[start_block_id..end_block_id]" in narr
-    assert "anchor {block_id, quote}" in narr
+    assert "visual_facts=[]" in narr
+    assert "visual_assumptions=[]" in narr
+    assert "[start_block_id..end_block_id]" in narr_visual
+    assert "anchor {block_id, quote}" in narr_visual
 
     # A2 reader_chapter_summary fixed tense rule & no BYR leak
     assert "reader_chapter_summary" in ped_a2

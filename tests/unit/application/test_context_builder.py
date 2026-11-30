@@ -93,8 +93,12 @@ def test_wp4_no_privet_drive_and_nested_fields_reminder() -> None:
     narrative = templates["narrative_analysis"]
     assert "name_translation_assessment" in narrative
     assert "rationale" in narrative
-    assert "anchor {block_id, quote}" in narrative and "subject, detail" in narrative
+    assert "visual_facts=[]" in narrative
     assert "model_flagged_review=true" in narrative
+    from linguary.application.prompts import narrative_prompt
+
+    visual_narrative = narrative_prompt("en", "ru", _policy("sound"), extract_scene_visual_facts=True)
+    assert "anchor {block_id, quote}" in visual_narrative and "subject, detail" in visual_narrative
 
 
 def test_wp5_a2_coreference_30_word_threshold_and_quote_formatting() -> None:
@@ -2883,10 +2887,19 @@ def test_narrative_instructions_require_declension_visual_only_facts_and_part_di
         assert "склоняемости" in text
         assert "женские фамилии на согласный" in text
         assert "мужские на согласный" in text
-        assert "видимые глазом детали" in text
-        assert "звуков" in text and "запахов" in text
+        assert "visual_facts=[]" in text
+        assert "visual_assumptions=[]" in text
         assert "participants" in text
         assert "без спойлера нераскрытого имени" in text
+
+    from linguary.application.prompts import narrative_prompt
+
+    for strategy in ("meaning", "sound"):
+        visual_text = narrative_prompt(
+            "en", "ru", _policy(strategy), extract_scene_visual_facts=True
+        )
+        assert "видимые глазом детали" in visual_text
+        assert "звуков" in visual_text and "запахов" in visual_text
 
     # Name policy analysis instructions reinforce prior hints and review_reasons purity for sound.
     for text in (chapter_meaning_instr, chapter_sound_instr):
@@ -3672,7 +3685,7 @@ def test_narrative_prompt_describes_joint_speech_and_visual_facts_anti_pattern()
     """Narrative instructions document joint=true/false choral speech and forbid subject_anchor in visual_facts."""
     from linguary.application.prompts import narrative_prompt
 
-    narrative = narrative_prompt("en", "ru")
+    narrative = narrative_prompt("en", "ru", extract_scene_visual_facts=True)
     assert "joint=true" in narrative
     assert "joint=false" in narrative
     assert "subject_anchor" in narrative

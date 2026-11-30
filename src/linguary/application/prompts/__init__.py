@@ -44,6 +44,7 @@ def build_v9_prompt_templates(
     pronunciation_help_enabled: bool = False,
     pronunciation_level: Any = _UNSET,
     analysis_contract_version: int | None = 5,
+    extract_scene_visual_facts: bool = False,
 ) -> dict[str, Any]:
     """Build the immutable prompt_templates snapshot for v9 (`prompt_pack_version=2`)."""
     level = (reader_level or "b2").strip().lower()
@@ -53,6 +54,7 @@ def build_v9_prompt_templates(
             source_language,
             target_language,
             name_policy,
+            extract_scene_visual_facts=extract_scene_visual_facts,
         ),
         "pedagogical_analysis": pedagogical_prompt(
             source_language,
