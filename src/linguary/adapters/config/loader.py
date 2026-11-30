@@ -105,7 +105,9 @@ _LLM_FIELDS: Mapping[str, Callable[[object, str], object]] = {
     "temperature": _as_float,
     "max_attempts": _as_int,
     "max_fragment_blocks": _as_int,
+    "max_unit_blocks": _as_int,
     "max_unit_source_chars": _as_int,
+    "max_correction_request_bytes": _as_int,
     "requests_per_minute": _as_int,
     "debug_llm_payloads": _as_bool,
     "input_price_per_mtok": _as_float,
@@ -126,6 +128,8 @@ _CHECK_FIELDS: Mapping[str, Callable[[object, str], object]] = {
     "auto_start_processing": _as_bool,
     "seed_first_chapter": _as_bool,
     "sequential_analysis": _as_bool,
+    "correction_mode": _as_str,
+    "extract_scene_visual_facts": _as_bool,
 }
 
 #: Parsers for the [storage] section.

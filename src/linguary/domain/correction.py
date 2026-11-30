@@ -11,6 +11,7 @@ from linguary.domain.tasks import TaskIdentity, TaskType
 CORRECTION_POLICY_VERSION = "chapter-correction-v1"
 CORRECTION_POLICY_VERSION_V2 = "chapter-correction-v2"
 CORRECTION_POLICY_VERSION_V3 = "chapter-correction-v3"
+DEFAULT_CORRECTION_MAX_REQUEST_BYTES = 95_000
 
 
 def is_candidate_correction_policy(version: str | None) -> bool:
