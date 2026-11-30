@@ -598,8 +598,8 @@ def test_flagged_only_context_sha_identity_loading_paths_and_all_6_criteria():
             "Roses are red, violets are blue.",  # b3: BlockType.POEM -> criterion #3
             "A punning joke about owls.",  # b4: content_plan difficulty (wordplay) -> criterion #4
             "A tricky passage with partial help.",  # b5: structural_coverage == 'partial' -> criterion #5a
-            "A passage with fragment help.",  # b6: fragment_assistances -> criterion #5b
-            "He bewildered reluctantly consequently.",  # b7: GLOSSARY_ONLY + >=3 non-core A2 words -> criterion #5c
+            "A passage with fragment help.",  # b6: high-risk fragment_assistances (russian_explanation) -> criterion #5b
+            "He bewildered reluctantly consequently grimaced vehemently.",  # b7: GLOSSARY_ONLY + >=5 non-core A2 words -> criterion #5c
             "She touched the Ring gently.",  # b8: mandatory non-PERSON glossary entry with note -> criterion #6
             "Just a completely simple sentence.",  # b9: clean block -> NOT flagged!
         )
@@ -1575,13 +1575,13 @@ def test_is_flagged_for_correction_paragraph_stanzas_critical_anchor_and_a2_boun
             "But do not judge on what you see,",
             "I will eat myself if you can find",
             "A smarter hat than me.",
-            # b4: owner of critical vocabulary difficulty, b5: non-owner anchor of same difficulty -> criterion #4
+            # b4: owner of critical explanation difficulty, b5: non-owner anchor of same difficulty -> criterion #4
             "The ancient cloak gleamed softly in the dark.",
             "Its silver hem trailed across the stone floor.",
-            # b6: GLOSSARY_ONLY with exactly 2 non-core A2 words -> NOT flagged (< 3)
-            "He bewildered reluctantly.",
-            # b7: GLOSSARY_ONLY with 3 non-core A2 words -> flagged for en+a2, NOT for b2 or non-en
-            "He bewildered reluctantly consequently.",
+            # b6: GLOSSARY_ONLY with exactly 4 non-core A2 words -> NOT flagged (< 5)
+            "He bewildered reluctantly consequently grimaced.",
+            # b7: GLOSSARY_ONLY with 5 non-core A2 words -> flagged for en+a2, NOT for b2 or non-en
+            "He bewildered reluctantly consequently grimaced vehemently.",
         )
     )
     doc_en = make_analysis_document((section,))
@@ -1611,7 +1611,7 @@ def test_is_flagged_for_correction_paragraph_stanzas_critical_anchor_and_a2_boun
                 owner_block_id=b[4].id,
                 kind="vocabulary",
                 priority="critical",
-                help_kind="lexical_hint",
+                help_kind="explanation",
                 required_points=(RequiredPoint(id="p1", description="Древний плащ"),),
             ),
         ),
@@ -1684,12 +1684,12 @@ def test_is_flagged_for_correction_paragraph_stanzas_critical_anchor_and_a2_boun
     for idx in range(4):
         assert b[idx].type is BlockType.PARAGRAPH
         assert is_flagged_for_correction(b[idx], inputs_en_a2) is True
-    # 2. priority="critical" (kind="vocabulary") flags BOTH owner b[4] and non-owner anchor b[5]
+    # 2. priority="critical" + help_kind="explanation" flags ONLY owner b[4], NOT contextual anchor b[5]
     assert is_flagged_for_correction(b[4], inputs_en_a2) is True
-    assert is_flagged_for_correction(b[5], inputs_en_a2) is True
-    # 3. len(non_core) == 2 is NOT flagged
+    assert is_flagged_for_correction(b[5], inputs_en_a2) is False
+    # 3. len(non_core) == 4 is NOT flagged (< 5)
     assert is_flagged_for_correction(b[6], inputs_en_a2) is False
-    # 4. len(non_core) == 3 IS flagged for en + a2
+    # 4. len(non_core) == 5 IS flagged for en + a2
     assert is_flagged_for_correction(b[7], inputs_en_a2) is True
     # 5. reader_level="b2" is NOT flagged for GLOSSARY_ONLY #5c
     inputs_en_b2 = _make_inputs(doc_en, "b2")

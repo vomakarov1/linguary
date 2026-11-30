@@ -647,6 +647,15 @@ def correction_inputs(tx, book_id, section_id):
 
 
 def _is_pure_read_as_is(block: DocumentBlock, inputs: CorrectionInputs) -> bool:
+    """Return True when a READ_AS_IS block needs no LLM correction.
+
+    When ``english_help=True``, correction is intentionally skipped while
+    ``CorrectedBlockResponse`` does not support ``fragment_assistances``.
+    New runs set ``correction_mode="off"`` explicitly in ``StartProcessing``,
+    and keeping the ``if english_help: return True`` guard here preserves
+    backward compatibility for legacy databases whose ``run_payload`` still
+    records ``correction_mode="flagged_only"``.
+    """
     if inputs.section.is_notes_only:
         return False
     treatment = None
@@ -697,7 +706,11 @@ _FLAGGED_DIFFICULTY_KINDS = frozenset({
     "parody",
     "cultural_reference",
     "false_friend",
-    "idiom",
+})
+
+_FLAGGED_FRAGMENT_ASSISTANCE_KINDS = frozenset({
+    "unresolved",
+    "russian_explanation",
 })
 
 
@@ -725,16 +738,15 @@ def _flagged_difficulty_block_ids_for(inputs: CorrectionInputs) -> frozenset[str
     if plan is not None:
         for difficulty in getattr(plan, "difficulties", ()) or ():
             if (
-                getattr(difficulty, "priority", None) == "critical"
-                or getattr(difficulty, "kind", None) in _FLAGGED_DIFFICULTY_KINDS
+                getattr(difficulty, "kind", None) in _FLAGGED_DIFFICULTY_KINDS
+                or (
+                    getattr(difficulty, "priority", None) == "critical"
+                    and getattr(difficulty, "help_kind", "explanation") == "explanation"
+                )
             ):
                 owner = getattr(difficulty, "owner_block_id", None)
                 if isinstance(owner, str) and owner:
                     flagged.add(owner)
-                for anchor in getattr(difficulty, "anchors", ()) or ():
-                    bid = getattr(anchor, "block_id", None)
-                    if isinstance(bid, str) and bid:
-                        flagged.add(bid)
     computed = frozenset(flagged)
     with suppress(AttributeError, TypeError):
         object.__setattr__(inputs, "_flagged_difficulty_block_ids", computed)
@@ -799,12 +811,24 @@ def is_flagged_for_correction(block: DocumentBlock, inputs: CorrectionInputs) ->
     if block.id in _flagged_difficulty_block_ids_for(inputs):
         return True
 
-    # 5. Partial structural coverage, fragment assistances, or complex A2 GLOSSARY_ONLY block
+    # 5. Partial structural coverage, high-risk/dense fragment assistances, or complex A2 GLOSSARY_ONLY block
     if result is not None:
         evidence = getattr(result, "content_evidence", None)
         if getattr(evidence, "structural_coverage", None) == "partial":
             return True
-        if bool(getattr(result, "fragment_assistances", ())):
+        fragment_assistances = getattr(result, "fragment_assistances", ()) or ()
+        if fragment_assistances and (
+            len(fragment_assistances) >= 5
+            or any(
+                (
+                    item.get("kind")
+                    if isinstance(item, Mapping)
+                    else getattr(item, "kind", None)
+                )
+                in _FLAGGED_FRAGMENT_ASSISTANCE_KINDS
+                for item in fragment_assistances
+            )
+        ):
             return True
         if result.treatment is BlockTreatment.GLOSSARY_ONLY:
             raw_source_lang = getattr(getattr(inputs, "document", None), "source_language", "")
@@ -822,7 +846,7 @@ def is_flagged_for_correction(block: DocumentBlock, inputs: CorrectionInputs) ->
                     block.text,
                     known_names=_glossary_known_names_for(inputs),
                 )
-                if len(non_core) >= 3:
+                if len(non_core) >= 5:
                     return True
 
     # 6. Mandatory non-PERSON glossary entries with non-empty translator note
@@ -836,13 +860,26 @@ def is_flagged_for_correction(block: DocumentBlock, inputs: CorrectionInputs) ->
                 block.text,
                 block_stems,
                 normalized_text=block_norm,
-                allow_head_noun_alias=True,
+                allow_head_noun_alias=False,
             )
             for entry in noted_entries
         ):
             return True
 
     return False
+
+
+def flagged_correction_stats(inputs: CorrectionInputs) -> tuple[int, int]:
+    """Return ``(flagged_count, eligible_count)`` over non-pure-READ_AS_IS blocks in the section."""
+    flagged = 0
+    eligible = 0
+    for block in getattr(inputs, "blocks", ()):
+        if _is_pure_read_as_is(block, inputs):
+            continue
+        eligible += 1
+        if is_flagged_for_correction(block, inputs):
+            flagged += 1
+    return flagged, eligible
 
 
 def unchecked_blocks(tx, inputs):

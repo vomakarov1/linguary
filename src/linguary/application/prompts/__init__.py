@@ -45,6 +45,7 @@ def build_v9_prompt_templates(
     pronunciation_level: Any = _UNSET,
     analysis_contract_version: int | None = 5,
     extract_scene_visual_facts: bool = False,
+    source_dialect: str | None = None,
 ) -> dict[str, Any]:
     """Build the immutable prompt_templates snapshot for v9 (`prompt_pack_version=2`)."""
     level = (reader_level or "b2").strip().lower()
@@ -100,6 +101,7 @@ def build_v9_prompt_templates(
         result["english_help_processing"] = english_help_translation_prompt(
             level,
             target_language=target_language,
+            source_dialect=source_dialect,
         )
     if name_policy is not None:
         result["name_translation_policy"] = {

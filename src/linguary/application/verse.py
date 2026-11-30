@@ -6,6 +6,7 @@ import re
 from collections.abc import Sequence
 
 from linguary.domain import BlockType, DocumentBlock, InlineAnnotationType
+from linguary.domain.dialogue_quotes import dialogue_quote_spans
 
 _VERSE_TERMINAL_PUNCT_RE = re.compile(r"""[.!?…:][”"’'»)\]]*\s*$""")
 _VERSE_CLOSURE_PUNCT_RE = re.compile(r"""[.!?…][”"’'»)\]]*\s*$""")
@@ -28,13 +29,6 @@ _VERSE_TAIL_MAX_BLOCKS = 4
 _VERSE_WORD_RE = re.compile(
     r"[A-Za-z\u00C0-\u024FА-Яа-яЁё]+(?:['’-][A-Za-z\u00C0-\u024FА-Яа-яЁё]+)*"
 )
-_SINGLE_QUOTE_APOSTROPHE = (
-    r"’(?=\w)"
-    r"|(?<=\w)’(?=(?:\s+\w|[,;:])(?:[^‘’]|’(?=\w))*’(?!\w))"
-)
-_DIALOGUE_QUOTES = re.compile(
-    rf"‘(?:[^‘’]|{_SINGLE_QUOTE_APOSTROPHE})*’(?!\w)|“[^“”]*”|\"[^\"“”]*\"|«[^«»]*»"
-)
 
 
 def _strip_leading_quotes(text: str) -> str:
@@ -55,9 +49,9 @@ def _is_closed_dialogue_line(text: str) -> bool:
         return False
     if stripped[0] in _VERSE_OPENING_QUOTES and stripped[-1] in _VERSE_CLOSING_QUOTES:
         return True
-    quotes = list(_DIALOGUE_QUOTES.finditer(stripped))
-    if quotes and quotes[-1].end() < len(stripped):
-        tail = stripped[quotes[-1].end():].strip()
+    quotes = dialogue_quote_spans(stripped, include_unclosed=False)
+    if quotes and quotes[-1][1] < len(stripped):
+        tail = stripped[quotes[-1][1] :].strip()
         if tail and any(ch.isalpha() for ch in tail):
             return True
     return False

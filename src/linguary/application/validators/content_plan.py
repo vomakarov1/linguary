@@ -785,6 +785,13 @@ def resolve_response_evidence(
     return ContentEvidence(plan.sha256, tuple(evidence), version=plan.version)
 
 
+_TARGET_LANGUAGE_REQUIRED_DIFFICULTY_KINDS: Mapping[str, str] = {
+    'false_friend': 'false_friend_requires_target_language',
+    'wordplay': 'wordplay_requires_target_language',
+    'parody': 'parody_requires_target_language',
+}
+
+
 def resolve_fragment_assistances(plan, payload, results, source_texts, *, owner_block_ids, before_you_read=(), glossary_entries=(), validators_version=1, blocks=()):
     """Bind structural assistance to the accepted plan; this is not a language assessment."""
     from linguary.application.correction import translation_covers_anchor
@@ -813,6 +820,14 @@ def resolve_fragment_assistances(plan, payload, results, source_texts, *, owner_
                 f'неполный состав смысловых пунктов помощи ({difficulty.id}, {difficulty.owner_block_id})',
                 block_ids=(difficulty.owner_block_id,),
             )
+        if validators_version in (3, 4) and item.kind not in {'russian_explanation', 'unresolved'}:
+            required_rule_code = _TARGET_LANGUAGE_REQUIRED_DIFFICULTY_KINDS.get(difficulty.kind)
+            if required_rule_code is not None:
+                raise _validation_error(
+                    f'трудность вида {difficulty.kind} требует объяснения на языке перевода ({difficulty.id}, {difficulty.owner_block_id})',
+                    rule_code=required_rule_code,
+                    block_ids=(difficulty.owner_block_id,),
+                )
         if validators_version == 4 and item.kind == 'lexical_hint' and difficulty.help_kind != 'lexical_hint':
             raise _validation_error(
                 f'лексическая подсказка не покрывает объяснение ({difficulty.id}, {difficulty.owner_block_id})',

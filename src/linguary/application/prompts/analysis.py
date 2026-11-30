@@ -118,11 +118,12 @@ def _context_facts_bullets(*, include_quote_rule: bool) -> list[str]:
         lines.append(f"- {quote_anchor_v5_rule()}")
     lines.extend(
         [
-            "- anchors всегда непуст (≥1 опора); при certainty=\"unknown\" ставь value=null; для kind=\"gender\" используй значения male / female и указывай в subject_anchor строго одного персонажа (не группу через «and»).",
-            "- В subject_anchor давай дословную цитату из видимого блока: для speaker — саму реплику (или её начало в кавычках), а ремарку автора («said Nora») клади в anchors; для gender/pronoun_referent — само местоимение/именную группу, а подтверждение — в anchors.",
-            "- Для speaker в value ставь канонический source_text персонажа (certainty=\"explicit\", если имя названо в словах автора, и \"inferred\", если реплика без явного имени). Не спойлерь имя у анонимных обозначений до его первого называния в тексте.",
-            "- Если реплику произносят хором/одновременно несколько персонажей, создай по одному факту speaker на каждого с тем же subject_anchor и joint=true; во всех остальных случаях (одиночные реплики, gender, pronoun_referent) joint=false.",
-            "- Не создавай противоречащих атрибуций для одного subject_anchor (кроме совместной речи joint=true) и не противоречь обязательным решениям глоссария.",
+            "- anchors всегда непуст (≥1 опора); при certainty=\"unknown\" ставь value=null; для kind=\"gender\" используй значения male / female и в subject_anchor строго один персонаж (не группу через «and»).",
+            "- В subject_anchor — дословная цитата из блока: для speaker — саму реплику (или её начало в кавычках), ремарку («said Nora») клади в anchors; для gender/pronoun_referent — местоимение/именную группу, опору — в anchors.",
+            "- Для speaker: value = канонический source_text (certainty=\"explicit\", если имя в словах автора, иначе \"inferred\"). Не спойлерь имя анонимных обозначений до называния.",
+            "- При маскировке, сокрытии имени или розыгрыше (персонаж выдаёт себя за другого до развязки) НЕ раскрывай настоящее имя до разоблачения: ставь certainty=\"unknown\" или пропусти speaker.",
+            "- Хоровая реплика нескольких персонажей — по факту speaker на каждого с тем же subject_anchor и joint=true; в остальных случаях joint=false.",
+            "- Без противоречащих атрибуций для одного subject_anchor (кроме joint=true) и без противоречий глоссарию.",
         ]
     )
     return lines
@@ -174,20 +175,21 @@ def _english_help_difficulties_bullets(reader_level: str) -> list[str]:
     level = (reader_level or "b2").strip().lower()
     level_upper = level.upper()
     lines = [
-        "- Поля каждой трудности: id, anchors [{block_id, quote, start, end}], owner_block_id, kind (vocabulary, grammar, idiom, cultural_reference, speech_style, false_friend, semantic_relation, wordplay, parody), priority (critical, useful), help_kind (explanation, lexical_hint), required_points [{id, description}].",
-        f"- {quote_anchor_v5_rule()} В owner_block_id также всегда указывай ID целого блока bN (никогда не bN.M).",
-        "- Владелец (owner_block_id) входит в anchors; массив anchors охватывает все разбираемые в required_points слова. Не создавай дублирующихся или пересекающихся трудностей для одного места — объединяй аспекты в required_points.",
-        f"- Включай только слова, выражения и конструкции, реально мешающие читателю уровня {level_upper} понять текст оригинала; понятные предложения оставляй без трудностей.",
-        '- kind и help_kind: обычное незнакомое слово или глагол речи/движения → kind="vocabulary", help_kind="lexical_hint" (допустим для READ_AS_IS в режиме English Help); грамматика, идиомы, wordplay, parody (назови прототип), cultural_reference, semantic_relation → help_kind="explanation".',
+        "- Поля: id, anchors [{block_id, quote, start, end}], owner_block_id, kind (vocabulary, grammar, idiom, cultural_reference, speech_style, false_friend, semantic_relation, wordplay, parody), priority (critical, useful), help_kind (explanation, lexical_hint), required_points [{id, description}].",
+        f"- {quote_anchor_v5_rule()} В owner_block_id — целый блок bN (не bN.M); owner_block_id входит в anchors, без пересечений.",
+        "- Бюджет (приоритет critical > useful): ≤1 help_kind=\"explanation\" на предложение (отдельные слова выноси как lexical_hint); на абзац ≤2–3 (≤35 слов), ≤4–5 (36–80 слов), потолок ≤7 (>80 слов). Для lexical_hint — ровно 1 короткий required_point (≤8 слов).",
+        f"- Отбор (помощь читателю уровня {level_upper}): пропускай базовые A1–A2 слова, интернационализмы и уже разобранную лексику прошлых глав без смены значения; покрывай B1+ барьеры, идиомы, диалект и редкие значения. Понятные фразы оставляй без трудностей.",
+        '- kind/help_kind: незнакомое слово или глагол речи/движения → kind="vocabulary", help_kind="lexical_hint" (допустим в READ_AS_IS); грамматика, идиомы, false_friend, wordplay, parody (с прототипом), cultural_reference, semantic_relation → help_kind="explanation".',
+        "- speech_style — только реальный диалект/просторечие/акцент/архаика или яркая манера героя (не формулы писем, диктор и авторскую речь); при первом развёрнутом появлении диалектного героя — одна сводная трудность (3–5 маркеров).",
     ]
     if level == "a2":
         lines.append(
-            '- Для A2 явно отмечай синтаксические и грамматические ловушки с help_kind="explanation" '
-            "(обратный порядок слов, предпрошедшее время, модальный перфект, оборот let + объект + глагол, "
-            "what-придаточные, отрыв предлога), указывая в required_points простыми словами, какую связь нужно прояснить."
+            '- Для A2 отмечай синтаксические ловушки с help_kind="explanation" '
+            "(обратный порядок слов, предпрошедшее, модальный перфект, let + объект + глагол, "
+            "what-придаточные, отрыв предлога), простыми словами описывая связь в required_points."
         )
     lines.append(
-        "- В required_points блока bK не цитируй более поздние блоки b(K+1)..bN и не раскрывай будущие спойлеры. "
+        "- В required_points блока bK не цитируй b(K+1)..bN и без спойлеров. "
         "Не добавляй русские объяснения и языковые заметки в этот проход."
     )
     return lines
@@ -198,7 +200,7 @@ def _reader_chapter_summary_section(*, source_language: str, target_language: st
         [
             "4. reader_chapter_summary:",
             "- Адаптируй полную сводку chapter_summary из раздела «Принятый повествовательный анализ» для читателя A2 (всегда по всей главе целиком, даже если ниже показан один фрагмент), сохраняя ключевые имена и события из chapter_summary.",
-            f"- Формат: ровно 1 абзац без переносов строк (\\n) на языке оригинала ({source_language}), 3–5 коротких предложений (≤12–15 слов на фразу), простая лексика A2, стандартные кавычки языка оригинала (не «ёлочки»), без перевода на {target_language}, без служебного заголовка («Previously in Chapter:») и без точки с запятой «;».",
+            f"- Формат: ровно 1 абзац без переносов строк (\\n) на языке оригинала ({source_language}), 3–5 коротких предложений (≤12–15 слов на фразу), простая лексика A2 (избегай редких предметных B1–C1 слов — заменяй описаниями вроде «small old house», «small boat», «did not allow»), стандартные кавычки языка оригинала (не «ёлочки»), без перевода на {target_language}, без служебного заголовка («Previously in Chapter:») и без точки с запятой «;».",
             "- Грамматика и точность: активный залог (без пассива вроде «are lost»); пиши весь абзац строго в прошедшем времени (Past Simple) без переключения на Present Simple, а длительность с «for» передавай через Past Simple или отдельную фразу (запрещён неграмматичный Present Simple + for + длительность). Строго по фактам главы, без выдумок; чётко отделяй эпиграф/вставную цитату книги от прямой речи (например: «At the end, a quote from [Author]'s book explained...»).",
         ]
     )
@@ -405,7 +407,7 @@ def monolithic_v5_prompt(
         summary_section = "\n".join(
             [
                 "5. chapter_summary:",
-                f"- Ровно 1 абзац без переносов строк (\\n) на языке оригинала ({source_language}), 3–5 коротких предложений (≤12–15 слов), простая лексика A2, стандартные кавычки оригинала (не «ёлочки»), без перевода на {target_language}, без заголовка («Previously in Chapter:») и без «;».",
+                f"- Ровно 1 абзац без переносов строк (\\n) на языке оригинала ({source_language}), 3–5 коротких предложений (≤12–15 слов), простая лексика A2 (избегай редких предметных B1–C1 слов — заменяй описаниями вроде «small old house», «small boat», «did not allow»), стандартные кавычки оригинала (не «ёлочки»), без перевода на {target_language}, без заголовка («Previously in Chapter:») и без «;».",
                 "- Активный залог (без пассива вроде «are lost»); пиши весь абзац строго в прошедшем времени (Past Simple) без переключения на Present Simple, длительность с «for» — через Past Simple или отдельную фразу (без Present Simple + for + длительность). Отделяй вставную цитату книги от прямой речи («At the end, a quote from [Author]'s book explained...»).",
                 frag_summary_line,
             ]

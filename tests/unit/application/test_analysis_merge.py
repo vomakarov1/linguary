@@ -3496,11 +3496,14 @@ def test_normalize_a2_it_is_time_and_a2_core_vocab_promotion_and_demotion_guard(
 
 
 def test_dialogue_quotes_and_a2_normalization_accept_straight_quotes_with_typographic_apostrophe() -> None:
-    from linguary.application.analysis_merge import _DIALOGUE_QUOTES, normalize_a2_dialogue_response
+    from linguary.application.analysis_merge import normalize_a2_dialogue_response
     from linguary.application.llm_dto import PedagogicalAnalysisResponse
+    from linguary.domain.dialogue_quotes import dialogue_quote_spans
 
-    assert [m.group(0) for m in _DIALOGUE_QUOTES.finditer('"Don’t move!" said Harry.')] == ['"Don’t move!"']
-    assert [m.group(0) for m in _DIALOGUE_QUOTES.finditer('"I’m ready."')] == ['"I’m ready."']
+    sample_1 = '"Don’t move!" said Harry.'
+    sample_2 = '"I’m ready."'
+    assert [sample_1[s:e] for s, e in dialogue_quote_spans(sample_1)] == ['"Don’t move!"']
+    assert [sample_2[s:e] for s, e in dialogue_quote_spans(sample_2)] == ['"I’m ready."']
 
     blocks = (
         make_analysis_block(section_id=SECTION_ID, order=0, text='"Don’t move!" said Harry.'),

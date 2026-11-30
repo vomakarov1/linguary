@@ -94,21 +94,40 @@ def english_help_translation_prompt(
     reader_level: str,
     *,
     target_language: str = "ru",
+    source_dialect: str | None = None,
 ) -> str:
     """Build compact v9 system instructions for English Help block processing."""
     level = (reader_level or "b2").strip().lower()
-    return "\n".join(
-        [
-            f"Режим English Help (чтение на языке оригинала с точечной помощью, уровень: {level.upper()}).",
-            "Все целевые блоки обрабатываются как READ_AS_IS: в blocks[] (кроме помеченных «(только для контекста, в blocks не возвращать)») возвращай translated_text=null, glossary_hints=[], segments=[]; language_notes=[] всегда.",
-            "- Верни fragment_assistances {difficulty_id, point_ids, kind, text}: по одному элементу на каждую трудность плана, владелец которой входит в запрос (difficulty_id и полный набор point_ids копируй точно из плана; смещения не возвращай).",
-            "- Выбор kind:",
-            "  - lexical_hint — ТОЛЬКО если в плане у трудности help_kind=\"lexical_hint\" (короткое определение или простой синоним на английском);",
-            f"  - для help_kind=\"explanation\" используй sentence_rephrase (одна понятная английская переформулировка трудного предложения) или russian_explanation (краткое объяснение на языке {target_language}, только если английскую помощь дать нельзя; обязательно сохраняй точный перевод из обязательного глоссария);",
-            "  - unresolved (text=null) — только если нельзя дать никакую помощь. Для всех kind != \"unresolved\" поле text обязательно непусто.",
-            f"- {english_help_level_guidance(level)} Не добавляй помощь к понятным предложениям и не дублируй исходную фразу в объяснении. Если трудностей нет, fragment_assistances=[].",
-        ]
+    tgt_is_ru = base_language_code(target_language) == "ru"
+    false_friend_example = (
+        ": «„sensible“ значит „разумный“, а не „чувствительный“»"
+        if tgt_is_ru
+        else ""
     )
+    dialect = (source_dialect or "").strip().lower()
+    lines = [
+        f"Режим English Help (оригинал с точечной помощью, уровень: {level.upper()}).",
+        "Все целевые блоки — READ_AS_IS: в blocks[] (кроме помеченных «(только для контекста, в blocks не возвращать)») верни translated_text=null, glossary_hints=[], segments=[]; language_notes=[] всегда.",
+        "- fragment_assistances {difficulty_id, point_ids, kind, text}: по 1 на трудность плана (копируй difficulty_id, point_ids точно, без смещений; нет трудностей — []).",
+        "- Выбор kind:",
+        '  - lexical_hint (только при help_kind="lexical_hint"): короткое значение слова/оборота на английском (2–12 слов, со строчной без точки: "a loud, angry shout"), без пересказа предложения;',
+        '  - sentence_rephrase (help_kind="explanation"): одна простая переформулировка (≤22 слов), не дублируя соседнюю сноску того же предложения (для оборота внутри уже пересказанного — поясни лишь оборот);',
+        f"  - russian_explanation (на языке {target_language}, с точным термином из глоссария): ОБЯЗАТЕЛЬНО для false_friend (назови ложное созвучие и смысл{false_friend_example}), wordplay (оба смысла/созвучие) и parody; для speech_style — одна сводка (3–5 маркеров) при первом появлении диалекта, далее sentence_rephrase; иначе лишь когда английская помощь невозможна;",
+        "  - unresolved (text=null) — лишь если помощь невозможна; иначе text непусто.",
+        f"- {english_help_level_guidance(level)}",
+        '- Не повторяй разбираемое слово/однокоренную форму (кроме "past form of \'...\'"), не бери B1+ слова из абзаца, не дублируй определение для двух терминов; восстанавливай эллипсис и титулы строго по контексту (без подмены смысла и пола).',
+    ]
+    if dialect == "uk":
+        lines.append(
+            "- Стандарт книги — британский (en-GB): используй британскую орфографию и лексику "
+            "(colour, honour, centre, travelling, practised, realised, sweets, crisps, rubbish bin)."
+        )
+    elif dialect == "us":
+        lines.append(
+            "- Стандарт книги — американский (en-US): используй американскую орфографию и лексику "
+            "(color, honor, center, traveling, practiced, realized, candy, chips, trash can)."
+        )
+    return "\n".join(lines)
 
 
 __all__ = [
