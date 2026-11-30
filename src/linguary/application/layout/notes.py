@@ -1240,20 +1240,34 @@ def _occ_matches_hint_target(
     return marker_end is not None and occ.end == marker_end
 
 
-def _occ_matches_assistance_target(
+def _occ_matches_single_word_span(
     occ: PronunciationOccurrence,
     target: _PronunciationTarget,
     *,
     block_text: str | None = None,
+    require_marker_end: bool = True,
 ) -> bool:
-    """Strict IPA predicate for `FragmentAssistance`: bypasses `_occ_overlaps_target`."""
-    if target.assistance_kind == "sentence_rephrase":
-        return False
-    if target.assistance_kind not in {"lexical_hint", "russian_explanation"}:
-        return False
-    if len(target.spans) != 1 or block_text is None or target.draft.marker_end is None:
+    """Return True only when `target` covers a single word matching `occ` at its marker."""
+    if len(target.spans) != 1:
         return False
     start, end = target.spans[0]
+    if target.draft.marker_end is None:
+        if require_marker_end:
+            return False
+        if block_text is not None:
+            if not (0 <= start < end <= len(block_text)):
+                return False
+            if len(expression_words(block_text[start:end])) != 1:
+                return False
+            return (
+                start <= occ.start
+                and occ.end <= end
+                and _trim_terminal_punctuation(block_text, occ.start, occ.end)
+                == _trim_terminal_punctuation(block_text, start, end)
+            )
+        return occ.start == start and occ.end == end
+    if block_text is None:
+        return False
     if not (0 <= start < end <= len(block_text)):
         return False
     if len(expression_words(block_text[start:end])) != 1:
@@ -1266,25 +1280,38 @@ def _occ_matches_assistance_target(
     return trimmed_span_end == trimmed_marker_end and trimmed_occ_end == trimmed_span_end
 
 
-def _occ_overlaps_target(
+def _occ_matches_assistance_target(
     occ: PronunciationOccurrence,
-    spans: Sequence[tuple[int, int]],
-    marker_end: int | None,
+    target: _PronunciationTarget,
     *,
     block_text: str | None = None,
 ) -> bool:
-    if marker_end is not None and occ.end == marker_end:
-        if not spans or any(max(start, occ.start) < min(end, occ.end) for start, end in spans):
-            return True
-    for start, end in spans:
-        if (
-            block_text is not None
-            and len(expression_words(block_text[start:end])) > _COMPACT_COVERING_NOTE_WORD_LIMIT
-        ):
-            continue
-        if (start <= occ.start and occ.end <= end) or (max(start, occ.start) < min(end, occ.end)):
-            return True
-    return False
+    """Strict IPA predicate for `FragmentAssistance`: single-word non-rephrase only."""
+    if target.assistance_kind == "sentence_rephrase":
+        return False
+    if target.assistance_kind not in {"lexical_hint", "russian_explanation"}:
+        return False
+    return _occ_matches_single_word_span(
+        occ,
+        target,
+        block_text=block_text,
+        require_marker_end=True,
+    )
+
+
+def _occ_matches_language_note_target(
+    occ: PronunciationOccurrence,
+    target: _PronunciationTarget,
+    *,
+    block_text: str | None = None,
+) -> bool:
+    """Strict IPA predicate for `LanguageNote`: never glue IPA into multi-word notes."""
+    return _occ_matches_single_word_span(
+        occ,
+        target,
+        block_text=block_text,
+        require_marker_end=False,
+    )
 
 
 def _attach_pronunciations(
@@ -1301,10 +1328,10 @@ def _attach_pronunciations(
 
     Pass 1 pairs visible glossary hints (by quote match, enclosed span, or marker end),
     consuming extra copies of the same hint so they never leak as standalone IPA.
-    Pass 2 merges remaining pronunciations into non-empty language notes (compact `<= 6`
-    words or exact `marker_end` within `n_span`) and strict single-word non-rephrase
-    assistances (`_occ_matches_assistance_target`). Non-matching candidates stay in
-    `unmatched`.
+    Pass 2 merges remaining pronunciations into strict single-word non-empty language
+    notes (`_occ_matches_language_note_target`) and strict single-word non-rephrase
+    assistances (`_occ_matches_assistance_target`). Multi-word phrases never glue a
+    single word's IPA into their header; non-matching candidates stay in `unmatched`.
     Pass 3 consumes pronunciations belonging to suppressed/dropped hints.
     When `seen_ipa_lemmas` is provided, already-seen lemmas are marked `used` before
     Pass 1 and every newly attached lemma is recorded and deduplicated within the block.
@@ -1366,12 +1393,7 @@ def _attach_pronunciations(
             if (
                 _occ_matches_assistance_target(occ, target, block_text=block_text)
                 if target.draft.origin == "assistance"
-                else _occ_overlaps_target(
-                    occ,
-                    target.spans,
-                    target.draft.marker_end,
-                    block_text=block_text,
-                )
+                else _occ_matches_language_note_target(occ, target, block_text=block_text)
             )
         ]
         if not overlapping:

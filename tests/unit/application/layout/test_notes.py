@@ -1883,7 +1883,7 @@ def test_wp5_suppress_hints_covered_by_notes_preserves_ipa_and_glossary_segment_
     long_projected = block_notes(long_block, long_res, None, ())
     assert [item.origin for item in long_projected] == ["glossary_hint", "language_note"]
 
-    # 3. Suppressed hint with IPA merges PronunciationOccurrence into the covering language note.
+    # 3. Suppressed hint with IPA on a multi-word covering note keeps IPA as standalone pronunciation (no header glue).
     ipa_text = "Fancy seeing you here!"
     ipa_block = _block(ipa_text)
     ipa_hint = GlossaryHint("Fancy", "надо же")
@@ -1897,9 +1897,11 @@ def test_wp5_suppress_hints_covered_by_notes_preserves_ipa_and_glossary_segment_
     )
     ipa_projected = block_notes(ipa_block, ipa_res, None, (ipa_occ,))
     assert [(item.origin, item.term, item.ipa, item.ipa_form) for item in ipa_projected] == [
-        ("language_note", None, "ˈfænsi", "Fancy"),
+        ("pronunciation", "Fancy", "ˈfænsi", None),
+        ("language_note", None, None, None),
     ]
-    assert ipa_projected[0].is_standalone_ipa is False
+    assert ipa_projected[0].is_standalone_ipa is True
+    assert ipa_projected[1].is_standalone_ipa is False
 
     # 4. Segment-level GLOSSARY_ONLY invariant: if covering note marker lands outside the GLOSSARY_ONLY segment,
     #    the sole hint in that GLOSSARY_ONLY segment is NOT suppressed.
@@ -1987,19 +1989,33 @@ def test_ipa_merges_into_enclosing_phrasal_hint_and_prevents_double_superscript(
 
 
 def test_ipa_merges_into_language_note_and_fragment_assistance() -> None:
-    """Overlapping IPA merges into `LanguageNote` and `FragmentAssistance` without duplicate notes."""
-    # 1. LanguageNote on exact word or multi-word phrase absorbs overlapping IPA.
+    """Single-word `LanguageNote` / `FragmentAssistance` absorb matching IPA; multi-word phrases never glue it."""
+    # 1a. Multi-word `LanguageNote` keeps single-word IPA as standalone pronunciation without gluing into header.
     text_ln = "Harry would go to Stonewall High, the local comprehensive school."
     block_ln = _block(text_ln)
-    ln = LanguageNote(
-        "n-comp",
+    ln_multi = LanguageNote(
+        "n-comp-multi",
         block_ln.id,
         "comprehensive school",
         "Государственная общеобразовательная школа в Великобритании.",
     )
     occ_comp = _pron(block_ln, "comprehensive", "/ˌkɒmprɪˈhɛnsɪv/", "uk")
-    res_ln = _result(block_ln, notes=(ln,))
-    notes_ln = block_notes(block_ln, res_ln, None, (occ_comp,))
+    notes_ln_multi = block_notes(block_ln, _result(block_ln, notes=(ln_multi,)), None, (occ_comp,))
+
+    assert [n.origin for n in notes_ln_multi] == ["pronunciation", "language_note"]
+    assert notes_ln_multi[0].term == "comprehensive"
+    assert notes_ln_multi[0].ipa == "/ˌkɒmprɪˈhɛnsɪv/"
+    assert notes_ln_multi[1].ipa is None
+    assert notes_ln_multi[1].ipa_form is None
+
+    # 1b. Single-word `LanguageNote` merges matching IPA cleanly.
+    ln_single = LanguageNote(
+        "n-comp-single",
+        block_ln.id,
+        "comprehensive",
+        "В Великобритании — государственная общеобразовательная школа.",
+    )
+    notes_ln = block_notes(block_ln, _result(block_ln, notes=(ln_single,)), None, (occ_comp,))
 
     assert len(notes_ln) == 1
     assert notes_ln[0].origin == "language_note"
@@ -2209,13 +2225,14 @@ def test_note_draft_filters_dropped_difficulty_ids_and_uses_active_anchors_and_f
     occ = _pron(block, "comprehensive", "/ˌkɒmprɪˈhɛnsɪv/", "uk")
     res_local = _result(block, notes=(ln_local,), evidence=ev_local)
     projected_local = block_notes(block, res_local, plan_local, (occ,))
-    assert len(projected_local) == 1
-    assert projected_local[0].origin == "language_note"
-    assert projected_local[0].marker_end == _end(text, "comprehensive hall")
-    assert projected_local[0].ipa == "/ˌkɒmprɪˈhɛnsɪv/"
-    assert projected_local[0].ipa_form == "comprehensive"
+    # Multi-word active anchor `comprehensive hall` keeps `comprehensive` IPA separate instead of gluing it.
+    assert [item.origin for item in projected_local] == ["pronunciation", "language_note"]
+    assert projected_local[0].term == "comprehensive"
+    assert projected_local[1].marker_end == _end(text, "comprehensive hall")
+    assert projected_local[1].ipa is None
+    assert projected_local[1].ipa_form is None
 
-    # 3. Defensive fallback: if a Pass 2 target has `marker_end=None`, attaching `occ` sets `marker_end = occ.end`.
+    # 3. Defensive fallback: if a Pass 2 single-word target has `marker_end=None`, attaching `occ` sets `marker_end = occ.end`.
     unmarked_target = _PronunciationTarget(
         draft=_Draft(
             label_ids=(),
@@ -2228,7 +2245,7 @@ def test_note_draft_filters_dropped_difficulty_ids_and_uses_active_anchors_and_f
             origin="language_note",
             anchors=None,
         ),
-        spans=((text.index("comprehensive"), _end(text, "comprehensive hall")),),
+        spans=((text.index("comprehensive"), _end(text, "comprehensive")),),
     )
     unmatched = _attach_pronunciations([], [unmarked_target], (occ,), block.id)
     assert unmatched == ()
@@ -2237,7 +2254,7 @@ def test_note_draft_filters_dropped_difficulty_ids_and_uses_active_anchors_and_f
 
 
 def test_second_overlapping_ipa_or_same_marker_end_is_absorbed_without_double_note() -> None:
-    """Two pronunciations inside one note (`ticket barrier`) or sharing `marker_end` (`removed`) produce only 1 note."""
+    """Multi-word `ticket barrier` keeps inner IPAs separate; single-word `removed` absorbs duplicate UK/US IPA."""
     text = "He crossed the ticket barrier and was removed."
     block = _block(text)
     ln_barrier = LanguageNote("n-tb", block.id, "ticket barrier", "Турникет на вокзале.")
@@ -2255,10 +2272,12 @@ def test_second_overlapping_ipa_or_same_marker_end_is_absorbed_without_double_no
         (occ_ticket, occ_barrier, occ_removed_1, occ_removed_2),
     )
 
-    assert len(notes) == 2
-    assert [(n.origin, n.ipa, n.ipa_form, n.is_standalone_ipa) for n in notes] == [
-        ("language_note", "/ˈtɪkɪt/", "ticket", False),
-        ("language_note", "/rɪˈmuːvd/", "removed", False),
+    assert len(notes) == 4
+    assert [(n.origin, n.term, n.ipa, n.ipa_form, n.is_standalone_ipa) for n in notes] == [
+        ("pronunciation", "ticket", "/ˈtɪkɪt/", None, True),
+        ("language_note", None, None, None, False),
+        ("pronunciation", "barrier", "/ˈbærɪə/", None, True),
+        ("language_note", None, "/rɪˈmuːvd/", "removed", False),
     ]
 
 
@@ -2369,11 +2388,10 @@ def test_collect_block_notes_and_standalone_candidates_separates_base_and_unmatc
 
 
 def test_pass2_only_merges_span_overlap_for_compact_notes_or_exact_marker_end() -> None:
-    """Long (>6 words) notes/assistances keep inner IPA in `unmatched`, merging only exact `marker_end`."""
+    """Pass 2 keeps inner IPA in `unmatched` for all multi-word notes/assistances, merging only 1-word matches."""
     from linguary.application.layout.notes import collect_block_notes_and_standalone_candidates
 
-    # 1. Long LanguageNote (9 words > 6): inner IPA (`meadow`) stays unmatched,
-    #    while `marker_end`-aligned IPA (`colonel`) merges cleanly without duplicating the marker.
+    # 1. Long multi-word LanguageNote (9 words): neither inner (`meadow`) nor tail (`colonel`) glues into header.
     long_phrase = "He walked quickly across the wide meadow toward colonel."
     block_long = _block(long_phrase)
     ln_long = LanguageNote("n-long", block_long.id, long_phrase, "Длинная грамматическая заметка.")
@@ -2390,9 +2408,9 @@ def test_pass2_only_merges_span_overlap_for_compact_notes_or_exact_marker_end() 
     )
     assert len(base_long) == 1
     assert base_long[0].origin == "language_note"
-    assert base_long[0].ipa == "/ˈkɜːnəl/"
-    assert base_long[0].ipa_form == "colonel"
-    assert unmatched_long == (occ_inner,)
+    assert base_long[0].ipa is None
+    assert base_long[0].ipa_form is None
+    assert unmatched_long == (occ_inner, occ_end, occ_end_dup)
 
     # 2. Long FragmentAssistance (7 words > 6): inner IPA stays in `unmatched` and is not eaten.
     fa_text = "She calmly walked past the bright cauldron."
@@ -2413,7 +2431,7 @@ def test_pass2_only_merges_span_overlap_for_compact_notes_or_exact_marker_end() 
     assert base_fa[0].ipa is None
     assert unmatched_fa == (occ_mid,)
 
-    # 3. Compact 6-word note (`<= 6` words) still merges inner IPA.
+    # 3. Compact multi-word LanguageNote (`<= 6` words) also refuses to glue inner IPA; 1-word LanguageNote merges it.
     compact_text = "He saw a very quiet meadow today."
     block_compact = _block(compact_text)
     ln_compact = LanguageNote(
@@ -2430,9 +2448,21 @@ def test_pass2_only_merges_span_overlap_for_compact_notes_or_exact_marker_end() 
         (occ_compact,),
     )
     assert len(base_compact) == 1
-    assert base_compact[0].ipa == "/ˈmɛdəʊ/"
-    assert base_compact[0].ipa_form == "meadow"
-    assert unmatched_compact == ()
+    assert base_compact[0].ipa is None
+    assert base_compact[0].ipa_form is None
+    assert unmatched_compact == (occ_compact,)
+
+    ln_single = LanguageNote("n-single", block_compact.id, "meadow", "Луг.")
+    base_single, unmatched_single = collect_block_notes_and_standalone_candidates(
+        block_compact,
+        _result(block_compact, notes=(ln_single,)),
+        None,
+        (occ_compact,),
+    )
+    assert len(base_single) == 1
+    assert base_single[0].ipa == "/ˈmɛdəʊ/"
+    assert base_single[0].ipa_form == "meadow"
+    assert unmatched_single == ()
 
 
 

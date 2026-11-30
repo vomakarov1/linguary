@@ -543,18 +543,55 @@ def test_duplicate_sentence_rephrases_collapsed_while_protecting_lexical_hint_an
     assert len(notes5) == 1
 
 
-def test_language_note_ipa_merges_only_within_span() -> None:
-    """Compact `LanguageNote` still merges inner IPA (`Fancy seeing`), never out-of-span IPA."""
+def test_language_note_ipa_merges_only_for_exact_single_word() -> None:
+    """Single-word `LanguageNote` merges matching IPA; multi-word notes (`sherbet lemon`, `hadn’t the heart`) keep IPA separate."""
+    # 1. Single-word LanguageNote merges exact word IPA, never out-of-span IPA.
     text = "Fancy seeing you near the cauldron!"
     block = _block(text)
-    ln = LanguageNote("n-fancy", block.id, "Fancy seeing", "Восклицание удивления.")
+    ln_single = LanguageNote("n-fancy", block.id, "Fancy", "Надо же!")
     occ_fancy = _pron(block, "Fancy", "/ˈfænsi/")
     occ_cauldron = _pron(block, "cauldron", "/ˈkɔːldrən/")
     base, unmatched = collect_block_notes_and_standalone_candidates(
-        block, _result(block, notes=(ln,)), None, (occ_fancy, occ_cauldron)
+        block, _result(block, notes=(ln_single,)), None, (occ_fancy, occ_cauldron)
     )
     assert len(base) == 1
     assert base[0].origin == "language_note"
     assert base[0].ipa == "/ˈfænsi/"
     assert base[0].ipa_form == "Fancy"
     assert unmatched == (occ_cauldron,)
+
+    # 2. Multi-word LanguageNote (`sherbet lemon`) never glues `sherbet /ˈʃɜːbɪt/` into the note header.
+    text_sl = "Would you care for a sherbet lemon?"
+    block_sl = _block(text_sl)
+    ln_sl = LanguageNote(
+        "n-sherbet",
+        block_sl.id,
+        "sherbet lemon",
+        "В Великобритании так называют лимонный леденец с шипучкой внутри.",
+    )
+    occ_sherbet = _pron(block_sl, "sherbet", "/ˈʃɜːbɪt/")
+    base_sl, unmatched_sl = collect_block_notes_and_standalone_candidates(
+        block_sl, _result(block_sl, notes=(ln_sl,)), None, (occ_sherbet,)
+    )
+    assert len(base_sl) == 1
+    assert base_sl[0].ipa is None
+    assert base_sl[0].ipa_form is None
+    assert unmatched_sl == (occ_sherbet,)
+
+    # 3. Multi-word grammar LanguageNote (`didn’t have the heart`) never glues `heart /hɑːt/` even at marker_end.
+    text_heart = "He didn’t have the heart to wake him."
+    block_heart = _block(text_heart)
+    ln_heart = LanguageNote(
+        "n-heart",
+        block_heart.id,
+        "didn’t have the heart",
+        "Идиома: «не хватило духу / рука не поднялась».",
+    )
+    occ_heart = _pron(block_heart, "heart", "/hɑːt/")
+    base_heart, unmatched_heart = collect_block_notes_and_standalone_candidates(
+        block_heart, _result(block_heart, notes=(ln_heart,)), None, (occ_heart,)
+    )
+    assert len(base_heart) == 1
+    assert base_heart[0].ipa is None
+    assert base_heart[0].ipa_form is None
+    assert unmatched_heart == (occ_heart,)
