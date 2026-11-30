@@ -25,7 +25,7 @@ along with its results (P3.T7).
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
@@ -40,11 +40,11 @@ from linguary.application.block_processing import (
     complete_processing,
     note_chapter_number,
     note_id_factory,
+    prior_glossed_lemmas_from_analyses,
     run_note_numbering,
     total_usage,
 )
 from linguary.application.context_builder import ContextBuilder, textual_blocks
-from linguary.application.layout.notes import vocabulary_dedup_key
 from linguary.application.ports.llm import LLMClient, LLMResponse
 from linguary.application.ports.pronunciation import PronunciationSource, PronunciationVariant
 from linguary.application.ports.persistence import UnitOfWork
@@ -192,6 +192,14 @@ class ProcessChapter:
             pronunciation_help_enabled=pronunciation_help_enabled,
             pronunciation_variant=pronunciation_variant,
         )
+        if (
+            isinstance(max_unit_blocks, bool)
+            or not isinstance(max_unit_blocks, int)
+            or max_unit_blocks < 1
+        ):
+            raise ValueError(
+                f"max_unit_blocks must be an integer >= 1, got {max_unit_blocks!r}"
+            )
         self._max_unit_source_chars = max_unit_source_chars
         self._max_unit_blocks = max_unit_blocks
         self._max_concurrent_units = max(1, max_concurrent_units)
@@ -407,7 +415,7 @@ class ProcessChapter:
             book_candidates=work.book_candidates,
             recovery_child=recovery_child,
             policy_version=root.policy_version,
-            previously_glossed_lemmas=work.prior_glossed_lemmas,
+            previously_glossed_lemmas=getattr(work, "prior_glossed_lemmas", ()),
         )
         context = replace(
             context,
@@ -636,7 +644,7 @@ class ProcessChapter:
                 for block in section.blocks
             }
             note_numbering = run_note_numbering(tx, run.id)
-            prior_glossed_lemmas = _prior_glossed_lemmas_from_analyses(
+            prior_glossed_lemmas = prior_glossed_lemmas_from_analyses(
                 document, section, all_analyses
             )
         section_block_ids = {block.id for block in section.ordered_blocks}
@@ -663,48 +671,6 @@ class ProcessChapter:
             note_numbering=note_numbering,
             prior_glossed_lemmas=prior_glossed_lemmas,
         )
-
-
-def _prior_glossed_lemmas_from_analyses(
-    document: CanonicalDocument,
-    section: DocumentSection,
-    all_analyses: Sequence[ChapterAnalysis],
-) -> frozenset[str]:
-    """Deterministically collect normalized vocabulary lemmas from all earlier story chapters."""
-    is_non_story = getattr(
-        document,
-        "is_non_story_section",
-        getattr(document, "is_front_matter", lambda _s: False),
-    )
-    ordered_sections = getattr(document, "ordered_sections", document.sections)
-    prior_section_ids = {
-        other.id
-        for other in ordered_sections
-        if other.order < section.order
-        and not is_non_story(other)
-        and not getattr(other, "is_notes_only", False)
-    }
-    if not prior_section_ids:
-        return frozenset()
-    lemmas: set[str] = set()
-    for chapter in all_analyses:
-        if chapter.section_id not in prior_section_ids:
-            continue
-        for entry in chapter.before_you_read:
-            key = vocabulary_dedup_key(entry.expression)
-            if key:
-                lemmas.add(key)
-        plan = chapter.content_plan
-        if plan is not None:
-            for difficulty in plan.difficulties:
-                if difficulty.kind != "vocabulary":
-                    continue
-                for anchor in difficulty.anchors:
-                    key = vocabulary_dedup_key(anchor.quote)
-                    if key:
-                        lemmas.add(key)
-    return frozenset(lemmas)
-
 
 
 class ChapterProcessingSequence:

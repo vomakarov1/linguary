@@ -7,7 +7,9 @@ import copy
 from dataclasses import asdict, dataclass, replace
 import difflib
 from hashlib import sha256
+import inspect
 import json
+import logging
 import re
 from types import SimpleNamespace
 from typing import Any, cast
@@ -77,7 +79,22 @@ from linguary.domain.correction import (
     CorrectionCheck,
     correction_task_identity,
 )
+from linguary.domain.inline_markup import strip_inline_italics
 from linguary.domain.llm_log import CallContext
+
+logger = logging.getLogger(__name__)
+
+
+def _accepts_keyword(method: Any, name: str) -> bool:
+    try:
+        parameters = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in parameters:
+        return True
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1775,41 +1792,57 @@ class CorrectChapter:
                 blocks=(BlockResultResponse(block.block_id, previous.treatment,
                     response_text, block.glossary_hints, response_segments),),
                 language_notes=block.language_notes)
-            validated, = self.validator.validate(
-                payload,
-                unit=unit,
-                target_language=inputs.document.target_language,
-                note_id_factory=notes,
-                expectation=effective_expectation,
-                mandatory_glossary=mandatory_glossary,
-                covering_glossary=covering_glossary,
-                validation_policy=validation_policy,
-                protected_quotes=section_quote_fragments,
-                excluded_service_texts={block.block_id: unchanged_reader_texts(previous)},
-            )
+            validate_kwargs: dict[str, Any] = {
+                "unit": unit,
+                "target_language": inputs.document.target_language,
+                "note_id_factory": notes,
+                "expectation": effective_expectation,
+                "mandatory_glossary": mandatory_glossary,
+                "covering_glossary": covering_glossary,
+                "validation_policy": validation_policy,
+                "protected_quotes": section_quote_fragments,
+                "excluded_service_texts": {block.block_id: unchanged_reader_texts(previous)},
+            }
+            if _accepts_keyword(self.validator.validate, "english_help"):
+                validate_kwargs["english_help"] = english_help
+            validated, = self.validator.validate(payload, **validate_kwargs)
             # Preserve identifiers of notes surviving a correction at the same source anchor.
             used = set()
             restored_notes = []
             for raw, note in zip(block.language_notes, validated.language_notes, strict=True):
+                raw_original_excerpt = strip_inline_italics(raw.original_excerpt)
+                raw_translated_excerpt = (
+                    strip_inline_italics(raw.translated_excerpt)
+                    if raw.translated_excerpt is not None
+                    else None
+                )
                 old = next(
                     (
                         n
                         for n in previous.language_notes
-                        if n.original_excerpt == raw.original_excerpt and n.id not in used
+                        if strip_inline_italics(n.original_excerpt) == raw_original_excerpt
+                        and n.id not in used
                     ),
                     None,
                 ) or next(
                     (
                         n
                         for n in previous.language_notes
-                        if _same_quote(n.original_excerpt, raw.original_excerpt) and n.id not in used
+                        if _same_quote(strip_inline_italics(n.original_excerpt), raw_original_excerpt)
+                        and n.id not in used
                     ),
                     None,
                 )
                 if old is not None:
                     used.add(old.id)
-                restored_notes.append(replace(note, id=note.id if old is None else old.id,
-                    original_excerpt=raw.original_excerpt, translated_excerpt=raw.translated_excerpt))
+                restored_notes.append(
+                    replace(
+                        note,
+                        id=note.id if old is None else old.id,
+                        original_excerpt=raw_original_excerpt,
+                        translated_excerpt=raw_translated_excerpt,
+                    )
+                )
             slots = validated.segment_translations
             candidate = replace(previous, translated_text=validated.translated_text,
                 segment_translations=slots,
@@ -1818,8 +1851,10 @@ class CorrectChapter:
                     if slots or validated.segment_treatments
                     else previous.segment_treatments
                 ),
-                glossary_hints=tuple(replace(h, original=raw.original)
-                    for h, raw in zip(validated.glossary_hints, block.glossary_hints, strict=True)),
+                glossary_hints=tuple(
+                    replace(h, original=strip_inline_italics(raw.original))
+                    for h, raw in zip(validated.glossary_hints, block.glossary_hints, strict=True)
+                ),
                 language_notes=tuple(restored_notes),
                 warnings=validated.warnings)
             if slots:
@@ -2270,9 +2305,19 @@ class CorrectChapterV2(CorrectChapter):
                                     task.cancel()
                             await asyncio.gather(*tasks, return_exceptions=True)
                             raise
-                        failure = next((err for _, err in outcomes if err is not None), None)
-                        if failure is not None:
-                            raise failure
+                        failures = [err for _, err in outcomes if err is not None]
+                        if failures:
+                            if len(failures) > 1:
+                                for idx, err in enumerate(failures, start=1):
+                                    logger.warning(
+                                        "Parallel correction review wave chunk failure %d/%d (book=%s, section=%s): %r",
+                                        idx,
+                                        len(failures),
+                                        command.book_id,
+                                        command.section_id,
+                                        err,
+                                    )
+                            raise failures[0]
                         checked += sum(count for count, _ in outcomes)
                 else:
                     for chunk in chunks:
@@ -2309,9 +2354,19 @@ class CorrectChapterV2(CorrectChapter):
                                 task.cancel()
                         await asyncio.gather(*tasks, return_exceptions=True)
                         raise
-                    failure = next((err for _, err in outcomes if err is not None), None)
-                    if failure is not None:
-                        raise failure
+                    failures = [err for _, err in outcomes if err is not None]
+                    if failures:
+                        if len(failures) > 1:
+                            for idx, err in enumerate(failures, start=1):
+                                logger.warning(
+                                    "Parallel correction propose wave chunk failure %d/%d (book=%s, section=%s): %r",
+                                    idx,
+                                    len(failures),
+                                    command.book_id,
+                                    command.section_id,
+                                    err,
+                                )
+                        raise failures[0]
                     checked += sum(count for count, _ in outcomes)
                 else:
                     for chunk in chunks:

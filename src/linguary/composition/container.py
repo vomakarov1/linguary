@@ -385,6 +385,7 @@ def build_application(
         pronunciation_variant = (
             None if conditions is None else conditions.payload.get('pronunciation_variant')
         )
+        english_help = bool(conditions and conditions.payload.get('english_help', False))
         conditions_id = None if conditions is None else conditions.id
         queue = task_queue if conditions is None else BoundTaskQueue(task_queue, book_conditions, conditions.id, task_id_factory)
         configured_client = ConfiguredLLMClient(candidate.llm)
@@ -448,6 +449,7 @@ def build_application(
             pronunciation_source=pronunciation_src,
             pronunciation_help_enabled=pronunciation_enabled,
             pronunciation_variant=pronunciation_variant,
+            english_help=english_help,
             settings=candidate, unit_of_work=unit_of_work,
             task_queue=queue, model=processing_client, content_plan_profile=profile, prompt_templates=templates,
             name_translation_policy=policy,
@@ -491,6 +493,7 @@ def build_application(
                 pronunciation_source=pronunciation_src,
                 pronunciation_help_enabled=pronunciation_enabled,
                 pronunciation_variant=pronunciation_variant,
+                english_help=english_help,
                 settings=candidate, unit_of_work=unit_of_work,
                 task_queue=queue, model=processing_client, content_plan_profile=profile, prompt_templates=templates,
                 name_translation_policy=policy,
@@ -535,8 +538,13 @@ def build_application(
     correction = CorrectionSequence(unit_of_work=unit_of_work, queue=task_queue,
         runtime_resolver=CorrectionRuntimeResolver(book_conditions, runtime_settings,
             limiter=rate_limiter, on_logged=on_logged, injected_client=llm_client),
-        validator_factory=lambda settings, conditions: _validator(replace(settings,
-            checks=check_settings_from_mapping(thaw(conditions.payload['checks'])))))
+        validator_factory=lambda settings, conditions: _validator(
+            replace(
+                settings,
+                checks=check_settings_from_mapping(thaw(conditions.payload['checks'])),
+            ),
+            english_help=bool(conditions.payload.get('english_help', False)),
+        ))
     quality_settings = replace(
         app_settings.llm,
         temperature=None,
@@ -693,8 +701,13 @@ def build_application(
         regeneration=regeneration,
         correction=correction,
         resolve_correction_candidate=ResolveCorrectionCandidate(unit_of_work=unit_of_work,
-            validator_factory=lambda conditions: _validator(replace(runtime_settings.current.settings,
-                checks=check_settings_from_mapping(thaw(conditions.payload['checks']))))),
+            validator_factory=lambda conditions: _validator(
+                replace(
+                    runtime_settings.current.settings,
+                    checks=check_settings_from_mapping(thaw(conditions.payload['checks'])),
+                ),
+                english_help=bool(conditions.payload.get('english_help', False)),
+            )),
         pause_book=PauseBook(unit_of_work=unit_of_work),
         resume_book=ResumeBook(
             unit_of_work=unit_of_work,
@@ -807,6 +820,7 @@ def _processing_sequence(
     pronunciation_source: PronunciationSource | None = None,
     pronunciation_help_enabled: bool = False,
     pronunciation_variant=None,
+    english_help: bool = False,
     name_translation_policy: NameTranslationPolicy | None = None,
 ) -> ChapterProcessingSequence:
     """Chapter processing with block group limit from settings (PRD § 10)."""
@@ -822,7 +836,7 @@ def _processing_sequence(
             pronunciation_help_enabled=pronunciation_help_enabled,
             pronunciation_variant=pronunciation_variant,
             retry_policy=RetryPolicy(max_attempts=settings.llm.max_attempts),
-            validator=_validator(settings),
+            validator=_validator(settings, english_help=english_help),
             max_unit_source_chars=settings.llm.max_unit_source_chars,
             max_unit_blocks=settings.llm.max_unit_blocks,
             context_builder=_context_builder(settings, content_plan_profile=content_plan_profile, prompt_templates=prompt_templates, name_translation_policy=name_translation_policy),
@@ -841,6 +855,7 @@ def _regeneration_sequence(
     pronunciation_source: PronunciationSource | None = None,
     pronunciation_help_enabled: bool = False,
     pronunciation_variant=None,
+    english_help: bool = False,
     name_translation_policy: NameTranslationPolicy | None = None,
 ) -> BlockRegenerationSequence:
     """Block regeneration with neighboring context (PRD § 13, § 21.5)."""
@@ -854,7 +869,7 @@ def _regeneration_sequence(
             pronunciation_help_enabled=pronunciation_help_enabled,
             pronunciation_variant=pronunciation_variant,
             retry_policy=RetryPolicy(max_attempts=settings.llm.max_attempts),
-            validator=_validator(settings),
+            validator=_validator(settings, english_help=english_help),
             context_builder=_context_builder(settings, content_plan_profile=content_plan_profile, prompt_templates=prompt_templates, name_translation_policy=name_translation_policy),
         ),
     )
@@ -907,7 +922,9 @@ def _context_builder(settings: AppSettings, *, content_plan_profile: str = "cont
     )
 
 
-def _validator(settings: AppSettings) -> TranslationResultValidator:
+def _validator(
+    settings: AppSettings, *, english_help: bool = False
+) -> TranslationResultValidator:
     """Processing result checks with settings thresholds (PRD § 15, ALG-04)."""
     checks = settings.checks
     return TranslationResultValidator(
@@ -916,6 +933,7 @@ def _validator(settings: AppSettings) -> TranslationResultValidator:
         repetition_ngram_size=checks.repetition_ngram_size,
         repetition_min_repeats=checks.repetition_min_repeats,
         spelling_checker=IpaDictSpellingChecker(),
+        english_help=english_help,
     )
 
 

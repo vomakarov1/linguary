@@ -431,6 +431,7 @@ def _load_retried_block_ids(
     *,
     correction_mode: str,
     section_id: str | None = None,
+    book_id: str | None = None,
 ) -> frozenset[str]:
     if correction_mode != "flagged_only":
         return frozenset()
@@ -439,9 +440,12 @@ def _load_retried_block_ids(
     if not callable(loader):
         return frozenset()
     try:
-        loaded = loader(run_id, section_id=section_id)
+        loaded = loader(run_id, section_id=section_id, book_id=book_id)
     except TypeError:
-        loaded = loader(run_id)
+        try:
+            loaded = loader(run_id, section_id=section_id)
+        except TypeError:
+            loaded = loader(run_id)
     return frozenset(loaded)
 
 
@@ -579,6 +583,7 @@ def _load_book_correction_inputs_state(
         run.id,
         correction_mode=correction_mode,
         section_id=section_id,
+        book_id=book_id,
     )
     return dict(
         run=run,
@@ -626,6 +631,7 @@ def correction_inputs(tx, book_id, section_id):
         run.id,
         correction_mode=correction_mode,
         section_id=section_id,
+        book_id=book_id,
     )
     return _section_correction_inputs(
         tx,
@@ -801,6 +807,8 @@ def is_flagged_for_correction(block: DocumentBlock, inputs: CorrectionInputs) ->
         if bool(getattr(result, "fragment_assistances", ())):
             return True
         if result.treatment is BlockTreatment.GLOSSARY_ONLY:
+            raw_source_lang = getattr(getattr(inputs, "document", None), "source_language", "")
+            source_lang = raw_source_lang.strip().lower() if isinstance(raw_source_lang, str) else ""
             conditions = getattr(inputs, "conditions", None)
             payload = getattr(conditions, "payload", None)
             raw_level = (
@@ -809,7 +817,7 @@ def is_flagged_for_correction(block: DocumentBlock, inputs: CorrectionInputs) ->
                 else getattr(conditions, "reader_level", None)
             )
             reader_level = str(raw_level).strip().lower() if isinstance(raw_level, str) else ""
-            if reader_level == "a2":
+            if source_lang == "en" and reader_level == "a2":
                 non_core = non_core_a2_words(
                     block.text,
                     known_names=_glossary_known_names_for(inputs),

@@ -501,6 +501,7 @@ def _status(args: argparse.Namespace) -> int:
         }
         sorted_by_status = dict(sorted(tasks_by_status.items()))
         title = overview.book.metadata.title
+        correction_mode = getattr(overview, "correction_mode", None)
         if getattr(args, "json_output", False):
             payload = {
                 "book_id": overview.book.id,
@@ -526,11 +527,15 @@ def _status(args: argparse.Namespace) -> int:
                 "awaiting_human": overview.pending_corrections,
                 "warnings": overview.warning_count,
             }
+            if isinstance(correction_mode, str) and correction_mode.strip():
+                payload["correction_mode"] = correction_mode
             print(json.dumps(payload, ensure_ascii=False))
             return 0
         print(f"Book: {overview.book.id}")
         print(f"Title: {title}")
         print(f"Status: {overview.book.status.value}")
+        if isinstance(correction_mode, str) and correction_mode.strip():
+            print(f"Correction mode: {correction_mode}")
         if overview.is_paused or overview.pause_requested:
             print(f"Paused: {overview.is_paused} (requested: {overview.pause_requested})")
         print(

@@ -909,3 +909,196 @@ class TestContentPlanNoteSourcesWithItalics:
             blocks={block.id: block},
             check_translated_excerpt=True,
         )
+
+
+class TestInlineItalicsGuardrailsAndP0Regression:
+    def test_missing_italics_warning_skipped_when_historical_or_english_help(self) -> None:
+        block = _make_block(
+            "Never say that again.",
+            inline_annotations=(InlineAnnotation(InlineAnnotationType.ITALIC, 0, 5),),
+        )
+        unit = _make_unit(block)
+        payload = TranslationResultResponse(
+            blocks=(
+                BlockResultResponse(
+                    source_block_id=block.id,
+                    treatment=BlockTreatment.TRANSLATE,
+                    translated_text="Никогда больше так не говори.",
+                ),
+            )
+        )
+
+        # historical=True skips _missing_italics_warning
+        hist_results = _validator().validate(
+            payload,
+            unit=unit,
+            target_language="ru",
+            note_id_factory=_note_ids(),
+            historical=True,
+        )
+        assert not any("курсив" in w.message.lower() for w in hist_results[0].warnings)
+
+        # english_help=True via validate() skips _missing_italics_warning
+        eh_results = _validator().validate(
+            payload,
+            unit=unit,
+            target_language="ru",
+            note_id_factory=_note_ids(),
+            english_help=True,
+        )
+        assert not any("курсив" in w.message.lower() for w in eh_results[0].warnings)
+
+        # english_help=True via validator __init__ skips _missing_italics_warning
+        eh_validator = TranslationResultValidator(
+            target_language_min_share=0.6,
+            language_check_min_length=5,
+            repetition_ngram_size=3,
+            repetition_min_repeats=3,
+            english_help=True,
+        )
+        eh_init_results = eh_validator.validate(
+            payload,
+            unit=unit,
+            target_language="ru",
+            note_id_factory=_note_ids(),
+        )
+        assert not any("курсив" in w.message.lower() for w in eh_init_results[0].warnings)
+
+    def test_invalid_inline_markup_is_splittable_failure_rule(self) -> None:
+        from linguary.adapters.db.work_state import _SPLITTABLE_FAILURE_RULES, _is_splittable_violation
+
+        assert "invalid_inline_markup" in _SPLITTABLE_FAILURE_RULES
+        assert _is_splittable_violation({"rule_code": "invalid_inline_markup"}) is True
+
+    @pytest.mark.asyncio
+    async def test_block_processing_v3_restore_strips_inline_italics_from_hints_and_notes(
+        self,
+    ) -> None:
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        from typing import Any, cast
+
+        from linguary.application.block_processing import TranslationCall
+        from linguary.application.context_builder import TranslationContext
+        from linguary.application.llm_dto import HelpEvidenceResponse
+        from linguary.application.ports.llm import LLMRequest, LLMResponse
+        from linguary.application.retry_policy import RetryPolicy
+        from linguary.application.validators.result import expectation_for_unit
+
+        source = "Never[^1] touch that cursed cauldron."
+        block = _make_block(
+            source,
+            inline_annotations=(
+                InlineAnnotation(InlineAnnotationType.ITALIC, 0, 5),
+                InlineAnnotation(
+                    InlineAnnotationType.FOOTNOTE_REFERENCE, 5, 9, target="#fn1"
+                ),
+            ),
+        )
+        unit = _make_unit(block)
+        plan = ContentPlan(
+            version=3,
+            profile="content-plan-v3",
+            difficulties=(
+                Difficulty(
+                    id="d1",
+                    owner_block_id=block.id,
+                    kind="wordplay",
+                    anchors=(SourceAnchor(block.id, 0, 5, "Never"),),
+                    priority="useful",
+                    help_kind="explanation",
+                    required_points=(RequiredPoint("p1", "Усиление запрета."),),
+                ),
+            ),
+        )
+        request = LLMRequest.for_translation(
+            instructions="Translate.",
+            input_text="Translate.",
+            block_aliases=(("b1", block.id),),
+        )
+        context = TranslationContext(
+            section_id=block.section_id,
+            unit_id=unit.id,
+            request=request,
+            block_ids_by_alias={"b1": block.id},
+            expectation=expectation_for_unit(unit, target_language="ru"),
+            content_plan=plan,
+        )
+        raw_payload = TranslationResultResponse(
+            blocks=(
+                BlockResultResponse(
+                    source_block_id="b1",
+                    treatment=BlockTreatment.TRANSLATE,
+                    translated_text="<i>Никогда</i>[^1] не трогай этот проклятый котёл.",
+                    glossary_hints=(
+                        GlossaryHintResponse(
+                            original="<i>Never</i>[^1]",
+                            translation="<i>никогда</i>",
+                            note="<i>сильный</i> запрет",
+                        ),
+                    ),
+                ),
+            ),
+            language_notes=(
+                LanguageNoteResponse(
+                    source_block_id="b1",
+                    original_excerpt="<i>Never</i>[^1] touch",
+                    note="Усиление запрета в предупреждении.",
+                    translated_excerpt="<i>Никогда</i>[^1] не трогай",
+                ),
+            ),
+            content_evidence=(
+                HelpEvidenceResponse(
+                    difficulty_id="d1",
+                    point_id="p1",
+                    artifact_kind="language_note.note",
+                    source_block_id="b1",
+                    artifact_index=0,
+                    body_excerpt="Усиление запрета в предупреждении.",
+                ),
+            ),
+        )
+
+        class _StubClient:
+            async def generate(self, request):
+                return LLMResponse(
+                    payload=raw_payload,
+                    raw_content="{}",
+                    provider="fake",
+                    model="fake-m",
+                )
+
+        class _StubUoW:
+            @contextmanager
+            def transaction(self):
+                yield SimpleNamespace(
+                    runs=SimpleNamespace(active_for_book=lambda _b: None),
+                    work=SimpleNamespace(result_bindings=lambda _r, block_ids=None: {}),
+                )
+
+        async def _noop_sleep(_seconds: float) -> None:
+            return None
+
+        call = TranslationCall(
+            unit_of_work=cast(Any, _StubUoW()),
+            llm_client=cast(Any, _StubClient()),
+            retry_policy=RetryPolicy(max_attempts=1),
+            validator=_validator(),
+            sleep=_noop_sleep,
+        )
+        res = await call.request(
+            context,
+            unit=unit,
+            target_language="ru",
+            note_ids=_note_ids(),
+            source_texts={block.id: source},
+        )
+        saved = res.results[0]
+        assert saved.translated_text == "<i>Никогда</i>[^1] не трогай этот проклятый котёл."
+        # Footnote marker [^1] preserved, but <i>/</i> NEVER restored into hints or notes!
+        assert saved.glossary_hints[0].original == "Never[^1]"
+        assert "<i>" not in saved.glossary_hints[0].original
+        assert saved.language_notes[0].original_excerpt == "Never[^1] touch"
+        assert saved.language_notes[0].translated_excerpt == "Никогда[^1] не трогай"
+        assert "<i>" not in saved.language_notes[0].original_excerpt
+        assert "<i>" not in (saved.language_notes[0].translated_excerpt or "")

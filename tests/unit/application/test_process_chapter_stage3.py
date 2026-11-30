@@ -54,7 +54,7 @@ def _seed_two_chapter_book(
     tmp_path: Path,
     *,
     ch2_block_count: int = 2,
-) -> tuple[SqlAlchemyUnitOfWork, CanonicalDocument, ProcessingRun, str]:
+) -> tuple[SqlAlchemyUnitOfWork, CanonicalDocument, ProcessingRun, str, str, Path]:
     db_path = tmp_path / "stage3_proc.db"
     apply_migrations(db_path)
     engine = create_database_engine(db_path)
@@ -392,3 +392,24 @@ async def test_process_chapter_and_regenerate_block_deterministically_pass_prior
     assert "Лексика, уже объяснённая в прошлых главах" in regen_prompt
     assert "cauldron" in regen_prompt and "mutter" in regen_prompt
     assert "broomstick" not in regen_prompt
+
+
+def test_process_chapter_rejects_invalid_max_unit_blocks(tmp_path: Path) -> None:
+    import pytest
+
+    uow, _, _, _, _, _ = _seed_two_chapter_book(tmp_path, ch2_block_count=1)
+    validator = TranslationResultValidator(
+        target_language_min_share=0.6,
+        language_check_min_length=25,
+        repetition_ngram_size=4,
+        repetition_min_repeats=3,
+    )
+    for bad in (0, -3, True, False):
+        with pytest.raises(ValueError, match="max_unit_blocks"):
+            ProcessChapter(
+                unit_of_work=uow,
+                llm_client=FakeLLMClient(),
+                retry_policy=RetryPolicy(max_attempts=1),
+                validator=validator,
+                max_unit_blocks=bad,  # type: ignore[arg-type]
+            )

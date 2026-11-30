@@ -30,6 +30,7 @@ _SPLITTABLE_FAILURE_RULES = frozenset(
         "response_domain",
         "domain_validation",
         "treatment_mismatch",
+        "invalid_inline_markup",
         "content_violation",
         "paragraph_count_mismatch",
         "extra_paragraphs",
@@ -2199,27 +2200,43 @@ class SqlAlchemyWorkRepository:
         self,
         run_id: str,
         section_id: str | None = None,
+        *,
+        book_id: str | None = None,
     ) -> frozenset[str]:
-        """Return block IDs from translation units that required retries (ordinal > 1) or scope splits."""
-        rows = self._session.scalars(
-            select(LLMAttemptRow).where(
+        """Return block IDs from active translation recovery roots that required retries or scope splits."""
+        stmt = (
+            select(LLMAttemptRow)
+            .join(RecoveryRootRow, RecoveryRootRow.id == LLMAttemptRow.root_id)
+            .where(
                 LLMAttemptRow.run_id == run_id,
                 LLMAttemptRow.root_id.is_not(None),
                 LLMAttemptRow.state != 'cancelled',
+                RecoveryRootRow.superseded_by.is_(None),
             )
-        ).all()
+        )
+        if book_id is not None:
+            stmt = stmt.where(LLMAttemptRow.book_id == book_id)
+        rows = self._session.scalars(stmt).all()
         root_ids: set[str] = set()
-        block_ids: set[str] = set()
+        attempts_by_scope: dict[tuple[str, str | None], list[LLMAttemptRow]] = {}
         for row in rows:
             ctx = row.context_json if isinstance(row.context_json, Mapping) else {}
             if ctx.get('stage') != 'translation_unit':
                 continue
-            if row.root_id is not None:
-                root_ids.add(row.root_id)
-            if row.ordinal > 1:
-                ordered = ctx.get('ordered_block_ids') or ()
-                if isinstance(ordered, (list, tuple)):
-                    block_ids.update(bid for bid in ordered if isinstance(bid, str))
+            if row.root_id is None:
+                continue
+            root_ids.add(row.root_id)
+            attempts_by_scope.setdefault((row.root_id, row.scope_id), []).append(row)
+
+        block_ids: set[str] = set()
+        failure_states = {'failed', 'rejected', 'unknown'}
+        for scope_rows in attempts_by_scope.values():
+            if len(scope_rows) > 1 or any(r.state in failure_states for r in scope_rows):
+                for r in scope_rows:
+                    ctx = r.context_json if isinstance(r.context_json, Mapping) else {}
+                    ordered = ctx.get('ordered_block_ids') or ()
+                    if isinstance(ordered, (list, tuple)):
+                        block_ids.update(bid for bid in ordered if isinstance(bid, str))
         if root_ids:
             root_id_list = sorted(root_ids)
             for offset in range(0, len(root_id_list), 500):

@@ -124,12 +124,14 @@ class TranslationResultValidator:
         repetition_ngram_size: int,
         repetition_min_repeats: int,
         spelling_checker: EnglishSpellingChecker | None = None,
+        english_help: bool = False,
     ) -> None:
         self._target_language_min_share = target_language_min_share
         self._language_check_min_length = language_check_min_length
         self._repetition_ngram_size = repetition_ngram_size
         self._repetition_min_repeats = repetition_min_repeats
         self._spelling_checker = spelling_checker
+        self._english_help = bool(english_help)
 
     def validate(
         self,
@@ -143,6 +145,7 @@ class TranslationResultValidator:
         mandatory_glossary: Sequence[GlossarySnapshotEntry] = (),
         covering_glossary: Sequence[GlossarySnapshotEntry] = (),
         historical: bool = False,
+        english_help: bool = False,
         validation_policy: str = "v1",
         protected_quotes: Sequence[str] = (),
         excluded_service_texts: Mapping[str, frozenset[str]] | None = None,
@@ -355,6 +358,7 @@ class TranslationResultValidator:
                         rule_code="glossary_hint_spelling",
                         safe_message="В словарной подсказке обнаружена ошибка английской орфографии",
                     )
+        effective_english_help = self._english_help or english_help
         results = tuple(
             self._result(
                 block,
@@ -365,6 +369,8 @@ class TranslationResultValidator:
                 covering_glossary=covering_glossary,
                 notes=normalized_payload.notes_for(block.source_block_id),
                 note_id_factory=note_id_factory,
+                historical=historical,
+                english_help=effective_english_help,
             )
             for block in normalized_payload.blocks
         )
@@ -382,6 +388,8 @@ class TranslationResultValidator:
         covering_glossary: Sequence[GlossarySnapshotEntry] = (),
         notes: Sequence[LanguageNoteResponse],
         note_id_factory: Callable[[], str],
+        historical: bool = False,
+        english_help: bool = False,
     ) -> BlockProcessingResult:
         """Result for a single block: treatment from plan, model texts, warnings.
 
@@ -438,6 +446,8 @@ class TranslationResultValidator:
                 target_language=target_language,
                 mandatory_glossary=mandatory_glossary,
                 covering_glossary=covering_glossary,
+                historical=historical,
+                english_help=english_help,
             ),
             segment_treatments=modes,
             segment_translations=segment_translations,
@@ -453,6 +463,8 @@ class TranslationResultValidator:
         target_language: str,
         mandatory_glossary: Sequence[GlossarySnapshotEntry],
         covering_glossary: Sequence[GlossarySnapshotEntry] = (),
+        historical: bool = False,
+        english_help: bool = False,
     ) -> tuple[ResultWarning, ...]:
         """Non-blocking warnings for a block result (PRD § 15)."""
         warnings: list[ResultWarning] = []
@@ -467,16 +479,17 @@ class TranslationResultValidator:
                 warnings.append(
                     ResultWarning(kind=ResultWarningKind.REPETITION, message=repetition)
                 )
-        item = next(
-            (unit_item for unit_item in unit.items if unit_item.block.id == block.source_block_id),
-            None,
-        )
-        if item is not None:
-            missing_italics = _missing_italics_warning(block, item=item)
-            if missing_italics is not None:
-                warnings.append(
-                    ResultWarning(kind=ResultWarningKind.QUALITY, message=missing_italics)
-                )
+        if not historical and not english_help:
+            item = next(
+                (unit_item for unit_item in unit.items if unit_item.block.id == block.source_block_id),
+                None,
+            )
+            if item is not None:
+                missing_italics = _missing_italics_warning(block, item=item)
+                if missing_italics is not None:
+                    warnings.append(
+                        ResultWarning(kind=ResultWarningKind.QUALITY, message=missing_italics)
+                    )
         single = replace(payload, blocks=(block,))
         for message in translation_quality_warnings(
             single,

@@ -314,10 +314,28 @@ def test_list_retried_block_ids_matches_retries_and_splits_and_filters_by_sectio
             )
         )
 
-        # 6. Section 2: s2-b1 retried on run_active -> INCLUDED for run_active & sec2
+        # 6. Section 2: s2-b1 retried on run_active (failed ordinal=1 -> accepted ordinal=2) -> INCLUDED
         r_s2, sc_s2 = _add_root_and_scope(
             tx, book_id=book_id, conditions_id=conditions.id, run_id=run_active.id,
             ordered_blocks=("s2-b1",),
+        )
+        tx.work.add_attempt(
+            CallAttempt(
+                id=_uid(),
+                book_id=book_id,
+                state="failed",
+                generation=1,
+                ordinal=1,
+                conditions_id=conditions.id,
+                run_id=run_active.id,
+                root_id=r_s2.id,
+                scope_id=sc_s2.id,
+                context={
+                    "schema_version": 1,
+                    "stage": "translation_unit",
+                    "ordered_block_ids": ["s2-b1"],
+                },
+            )
         )
         tx.work.add_attempt(
             CallAttempt(
@@ -347,6 +365,24 @@ def test_list_retried_block_ids_matches_retries_and_splits_and_filters_by_sectio
             CallAttempt(
                 id=_uid(),
                 book_id=book_id,
+                state="rejected",
+                generation=1,
+                ordinal=1,
+                conditions_id=conditions.id,
+                run_id=run_other.id,
+                root_id=r_other.id,
+                scope_id=sc_other.id,
+                context={
+                    "schema_version": 1,
+                    "stage": "translation_unit",
+                    "ordered_block_ids": ["s2-b2"],
+                },
+            )
+        )
+        tx.work.add_attempt(
+            CallAttempt(
+                id=_uid(),
+                book_id=book_id,
                 state="accepted",
                 generation=1,
                 ordinal=2,
@@ -362,13 +398,113 @@ def test_list_retried_block_ids_matches_retries_and_splits_and_filters_by_sectio
             )
         )
 
+        # 8. Section 2: s2-b3 had cancelled ordinal=1 followed by single accepted ordinal=2 -> NOT retried!
+        r_cancel_first, sc_cancel_first = _add_root_and_scope(
+            tx, book_id=book_id, conditions_id=conditions.id, run_id=run_active.id,
+            ordered_blocks=("s2-b3",),
+        )
+        tx.work.add_attempt(
+            CallAttempt(
+                id=_uid(),
+                book_id=book_id,
+                state="cancelled",
+                generation=1,
+                ordinal=1,
+                conditions_id=conditions.id,
+                run_id=run_active.id,
+                root_id=r_cancel_first.id,
+                scope_id=sc_cancel_first.id,
+                context={
+                    "schema_version": 1,
+                    "stage": "translation_unit",
+                    "ordered_block_ids": ["s2-b3"],
+                },
+            )
+        )
+        tx.work.add_attempt(
+            CallAttempt(
+                id=_uid(),
+                book_id=book_id,
+                state="accepted",
+                generation=1,
+                ordinal=2,
+                conditions_id=conditions.id,
+                run_id=run_active.id,
+                root_id=r_cancel_first.id,
+                scope_id=sc_cancel_first.id,
+                context={
+                    "schema_version": 1,
+                    "stage": "translation_unit",
+                    "ordered_block_ids": ["s2-b3"],
+                },
+            )
+        )
+
+        # 9. Section 2: s2-b4 had retries & split on a superseded root -> NOT included!
+        r_superseded, sc_superseded = _add_root_and_scope(
+            tx, book_id=book_id, conditions_id=conditions.id, run_id=run_active.id,
+            ordered_blocks=("s2-b4",),
+        )
+        r_successor, sc_successor = _add_root_and_scope(
+            tx, book_id=book_id, conditions_id=conditions.id, run_id=run_active.id,
+            ordered_blocks=("s2-b4",),
+        )
+        tx.work.add_attempt(
+            CallAttempt(
+                id=_uid(),
+                book_id=book_id,
+                state="failed",
+                generation=1,
+                ordinal=1,
+                conditions_id=conditions.id,
+                run_id=run_active.id,
+                root_id=r_superseded.id,
+                scope_id=sc_superseded.id,
+                context={
+                    "schema_version": 1,
+                    "stage": "translation_unit",
+                    "ordered_block_ids": ["s2-b4"],
+                },
+            )
+        )
+        tx.work.add_attempt(
+            CallAttempt(
+                id=_uid(),
+                book_id=book_id,
+                state="accepted",
+                generation=1,
+                ordinal=1,
+                conditions_id=conditions.id,
+                run_id=run_active.id,
+                root_id=r_successor.id,
+                scope_id=sc_successor.id,
+                context={
+                    "schema_version": 1,
+                    "stage": "translation_unit",
+                    "ordered_block_ids": ["s2-b4"],
+                },
+            )
+        )
+        from linguary.adapters.db.models import RecoveryRootRow
+
+        superseded_row = tx.work._session.get(RecoveryRootRow, r_superseded.id)
+        assert superseded_row is not None
+        superseded_row.superseded_by = r_successor.id
+        tx.work._session.flush()
+
     with unit_of_work.read_transaction() as tx:
         all_retried = tx.work.list_retried_block_ids(run_active.id)
-        sec1_retried = tx.work.list_retried_block_ids(run_active.id, section_id=sec1.id)
-        sec2_retried = tx.work.list_retried_block_ids(run_active.id, section_id=sec2.id)
-        other_retried = tx.work.list_retried_block_ids(run_other.id)
+        all_retried_by_book = tx.work.list_retried_block_ids(run_active.id, book_id=book_id)
+        wrong_book = tx.work.list_retried_block_ids(run_active.id, book_id="other-book")
+        sec1_retried = tx.work.list_retried_block_ids(run_active.id, section_id=sec1.id, book_id=book_id)
+        sec2_retried = tx.work.list_retried_block_ids(run_active.id, section_id=sec2.id, book_id=book_id)
+        other_retried = tx.work.list_retried_block_ids(run_other.id, book_id=book_id)
 
     assert all_retried == frozenset({"s1-b2", "s1-b3", "s1-b4", "s2-b1"})
+    assert all_retried_by_book == all_retried
+    assert wrong_book == frozenset()
+    assert "s2-b3" not in all_retried
+    assert "s2-b4" not in all_retried
     assert other_retried == frozenset({"s2-b2"})
 
     sec1_block_ids = frozenset(b.id for b in sec1.ordered_blocks)

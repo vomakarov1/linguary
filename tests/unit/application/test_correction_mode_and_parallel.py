@@ -1560,3 +1560,883 @@ async def test_correction_sequence_run_task_with_legacy_v1_snapshot_does_not_rai
     assert called_with["max_request_bytes"] == 84_000
     assert called_with["max_concurrent_chunks"] >= 1
     assert called_with["command"] == CorrectChapterCommand(task.book_id, task.scope_id, task.id)
+
+
+# ---------------------------------------------------------------------------
+# 8. QA-P2.1: Additional is_flagged_for_correction edge cases
+# ---------------------------------------------------------------------------
+
+
+def test_is_flagged_for_correction_paragraph_stanzas_critical_anchor_and_a2_boundaries():
+    section = make_analysis_section(
+        texts=(
+            # b0..b3: 4-line PARAGRAPH verse stanza (NOT BlockType.POEM) -> criterion #3
+            "Oh, you may not think I am pretty,",
+            "But do not judge on what you see,",
+            "I will eat myself if you can find",
+            "A smarter hat than me.",
+            # b4: owner of critical vocabulary difficulty, b5: non-owner anchor of same difficulty -> criterion #4
+            "The ancient cloak gleamed softly in the dark.",
+            "Its silver hem trailed across the stone floor.",
+            # b6: GLOSSARY_ONLY with exactly 2 non-core A2 words -> NOT flagged (< 3)
+            "He bewildered reluctantly.",
+            # b7: GLOSSARY_ONLY with 3 non-core A2 words -> flagged for en+a2, NOT for b2 or non-en
+            "He bewildered reluctantly consequently.",
+        )
+    )
+    doc_en = make_analysis_document((section,))
+    doc_fr = replace(doc_en, source_language="fr")
+    b = section.blocks
+
+    plan = TreatmentPlan.of_treatments(
+        section.id,
+        tuple(
+            (
+                blk.id,
+                BlockTreatment.GLOSSARY_ONLY if idx in (6, 7) else BlockTreatment.TRANSLATE,
+            )
+            for idx, blk in enumerate(b)
+        ),
+    )
+    content_plan = ContentPlan(
+        version=3,
+        profile="content-plan-v3",
+        difficulties=(
+            Difficulty(
+                id="diff-crit-vocab",
+                anchors=(
+                    SourceAnchor(block_id=b[4].id, start=4, end=17, quote="ancient cloak"),
+                    SourceAnchor(block_id=b[5].id, start=4, end=14, quote="silver hem"),
+                ),
+                owner_block_id=b[4].id,
+                kind="vocabulary",
+                priority="critical",
+                help_kind="lexical_hint",
+                required_points=(RequiredPoint(id="p1", description="Древний плащ"),),
+            ),
+        ),
+    )
+    analysis = ChapterAnalysis.create(
+        id="an-edge",
+        section_id=section.id,
+        treatment_plan=plan,
+        translation_instructions="",
+        chapter_summary="",
+        expected_block_ids=tuple(blk.id for blk in b),
+        content_plan=content_plan,
+    )
+    run = ProcessingRun(
+        id=_uid(),
+        book_id=doc_en.id,
+        status=ProcessingRunStatus.ACTIVE,
+        glossary_snapshot=GlossarySnapshot(),
+        llm_settings_snapshot=LLMSettingsSnapshot(provider="openai_compatible", model="gpt-test"),
+    )
+    snap = _v2_snapshot()
+    results = {
+        blk.id: (
+            BlockProcessingResult(
+                block_id=blk.id,
+                treatment=BlockTreatment.GLOSSARY_ONLY,
+                translated_text=None,
+                glossary_hints=(GlossaryHint(original="bewildered", translation="озадаченный"),),
+            )
+            if idx in (6, 7)
+            else BlockProcessingResult(
+                block_id=blk.id,
+                treatment=BlockTreatment.TRANSLATE,
+                translated_text=f"Перевод {idx}.",
+            )
+        )
+        for idx, blk in enumerate(b)
+    }
+    bindings = {blk.id: {"book_id": doc_en.id} for blk in b}
+
+    def _make_inputs(doc: CanonicalDocument, reader_level: str) -> CorrectionInputs:
+        cond = BookConditions(
+            id=_uid(),
+            book_id=doc.id,
+            revision=1,
+            payload={
+                "schema_version": 1,
+                "reader_level": reader_level,
+                "english_help": False,
+                "versions": {"validators": 3},
+            },
+            created_at=datetime.now(UTC),
+        )
+        return CorrectionInputs(
+            document=doc,
+            section=section,
+            analysis=analysis,
+            run=run,
+            conditions=cond,
+            snapshot=snap,
+            blocks=b,
+            results=results,
+            bindings=bindings,
+            input_generations={blk.id: 1 for blk in b},
+            correction_mode="flagged_only",
+        )
+
+    inputs_en_a2 = _make_inputs(doc_en, "a2")
+    # 1. PARAGRAPH stanza lines b[0..3] flagged despite BlockType.PARAGRAPH
+    for idx in range(4):
+        assert b[idx].type is BlockType.PARAGRAPH
+        assert is_flagged_for_correction(b[idx], inputs_en_a2) is True
+    # 2. priority="critical" (kind="vocabulary") flags BOTH owner b[4] and non-owner anchor b[5]
+    assert is_flagged_for_correction(b[4], inputs_en_a2) is True
+    assert is_flagged_for_correction(b[5], inputs_en_a2) is True
+    # 3. len(non_core) == 2 is NOT flagged
+    assert is_flagged_for_correction(b[6], inputs_en_a2) is False
+    # 4. len(non_core) == 3 IS flagged for en + a2
+    assert is_flagged_for_correction(b[7], inputs_en_a2) is True
+    # 5. reader_level="b2" is NOT flagged for GLOSSARY_ONLY #5c
+    inputs_en_b2 = _make_inputs(doc_en, "b2")
+    assert is_flagged_for_correction(b[7], inputs_en_b2) is False
+    # 6. Non-English book (source_language="fr") with reader_level="a2" is NOT flagged for #5c
+    inputs_fr_a2 = _make_inputs(doc_fr, "a2")
+    assert is_flagged_for_correction(b[7], inputs_fr_a2) is False
+
+
+# ---------------------------------------------------------------------------
+# 9. P0-1 regression on CorrectChapter._candidates + QA-P1.3 italic escalation
+# ---------------------------------------------------------------------------
+
+
+def test_correct_chapter_candidates_strips_inline_italics_on_restore_and_preserves_note_id():
+    from linguary.application.correction_dto import ChapterCorrectionResponse, CorrectedBlockResponse
+    from linguary.application.llm_dto import GlossaryHintResponse, LanguageNoteResponse
+    from linguary.application.use_cases.correct_chapter import CorrectChapter
+    from linguary.domain import InlineAnnotation, InlineAnnotationType, LanguageNote
+
+    source = "Never touch that old cauldron."
+    blk = DocumentBlock.create(
+        document_id="book-1",
+        section_id="sec-p0",
+        type=BlockType.PARAGRAPH,
+        order=0,
+        text=source,
+        source_reference=SourceReference("ch1.xhtml", "/body/p[1]"),
+        inline_annotations=(InlineAnnotation(InlineAnnotationType.ITALIC, 0, 5),),
+    )
+    section = DocumentSection(
+        id="sec-p0",
+        document_id="book-1",
+        order=0,
+        title="Chapter 1",
+        source_resource_path="ch1.xhtml",
+        blocks=(blk,),
+    )
+    doc = make_analysis_document((section,))
+    plan = TreatmentPlan.of_treatments(section.id, ((blk.id, BlockTreatment.TRANSLATE),))
+    analysis = ChapterAnalysis.create(
+        id="an-p0",
+        section_id=section.id,
+        treatment_plan=plan,
+        translation_instructions="",
+        chapter_summary="",
+        expected_block_ids=(blk.id,),
+    )
+    conditions = BookConditions(
+        id=_uid(),
+        book_id=doc.id,
+        revision=1,
+        payload={"schema_version": 1, "versions": {"validators": 3}},
+        created_at=datetime.now(UTC),
+    )
+    run = ProcessingRun(
+        id=_uid(),
+        book_id=doc.id,
+        status=ProcessingRunStatus.ACTIVE,
+        glossary_snapshot=GlossarySnapshot(),
+        llm_settings_snapshot=LLMSettingsSnapshot(provider="openai_compatible", model="gpt-test"),
+    )
+    store = _MiniMemoryStore(doc, analysis, conditions=conditions)
+    store.runs[run.id] = run
+    prev = BlockProcessingResult(
+        block_id=blk.id,
+        treatment=BlockTreatment.TRANSLATE,
+        translated_text="Никогда не трогай этот старый котёл.",
+        glossary_hints=(GlossaryHint(original="Never", translation="никогда"),),
+        language_notes=(
+            LanguageNote(
+                id="ln-ch01-007",
+                block_id=blk.id,
+                original_excerpt="Never touch",
+                note="Эмфатический запрет.",
+                translated_excerpt="Никогда не трогай",
+            ),
+        ),
+    )
+    snap = _v2_snapshot()
+    inputs = CorrectionInputs(
+        document=doc,
+        section=section,
+        analysis=analysis,
+        run=run,
+        conditions=conditions,
+        snapshot=snap,
+        blocks=(blk,),
+        results={blk.id: prev},
+        bindings={blk.id: {"book_id": doc.id}},
+        input_generations={blk.id: 1},
+    )
+    response = ChapterCorrectionResponse(
+        blocks=(
+            CorrectedBlockResponse(
+                block_id=blk.id,
+                translated_text="<i>Никогда</i> не трогай этот старый котёл.",
+                glossary_hints=(
+                    GlossaryHintResponse(
+                        original="<i>Never</i>",
+                        translation="<i>никогда</i>",
+                        note="<i>усиление</i>",
+                    ),
+                ),
+                language_notes=(
+                    LanguageNoteResponse(
+                        source_block_id=blk.id,
+                        original_excerpt="<i>Never</i> touch",
+                        note="Эмфатический запрет в диалоге.",
+                        translated_excerpt="<i>Никогда</i> не трогай",
+                    ),
+                ),
+            ),
+        )
+    )
+    handler = CorrectChapter(
+        unit_of_work=store,
+        llm_client=SimpleNamespace(),
+        snapshot=snap,
+        validator=make_validator(),
+    )
+    with store.transaction() as tx:
+        candidates = handler._candidates(tx, inputs, response)
+    assert len(candidates) == 1
+    cand = candidates[0]
+    assert cand.translated_text == "<i>Никогда</i> не трогай этот старый котёл."
+    assert cand.glossary_hints[0].original == "Never"
+    assert "<i>" not in cand.glossary_hints[0].original
+    # Existing note ID ln-ch01-007 preserved via strip_inline_italics matching, and <i> stripped!
+    assert cand.language_notes[0].id == "ln-ch01-007"
+    assert cand.language_notes[0].original_excerpt == "Never touch"
+    assert cand.language_notes[0].translated_excerpt == "Никогда не трогай"
+    assert "<i>" not in cand.language_notes[0].original_excerpt
+    assert "<i>" not in (cand.language_notes[0].translated_excerpt or "")
+
+
+@pytest.mark.asyncio
+async def test_missing_italics_warning_escalates_in_flagged_only_and_correction_restores_italics():
+    from linguary.application.correction_dto import CorrectionIssue, ProposedBlockResponse
+    from linguary.application.llm_dto import BlockResultResponse, TranslationResultResponse
+    from linguary.domain import InlineAnnotation, InlineAnnotationType, TranslationUnit
+
+    blk_italic = DocumentBlock.create(
+        document_id="book-1",
+        section_id="sec-it",
+        type=BlockType.PARAGRAPH,
+        order=0,
+        text="Never say that again.",
+        source_reference=SourceReference("ch1.xhtml", "/body/p[1]"),
+        inline_annotations=(InlineAnnotation(InlineAnnotationType.ITALIC, 0, 5),),
+    )
+    blk_plain = DocumentBlock.create(
+        document_id="book-1",
+        section_id="sec-it",
+        type=BlockType.PARAGRAPH,
+        order=1,
+        text="The door closed quietly.",
+        source_reference=SourceReference("ch1.xhtml", "/body/p[2]"),
+    )
+    section = DocumentSection(
+        id="sec-it",
+        document_id="book-1",
+        order=0,
+        title="Chapter 1",
+        source_resource_path="ch1.xhtml",
+        blocks=(blk_italic, blk_plain),
+    )
+    doc = make_analysis_document((section,))
+    plan = TreatmentPlan.of_treatments(
+        section.id,
+        ((blk_italic.id, BlockTreatment.TRANSLATE), (blk_plain.id, BlockTreatment.TRANSLATE)),
+    )
+    analysis = ChapterAnalysis.create(
+        id="an-it",
+        section_id=section.id,
+        treatment_plan=plan,
+        translation_instructions="",
+        chapter_summary="",
+        expected_block_ids=(blk_italic.id, blk_plain.id),
+    )
+    snap = _v2_snapshot()
+    conditions = BookConditions(
+        id=_uid(),
+        book_id=doc.id,
+        revision=1,
+        payload={"schema_version": 1, "versions": {"validators": 3}},
+        created_at=datetime.now(UTC),
+    )
+    run = ProcessingRun(
+        id=_uid(),
+        book_id=doc.id,
+        status=ProcessingRunStatus.ACTIVE,
+        glossary_snapshot=GlossarySnapshot(),
+        llm_settings_snapshot=LLMSettingsSnapshot(provider="openai_compatible", model="gpt-test"),
+    )
+    validator = make_validator()
+    unit = TranslationUnit.of_blocks(id="u-it", blocks=(blk_italic, blk_plain), plan=plan)
+    # Step 1: initial translation drops <i> on blk_italic -> validator emits missing-italics warning
+    initial_results = validator.validate(
+        TranslationResultResponse(
+            blocks=(
+                BlockResultResponse(
+                    source_block_id=blk_italic.id,
+                    treatment=BlockTreatment.TRANSLATE,
+                    translated_text="Никогда больше так не говори.",
+                ),
+                BlockResultResponse(
+                    source_block_id=blk_plain.id,
+                    treatment=BlockTreatment.TRANSLATE,
+                    translated_text="Дверь тихо закрылась.",
+                ),
+            )
+        ),
+        unit=unit,
+        target_language="ru",
+        note_id_factory=lambda: "ln-ch01-001",
+    )
+    assert any("курсив" in w.message.lower() for w in initial_results[0].warnings)
+    assert initial_results[1].warnings == ()
+
+    store = _MiniMemoryStore(doc, analysis, conditions=conditions)
+    store.runs[run.id] = run
+    with store.transaction() as tx:
+        tx.work.bind(
+            "run",
+            run.id,
+            book_id=doc.id,
+            conditions_id=conditions.id,
+            payload={
+                "schema_version": 1,
+                "correction_mode": "flagged_only",
+                "correction": snap.to_payload(),
+            },
+        )
+        tx.results.replace_results(run.id, initial_results)
+        for blk in (blk_italic, blk_plain):
+            tx.work.bind(
+                "result",
+                f"{run.id}:{blk.id}",
+                book_id=doc.id,
+                conditions_id=conditions.id,
+                attempt_id=_uid(),
+                artifact_revision_id=_uid(),
+                payload={"schema_version": 1},
+            )
+        tasks = reconcile_corrections(tx, doc.id)
+        assert len(tasks) == 1
+        task = replace(tasks[0], status=TaskStatus.RUNNING, attempts=1)
+        tx.tasks.save(task)
+
+    propose_blocks_seen: list[tuple[str, ...]] = []
+
+    class _ItalicFixClient:
+        async def generate(self, request):
+            _record_validated_attempt(store, request, task)
+            if request.stage.value == "chapter_correction":
+                propose_blocks_seen.append(request.ordered_block_ids)
+                return LLMResponse(
+                    payload=ChapterCorrectionV2Response(
+                        blocks=(
+                            ProposedBlockResponse(
+                                block_id=blk_italic.id,
+                                translated_text="<i>Никогда</i> больше так не говори.",
+                                issues=(
+                                    CorrectionIssue(
+                                        field_path="translated_text",
+                                        source_quote="Never",
+                                        current_evidence=CurrentQuoteEvidence(
+                                            field_path="translated_text",
+                                            quote="Никогда",
+                                        ),
+                                        problem="Потерян курсив оригинала на слове Never.",
+                                        minimal_fix_reason="Вернуть тег <i>…</i>.",
+                                    ),
+                                ),
+                            ),
+                        )
+                    ),
+                    model=snap.model,
+                    provider="openai_compatible",
+                    raw_content="{}",
+                    call_context=request.call_context,
+                )
+            return LLMResponse(
+                payload=ChapterCorrectionReviewResponse(
+                    candidates=tuple(
+                        CorrectionVerdict(
+                            candidate_id=cid,
+                            proposal_sha256=sha,
+                            verdict="confirmed",
+                            error_supported=True,
+                            evidence_valid=True,
+                            minimal=True,
+                            no_semantic_loss=True,
+                            reason="Курсив восстановлен корректно.",
+                        )
+                        for cid, sha in request.correction_candidate_refs
+                    )
+                ),
+                model=snap.model,
+                provider="openai_compatible",
+                raw_content="{}",
+                call_context=request.call_context,
+            )
+
+    handler = CorrectChapterV2(
+        unit_of_work=store,
+        llm_client=_ItalicFixClient(),
+        snapshot=snap,
+        validator=validator,
+    )
+    await handler(CorrectChapterCommand(doc.id, section.id, task.id))
+    # Only blk_italic was escalated in flagged_only (blk_plain was skipped)!
+    assert propose_blocks_seen == [(blk_italic.id,)]
+    fixed = store.results[(run.id, blk_italic.id)]
+    assert fixed.translated_text == "<i>Никогда</i> больше так не говори."
+    assert fixed.warnings == ()
+
+
+# ---------------------------------------------------------------------------
+# 10. QA-P1.1 & S3-P2-2: Parallel review barrier happy-path, cancel, same group_id, multi-error logging
+# ---------------------------------------------------------------------------
+
+
+def _seed_review_candidate_group(
+    store: _MiniMemoryStore,
+    doc: CanonicalDocument,
+    section: DocumentSection,
+    run: ProcessingRun,
+    task: ProcessingTask,
+    *,
+    group_id: str,
+    candidate_blocks: tuple[DocumentBlock, ...],
+    unchanged_block_ids: tuple[str, ...],
+) -> tuple[CorrectionCandidate, ...]:
+    with store.transaction() as tx:
+        inputs = correction_inputs(tx, doc.id, section.id)
+        assert inputs is not None
+        tx.work.add_attempt(
+            CallAttempt(
+                id=group_id,
+                book_id=doc.id,
+                state="accepted",
+                conditions_id=inputs.conditions.id,
+                run_id=run.id,
+                task_id=task.id,
+                context={
+                    "schema_version": 1,
+                    "stage": "chapter_correction",
+                    "ordered_block_ids": [blk.id for blk in candidate_blocks] + list(unchanged_block_ids),
+                },
+            )
+        )
+        cands: list[CorrectionCandidate] = []
+        for blk in candidate_blocks:
+            old_res = inputs.results[blk.id]
+            new_text = (old_res.translated_text or "").replace("старое", "исправленное")
+            new_res = replace(old_res, translated_text=new_text)
+            payload = json.loads(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "book_id": doc.id,
+                        "run_id": run.id,
+                        "conditions_id": inputs.conditions.id,
+                        "section_id": section.id,
+                        "block_id": blk.id,
+                        "input_sha256": inputs.checksums[blk.id],
+                        "input_generation": inputs.input_generations[blk.id],
+                        "group_id": group_id,
+                        "proposal_attempt_id": group_id,
+                        "context_sha256": inputs.context_sha256,
+                        "source_binding": inputs.bindings[blk.id],
+                        "original": {"text": blk.text},
+                        "current_result": asdict(old_res),
+                        "result": asdict(new_res),
+                        "proposal": {
+                            "block_id": blk.id,
+                            "status": "proposed",
+                            "translated_text": new_text,
+                            "glossary_hints": [],
+                            "language_notes": [],
+                            "issues": [
+                                {
+                                    "field_path": "translated_text",
+                                    "source_quote": "Sentence",
+                                    "current_evidence": {
+                                        "kind": "quote",
+                                        "field_path": "translated_text",
+                                        "quote": "старое",
+                                    },
+                                    "problem": "Точность",
+                                    "minimal_fix_reason": "Минимальная правка",
+                                }
+                            ],
+                        },
+                        "evidence_valid": True,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            cid = _uid()
+            cands.append(
+                CorrectionCandidate(
+                    cid,
+                    doc.id,
+                    run.id,
+                    inputs.conditions.id,
+                    section.id,
+                    blk.id,
+                    inputs.checksums[blk.id],
+                    inputs.input_generations[blk.id],
+                    canonical_sha(payload),
+                    payload,
+                    group_id,
+                    group_id,
+                )
+            )
+        tx.work.add_correction_candidates(cands)
+        tx.work.bind(
+            "correction_group",
+            group_id,
+            book_id=doc.id,
+            conditions_id=inputs.conditions.id,
+            attempt_id=group_id,
+            payload={
+                "schema_version": 1,
+                "run_id": run.id,
+                "section_id": section.id,
+                "manifest": inputs.manifest,
+                "block_ids": [blk.id for blk in candidate_blocks] + list(unchanged_block_ids),
+                "unchanged_block_ids": list(unchanged_block_ids),
+                "candidate_ids": [c.candidate_id for c in cands],
+            },
+        )
+    return tuple(cands)
+
+
+@pytest.mark.asyncio
+async def test_parallel_review_wave_barrier_happy_path_commits_second_chunk_after_manifest_changes():
+    # 10 blocks; chunk 1 = (b[0],), chunk 2 = (b[7],) -> disjoint (>2 apart), same wave!
+    store, doc, section, run, snap, task = _build_parallel_v2_harness(num_blocks=10, max_chars=45)
+    b = section.blocks
+    _seed_review_candidate_group(
+        store, doc, section, run, task,
+        group_id=_uid(), candidate_blocks=(b[0],), unchanged_block_ids=(b[1].id,),
+    )
+    _seed_review_candidate_group(
+        store, doc, section, run, task,
+        group_id=_uid(), candidate_blocks=(b[7],), unchanged_block_ids=(b[8].id,),
+    )
+
+    in_flight = 0
+    max_in_flight = 0
+    both_started = asyncio.Event()
+    chunk1_committed = asyncio.Event()
+
+    class _BarrierReviewClient:
+        async def generate(self, request):
+            nonlocal in_flight, max_in_flight
+            if request.stage.value == "chapter_correction_review":
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                if in_flight >= 2:
+                    both_started.set()
+                try:
+                    await asyncio.wait_for(both_started.wait(), timeout=2.0)
+                    # Delay chunk 2 until chunk 1 has ALREADY committed and mutated current.manifest!
+                    if b[7].id in request.ordered_block_ids:
+                        await asyncio.wait_for(chunk1_committed.wait(), timeout=2.0)
+                        assert "исправленное" in store.results[(run.id, b[0].id)].translated_text
+                    _record_validated_attempt(store, request, task)
+                    return LLMResponse(
+                        payload=ChapterCorrectionReviewResponse(
+                            candidates=tuple(
+                                CorrectionVerdict(
+                                    candidate_id=cid,
+                                    proposal_sha256=sha,
+                                    verdict="confirmed",
+                                    error_supported=True,
+                                    evidence_valid=True,
+                                    minimal=True,
+                                    no_semantic_loss=True,
+                                    reason="Ок",
+                                )
+                                for cid, sha in request.correction_candidate_refs
+                            )
+                        ),
+                        model=snap.model,
+                        provider="openai_compatible",
+                        raw_content="{}",
+                        call_context=request.call_context,
+                    )
+                finally:
+                    in_flight -= 1
+            # Propose remaining blocks as unchanged
+            _record_validated_attempt(store, request, task)
+            return LLMResponse(
+                payload=ChapterCorrectionV2Response(
+                    blocks=tuple(UnchangedBlockResponse(block_id=bid) for bid in request.ordered_block_ids)
+                ),
+                model=snap.model,
+                provider="openai_compatible",
+                raw_content="{}",
+                call_context=request.call_context,
+            )
+
+    # Hook store._tx to set chunk1_committed right after b[0] is replaced in results
+    orig_tx = store._tx
+
+    def _watching_tx():
+        tx = orig_tx()
+        orig_rr = tx.results.replace_results
+
+        def _wrapped_rr(run_id, results):
+            orig_rr(run_id, results)
+            if any(r.block_id == b[0].id for r in results):
+                chunk1_committed.set()
+
+        tx.results.replace_results = _wrapped_rr
+        return tx
+
+    store._tx = _watching_tx  # type: ignore[method-assign]
+    handler = CorrectChapterV2(
+        unit_of_work=store,
+        llm_client=_BarrierReviewClient(),
+        snapshot=snap,
+        validator=make_validator(),
+        max_concurrent_chunks=4,
+    )
+    await handler(CorrectChapterCommand(doc.id, section.id, task.id))
+
+    assert max_in_flight == 2
+    assert chunk1_committed.is_set()
+    assert "исправленное" in store.results[(run.id, b[0].id)].translated_text
+    assert "исправленное" in store.results[(run.id, b[7].id)].translated_text
+    with store.transaction() as tx:
+        assert correction_coverage_complete(tx, doc.id) is True
+
+
+@pytest.mark.asyncio
+async def test_parallel_review_wave_propagates_external_cancellation():
+    store, doc, section, run, snap, task = _build_parallel_v2_harness(num_blocks=10, max_chars=45)
+    b = section.blocks
+    _seed_review_candidate_group(
+        store, doc, section, run, task,
+        group_id=_uid(), candidate_blocks=(b[0],), unchanged_block_ids=(),
+    )
+    _seed_review_candidate_group(
+        store, doc, section, run, task,
+        group_id=_uid(), candidate_blocks=(b[7],), unchanged_block_ids=(),
+    )
+
+    both_started = asyncio.Event()
+    started = 0
+    cancelled = 0
+
+    class _BlockingReviewClient:
+        async def generate(self, request):
+            nonlocal started, cancelled
+            started += 1
+            if started >= 2:
+                both_started.set()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                cancelled += 1
+                raise
+
+    handler = CorrectChapterV2(
+        unit_of_work=store,
+        llm_client=_BlockingReviewClient(),
+        snapshot=snap,
+        validator=make_validator(),
+        max_concurrent_chunks=4,
+    )
+    run_task = asyncio.create_task(handler(CorrectChapterCommand(doc.id, section.id, task.id)))
+    await asyncio.wait_for(both_started.wait(), timeout=2.0)
+    run_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run_task
+    assert cancelled >= 2
+
+
+@pytest.mark.asyncio
+async def test_parallel_review_two_chunks_from_same_group_id_writes_unchanged_checks_on_last_commit():
+    store, doc, section, run, snap, task = _build_parallel_v2_harness(num_blocks=10, max_chars=45)
+    b = section.blocks
+    shared_gid = _uid()
+    # Both b[0] and b[7] belong to the SAME group_id, with unchanged b[3] disjoint from both!
+    _seed_review_candidate_group(
+        store, doc, section, run, task,
+        group_id=shared_gid,
+        candidate_blocks=(b[0], b[7]),
+        unchanged_block_ids=(b[3].id,),
+    )
+
+    in_flight = 0
+    max_in_flight = 0
+    both_started = asyncio.Event()
+    chunk1_committed = asyncio.Event()
+    unchanged_present_after_first = None
+
+    class _SharedGroupReviewClient:
+        async def generate(self, request):
+            nonlocal in_flight, max_in_flight
+            if request.stage.value == "chapter_correction_review":
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                if in_flight >= 2:
+                    both_started.set()
+                try:
+                    await asyncio.wait_for(both_started.wait(), timeout=2.0)
+                    if b[7].id in request.ordered_block_ids:
+                        await asyncio.wait_for(chunk1_committed.wait(), timeout=2.0)
+                    _record_validated_attempt(store, request, task)
+                    return LLMResponse(
+                        payload=ChapterCorrectionReviewResponse(
+                            candidates=tuple(
+                                CorrectionVerdict(
+                                    candidate_id=cid,
+                                    proposal_sha256=sha,
+                                    verdict="confirmed",
+                                    error_supported=True,
+                                    evidence_valid=True,
+                                    minimal=True,
+                                    no_semantic_loss=True,
+                                    reason="Ок",
+                                )
+                                for cid, sha in request.correction_candidate_refs
+                            )
+                        ),
+                        model=snap.model,
+                        provider="openai_compatible",
+                        raw_content="{}",
+                        call_context=request.call_context,
+                    )
+                finally:
+                    in_flight -= 1
+            _record_validated_attempt(store, request, task)
+            return LLMResponse(
+                payload=ChapterCorrectionV2Response(
+                    blocks=tuple(UnchangedBlockResponse(block_id=bid) for bid in request.ordered_block_ids)
+                ),
+                model=snap.model,
+                provider="openai_compatible",
+                raw_content="{}",
+                call_context=request.call_context,
+            )
+
+    orig_tx = store._tx
+
+    def _watching_tx():
+        tx = orig_tx()
+        orig_rcc = tx.work.replace_correction_checks
+
+        def _wrapped_rcc(run_id, section_id, checks):
+            nonlocal unchanged_present_after_first
+            orig_rcc(run_id, section_id, checks)
+            if any(c.block_id == b[0].id for c in checks) and not chunk1_committed.is_set():
+                unchanged_present_after_first = any(
+                    c.block_id == b[3].id and c.basis == "unchanged"
+                    for c in store.checks.get((run_id, section_id), {}).values()
+                )
+                chunk1_committed.set()
+
+        tx.work.replace_correction_checks = _wrapped_rcc
+        return tx
+
+    store._tx = _watching_tx  # type: ignore[method-assign]
+    handler = CorrectChapterV2(
+        unit_of_work=store,
+        llm_client=_SharedGroupReviewClient(),
+        snapshot=snap,
+        validator=make_validator(),
+        max_concurrent_chunks=4,
+    )
+    await handler(CorrectChapterCommand(doc.id, section.id, task.id))
+
+    assert max_in_flight == 2
+    # After chunk 1 commits, b[7] is still awaiting_review so unchanged b[3] is NOT checked yet.
+    assert unchanged_present_after_first is False
+    # After chunk 2 commits, b[3] gets its unchanged check from shared_gid!
+    with store.transaction() as tx:
+        checks_by_block = {c.block_id: c for c in tx.work.correction_checks(run.id, section.id)}
+        assert checks_by_block[b[3].id].basis == "unchanged"
+        assert checks_by_block[b[3].id].attempt_id == shared_gid
+        assert checks_by_block[b[0].id].basis == "confirmed"
+        assert checks_by_block[b[7].id].basis == "confirmed"
+        assert correction_coverage_complete(tx, doc.id) is True
+
+
+@pytest.mark.asyncio
+async def test_parallel_propose_and_review_log_all_chunk_failures_when_multiple_fail(
+    caplog: pytest.LogCaptureFixture,
+):
+    import logging
+
+    # 1. Propose wave with 2 failing chunks logs both warnings
+    store_p, doc_p, section_p, _run_p, snap_p, task_p = _build_parallel_v2_harness(
+        num_blocks=2, max_chars=45
+    )
+
+    class _AllFailClient:
+        def __init__(self, prefix: str) -> None:
+            self._prefix = prefix
+            self._n = 0
+
+        async def generate(self, request):
+            self._n += 1
+            raise LLMProviderError(f"{self._prefix}-{self._n}")
+
+    caplog.set_level(logging.WARNING, logger="linguary.application.use_cases.correct_chapter")
+    handler_p = CorrectChapterV2(
+        unit_of_work=store_p,
+        llm_client=_AllFailClient("propose-err"),
+        snapshot=snap_p,
+        validator=make_validator(),
+        max_concurrent_chunks=4,
+    )
+    with pytest.raises(LLMProviderError, match="propose-err-1"):
+        await handler_p(CorrectChapterCommand(doc_p.id, section_p.id, task_p.id))
+    assert any("propose-err-1" in rec.message for rec in caplog.records)
+    assert any("propose-err-2" in rec.message for rec in caplog.records)
+
+    # 2. Review wave with 2 failing chunks logs both warnings
+    caplog.clear()
+    store_r, doc_r, section_r, run_r, snap_r, task_r = _build_parallel_v2_harness(
+        num_blocks=10, max_chars=45
+    )
+    br = section_r.blocks
+    _seed_review_candidate_group(
+        store_r, doc_r, section_r, run_r, task_r,
+        group_id=_uid(), candidate_blocks=(br[0],), unchanged_block_ids=(),
+    )
+    _seed_review_candidate_group(
+        store_r, doc_r, section_r, run_r, task_r,
+        group_id=_uid(), candidate_blocks=(br[7],), unchanged_block_ids=(),
+    )
+    handler_r = CorrectChapterV2(
+        unit_of_work=store_r,
+        llm_client=_AllFailClient("review-err"),
+        snapshot=snap_r,
+        validator=make_validator(),
+        max_concurrent_chunks=4,
+    )
+    with pytest.raises(LLMProviderError, match="review-err-1"):
+        await handler_r(CorrectChapterCommand(doc_r.id, section_r.id, task_r.id))
+    assert any("review-err-1" in rec.message for rec in caplog.records)
+    assert any("review-err-2" in rec.message for rec in caplog.records)

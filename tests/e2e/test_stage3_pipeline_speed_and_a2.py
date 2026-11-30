@@ -18,12 +18,14 @@ from linguary.adapters.config.settings import (
     ReadingSettings,
     StorageSettings,
 )
+from linguary.adapters.epub.writer import verify_exported_epub
 from linguary.adapters.llm import FakeLLMClient, FakeReply
 from linguary.adapters.validation import Py3LangidDetector
 from linguary.application.correction import correction_inputs
 from linguary.application.correction_dto import parse_correction_snapshot
 from linguary.application.illustration_source import IllustrationSource
 from linguary.application.ports.llm import LLMResponseKind
+from linguary.application.translation_units import DEFAULT_MAX_UNIT_BLOCKS
 from linguary.application.use_cases.approve_glossary import StartProcessingCommand
 from linguary.application.use_cases.export_book import ExportBookCommand
 from linguary.application.use_cases.register_book import RegisterBookCommand
@@ -466,6 +468,7 @@ async def test_e2e_stage3_pipeline_flagged_only_and_off_with_italics_and_footnot
     assert len(direct_refs) >= 1
     assert any((el.attrib.get("href") or "").endswith("#fn1") for el in direct_refs)
     assert all(el.find("x:a", ns) is None for el in italic_nodes)
+    assert verify_exported_epub(epub_flagged) == ()
 
     # Now run with correction_mode="off": 0 correction LLM calls, still reaches READY_TO_EXPORT and exports valid EPUB.
     epub_off, llm_off, _ = await _run_full_pipeline(
@@ -473,6 +476,7 @@ async def test_e2e_stage3_pipeline_flagged_only_and_off_with_italics_and_footnot
     )
     assert llm_off.correction_calls == 0
     assert epub_off.is_file()
+    assert verify_exported_epub(epub_off) == ()
 
 
 async def test_e2e_stage3_legacy_sqlite_backward_compatibility(tmp_path: Path) -> None:
@@ -572,12 +576,20 @@ async def test_e2e_stage3_legacy_sqlite_backward_compatibility(tmp_path: Path) -
             assert cond is not None
             legacy_cond_payload = thaw(cond.payload)
             legacy_cond_payload["checks"].pop("extract_scene_visual_facts", None)
+            legacy_cond_payload["llm_parameters"].pop("max_unit_blocks", None)
             # Update the existing conditions row in place via SQLAlchemy session to simulate an untouched old DB.
             from linguary.adapters.db.models import BookConditionsRow
 
             row = tx.work._session.get(BookConditionsRow, cond.id)
             assert row is not None
             row.payload_json = legacy_cond_payload
+
+        with app.unit_of_work.read_transaction() as tx:
+            legacy_cond = tx.work.latest_conditions("book-legacy")
+            assert legacy_cond is not None
+        resolved_legacy_settings = app.book_runtime.settings_for(legacy_cond)
+        assert DEFAULT_MAX_UNIT_BLOCKS == 16
+        assert resolved_legacy_settings.llm.max_unit_blocks == DEFAULT_MAX_UNIT_BLOCKS
 
         # IllustrationSource.snapshot() MUST stay ready=True on this pre-Stage-3 DB!
         source = IllustrationSource(

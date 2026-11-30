@@ -215,3 +215,123 @@ async def test_container_start_processing_and_auto_start_resolve_correction_mode
             assert "correction" not in payload
     finally:
         await app_auto.aclose()
+
+
+def test_cli_status_reports_correction_mode_in_text_and_json(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from linguary.application.book_overview import BookOverview, BookProgress
+    from linguary.cli.app import _status
+
+    book = BookRecord(
+        id="book-st",
+        metadata=BookMetadata(title="Status Book", authors=("Author",)),
+        source_language="en",
+        target_language="ru",
+        status=BookStatus.PROCESSING,
+        source_epub_path="/tmp/status.epub",
+        created_at=datetime.now(UTC),
+    )
+    overview = BookOverview(
+        book=book,
+        progress=BookProgress(
+            total_sections=1,
+            analyzed_sections=1,
+            planned_blocks=10,
+            processed_blocks=5,
+            pending_tasks=0,
+            running_tasks=1,
+            failures=(),
+        ),
+        correction_mode="flagged_only",
+    )
+
+    class _StubApp:
+        class _UoW:
+            @contextmanager
+            def read_transaction(self):
+                yield SimpleNamespace(tasks=SimpleNamespace(list_for_book=lambda _bid: ()))
+
+        unit_of_work = _UoW()
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setattr("linguary.cli.app._application", lambda _args: _StubApp())
+    monkeypatch.setattr("linguary.cli.app.book_overview", lambda _uow, _bid: overview)
+
+    parser = _parser()
+    text_args = parser.parse_args(["status", "book-st"])
+    assert _status(text_args) == 0
+    text_out = capsys.readouterr().out
+    assert "Correction mode: flagged_only" in text_out
+
+    json_args = parser.parse_args(["status", "book-st", "--json"])
+    assert _status(json_args) == 0
+    json_payload = json.loads(capsys.readouterr().out)
+    assert json_payload["correction_mode"] == "flagged_only"
+
+
+@pytest.mark.asyncio
+async def test_web_process_route_accepts_optional_correction_mode_without_breaking_default() -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from linguary.web.dependencies import get_application
+    from linguary.web.routes.processing import router
+
+    seen_calls: list[tuple[str, str | None]] = []
+
+    class _StubWebApp:
+        class _UoW:
+            @contextmanager
+            def transaction(self):
+                yield SimpleNamespace(work=SimpleNamespace(set_book_paused=lambda *_a: None))
+
+        unit_of_work = _UoW()
+
+        class _Processing:
+            async def start(self, _book_id: str):
+                return ()
+
+        processing = _Processing()
+
+        def start_processing(self, *, correction_mode: str | None = None):
+            seen_calls.append(("start_processing", correction_mode))
+
+            def _call(cmd: StartProcessingCommand):
+                return SimpleNamespace(id=f"run-{cmd.book_id}", book_id=cmd.book_id)
+
+            return _call
+
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_application] = lambda: _StubWebApp()
+    client = TestClient(app)
+
+    # 1. Default (empty body) preserves existing behavior -> calls start_processing() with no override
+    resp_default = client.post("/books/b1/process")
+    assert resp_default.status_code == 202
+    assert seen_calls[-1] == ("start_processing", None)
+
+    # 2. JSON body with explicit correction_mode
+    resp_json = client.post("/books/b1/process", json={"correction_mode": "flagged_only"})
+    assert resp_json.status_code == 202
+    assert seen_calls[-1] == ("start_processing", "flagged_only")
+
+    # 3. Form body with explicit correction_mode
+    resp_form = client.post("/books/b1/process", data={"correction_mode": "off"})
+    assert resp_form.status_code == 202
+    assert seen_calls[-1] == ("start_processing", "off")
+
+    # 4. Invalid correction_mode rejected with 422
+    resp_bad = client.post("/books/b1/process", json={"correction_mode": "partial"})
+    assert resp_bad.status_code == 422

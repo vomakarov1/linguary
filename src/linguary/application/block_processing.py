@@ -49,11 +49,13 @@ from linguary.application.translation_policy import (
     TranslationPolicyUnavailable,
     validation_policy_level,
 )
+from linguary.application.layout.notes import vocabulary_dedup_key
 from linguary.application.reader_text import ReaderTextPolicy, record_reader_warnings, source_quote_fragments
 from linguary.application.validators import TranslationResultValidator
 from linguary.application.validators.content_plan import resolve_content_coverage, resolve_response_evidence, validate_content_coverage
 from linguary.domain.book_conditions import WorkStateError
 from linguary.domain.content_plan import ContentEvidence
+from linguary.domain.inline_markup import strip_inline_italics
 from linguary.domain.llm_log import Violation
 from linguary.domain import (
     LLMCallStage,
@@ -61,6 +63,7 @@ from linguary.domain import (
     BookEvent,
     BookStatus,
     CanonicalDocument,
+    ChapterAnalysis,
     DocumentSection,
     ErrorType,
     GlossarySnapshot,
@@ -353,23 +356,33 @@ class TranslationCall:
                         )
                     else:
                         effective_glossary = resolved_glossary.mandatory_entries
-                results = self._validator.validate(
-                    mapped,
-                    unit=unit,
-                    target_language=target_language,
+                validate_kwargs: dict[str, Any] = {
+                    "unit": unit,
+                    "target_language": target_language,
                     # In-memory ids only. save() replaces them when chapter_num is set.
-                    note_id_factory=note_ids,
-                    truncated=response.truncated,
-                    expectation=context.expectation,
-                    mandatory_glossary=effective_glossary,
-                    covering_glossary=(
+                    "note_id_factory": note_ids,
+                    "truncated": response.truncated,
+                    "expectation": context.expectation,
+                    "mandatory_glossary": effective_glossary,
+                    "covering_glossary": (
                         () if resolved_glossary is None else resolved_glossary.entries
                     ),
-                    validation_policy=validation_policy,
-                    protected_quotes=() if unit is None else source_quote_fragments(
+                    "validation_policy": validation_policy,
+                    "protected_quotes": () if unit is None else source_quote_fragments(
                         item.block.text for item in unit.items
                     ),
-                )
+                }
+                if _accepts_keyword(self._validator.validate, "english_help"):
+                    validate_kwargs["english_help"] = bool(
+                        (
+                            loaded_conditions.payload.get("english_help")
+                            if loaded_conditions is not None
+                            and isinstance(loaded_conditions.payload, Mapping)
+                            else False
+                        )
+                        or request.contract_version == 4
+                    )
+                results = self._validator.validate(mapped, **validate_kwargs)
                 conditions = None
                 call_context = getattr(response, 'call_context', None) or getattr(request, 'call_context', None)
                 if call_context is not None:
@@ -401,9 +414,22 @@ class TranslationCall:
                     restored = []
                     for result in results:
                         raw = next(block for block in mapped.blocks if block.source_block_id == result.block_id)
-                        hints = tuple(replace(hint, original=source.original) for hint, source in zip(result.glossary_hints, raw.glossary_hints, strict=True))
-                        notes = tuple(replace(note, original_excerpt=source.original_excerpt, translated_excerpt=source.translated_excerpt)
-                            for note, source in zip(result.language_notes, mapped.notes_for(result.block_id), strict=True))
+                        hints = tuple(
+                            replace(hint, original=strip_inline_italics(source.original))
+                            for hint, source in zip(result.glossary_hints, raw.glossary_hints, strict=True)
+                        )
+                        notes = tuple(
+                            replace(
+                                note,
+                                original_excerpt=strip_inline_italics(source.original_excerpt),
+                                translated_excerpt=(
+                                    strip_inline_italics(source.translated_excerpt)
+                                    if source.translated_excerpt is not None
+                                    else None
+                                ),
+                            )
+                            for note, source in zip(result.language_notes, mapped.notes_for(result.block_id), strict=True)
+                        )
                         restored.append(replace(result, glossary_hints=hints, language_notes=notes))
                     checked_results = []
                     for restored_result in restored:
@@ -1545,6 +1571,47 @@ def _worded_for_the_model(error: Exception, context: TranslationContext) -> Exce
     )
 
 
+def prior_glossed_lemmas_from_analyses(
+    document: CanonicalDocument,
+    section: DocumentSection,
+    all_analyses: Sequence[ChapterAnalysis],
+) -> frozenset[str]:
+    """Deterministically collect normalized vocabulary lemmas from all earlier story chapters."""
+    is_non_story = getattr(
+        document,
+        "is_non_story_section",
+        getattr(document, "is_front_matter", lambda _s: False),
+    )
+    ordered_sections = getattr(document, "ordered_sections", document.sections)
+    prior_section_ids = {
+        other.id
+        for other in ordered_sections
+        if other.order < section.order
+        and not is_non_story(other)
+        and not getattr(other, "is_notes_only", False)
+    }
+    if not prior_section_ids:
+        return frozenset()
+    lemmas: set[str] = set()
+    for chapter in all_analyses:
+        if chapter.section_id not in prior_section_ids:
+            continue
+        for entry in chapter.before_you_read:
+            key = vocabulary_dedup_key(entry.expression)
+            if key:
+                lemmas.add(key)
+        plan = chapter.content_plan
+        if plan is not None:
+            for difficulty in plan.difficulties:
+                if difficulty.kind != "vocabulary":
+                    continue
+                for anchor in difficulty.anchors:
+                    key = vocabulary_dedup_key(anchor.quote)
+                    if key:
+                        lemmas.add(key)
+    return frozenset(lemmas)
+
+
 __all__ = [
     "BlockProcessingError",
     "Sleep",
@@ -1556,6 +1623,7 @@ __all__ = [
     "note_chapter_number",
     "note_id_factory",
     "note_numbering_from_binding",
+    "prior_glossed_lemmas_from_analyses",
     "run_note_numbering",
     "total_usage",
 ]
