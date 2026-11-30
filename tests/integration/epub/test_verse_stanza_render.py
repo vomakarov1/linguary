@@ -268,3 +268,258 @@ def test_render_verse_stanza_skips_preserve_opaque_and_does_not_mix_quote_and_pa
         assert "Second verse line" not in "".join(div.itertext())
     opaque_p = next(el for el in root.iter() if el.get("id") == "l2")
     assert _local(opaque_p) == "p"
+
+
+def _export_poem_lines(
+    tmp_path: Path,
+    name: str,
+    lines: list[str],
+    *,
+    translations: list[str] | None = None,
+    notes_by_index: dict[int, tuple[NumberedNote, ...]] | None = None,
+) -> tuple[Path, list[etree._Element]]:
+    source_epub = tmp_path / f"{name}.epub"
+    body_html = "\n".join(
+        f'<p id="line-{idx + 1}">{line}</p>' for idx, line in enumerate(lines)
+    )
+    chapter_xhtml = xhtml_document(
+        f"<h1>Chapter 1</h1>\n<p id='intro'>Intro line.</p>\n{body_html}\n<p id='outro'>Outro line.</p>",
+        title="Chapter 1",
+    )
+    build_epub(
+        source_epub,
+        title=f"Verse {name}",
+        documents={"ch1.xhtml": chapter_xhtml},
+        toc=(("ch1.xhtml", "Chapter 1"),),
+    )
+    read = EbookLibEpubReader().read(
+        EpubReadRequest(book_id=f"book-{name}", source_path=str(source_epub), target_language="ru")
+    )
+    document = read.document
+    section = document.ordered_sections[0]
+    line_ids = {f"line-{idx + 1}" for idx in range(len(lines))}
+    updated_blocks: list[DocumentBlock] = []
+    poem_blocks: list[DocumentBlock] = []
+    for block in section.ordered_blocks:
+        if block.source_reference.element_id in line_ids:
+            pb = replace(block, type=BlockType.POEM)
+            updated_blocks.append(pb)
+            poem_blocks.append(pb)
+        else:
+            updated_blocks.append(block)
+    section = replace(section, blocks=tuple(updated_blocks))
+    document = replace(document, sections=(section,))
+
+    units: dict[str, tuple[LayoutUnit, ...]] = {}
+    results: dict[str, BlockProcessingResult] = {}
+    for idx, pb in enumerate(poem_blocks):
+        tr = translations[idx] if translations is not None else f"Строка перевода {idx + 1}"
+        units[pb.id] = (
+            LayoutUnit(
+                block_id=pb.id,
+                start=0,
+                end=len(pb.text),
+                translation=tr,
+                speaker=None,
+                notes=(notes_by_index or {}).get(idx, ()),
+                continues=False,
+                ends_paragraph=True,
+                lines=True,
+            ),
+        )
+        results[pb.id] = BlockProcessingResult(
+            block_id=pb.id,
+            treatment=BlockTreatment.TRANSLATE if tr else BlockTreatment.READ_AS_IS,
+            translated_text=tr,
+        )
+    layout = BookLayout(
+        chapters={
+            section.id: ChapterLayout(
+                section_id=section.id,
+                number=1,
+                units=units,
+                who_is_who=(),
+                review=(),
+            )
+        },
+        legend=(),
+        ipa_key=(),
+        who_is_who=(),
+        features=LayoutFeatures(
+            has_translation=True,
+            has_notes=bool(notes_by_index),
+            labels=frozenset(),
+            has_ipa=False,
+            has_poems=True,
+            has_speakers=False,
+            sections=frozenset(),
+        ),
+    )
+    out_epub = tmp_path / f"{name}_out.epub"
+    EpubExportWriter().write(
+        EpubWriteRequest(
+            document=document,
+            source_epub_path=str(source_epub),
+            target_path=str(out_epub),
+            block_results=results,
+            layout=layout,
+        )
+    )
+    assert verify_exported_epub(str(out_epub)) == ()
+    root = _read_chapter_xml(out_epub)
+    poem_divs = [
+        el
+        for el in root.iter()
+        if _local(el) == "div" and "lg-poem" in (el.get("class") or "").split()
+    ]
+    return out_epub, poem_divs
+
+
+def _chunk_line_counts(poem_divs: list[etree._Element]) -> list[int]:
+    counts: list[int] = []
+    for div in poem_divs:
+        src = next(
+            el for el in div if _local(el) == "p" and "lg-src" in (el.get("class") or "").split()
+        )
+        counts.append(1 + sum(1 for el in src.iter() if _local(el) == "br"))
+    return counts
+
+
+def test_chunk_verse_stanza_12_line_hogwarts_song_splits_on_quatrains(tmp_path: Path) -> None:
+    """12-line song in outer single quotes splits on quatrain boundaries (4+4+4 or 8+4), never 6+6."""
+    lines = [
+        "‘Hogwarts, Hogwarts, Hoggy Warty Hogwarts,",
+        "Teach us something please,",
+        "Whether we be old and bald",
+        "Or young with scabby knees,",
+        "Our heads could do with filling",
+        "With some interesting stuff,",
+        "For now they’re bare and full of air,",
+        "Dead flies and bits of fluff,",
+        "So teach us things worth knowing,",
+        "Bring back what we’ve forgot,",
+        "Just do your best, we’ll do the rest,",
+        "And learn until our brains all rot.’",
+    ]
+    notes_by_index = {
+        0: (NumberedNote(1, _note("Hoggy", "поросячий", 26)),),
+        3: (NumberedNote(1, _note("knees", "колени", 25)),),
+        8: (NumberedNote(1, _note("knowing", "знание", 32)),),
+        11: (NumberedNote(1, _note("rot", "гнить", 35)),),
+    }
+    # Put italic tags in translation to ensure chunking ignores translation markup.
+    translations = [f"<i>Перевод строки {i + 1},</i>" for i in range(12)]
+    _, poem_divs = _export_poem_lines(
+        tmp_path,
+        "hogwarts12",
+        lines,
+        translations=translations,
+        notes_by_index=notes_by_index,
+    )
+    counts = _chunk_line_counts(poem_divs)
+    assert counts in ([4, 4, 4], [8, 4], [4, 8])
+    assert counts != [6, 6]
+
+    # All 12 line anchors preserved across chunks.
+    all_ids = {el.get("id") for div in poem_divs for el in div.iter() if el.get("id")}
+    assert {f"line-{i}" for i in range(1, 13)} <= all_ids
+
+    # lg-cont on chunks 2..m, lg-end only on last chunk.
+    for idx, div in enumerate(poem_divs):
+        classes = set((div.get("class") or "").split())
+        assert ("lg-cont" in classes) is (idx > 0)
+        assert ("lg-end" in classes) is (idx == len(poem_divs) - 1)
+        # Notes renumbered 1..k inside each chunk.
+        src = next(el for el in div if _local(el) == "p" and "lg-src" in (el.get("class") or "").split())
+        refs = [el for el in src.iter() if _local(el) == "a" and "lg-ref" in (el.get("class") or "").split()]
+        assert ["".join(ref.itertext()) for ref in refs] == [str(n) for n in range(1, len(refs) + 1)]
+
+
+def test_chunk_verse_stanza_16_line_riddle_with_colon_splits_8_plus_8(tmp_path: Path) -> None:
+    """16-line Snape-style riddle ending line 8 with ':' splits symmetrically 8+8."""
+    lines = [
+        "Danger lies before you, while safety lies behind,",
+        "Two of us will help you, whichever you would find,",
+        "One among us seven will let you move ahead,",
+        "Another will transport the drinker back instead,",
+        "Two among our number hold only nettle wine,",
+        "Three of us are killers, waiting hidden in line.",
+        "Choose, unless you wish to stay here for evermore,",
+        "To help you in your choice, we give you these clues four:",
+        "First, however slyly the poison tries to hide",
+        "You will always find some on nettle wine’s left side;",
+        "Second, different are those who stand at either end,",
+        "But if you would move onwards, neither is your friend;",
+        "Third, as you see clearly, all are different size,",
+        "Neither dwarf nor giant holds death in their insides;",
+        "Fourth, the second left and the second on the right",
+        "Are twins once you taste them, though different at first sight.",
+    ]
+    _, poem_divs = _export_poem_lines(tmp_path, "riddle16", lines)
+    assert _chunk_line_counts(poem_divs) == [8, 8]
+    all_ids = {el.get("id") for div in poem_divs for el in div.iter() if el.get("id")}
+    assert {f"line-{i}" for i in range(1, 17)} <= all_ids
+
+
+def test_chunk_verse_stanza_32_line_sorting_hat_song_splits_on_quatrains(tmp_path: Path) -> None:
+    """32-line Sorting Hat song in outer quotes splits cleanly on quatrain boundaries (4 or 8 lines)."""
+    lines: list[str] = []
+    for stanza_idx in range(8):
+        prefix = "‘" if stanza_idx == 0 else ""
+        suffix = "’" if stanza_idx == 7 else ""
+        lines.extend(
+            [
+                f"{prefix}Stanza {stanza_idx + 1} first line here,",
+                f"Stanza {stanza_idx + 1} second line there,",
+                f"Stanza {stanza_idx + 1} third line near,",
+                f"Stanza {stanza_idx + 1} closes clear.{suffix}",
+            ]
+        )
+    _, poem_divs = _export_poem_lines(tmp_path, "hat32", lines)
+    counts = _chunk_line_counts(poem_divs)
+    assert sum(counts) == 32
+    assert all(count in (4, 8) for count in counts)
+    all_ids = {el.get("id") for div in poem_divs for el in div.iter() if el.get("id")}
+    assert {f"line-{i}" for i in range(1, 33)} <= all_ids
+
+
+def test_chunk_verse_stanza_computes_lg_unit_long_per_chunk(tmp_path: Path) -> None:
+    """lg-unit-long is computed from each chunk's own visual volume, not the whole stanza."""
+    lines = [
+        "First line of the opening verse,",
+        "Second line of the opening verse,",
+        "Third line of the opening verse,",
+        "Fourth line of the opening verse.",
+        "Fifth line of the middle verse,",
+        "Sixth line of the middle verse,",
+        "Seventh line of the middle verse,",
+        "Eighth line of the middle verse.",
+        "Short one,",
+        "Short two,",
+        "Short three,",
+        "Short four.",
+    ]
+    translations = [
+        "Первая строка стиха,",
+        "Вторая строка стиха,",
+        "Третья строка стиха,",
+        "Четвёртая строка стиха.",
+        "Пятая строка стиха,",
+        "Шестая строка стиха,",
+        "Седьмая строка стиха,",
+        "Восьмая строка стиха.",
+        None,
+        None,
+        None,
+        None,
+    ]
+    _, poem_divs = _export_poem_lines(
+        tmp_path,
+        "per_chunk_long",
+        lines,
+        translations=translations,  # type: ignore[arg-type]
+    )
+    assert _chunk_line_counts(poem_divs) == [8, 4]
+    assert "lg-unit-long" in (poem_divs[0].get("class") or "").split()
+    assert "lg-unit-long" not in (poem_divs[-1].get("class") or "").split()
+

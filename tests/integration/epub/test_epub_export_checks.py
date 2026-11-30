@@ -177,3 +177,25 @@ def test_file_that_is_not_an_archive_is_detected(
     book.write_bytes(payload)
 
     assert kinds(book) == {ExportCheckKind.CONTAINER}
+
+
+def test_missing_metadata_record_file_is_detected(tmp_path: Path) -> None:
+    """A local file referenced by OPF `<link rel="record">` must exist in the archive."""
+    import zipfile
+
+    book = build_book(tmp_path / "record-base.epub")
+    broken = tmp_path / "record-missing.epub"
+    with zipfile.ZipFile(book, "r") as src, zipfile.ZipFile(broken, "w") as dst:
+        for info in src.infolist():
+            data = src.read(info.filename)
+            if info.filename.endswith("content.opf"):
+                text = data.decode("utf-8").replace(
+                    "</metadata>",
+                    '<link rel="record" href="linguary/pronunciation-sources.json" '
+                    'media-type="application/json"/></metadata>',
+                )
+                data = text.encode("utf-8")
+            dst.writestr(info, data)
+
+    assert ExportCheckKind.RESOURCE in kinds(broken)
+

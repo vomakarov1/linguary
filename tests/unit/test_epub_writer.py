@@ -1117,9 +1117,10 @@ def test_meaningful_part_divider_renders_layout_help_without_chapter_front_or_re
     assert "linguary-before-you-read" not in part3_html
     part3_units = part3_section.xpath("./x:div[contains(@class, 'lg-unit')]", namespaces=ns)
     assert len(part3_units) == 2
-    assert part3_units[0].xpath(".//x:p[@class='lg-tr']", namespaces=ns) == []
-    tr_nodes = part3_units[1].xpath(".//x:p[@class='lg-tr']", namespaces=ns)
+    assert part3_units[0].xpath(".//x:p[contains(@class, 'lg-tr')]", namespaces=ns) == []
+    tr_nodes = part3_units[1].xpath(".//x:p[contains(@class, 'lg-tr')]", namespaces=ns)
     assert len(tr_nodes) == 1
+    assert "lg-heading-tr" in (tr_nodes[0].get("class") or "").split()
     assert tr_nodes[0].text == "Страна потерянных вещей"
 
     # 3. Story chapter 1 keeps number 1 (note id ln-ch01-001) and does not recap the part divider.
@@ -2100,4 +2101,561 @@ def test_pronunciation_sources_json_filters_to_layout_visible_ipa(tmp_path) -> N
     bundle_no_layout = pronunciation_notice_bundle(req_no_layout)
     assert bundle_no_layout is not None
     assert len(bundle_no_layout.entries) == len(rare_words) + 1
+
+
+def test_chapter_heading_order_with_vignettes_and_aside_previously(tmp_path) -> None:
+    """Chapter puts leading headings (+ vignettes) before lg-front/aside.linguary-previously, but not standalone images."""
+    from linguary.adapters.epub.writer import (
+        _XHTML_NAMESPACE,
+        _ExportWarnings,
+        _OpaqueSource,
+        _render_chapters,
+    )
+    from linguary.application.layout.book import BookLayout, ChapterLayout
+    from linguary.application.layout.legend import LayoutFeatures
+    from linguary.domain import LearningMaterial
+
+    def _img(sec_id: str, bid: str, order: int, src: str) -> DocumentBlock:
+        return DocumentBlock(
+            id=bid,
+            section_id=sec_id,
+            type=BlockType.IMAGE,
+            order=order,
+            text="",
+            source_reference=SourceReference(f"{sec_id}.xhtml", f"/body/img[{order + 1}]"),
+            attributes={"src": src, "alt": ""},
+        )
+
+    sec1 = DocumentSection(
+        id="sec-1",
+        document_id="book-vig",
+        title="Chapter One",
+        order=0,
+        source_resource_path="ch1.xhtml",
+        blocks=(
+            _block("sec-1", "c1-h", "Chapter One", BlockType.HEADING, 0),
+            _block("sec-1", "c1-p", "Opening.", BlockType.PARAGRAPH, 1),
+        ),
+    )
+    # Case A: [IMAGE(vignette), HEADING, HEADING, PARAGRAPH]
+    sec2 = DocumentSection(
+        id="sec-2",
+        document_id="book-vig",
+        title="Chapter Two",
+        order=1,
+        source_resource_path="ch2.xhtml",
+        blocks=(
+            _img("sec-2", "c2-img", 0, "vig.png"),
+            _block("sec-2", "c2-h1", "CHAPTER TWO", BlockType.HEADING, 1),
+            _block("sec-2", "c2-h2", "The Vanishing Glass", BlockType.HEADING, 2),
+            _block("sec-2", "c2-p", "Nearly ten years had passed.", BlockType.PARAGRAPH, 3),
+        ),
+    )
+    # Case B: [HEADING, IMAGE(divider), HEADING, PARAGRAPH]
+    sec3 = DocumentSection(
+        id="sec-3",
+        document_id="book-vig",
+        title="Chapter Three",
+        order=2,
+        source_resource_path="ch3.xhtml",
+        blocks=(
+            _block("sec-3", "c3-h1", "CHAPTER THREE", BlockType.HEADING, 0),
+            _img("sec-3", "c3-img", 1, "div.png"),
+            _block("sec-3", "c3-h2", "The Letters from No One", BlockType.HEADING, 2),
+            _block("sec-3", "c3-p", "The escape of the boa constrictor.", BlockType.PARAGRAPH, 3),
+        ),
+    )
+    # Case C: [IMAGE(story illustration), PARAGRAPH] (no leading heading)
+    sec4 = DocumentSection(
+        id="sec-4",
+        document_id="book-vig",
+        title="Chapter Four",
+        order=3,
+        source_resource_path="ch4.xhtml",
+        blocks=(
+            _img("sec-4", "c4-img", 0, "scene.png"),
+            _block("sec-4", "c4-p", "Boom. They knocked again.", BlockType.PARAGRAPH, 1),
+        ),
+    )
+    doc = CanonicalDocument(
+        id="book-vig",
+        metadata=BookMetadata(title="Vignette Book"),
+        source_language="en",
+        target_language="ru",
+        sections=(sec1, sec2, sec3, sec4),
+    )
+    materials = {
+        sec.id: LearningMaterial.for_chapter(
+            section_id=sec.id,
+            before_you_read=(),
+            chapter_summary=f"Summary of {sec.title}.",
+            language_notes=(),
+        )
+        for sec in (sec1, sec2, sec3)
+    }
+    layout = BookLayout(
+        chapters={
+            sec.id: ChapterLayout(sec.id, idx, {}, (), ())
+            for idx, sec in enumerate((sec1, sec2, sec3, sec4), start=1)
+        },
+        legend=(),
+        ipa_key=(),
+        who_is_who=(),
+        features=LayoutFeatures(
+            has_translation=False,
+            has_notes=False,
+            labels=frozenset(),
+            has_ipa=False,
+            has_poems=False,
+            has_speakers=False,
+            sections=frozenset({"previously"}),
+        ),
+    )
+    request = EpubWriteRequest(
+        document=doc,
+        target_path=str(tmp_path / "vig.epub"),
+        learning_materials=materials,
+        layout=layout,
+    )
+    rendered = {
+        ch.section_id: ch.root
+        for ch in _render_chapters(request, opaque=_OpaqueSource(None), warnings=_ExportWarnings())
+    }
+    ns = {"x": _XHTML_NAMESPACE}
+
+    # Case A: vignette + 2 headings before lg-front, body paragraph after
+    ch2_sec = rendered["sec-2"].xpath(".//x:body/x:section", namespaces=ns)[0]
+    ch2_tags = [(el.tag.rpartition("}")[2], el.get("class") or "") for el in ch2_sec]
+    assert [t for t, _ in ch2_tags] == ["div", "div", "div", "section", "div"]
+    assert ch2_tags[3] == ("section", "lg-front")
+    assert ch2_sec[3][0].tag.rpartition("}")[2] == "aside"
+    assert ch2_sec[3][0].get("class") == "linguary-previously"
+    # Consecutive headings: c2-h1 gets lg-unit-compact, c2-h2 does not.
+    assert "lg-unit-compact" in ch2_tags[1][1].split()
+    assert "lg-unit-compact" not in ch2_tags[2][1].split()
+
+    # Case B: heading + divider + heading before lg-front, body paragraph after
+    ch3_sec = rendered["sec-3"].xpath(".//x:body/x:section", namespaces=ns)[0]
+    ch3_tags = [(el.tag.rpartition("}")[2], el.get("class") or "") for el in ch3_sec]
+    assert [t for t, _ in ch3_tags] == ["div", "div", "div", "section", "div"]
+    assert ch3_tags[3] == ("section", "lg-front")
+
+    # Case C: no heading -> lg-front comes first, then illustration + paragraph
+    ch4_sec = rendered["sec-4"].xpath(".//x:body/x:section", namespaces=ns)[0]
+    ch4_tags = [(el.tag.rpartition("}")[2], el.get("class") or "") for el in ch4_sec]
+    assert [t for t, _ in ch4_tags] == ["section", "div", "div"]
+    assert ch4_tags[0] == ("section", "lg-front")
+
+
+def test_opf_record_link_languages_xml_lang_landmarks_and_semantic_sources(tmp_path) -> None:
+    """OPF uses <link rel='record'> (not <manifest>) for JSON, emits both dc:language, xml:lang, and valid landmarks."""
+    import zipfile
+    from lxml import etree
+    from linguary.adapters.epub.writer import (
+        _EPUB_NAMESPACE,
+        EpubExportWriter,
+        verify_exported_epub,
+    )
+    from linguary.adapters.pronunciation.source import SNAPSHOT, SOURCE_VERSION
+    from linguary.application.layout.book import LayoutInputs, build_book_layout
+    from linguary.application.layout.who_is_who import WhoEntry
+    from linguary.domain import BlockProcessingResult, BlockTreatment, ConceptType
+    from linguary.domain.content_plan import SourceAnchor
+    from linguary.domain.pronunciation import PronunciationAssistance, PronunciationEvidence
+
+    xml_lang = "{http://www.w3.org/XML/1998/namespace}lang"
+    epub_type = f"{{{_EPUB_NAMESPACE}}}type"
+
+    cover = DocumentSection(
+        id="sec-cover",
+        document_id="book-meta",
+        title="Cover",
+        order=0,
+        source_resource_path="cover.xhtml",
+        blocks=(_block("sec-cover", "b-cov", "Cover", BlockType.HEADING, 0),),
+    )
+    title = DocumentSection(
+        id="sec-title",
+        document_id="book-meta",
+        title="Title Page",
+        order=1,
+        source_resource_path="title.xhtml",
+        blocks=(
+            _block("sec-title", "b-t1", "The Book", BlockType.HEADING, 0),
+            _block("sec-title", "b-t2", "By Author", BlockType.PARAGRAPH, 1),
+        ),
+    )
+    dedication = DocumentSection(
+        id="sec-ded",
+        document_id="book-meta",
+        title="Dedication",
+        order=2,
+        source_resource_path="dedication.xhtml",
+        blocks=(
+            _block("sec-ded", "b-d1", "For Jessica,", BlockType.PARAGRAPH, 0),
+            _block("sec-ded", "b-d2", "who loves stories.", BlockType.PARAGRAPH, 1),
+        ),
+    )
+    copyright_sec = DocumentSection(
+        id="sec-copy",
+        document_id="book-meta",
+        title="Copyright",
+        order=3,
+        source_resource_path="copyright.xhtml",
+        blocks=(
+            _block(
+                "sec-copy",
+                "b-c1",
+                "Copyright 2026 Author. All rights reserved.",
+                BlockType.PARAGRAPH,
+                0,
+            ),
+        ),
+    )
+    ch1_blocks = (
+        _block("sec-ch1", "b-ch1-h1", "CHAPTER ONE", BlockType.HEADING, 0),
+        _block("sec-ch1", "b-ch1-h2", "The Colonel", BlockType.HEADING, 1),
+        DocumentBlock(
+            id="b-ch1-sign",
+            section_id="sec-ch1",
+            type=BlockType.PARAGRAPH,
+            order=2,
+            text="PRIVET DRIVE",
+            source_reference=SourceReference("ch1.xhtml", "/body/p[1]"),
+            attributes={"align": "center"},
+        ),
+        _block("sec-ch1", "b-ch1-a1", "Mr. H. Potter", BlockType.QUOTE, 3),
+        _block("sec-ch1", "b-ch1-a2", "The Cupboard under the Stairs", BlockType.QUOTE, 4),
+        _block("sec-ch1", "b-ch1-a3", "4 Privet Drive", BlockType.QUOTE, 5),
+        _block("sec-ch1", "b-ch1-a4", "Little Whinging", BlockType.QUOTE, 6),
+        _block("sec-ch1", "b-ch1-p", "The colonel waited quietly.", BlockType.PARAGRAPH, 7),
+    )
+    ch1 = DocumentSection(
+        id="sec-ch1",
+        document_id="book-meta",
+        title="Chapter One",
+        order=4,
+        source_resource_path="ch1.xhtml",
+        blocks=ch1_blocks,
+    )
+    doc = CanonicalDocument(
+        id="book-meta",
+        metadata=BookMetadata(title="Meta Test", authors=("Author",)),
+        source_language="en",
+        target_language="ru",
+        sections=(cover, title, dedication, copyright_sec, ch1),
+    )
+    p_block = ch1_blocks[-1]
+    start = p_block.text.index("colonel")
+    ev = PronunciationEvidence(
+        source_id="ipa-dict",
+        source_version=SOURCE_VERSION,
+        entry_id="en_UK.txt:1:colonel",
+        sense_id=None,
+        part_of_speech=None,
+        dictionary_form="colonel",
+        dictionary_ipa="kˈɜːnəl",
+        attribution="IPA-Dict",
+        kind="lexicon_form",
+        license_id="GPL-3.0",
+        source_uri=f"https://raw.githubusercontent.com/open-dict-data/ipa-dict/{SNAPSHOT}/data/en_UK.txt",
+    )
+    pa = PronunciationAssistance(
+        SourceAnchor(p_block.id, start, start + len("colonel"), "colonel"),
+        "colonel",
+        "kˈɜːnəl",
+        "uk",
+        "ph-colonel",
+        ev,
+    )
+    results = {
+        p_block.id: BlockProcessingResult(
+            block_id=p_block.id,
+            treatment=BlockTreatment.TRANSLATE,
+            translated_text="Полковник тихо ждал.",
+            pronunciation_assistances=(pa,),
+        )
+    }
+    layout = build_book_layout(
+        LayoutInputs(document=doc, results=results, analyses=(), concepts=(), reader_level="a2")
+    )
+    from dataclasses import replace as dc_replace
+
+    layout = dc_replace(
+        layout,
+        who_is_who=(WhoEntry("Harry", "Гарри", ConceptType.PERSON, "Мальчик.", None, 1),),
+    )
+    out = tmp_path / "meta.epub"
+    EpubExportWriter().write(
+        EpubWriteRequest(
+            document=doc,
+            target_path=str(out),
+            block_results=results,
+            layout=layout,
+        )
+    )
+    assert verify_exported_epub(out) == ()
+
+    with zipfile.ZipFile(out) as zf:
+        names = set(zf.namelist())
+        assert "OEBPS/linguary/pronunciation-sources.json" in names
+        opf = etree.fromstring(zf.read("OEBPS/content.opf"))
+        nav = etree.fromstring(zf.read("OEBPS/nav.xhtml"))
+        sources_doc = etree.fromstring(zf.read("OEBPS/linguary/pronunciation-sources.xhtml"))
+        title_doc = etree.fromstring(zf.read("OEBPS/title.xhtml"))
+        ded_doc = etree.fromstring(zf.read("OEBPS/dedication.xhtml"))
+        copy_doc = etree.fromstring(zf.read("OEBPS/copyright.xhtml"))
+        ch1_doc = etree.fromstring(zf.read("OEBPS/ch1.xhtml"))
+
+        # All XHTML documents carry both lang and xml:lang on <html>.
+        for xhtml_name in names:
+            if xhtml_name.endswith(".xhtml"):
+                root = etree.fromstring(zf.read(xhtml_name))
+                assert root.get("lang")
+                assert root.get(xml_lang) == root.get("lang")
+
+    # OPF: both dc:language elements, <link rel="record">, JSON excluded from <manifest>.
+    langs = [el.text for el in opf.iter() if el.tag.rpartition("}")[2] == "language"]
+    assert langs == ["en", "ru"]
+    record_links = [
+        el
+        for el in opf.iter()
+        if el.tag.rpartition("}")[2] == "link" and el.get("rel") == "record"
+    ]
+    assert len(record_links) == 1
+    assert record_links[0].get("href") == "linguary/pronunciation-sources.json"
+    assert record_links[0].get("media-type") == "application/json"
+    manifest_hrefs = {
+        el.get("href") for el in opf.iter() if el.tag.rpartition("}")[2] == "item"
+    }
+    assert "linguary/pronunciation-sources.json" not in manifest_hrefs
+
+    # Semantic pronunciation-sources.xhtml: lang="ru", xml:lang="ru", 0 <pre>, relative json in <code>.
+    assert sources_doc.get("lang") == "ru"
+    assert sources_doc.get(xml_lang) == "ru"
+    assert [el for el in sources_doc.iter() if el.tag.rpartition("}")[2] == "pre"] == []
+    sources_sec = next(el for el in sources_doc.iter() if el.tag.rpartition("}")[2] == "section")
+    assert {"lg-sec", "linguary-pronunciation-sources"} <= set((sources_sec.get("class") or "").split())
+    codes = [el.text for el in sources_sec.iter() if el.tag.rpartition("}")[2] == "code"]
+    assert "pronunciation-sources.json" in codes
+
+    # nav.xhtml: lang="ru" xml:lang="ru" on Russian TOC items; landmarks with cover/bodymatter/backmatter, no nav.xhtml#toc.
+    navs = [el for el in nav.iter() if el.tag.rpartition("}")[2] == "nav"]
+    toc_nav = next(n for n in navs if "toc" in (n.get(epub_type) or "").split())
+    landmarks_nav = next(n for n in navs if "landmarks" in (n.get(epub_type) or "").split())
+    ru_lis = [
+        li
+        for li in toc_nav.iter()
+        if li.tag.rpartition("}")[2] == "li" and li.get("lang") == "ru"
+    ]
+    assert len(ru_lis) >= 3  # legend, ipa-key, who-is-who, pronunciation-sources
+    assert all(li.get(xml_lang) == "ru" for li in ru_lis)
+    landmark_links = [a for a in landmarks_nav.iter() if a.tag.rpartition("}")[2] == "a"]
+    landmark_types = {a.get(epub_type): a.get("href") for a in landmark_links}
+    assert landmark_types == {
+        "cover": "cover.xhtml",
+        "bodymatter": "ch1.xhtml",
+        "backmatter": "linguary/who-is-who.xhtml",
+    }
+    assert all("nav.xhtml#toc" not in (a.get("href") or "") for a in landmark_links)
+
+    # lg-frontmatter-centered on title and dedication, NOT on copyright.
+    title_sec = next(el for el in title_doc.iter() if el.tag.rpartition("}")[2] == "section")
+    ded_sec = next(el for el in ded_doc.iter() if el.tag.rpartition("}")[2] == "section")
+    copy_sec = next(el for el in copy_doc.iter() if el.tag.rpartition("}")[2] == "section")
+    assert "lg-frontmatter-centered" in (title_sec.get("class") or "").split()
+    assert "lg-frontmatter-centered" in (ded_sec.get("class") or "").split()
+    assert "lg-frontmatter-centered" not in (copy_sec.get("class") or "").split()
+    # First block of centered frontmatter gets lg-unit-compact, last does not.
+    title_divs = [el for el in title_sec if el.tag.rpartition("}")[2] == "div"]
+    assert "lg-unit-compact" in (title_divs[0].get("class") or "").split()
+    assert "lg-unit-compact" not in (title_divs[1].get("class") or "").split()
+
+    # In ch1: .center CSS class (never HTML align=), lg-unit-compact on headings and address run (not last).
+    assert all(el.get("align") is None for el in ch1_doc.iter())
+    ch1_divs = [
+        el
+        for el in ch1_doc.iter()
+        if el.tag.rpartition("}")[2] == "div" and "lg-unit" in (el.get("class") or "").split()
+    ]
+    by_text = {"".join(el.itertext()).strip(): set((el.get("class") or "").split()) for el in ch1_divs}
+    assert "lg-unit-compact" in by_text["CHAPTER ONE"]
+    assert "lg-unit-compact" not in by_text["The Colonel"]
+    assert "center" in by_text["PRIVET DRIVE"]
+    assert "lg-unit-compact" in by_text["Mr. H. Potter"]
+    assert "lg-unit-compact" in by_text["The Cupboard under the Stairs"]
+    assert "lg-unit-compact" in by_text["4 Privet Drive"]
+    assert "lg-unit-compact" not in by_text["Little Whinging"]
+
+
+def test_navigation_omits_empty_landmarks_when_no_matching_roles() -> None:
+    """When a book has no cover/story/backmatter sections, nav.xhtml does not emit an empty landmarks nav."""
+    from linguary.adapters.epub.writer import (
+        _EPUB_NAMESPACE,
+        _Chapter,
+        _navigation,
+        _xhtml_document,
+    )
+
+    title = DocumentSection(
+        id="sec-title",
+        document_id="book-empty-lm",
+        title="Title Page",
+        order=0,
+        source_resource_path="title.xhtml",
+        blocks=(_block("sec-title", "b1", "Title", BlockType.HEADING, 0),),
+    )
+    doc = CanonicalDocument(
+        id="book-empty-lm",
+        metadata=BookMetadata(title="Empty Landmarks"),
+        source_language="en",
+        target_language="ru",
+        sections=(title,),
+    )
+    chapters = (
+        _Chapter(
+            "sec-title",
+            "title.xhtml",
+            "Title Page",
+            _xhtml_document(title="Title Page", language="en", stylesheet="linguary.css"),
+        ),
+    )
+    nav = _navigation(chapters, document=doc)
+    epub_type = f"{{{_EPUB_NAMESPACE}}}type"
+    landmarks = [
+        el
+        for el in nav.iter()
+        if el.tag.rpartition("}")[2] == "nav" and "landmarks" in (el.get(epub_type) or "").split()
+    ]
+    assert landmarks == []
+
+
+def test_exported_epub_passes_epubcheck_usage_zero_messages(tmp_path) -> None:
+    """Full exported book passes `epubcheck --usage` with 0 fatals/errors/warnings/usages."""
+    import json
+    from pathlib import Path
+    import shutil
+    import subprocess
+    from dataclasses import replace as dc_replace
+    import pytest
+    from linguary.adapters.epub.writer import EpubExportWriter
+    from linguary.adapters.pronunciation.source import SNAPSHOT, SOURCE_VERSION
+    from linguary.application.layout.book import LayoutInputs, build_book_layout
+    from linguary.application.layout.who_is_who import WhoEntry
+    from linguary.domain import (
+        BlockProcessingResult,
+        BlockTreatment,
+        ConceptType,
+        LearningMaterial,
+    )
+    from linguary.domain.content_plan import SourceAnchor
+    from linguary.domain.pronunciation import PronunciationAssistance, PronunciationEvidence
+
+    epubcheck = shutil.which("epubcheck") or (
+        "/opt/homebrew/bin/epubcheck"
+        if Path("/opt/homebrew/bin/epubcheck").is_file()
+        else None
+    )
+    if epubcheck is None:
+        pytest.skip("epubcheck not installed")
+
+    ch1 = DocumentSection(
+        id="sec-ch1",
+        document_id="book-ec",
+        title="Chapter One",
+        order=0,
+        source_resource_path="ch1.xhtml",
+        blocks=(
+            _block("sec-ch1", "c1-h", "Chapter One", BlockType.HEADING, 0),
+            _block("sec-ch1", "c1-p", "The colonel waited in the queue.", BlockType.PARAGRAPH, 1),
+        ),
+    )
+    ch2 = DocumentSection(
+        id="sec-ch2",
+        document_id="book-ec",
+        title="Chapter Two",
+        order=1,
+        source_resource_path="ch2.xhtml",
+        blocks=(
+            _block("sec-ch2", "c2-h", "Chapter Two", BlockType.HEADING, 0),
+            _block("sec-ch2", "c2-p", "The story continued.", BlockType.PARAGRAPH, 1),
+        ),
+    )
+    doc = CanonicalDocument(
+        id="book-ec",
+        metadata=BookMetadata(
+            title="EPUBCheck Book",
+            authors=("Author",),
+            identifier="urn:uuid:12345678-1234-5678-1234-567812345678",
+        ),
+        source_language="en",
+        target_language="ru",
+        sections=(ch1, ch2),
+    )
+    p1 = ch1.ordered_blocks[1]
+    ev = PronunciationEvidence(
+        source_id="ipa-dict",
+        source_version=SOURCE_VERSION,
+        entry_id="en_UK.txt:1:colonel",
+        sense_id=None,
+        part_of_speech=None,
+        dictionary_form="colonel",
+        dictionary_ipa="kˈɜːnəl",
+        attribution="IPA-Dict",
+        kind="lexicon_form",
+        license_id="GPL-3.0",
+        source_uri=f"https://raw.githubusercontent.com/open-dict-data/ipa-dict/{SNAPSHOT}/data/en_UK.txt",
+    )
+    pa = PronunciationAssistance(
+        SourceAnchor(p1.id, p1.text.index("colonel"), p1.text.index("colonel") + 7, "colonel"),
+        "colonel",
+        "kˈɜːnəl",
+        "uk",
+        "ph-colonel",
+        ev,
+    )
+    results = {
+        p1.id: BlockProcessingResult(
+            block_id=p1.id,
+            treatment=BlockTreatment.TRANSLATE,
+            translated_text="Полковник ждал в очереди.",
+            pronunciation_assistances=(pa,),
+        )
+    }
+    materials = {
+        ch1.id: LearningMaterial.for_chapter(
+            section_id=ch1.id,
+            before_you_read=(),
+            chapter_summary="The colonel waited.",
+            language_notes=(),
+        ),
+    }
+    layout = build_book_layout(
+        LayoutInputs(document=doc, results=results, analyses=(), concepts=(), reader_level="a2")
+    )
+    layout = dc_replace(
+        layout,
+        who_is_who=(WhoEntry("Colonel", "Полковник", ConceptType.PERSON, "Офицер.", None, 1),),
+    )
+    out = tmp_path / "checked.epub"
+    EpubExportWriter().write(
+        EpubWriteRequest(
+            document=doc,
+            target_path=str(out),
+            block_results=results,
+            learning_materials=materials,
+            layout=layout,
+        )
+    )
+    report_path = tmp_path / "epubcheck.json"
+    proc = subprocess.run(
+        [epubcheck, "--usage", "--json", str(report_path), str(out)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["messages"] == [], report["messages"]
+
 

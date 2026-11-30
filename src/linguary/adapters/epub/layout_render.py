@@ -8,11 +8,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import replace
+import math
+import re
 
 from lxml import etree  # ty: ignore[missing-module-member]
 
 from linguary.adapters.epub.inline import local_name
-from linguary.adapters.epub.splitting import segment_text
 from linguary.adapters.epub.writer import (
     _EPUB_NAMESPACE,
     _SectionState,
@@ -41,7 +42,12 @@ _UNPREPARED = "Помощь пока не подготовлена."
 _UNPREPARED_BARE = "Помощь пока не подготовлена"
 _HEADING_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 _LONG_UNIT_CHAR_LIMIT = 450
-_LONG_UNIT_MIN_SENTENCES = 4
+_VERSE_STANZA_MAX_LINES = 8
+_VERSE_STANZA_MAX_CHARS = 900
+_VERSE_STANZA_MIN_CHUNK_LINES = 3
+_VERSE_STRONG_END_RE = re.compile(r"[.!?…:][’”\"')\]»]*$")
+_VERSE_MEDIUM_END_RE = re.compile(r"[,;—–-][’”\"')\]»]*$")
+_OUTER_QUOTE_PAIRS: dict[str, str] = {"‘": "’", "“": "”", '"': '"', "'": "'"}
 
 
 def render_cover_image(
@@ -68,19 +74,210 @@ def _is_long_unit(block: DocumentBlock, unit: LayoutUnit) -> bool:
     if unit.translation is None or not unit.translation.strip():
         return False
     notes_chars = sum(
-        len(part) for numbered in unit.notes for part in numbered.note.body
+        len(numbered.note.term or "")
+        + len(numbered.note.ipa or "")
+        + sum(len(label) for label in numbered.note.labels)
+        + sum(len(part) for part in numbered.note.body)
+        for numbered in unit.notes
     )
-    total_chars = (unit.end - unit.start) + len(unit.translation) + notes_chars
-    if total_chars > _LONG_UNIT_CHAR_LIMIT:
-        return True
-    slice_text = block.text[unit.start : unit.end].strip()
-    if not slice_text:
-        return False
-    sentences = {
-        segment.sentence_index
-        for segment in segment_text(slice_text, min_block_chars=0)
+    line_breaks = (
+        block.text[unit.start : unit.end].count("\n") + unit.translation.count("\n")
+    )
+    visual_volume = (
+        (unit.end - unit.start)
+        + len(unit.translation)
+        + notes_chars
+        + 40 * len(unit.notes)
+        + 45 * line_breaks
+    )
+    return visual_volume > _LONG_UNIT_CHAR_LIMIT
+
+
+def _stanza_raw_chars(stanza: Sequence[tuple[DocumentBlock, LayoutUnit]]) -> int:
+    return sum(
+        (unit.end - unit.start)
+        + (len(unit.translation) if unit.translation else 0)
+        + sum(len(part) for numbered in unit.notes for part in numbered.note.body)
+        for _block, unit in stanza
+    )
+
+
+def _stanza_visual_volume(chunk: Sequence[tuple[DocumentBlock, LayoutUnit]]) -> int:
+    src_chars = sum(unit.end - unit.start for _block, unit in chunk)
+    tr_lines = [
+        unit.translation
+        for _block, unit in chunk
+        if unit.translation and unit.translation.strip()
+    ]
+    tr_chars = sum(len(text) for text in tr_lines)
+    notes_count = sum(len(unit.notes) for _block, unit in chunk)
+    notes_chars = sum(
+        len(numbered.note.term or "")
+        + len(numbered.note.ipa or "")
+        + sum(len(label) for label in numbered.note.labels)
+        + sum(len(part) for part in numbered.note.body)
+        for _block, unit in chunk
+        for numbered in unit.notes
+    )
+    line_breaks = (
+        max(0, len(chunk) - 1)
+        + sum(block.text[unit.start : unit.end].count("\n") for block, unit in chunk)
+        + max(0, len(tr_lines) - 1)
+        + sum(text.count("\n") for text in tr_lines)
+    )
+    return src_chars + tr_chars + notes_chars + 40 * notes_count + 45 * line_breaks
+
+
+def _update_quote_state(line: str, state: dict[str, int]) -> None:
+    length = len(line)
+    for idx, ch in enumerate(line):
+        prev_ch = line[idx - 1] if idx > 0 else ""
+        next_ch = line[idx + 1] if idx + 1 < length else ""
+        if ch == "“":
+            state["double_curly"] += 1
+        elif ch == "”":
+            state["double_curly"] = max(0, state["double_curly"] - 1)
+        elif ch == "‘":
+            state["single_curly"] += 1
+        elif ch == "’":
+            if not (prev_ch.isalnum() and next_ch.isalnum()):
+                state["single_curly"] = max(0, state["single_curly"] - 1)
+        elif ch == "«":
+            state["guillemet"] += 1
+        elif ch == "»":
+            state["guillemet"] = max(0, state["guillemet"] - 1)
+        elif ch == '"':
+            state["double_straight"] = 0 if state["double_straight"] else 1
+        elif ch == "'":
+            if prev_ch.isalnum() and next_ch.isalnum():
+                continue
+            if prev_ch.isalnum() and not state["single_straight"]:
+                continue
+            state["single_straight"] = 0 if state["single_straight"] else 1
+
+
+def _strip_outer_framing_quotes(lines: list[str]) -> list[str]:
+    if len(lines) < 2 or not lines[0] or not lines[-1]:
+        return lines
+    first_char = lines[0][0]
+    closing = _OUTER_QUOTE_PAIRS.get(first_char)
+    if closing is None or not lines[-1].endswith(closing):
+        return lines
+    probe = {
+        "double_curly": 0,
+        "single_curly": 0,
+        "guillemet": 0,
+        "double_straight": 0,
+        "single_straight": 0,
     }
-    return len(sentences) >= _LONG_UNIT_MIN_SENTENCES
+    _update_quote_state(lines[0], probe)
+    if sum(probe.values()) > 0:
+        return [lines[0][1:], *lines[1:-1], lines[-1][:-1]]
+    return lines
+
+
+def _chunk_verse_stanza(
+    stanza: Sequence[tuple[DocumentBlock, LayoutUnit]],
+) -> list[Sequence[tuple[DocumentBlock, LayoutUnit]]]:
+    """Split long multi-block verse runs into readable chunks along stanza/punctuation boundaries."""
+    n = len(stanza)
+    if n <= _VERSE_STANZA_MAX_LINES and _stanza_raw_chars(stanza) <= _VERSE_STANZA_MAX_CHARS:
+        return [stanza]
+
+    raw_lines = [block.text[unit.start : unit.end].strip() for block, unit in stanza]
+    quote_lines = _strip_outer_framing_quotes(raw_lines)
+    quote_state = {
+        "double_curly": 0,
+        "single_curly": 0,
+        "guillemet": 0,
+        "double_straight": 0,
+        "single_straight": 0,
+    }
+    balanced_after: list[bool] = []
+    for line in quote_lines:
+        _update_quote_state(line, quote_state)
+        balanced_after.append(sum(quote_state.values()) == 0)
+
+    strong_end = [bool(_VERSE_STRONG_END_RE.search(line)) for line in raw_lines]
+    medium_end = [bool(_VERSE_MEDIUM_END_RE.search(line)) for line in raw_lines]
+
+    # Symmetric 2-chunk split for 13–16 line riddles (e.g. 8+8 at colon boundary).
+    if 12 < n <= 16:
+        sym_candidates = [
+            cut
+            for cut in range(
+                max(4, n - _VERSE_STANZA_MAX_LINES),
+                min(_VERSE_STANZA_MAX_LINES, n - 4) + 1,
+            )
+            if balanced_after[cut - 1] and strong_end[cut - 1]
+        ]
+        if sym_candidates:
+            cut = min(
+                sym_candidates,
+                key=lambda c: (abs(c - n / 2), 0 if c % 4 == 0 else 1, c),
+            )
+            return [stanza[:cut], stanza[cut:]]
+
+    chunks: list[Sequence[tuple[DocumentBlock, LayoutUnit]]] = []
+    pos = 0
+    is_quatrain_multiple = n % 4 == 0
+    while pos < n:
+        rem = stanza[pos:]
+        rem_len = n - pos
+        if (
+            rem_len <= _VERSE_STANZA_MAX_LINES
+            and _stanza_raw_chars(rem) <= _VERSE_STANZA_MAX_CHARS
+        ):
+            chunks.append(rem)
+            break
+        hi = min(pos + _VERSE_STANZA_MAX_LINES, n - _VERSE_STANZA_MIN_CHUNK_LINES)
+        lo = pos + 4
+        if lo > hi:
+            lo = pos + _VERSE_STANZA_MIN_CHUNK_LINES
+        if lo > hi:
+            chunks.append(rem)
+            break
+        candidates = list(range(lo, hi + 1))
+        num_chunks = max(2, math.ceil(rem_len / _VERSE_STANZA_MAX_LINES))
+        target = rem_len / num_chunks
+
+        def _fit_key(cut: int, *, _pos: int = pos, _target: float = target) -> tuple[int, float, int]:
+            chars = _stanza_raw_chars(stanza[_pos:cut])
+            return (
+                0 if chars <= _VERSE_STANZA_MAX_CHARS else 1,
+                abs((cut - _pos) - _target),
+                -cut,
+            )
+
+        tier1 = [c for c in candidates if balanced_after[c - 1] and strong_end[c - 1]]
+        if tier1:
+            if is_quatrain_multiple:
+                q_tier1 = [c for c in tier1 if c % 4 == 0]
+                chosen = min(q_tier1 or tier1, key=_fit_key)
+            else:
+                chosen = min(tier1, key=_fit_key)
+        elif is_quatrain_multiple and (
+            tier2 := [
+                c
+                for c in candidates
+                if balanced_after[c - 1] and c % 4 == 0 and medium_end[c - 1]
+            ]
+        ):
+            chosen = min(tier2, key=_fit_key)
+        elif (
+            tier3 := [c for c in candidates if balanced_after[c - 1] and medium_end[c - 1]]
+        ):
+            chosen = min(tier3, key=_fit_key)
+        elif is_quatrain_multiple and (
+            tier4 := [c for c in candidates if balanced_after[c - 1] and c % 4 == 0]
+        ):
+            chosen = min(tier4, key=_fit_key)
+        else:
+            balanced_any = [c for c in candidates if balanced_after[c - 1]]
+            chosen = min(balanced_any or candidates, key=_fit_key)
+        chunks.append(stanza[pos:chosen])
+        pos = chosen
+    return chunks
 
 
 def source_only_unit(block: DocumentBlock) -> LayoutUnit:
@@ -105,8 +302,9 @@ def render_verse_stanza(
     state: _SectionState,
     source_language: str,
     target_language: str,
+    show_ipa_variant: bool = True,
 ) -> None:
-    """Render a contiguous multi-block verse stanza as a single ``div.lg-unit.lg-poem``."""
+    """Render a contiguous multi-block verse stanza as one or more ``div.lg-unit.lg-poem`` chunks."""
     if not stanza:
         return
     if len(stanza) == 1:
@@ -118,101 +316,109 @@ def render_verse_stanza(
             state=state,
             source_language=source_language,
             target_language=target_language,
+            show_ipa_variant=show_ipa_variant,
         )
         return
 
-    classes = ["lg-unit", "lg-end", "lg-poem"]
-    total_chars = sum(
-        (unit.end - unit.start)
-        + (len(unit.translation) if unit.translation else 0)
-        + sum(len(part) for numbered in unit.notes for part in numbered.note.body)
-        for _block, unit in stanza
-    )
-    if total_chars > _LONG_UNIT_CHAR_LIMIT:
-        classes.append("lg-unit-long")
+    chunks = _chunk_verse_stanza(stanza)
+    last_chunk_index = len(chunks) - 1
+    for chunk_index, chunk in enumerate(chunks):
+        classes = ["lg-unit", "lg-poem"]
+        if chunk_index > 0:
+            classes.append("lg-cont")
+        if chunk_index == last_chunk_index:
+            classes.append("lg-end")
+        if _stanza_visual_volume(chunk) > _LONG_UNIT_CHAR_LIMIT:
+            classes.append("lg-unit-long")
 
-    reading = _sub(host, "div", {"class": " ".join(classes)})
-    for block, _unit in stanza:
-        _place_anchors(reading, block, state)
+        reading = _sub(host, "div", {"class": " ".join(classes)})
+        for block, _unit in chunk:
+            _place_anchors(reading, block, state)
 
-    # Renumber notes sequentially 1..k across the stanza before placing markers.
-    line_prepared: list[list[tuple[NumberedNote, tuple[str, ...], str]]] = [
-        [] for _ in stanza
-    ]
-    all_prepared: list[tuple[NumberedNote, tuple[str, ...], str]] = []
-    next_number = 0
-    for line_index, (_block, unit) in enumerate(stanza):
-        for numbered in unit.notes:
-            body = _visible_body(numbered.note)
-            if not (numbered.note.labels or numbered.note.term or numbered.note.ipa or body):
-                continue
-            if numbered.number is not None:
-                next_number += 1
-                renumbered = replace(numbered, number=next_number)
-            else:
-                renumbered = numbered
-            state.notes += 1
-            if state.number >= 1:
-                candidate = build_language_note_id(
-                    chapter_number=state.number, ordinal=state.notes
-                )
-            else:
-                candidate = f"lg-n{state.notes}"
-            note_id = _unique_id(candidate, state.used_ids)
-            entry = (renumbered, body, note_id)
-            line_prepared[line_index].append(entry)
-            all_prepared.append(entry)
-
-    source = _sub(reading, "p", {"class": "lg-src", "lang": source_language})
-    for line_index, (block, unit) in enumerate(stanza):
-        if line_index > 0:
-            _sub(source, "br")
-        temp = _element("p")
-        _append_replaced_content(temp, block, unit)
-        _append_range(
-            temp,
-            block.text,
-            _clipped(block.inline_annotations, unit.start, unit.end),
-            start=unit.start,
-            end=unit.end,
-            state=state,
-        )
-        _insert_markers(temp, unit, line_prepared[line_index])
-        if temp.text:
-            if len(source):
-                source[-1].tail = (source[-1].tail or "") + temp.text
-            else:
-                source.text = (source.text or "") + temp.text
-        for child in list(temp):
-            source.append(child)
-
-    translated_lines = [
-        (block, unit)
-        for block, unit in stanza
-        if unit.translation and unit.translation.strip()
-    ]
-    if translated_lines:
-        paragraph = _sub(
-            reading, "p", {"class": "lg-tr", "lang": target_language}
-        )
-        for line_index, (block, unit) in enumerate(translated_lines):
-            if line_index > 0:
-                _sub(paragraph, "br")
-            assert unit.translation is not None
-            for segment in translation_segments(unit.translation, block):
-                if isinstance(segment, str):
-                    _append_text(paragraph, segment)
+        # Renumber notes sequentially 1..k within each chunk before placing markers.
+        line_prepared: list[list[tuple[NumberedNote, tuple[str, ...], str]]] = [
+            [] for _ in chunk
+        ]
+        all_prepared: list[tuple[NumberedNote, tuple[str, ...], str]] = []
+        next_number = 0
+        for line_index, (_block, unit) in enumerate(chunk):
+            for numbered in unit.notes:
+                body = _visible_body(numbered.note)
+                if not (
+                    numbered.note.labels
+                    or numbered.note.term
+                    or numbered.note.ipa
+                    or body
+                ):
                     continue
-                link = _sub(paragraph, "a", _target_attributes(segment, state))
-                link.text = block.text[segment.start : segment.end]
+                if numbered.number is not None:
+                    next_number += 1
+                    renumbered = replace(numbered, number=next_number)
+                else:
+                    renumbered = numbered
+                state.notes += 1
+                if state.number >= 1:
+                    candidate = build_language_note_id(
+                        chapter_number=state.number, ordinal=state.notes
+                    )
+                else:
+                    candidate = f"lg-n{state.notes}"
+                note_id = _unique_id(candidate, state.used_ids)
+                entry = (renumbered, body, note_id)
+                line_prepared[line_index].append(entry)
+                all_prepared.append(entry)
 
-    if all_prepared:
-        _append_notes(
-            reading,
-            all_prepared,
-            source_language=source_language,
-            target_language=target_language,
-        )
+        source = _sub(reading, "p", {"class": "lg-src", "lang": source_language})
+        for line_index, (block, unit) in enumerate(chunk):
+            if line_index > 0:
+                _sub(source, "br")
+            temp = _element("p")
+            _append_replaced_content(temp, block, unit)
+            _append_range(
+                temp,
+                block.text,
+                _clipped(block.inline_annotations, unit.start, unit.end),
+                start=unit.start,
+                end=unit.end,
+                state=state,
+            )
+            _insert_markers(temp, unit, line_prepared[line_index])
+            if temp.text:
+                if len(source):
+                    source[-1].tail = (source[-1].tail or "") + temp.text
+                else:
+                    source.text = (source.text or "") + temp.text
+            for child in list(temp):
+                source.append(child)
+
+        translated_lines = [
+            (block, unit)
+            for block, unit in chunk
+            if unit.translation and unit.translation.strip()
+        ]
+        if translated_lines:
+            paragraph = _sub(
+                reading, "p", {"class": "lg-tr", "lang": target_language}
+            )
+            for line_index, (block, unit) in enumerate(translated_lines):
+                if line_index > 0:
+                    _sub(paragraph, "br")
+                assert unit.translation is not None
+                for segment in translation_segments(unit.translation, block):
+                    if isinstance(segment, str):
+                        _append_text(paragraph, segment)
+                        continue
+                    link = _sub(paragraph, "a", _target_attributes(segment, state))
+                    link.text = block.text[segment.start : segment.end]
+
+        if all_prepared:
+            _append_notes(
+                reading,
+                all_prepared,
+                source_language=source_language,
+                target_language=target_language,
+                show_ipa_variant=show_ipa_variant,
+            )
 
 
 def render_unit(
@@ -223,6 +429,8 @@ def render_unit(
     state: _SectionState,
     source_language: str,
     target_language: str,
+    show_ipa_variant: bool = True,
+    compact: bool = False,
 ) -> None:
     """Append one reading unit to ``host``."""
     classes = ["lg-unit"]
@@ -230,10 +438,14 @@ def render_unit(
         classes.append("lg-cont")
     if unit.ends_paragraph:
         classes.append("lg-end")
+    if compact:
+        classes.append("lg-unit-compact")
     if unit.lines:
         classes.append("lg-poem")
     if _is_long_unit(block, unit):
         classes.append("lg-unit-long")
+    if block.attributes.get("align") == "center":
+        classes.append("center")
     reading = _sub(host, "div", {"class": " ".join(classes)})
     heading = block.type is BlockType.HEADING
     if not heading and not unit.continues:
@@ -243,16 +455,25 @@ def render_unit(
         source_attributes["class"] = "lg-src"
     source = _sub(reading, _source_tag(block), source_attributes)
     _append_replaced_content(source, block, unit)
+    render_start = unit.start
+    if unit.continues:
+        while render_start < unit.end and block.text[render_start] in " \t":
+            render_start += 1
+    render_end = unit.end
+    while render_end > render_start and block.text[render_end - 1] in " \t":
+        render_end -= 1
     _append_range(
         source,
         block.text,
-        _clipped(block.inline_annotations, unit.start, unit.end),
-        start=unit.start,
-        end=unit.end,
+        _clipped(block.inline_annotations, render_start, render_end),
+        start=render_start,
+        end=render_end,
         state=state,
     )
     prepared = _prepare_notes(unit, state)
-    _insert_markers(source, unit, prepared)
+    _insert_markers(
+        source, unit, prepared, render_start=render_start, render_end=render_end
+    )
     if heading and not unit.continues:
         _place_anchors(source, block, state)
     if unit.translation and unit.translation.strip():
@@ -265,6 +486,7 @@ def render_unit(
             prepared,
             source_language=source_language,
             target_language=target_language,
+            show_ipa_variant=show_ipa_variant,
         )
 
 
@@ -380,9 +602,8 @@ def _append_translation(
     target_language: str,
 ) -> None:
     """Translation paragraph. The speaker name is not written into it."""
-    paragraph = _sub(
-        reading, "p", {"class": "lg-tr", "lang": target_language}
-    )
+    css_class = "lg-tr lg-heading-tr" if block.type is BlockType.HEADING else "lg-tr"
+    paragraph = _sub(reading, "p", {"class": css_class, "lang": target_language})
     assert unit.translation is not None
     for segment in translation_segments(unit.translation, block):
         if isinstance(segment, str):
@@ -392,44 +613,42 @@ def _append_translation(
         link.text = block.text[segment.start : segment.end]
 
 
-def _append_notes(
-    reading: etree._Element,
-    prepared: Sequence[tuple[NumberedNote, tuple[str, ...], str]],
+def _append_regular_note_item(
+    listing: etree._Element,
+    numbered: NumberedNote,
+    body: tuple[str, ...],
+    note_id: str,
     *,
     source_language: str,
-    target_language: str,
+    show_ipa_variant: bool,
 ) -> None:
-    """One list: number, kind labels, term, pronunciation, then the text."""
-    listing = _sub(
-        reading, "ol", {"class": "lg-notes", "lang": target_language}
+    attrs = {"id": note_id}
+    if numbered.number is None:
+        attrs["class"] = "lg-note-plain"
+    item = _sub(listing, "li", attrs)
+    note = numbered.note
+    if numbered.number is not None:
+        number = _sub(item, "span", {"class": "lg-num"})
+        number.text = str(numbered.number)
+        number.tail = " "
+    for label in note.labels:
+        kind = _sub(item, "span", {"class": "lg-kind"})
+        kind.text = label
+        kind.tail = " "
+    variant_suffix = f" ({note.variant.upper()})" if (show_ipa_variant and note.variant) else ""
+    has_ipa_form = bool(
+        note.term
+        and note.ipa
+        and note.ipa_form
+        and note.ipa_form.strip().casefold() != note.term.strip().casefold()
     )
-    for numbered, body, note_id in prepared:
-        attrs = {"id": note_id}
-        if numbered.number is None:
-            attrs["class"] = "lg-note-plain"
-        item = _sub(listing, "li", attrs)
-        note = numbered.note
-        if numbered.number is not None:
-            number = _sub(item, "span", {"class": "lg-num"})
-            number.text = str(numbered.number)
-            number.tail = " "
-        for label in note.labels:
-            kind = _sub(item, "span", {"class": "lg-kind"})
-            kind.text = label
-            kind.tail = " "
-        has_ipa_form = bool(
-            note.term
-            and note.ipa
-            and note.ipa_form
-            and note.ipa_form.strip().casefold() != note.term.strip().casefold()
-        )
-        if note.term:
-            term = _sub(item, "span", {"class": "lg-term", "lang": source_language})
-            term.text = note.term
-            if has_ipa_form:
-                term.tail = " ("
-            else:
-                term.tail = " " if note.ipa or not body else " — "
+    if note.term:
+        term = _sub(item, "span", {"class": "lg-term", "lang": source_language})
+        term.text = note.term
+        if has_ipa_form:
+            term.tail = " ("
+        else:
+            term.tail = " " if note.ipa or not body else " — "
         if note.ipa:
             if has_ipa_form:
                 ipa_form_el = _sub(
@@ -441,28 +660,110 @@ def _append_notes(
             pronunciation.text = _slashed(note.ipa)
             if has_ipa_form:
                 if body:
-                    pronunciation.tail = (
-                        f") ({note.variant.upper()}) — " if note.variant else ") — "
-                    )
+                    pronunciation.tail = f"){variant_suffix} — "
                 else:
-                    pronunciation.tail = (
-                        f") ({note.variant.upper()})" if note.variant else ")"
-                    )
-            elif note.term and body:
-                pronunciation.tail = (
-                    f" ({note.variant.upper()}) — " if note.variant else " — "
-                )
+                    pronunciation.tail = f"){variant_suffix}"
+            elif body:
+                pronunciation.tail = f"{variant_suffix} — "
             else:
-                pronunciation.tail = (
-                    f" ({note.variant.upper()})" if note.variant else " "
+                pronunciation.tail = variant_suffix or " "
+    elif note.ipa:
+        if note.ipa_form and note.ipa_form.strip():
+            ipa_form_el = _sub(
+                item, "span", {"class": "lg-ipa-form", "lang": source_language}
+            )
+            ipa_form_el.text = note.ipa_form.strip()
+            ipa_form_el.tail = " "
+        pronunciation = _sub(item, "span", {"class": "lg-ipa"})
+        pronunciation.text = _slashed(note.ipa)
+        if body:
+            pronunciation.tail = f"{variant_suffix} — "
+        else:
+            pronunciation.tail = variant_suffix or None
+    previous: etree._Element | None = None
+    for piece in body:
+        paragraph = _sub(item, "p")
+        _append_text(paragraph, piece)
+        if previous is not None:
+            previous.tail = " — "
+        previous = paragraph
+
+
+def _append_notes(
+    reading: etree._Element,
+    prepared: Sequence[tuple[NumberedNote, tuple[str, ...], str]],
+    *,
+    source_language: str,
+    target_language: str,
+    show_ipa_variant: bool = True,
+) -> None:
+    """One list: regular notes, grouped standalone IPA, then speaker notes."""
+    listing = _sub(
+        reading, "ol", {"class": "lg-notes", "lang": target_language}
+    )
+    regular = [
+        entry
+        for entry in prepared
+        if not entry[0].note.is_standalone_ipa and entry[0].note.origin != "speaker"
+    ]
+    standalone_ipa = [
+        entry for entry in prepared if entry[0].note.is_standalone_ipa
+    ]
+    speakers = [
+        entry
+        for entry in prepared
+        if not entry[0].note.is_standalone_ipa and entry[0].note.origin == "speaker"
+    ]
+
+    for numbered, body, note_id in regular:
+        _append_regular_note_item(
+            listing,
+            numbered,
+            body,
+            note_id,
+            source_language=source_language,
+            show_ipa_variant=show_ipa_variant,
+        )
+
+    if standalone_ipa:
+        group_item = _sub(listing, "li", {"class": "lg-note-plain lg-ipa-group"})
+        kind = _sub(group_item, "span", {"class": "lg-kind"})
+        kind.text = "Произношение:"
+        kind.tail = " "
+        last_idx = len(standalone_ipa) - 1
+        for index, (numbered, _body, note_id) in enumerate(standalone_ipa):
+            note = numbered.note
+            entry_el = _sub(
+                group_item, "span", {"class": "lg-ipa-item", "id": note_id}
+            )
+            if numbered.number is not None:
+                number = _sub(entry_el, "span", {"class": "lg-num"})
+                number.text = str(numbered.number)
+                number.tail = " "
+            if note.term:
+                term = _sub(
+                    entry_el, "span", {"class": "lg-term", "lang": source_language}
                 )
-        previous: etree._Element | None = None
-        for piece in body:
-            paragraph = _sub(item, "p")
-            _append_text(paragraph, piece)
-            if previous is not None:
-                previous.tail = " — "
-            previous = paragraph
+                term.text = note.term
+                if note.ipa:
+                    term.tail = " "
+            if note.ipa:
+                pronunciation = _sub(entry_el, "span", {"class": "lg-ipa"})
+                pronunciation.text = _slashed(note.ipa)
+                if show_ipa_variant and note.variant:
+                    pronunciation.tail = f" ({note.variant.upper()})"
+            if index < last_idx:
+                entry_el.tail = "; "
+
+    for numbered, body, note_id in speakers:
+        _append_regular_note_item(
+            listing,
+            numbered,
+            body,
+            note_id,
+            source_language=source_language,
+            show_ipa_variant=show_ipa_variant,
+        )
 
 
 def _slashed(ipa: str) -> str:
@@ -477,15 +778,21 @@ def _insert_markers(
     source: etree._Element,
     unit: LayoutUnit,
     prepared: Sequence[tuple[NumberedNote, tuple[str, ...], str]],
+    *,
+    render_start: int | None = None,
+    render_end: int | None = None,
 ) -> None:
     """Digit links after each numbered marker that falls inside this slice."""
+    r_start = unit.start if render_start is None else render_start
+    r_end = unit.end if render_end is None else render_end
     grouped: dict[int, list[tuple[int, int, str, bool]]] = {}
     for index, (numbered, _, note_id) in enumerate(prepared):
         number = numbered.number
         if number is None or numbered.note.marker_end is None:
             continue
-        offset = numbered.note.marker_end
-        if unit.start < offset <= unit.end:
+        raw_offset = numbered.note.marker_end
+        if unit.start < raw_offset <= unit.end:
+            offset = min(max(raw_offset, r_start), r_end)
             grouped.setdefault(offset, []).append(
                 (index, number, note_id, numbered.note.is_standalone_ipa)
             )
@@ -496,7 +803,7 @@ def _insert_markers(
                 grouped[offset], key=lambda item: item[0]
             )
         )
-        _insert_marker_group(source, offset - unit.start, group)
+        _insert_marker_group(source, offset - r_start, group)
     _separate_adjacent_markers(source)
 
 

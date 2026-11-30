@@ -149,14 +149,17 @@ def test_chapter_front_order(tmp_path: Path) -> None:
         feature_sections=frozenset({"before_you_read", "review"}),
     )
     chapter = _chapter_section(_document(path, "chapter2.xhtml"))
-    assert chapter[0].get("class") == "lg-front"
-    front = chapter[0]
+    assert "lg-unit" in (chapter[0].get("class") or "").split()
+    assert [node.text for node in elements(chapter[0], "h1")] == ["Chapter Two"]
+    assert chapter[1].get("class") == "lg-front"
+    front = chapter[1]
     assert [child.get("class") for child in front] == [
         "linguary-previously",
         "lg-review",
         "linguary-before-you-read",
     ]
     previously, review, before = list(front)
+    assert previously.tag.rpartition("}")[2] == "aside"
     assert _heading(elements(previously, "h2")[0]) == "Previously in Chapter One"
     assert "".join(elements(previously, "p")[0].itertext()) == _SUMMARY
     chapter_text = "".join(chapter.itertext())
@@ -172,7 +175,7 @@ def test_chapter_front_order(tmp_path: Path) -> None:
 
     a2_path = _export(tmp_path, "front-a2", feature_sections=frozenset({"review"}))
     a2_chapter = _chapter_section(_document(a2_path, "chapter2.xhtml"))
-    a2_front = a2_chapter[0]
+    a2_front = a2_chapter[1]
     assert [child.get("class") for child in a2_front] == [
         "linguary-previously",
         "lg-review",
@@ -184,7 +187,7 @@ def test_chapter_front_order(tmp_path: Path) -> None:
         "front-no-review",
         feature_sections=frozenset({"before_you_read"}),
     )
-    hidden_front = _chapter_section(_document(hidden, "chapter2.xhtml"))[0]
+    hidden_front = _chapter_section(_document(hidden, "chapter2.xhtml"))[1]
     assert [child.get("class") for child in hidden_front] == [
         "linguary-previously",
         "linguary-before-you-read",
@@ -492,14 +495,21 @@ def _index(hrefs: tuple[str, ...], suffix: str) -> int:
     return next(index for index, href in enumerate(hrefs) if href.endswith(suffix))
 
 
-def _toc(path: Path) -> list[str]:
+def _toc_nav(path: Path):
     nav = documents_of(path)["OEBPS/nav.xhtml"]
-    return [node.get("href", "") for node in elements(nav, "a")]
+    return next(
+        node
+        for node in elements(nav, "nav")
+        if "toc" in (node.get(_EPUB_TYPE) or "").split()
+    )
+
+
+def _toc(path: Path) -> list[str]:
+    return [node.get("href", "") for node in elements(_toc_nav(path), "a")]
 
 
 def _toc_titles(path: Path) -> str:
-    nav = documents_of(path)["OEBPS/nav.xhtml"]
-    return "".join("".join(node.itertext()) for node in elements(nav, "a"))
+    return "".join("".join(node.itertext()) for node in elements(_toc_nav(path), "a"))
 
 
 def _one_link(root, text: str):
