@@ -18,6 +18,7 @@ from linguary.domain.correction import (
     CORRECTION_POLICY_VERSION, CORRECTION_POLICY_VERSION_V2, CORRECTION_POLICY_VERSION_V3,
     is_candidate_correction_policy,
 )
+from linguary.domain.inline_markup import strip_inline_italics
 
 
 CORRECTION_VERSIONS = {'context': 1, 'schema': 1, 'validation': 1, 'grouping': 1}
@@ -342,7 +343,19 @@ class CurrentQuoteEvidence:
             elif isinstance(item, (tuple, list)):
                 for child in item:
                     yield from texts(child)
-        if any(find_quote_span(text, self.quote) is not None for text in texts(value)):
+
+        stripped_quote = strip_inline_italics(self.quote)
+
+        def _matches(text: str) -> bool:
+            if find_quote_span(text, self.quote) is not None:
+                return True
+            if stripped_quote:
+                stripped_text = strip_inline_italics(text)
+                if stripped_text != text or stripped_quote != self.quote:
+                    return find_quote_span(stripped_text, stripped_quote) is not None
+            return False
+
+        if any(_matches(text) for text in texts(value)):
             return True
         parts = self.field_path.replace('[', '.').replace(']', '').split('.')
         if parts[0] == 'segments' and len(parts) >= 2:
@@ -355,7 +368,7 @@ class CurrentQuoteEvidence:
                         fallback_entry if len(parts) == 2 else fallback_entry.get(parts[2])
                     )
                     return any(
-                        find_quote_span(text, self.quote) is not None
+                        _matches(text)
                         for text in texts(fallback_value)
                     )
         return False

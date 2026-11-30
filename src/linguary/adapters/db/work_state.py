@@ -2194,3 +2194,57 @@ class SqlAlchemyWorkRepository:
         row.outcome_json = {**row.outcome_json, 'decision': 'stale',
                             **({'call_id': call_id} if call_id is not None else {})}
         self._session.flush()
+
+    def list_retried_block_ids(
+        self,
+        run_id: str,
+        section_id: str | None = None,
+    ) -> frozenset[str]:
+        """Return block IDs from translation units that required retries (ordinal > 1) or scope splits."""
+        rows = self._session.scalars(
+            select(LLMAttemptRow).where(
+                LLMAttemptRow.run_id == run_id,
+                LLMAttemptRow.root_id.is_not(None),
+                LLMAttemptRow.state != 'cancelled',
+            )
+        ).all()
+        root_ids: set[str] = set()
+        block_ids: set[str] = set()
+        for row in rows:
+            ctx = row.context_json if isinstance(row.context_json, Mapping) else {}
+            if ctx.get('stage') != 'translation_unit':
+                continue
+            if row.root_id is not None:
+                root_ids.add(row.root_id)
+            if row.ordinal > 1:
+                ordered = ctx.get('ordered_block_ids') or ()
+                if isinstance(ordered, (list, tuple)):
+                    block_ids.update(bid for bid in ordered if isinstance(bid, str))
+        if root_ids:
+            root_id_list = sorted(root_ids)
+            for offset in range(0, len(root_id_list), 500):
+                chunk = root_id_list[offset : offset + 500]
+                scope_payloads = self._session.scalars(
+                    select(RecoveryScopeRow.ordered_blocks_json).where(
+                        RecoveryScopeRow.root_id.in_(chunk),
+                        RecoveryScopeRow.parent_id.is_not(None),
+                    )
+                ).all()
+                for raw in scope_payloads:
+                    blocks = raw.get('blocks', ()) if isinstance(raw, Mapping) else raw
+                    if isinstance(blocks, (list, tuple)):
+                        block_ids.update(bid for bid in blocks if isinstance(bid, str))
+        if section_id is not None and block_ids:
+            filtered: set[str] = set()
+            block_id_list = sorted(block_ids)
+            for offset in range(0, len(block_id_list), 500):
+                chunk = block_id_list[offset : offset + 500]
+                matched = self._session.scalars(
+                    select(DocumentBlockRow.id).where(
+                        DocumentBlockRow.section_id == section_id,
+                        DocumentBlockRow.id.in_(chunk),
+                    )
+                ).all()
+                filtered.update(matched)
+            return frozenset(filtered)
+        return frozenset(block_ids)
