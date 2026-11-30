@@ -711,6 +711,7 @@ class ResultNoteResponse(BaseModel):
     body: tuple[str, ...] = ()
     marker_end: int | None = None
     is_standalone_ipa: bool = False
+    origin: str | None = Field(default=None, exclude=True)
 
     @classmethod
     def of_note(cls, item: NumberedNote) -> ResultNoteResponse:
@@ -725,6 +726,7 @@ class ResultNoteResponse(BaseModel):
             body=tuple(note.body),
             marker_end=note.marker_end,
             is_standalone_ipa=note.is_standalone_ipa,
+            origin=note.origin,
         )
 
 
@@ -743,13 +745,38 @@ class ResultUnitResponse(BaseModel):
 
     @classmethod
     def of_unit(cls, unit: LayoutUnit, text: str) -> ResultUnitResponse:
+        text_len = len(text)
+        render_start = unit.start
+        if unit.continues:
+            while (
+                render_start < unit.end
+                and render_start < text_len
+                and text[render_start] in " \t"
+            ):
+                render_start += 1
+        render_end = unit.end
+        while (
+            render_end > render_start
+            and render_end - 1 < text_len
+            and text[render_end - 1] in " \t"
+        ):
+            render_end -= 1
+        notes: list[ResultNoteResponse] = []
+        for item in unit.notes:
+            note_dto = ResultNoteResponse.of_note(item)
+            marker_end = note_dto.marker_end
+            if marker_end is not None and unit.start < marker_end <= unit.end:
+                clamped = min(max(marker_end, render_start), render_end)
+                if clamped != marker_end:
+                    note_dto = note_dto.model_copy(update={"marker_end": clamped})
+            notes.append(note_dto)
         return cls(
-            start=unit.start,
-            end=unit.end,
-            original=text[unit.start:unit.end],
+            start=render_start,
+            end=render_end,
+            original=text[render_start:render_end],
             translation=unit.translation,
             speaker=unit.speaker,
-            notes=tuple(ResultNoteResponse.of_note(item) for item in unit.notes),
+            notes=tuple(notes),
             continues=unit.continues,
             ends_paragraph=unit.ends_paragraph,
             lines=unit.lines,
@@ -775,6 +802,7 @@ class ResultBlockResponse(BaseModel):
     correction_candidates: tuple[dict, ...] = ()
     fragment_assistance: tuple[dict[str, Any], ...] = ()
     units: tuple[ResultUnitResponse, ...] = ()
+    show_ipa_variant: bool = True
 
     @classmethod
     def of_block(
@@ -784,10 +812,16 @@ class ResultBlockResponse(BaseModel):
         regeneration_task: ProcessingTask | None = None,
         pronunciations: Sequence[PronunciationOccurrence] = (),
         units: Sequence[LayoutUnit] = (),
+        show_ipa_variant: bool | None = None,
     ) -> ResultBlockResponse:
         """Assembles result block or target fragment for regeneration."""
         result = summary.result
         treatment = summary.treatment
+        effective_show_ipa_variant = (
+            getattr(summary, "show_ipa_variant", True)
+            if show_ipa_variant is None
+            else show_ipa_variant
+        )
         return cls(
             correction_candidates=tuple(dict(c) for c in summary.correction_candidates),
             pronunciation_assistances=tuple(PronunciationOccurrenceResponse.of_occurrence(item)
@@ -798,6 +832,7 @@ class ResultBlockResponse(BaseModel):
                 else ()
             ),
             units=tuple(ResultUnitResponse.of_unit(unit, summary.block.text) for unit in units),
+            show_ipa_variant=effective_show_ipa_variant,
             block_id=summary.block.id,
             section_id=summary.block.section_id,
             chapter_number=summary.chapter_number,

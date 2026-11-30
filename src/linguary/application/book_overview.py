@@ -273,6 +273,7 @@ class ResultBlockSummary:
     treatment: BlockTreatment | None = None
     result: BlockProcessingResult | None = None
     correction_candidates: tuple[Mapping, ...] = ()
+    show_ipa_variant: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -1210,11 +1211,13 @@ def book_result(
     chapter_layouts: Mapping[str, ChapterLayout] = {}
     legend: tuple[str, ...] = ()
     ipa_key: tuple[IpaSymbol, ...] = ()
+    show_ipa_variant = True
     if document is not None and selected_sections:
         layout = build_book_layout(build_layout_inputs(unit_of_work, book_id))
         chapter_layouts = layout.chapters
         legend = layout.legend
         ipa_key = layout.ipa_key
+        show_ipa_variant = layout.features.show_ipa_variant
     treatments = {
         item.block_id: item.treatment
         for analysis in analyses
@@ -1253,6 +1256,7 @@ def book_result(
                         treatment=treatments.get(block.id),
                         result=results.get(block.id),
                         correction_candidates=tuple(candidates_by_block.get(block.id, ())),
+                        show_ipa_variant=show_ipa_variant,
                     )
                     for block in section.ordered_blocks
                 ),

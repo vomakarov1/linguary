@@ -909,7 +909,7 @@ def test_mixed_block_shows_translation_only_under_translated_unit(
     assert body["translated_text"] == joined
     assert [(unit["start"], unit["end"], unit["original"], unit["translation"]) for unit in body["units"]] == [
         (0, 12, "Plain words.", None),
-        (12, len(text), " Clear words.", joined),
+        (13, len(text), "Clear words.", joined),
     ]
     assert body["units"][0]["translation"] is None
     assert [unit["continues"] for unit in body["units"]] == [False, True]
@@ -968,7 +968,7 @@ def test_result_groups_only_adjacent_parts_and_keeps_exact_occurrences(client, a
         article = page.xpath('//article[@data-result-block]')[index]
         source = article.xpath('.//p[@class="lg-src"]')[0]
         notes = article.xpath('.//ol[@class="lg-notes"]')[0]
-        assert _plain_source(source) == texts[index]
+        assert _plain_source(source) == texts[index].rstrip(" \t")
         assert f"Help {index}" in notes.text_content()
         assert list(source.getparent()).index(source) < list(notes.getparent()).index(notes)
     for block_id, block in zip(ids[:2], blocks[:2], strict=True):
@@ -1032,7 +1032,7 @@ def test_group_polling_preserves_siblings_during_member_regeneration(client, app
         response = client.get(f"/books/{scenario.book_id}/blocks/{block_id}", headers=headers)
         rendered = html.fromstring(response.text)
         assert response.status_code == 200
-        assert _plain_source(rendered.xpath('.//p[@class="lg-src"]')[0]) == block_text
+        assert _plain_source(rendered.xpath('.//p[@class="lg-src"]')[0]) == block_text.rstrip(" \t")
         assert original not in rendered.text_content()
         assert 'data-active-task="true"' not in response.text
         assert 'class="fragment-assistance"' not in response.text
@@ -1308,16 +1308,18 @@ def test_result_groups_fragment_matches_full_book_snapshot(client, application, 
 def test_pronunciation_groups_refresh_leaves_the_later_blocks_own_ipa_note(client, application):
     scenario = _pronunciation_results(application)
     before = _groups_tree(client, scenario)
-    old_id = before.xpath('.//span[@class="lg-ipa"]/ancestor::li[1]')[0].get('id')
+    old_item = before.xpath('.//span[@class="lg-ipa"]/ancestor::span[contains(@class, "lg-ipa-item")][1]')[0]
+    old_id = old_item.get('id')
+    assert old_id is not None
     with application.unit_of_work.transaction() as tx:
         results = tx.results.list_for_run(scenario.run_id)
         tx.results.replace_results(scenario.run_id, [
             replace(result, pronunciation_assistances=()) if result.block_id == scenario.block_ids()[0]
             else result for result in results])
     after = _groups_tree(client, scenario)
-    note, = after.xpath('.//span[@class="lg-ipa"]/ancestor::li[1]')
-    assert note.get('id') != old_id
-    assert note.xpath('ancestor::article')[0].get('id') == f'block-{scenario.block_ids(1)[0]}'
+    item, = after.xpath('.//span[@class="lg-ipa"]/ancestor::span[contains(@class, "lg-ipa-item")][1]')
+    assert item.get('id') is not None and item.get('id') != old_id
+    assert item.xpath('ancestor::article')[0].get('id') == f'block-{scenario.block_ids(1)[0]}'
     assert not after.xpath('.//a[@class="pronunciation-repeat"]')
 
 
@@ -1372,7 +1374,7 @@ def test_result_groups_fragment_keeps_group_members_and_tasks(client, applicatio
     tree = _groups_tree(client, scenario)
     assert len(tree.xpath('.//*[@data-result-block]')) == 4
     assert len(tree.xpath('.//*[@data-active-task="true"]')) == 2
-    assert _plain_source(tree.xpath('.//p[@class="lg-src"]')[0]) == scenario.section().ordered_blocks[0].text
+    assert _plain_source(tree.xpath('.//p[@class="lg-src"]')[0]) == scenario.section().ordered_blocks[0].text.rstrip(" \t")
     assert original not in tree.text_content()
     assert tree.xpath('//form[@data-regenerate-form]/@action') == [
         f'/books/{scenario.book_id}/blocks/{identifier}/regenerate' for identifier in ids]
@@ -2577,6 +2579,109 @@ def test_result_endpoint_renders_joint_speaker_string_and_plural_note(
     chorus_unit = blocks[chorus_block.id]["units"][0]
     assert chorus_unit["speaker"] == "Гарри Поттер и Рон"
     assert chorus_unit["notes"][0]["body"] == ["Говорят Гарри Поттер и Рон"]
+
+
+def test_result_dto_origin_excluded_show_ipa_variant_on_block_and_unit_trimming(
+    client: TestClient, application: Application
+) -> None:
+    """`ResultNoteResponse.origin` is excluded from JSON; `show_ipa_variant` lives on block, not unit."""
+    from linguary.application.layout.notes import LayoutNote
+    from linguary.application.layout.units import LayoutUnit, NumberedNote
+    from linguary.web.schemas import ResultNoteResponse, ResultUnitResponse
+
+    speaker_note = NumberedNote(
+        None,
+        LayoutNote(
+            labels=(),
+            term=None,
+            ipa=None,
+            variant=None,
+            body=("Говорит Алиса",),
+            marker_end=None,
+            origin="speaker",
+            difficulty_kinds=(),
+        ),
+    )
+    note_dto = ResultNoteResponse.of_note(speaker_note)
+    assert note_dto.origin == "speaker"
+    assert "origin" not in note_dto.model_dump()
+
+    text = "First part. \t Second part.  "
+    first_unit = LayoutUnit(
+        block_id="b1",
+        start=0,
+        end=14,
+        translation=None,
+        speaker=None,
+        notes=(
+            NumberedNote(
+                1,
+                LayoutNote(
+                    labels=(),
+                    term="part",
+                    ipa=None,
+                    variant=None,
+                    body=("часть",),
+                    marker_end=13,
+                    origin="glossary_hint",
+                    difficulty_kinds=(),
+                ),
+            ),
+        ),
+        continues=False,
+        ends_paragraph=False,
+        lines=False,
+    )
+    first_dto = ResultUnitResponse.of_unit(first_unit, text)
+    assert first_dto.original == "First part."
+    assert first_dto.start == 0
+    assert first_dto.end == 11
+    assert first_dto.notes[0].marker_end == 11
+
+    second_unit = LayoutUnit(
+        block_id="b1",
+        start=11,
+        end=len(text),
+        translation=None,
+        speaker=None,
+        notes=(
+            NumberedNote(
+                1,
+                LayoutNote(
+                    labels=(),
+                    term="second",
+                    ipa=None,
+                    variant=None,
+                    body=("второй",),
+                    marker_end=12,
+                    origin="glossary_hint",
+                    difficulty_kinds=(),
+                ),
+            ),
+        ),
+        continues=True,
+        ends_paragraph=True,
+        lines=False,
+    )
+    second_dto = ResultUnitResponse.of_unit(second_unit, text)
+    assert second_dto.original == "Second part."
+    assert second_dto.start == 14
+    assert second_dto.end == 26
+    assert second_dto.notes[0].marker_end == 14
+
+    # Single-variant book sets `show_ipa_variant=False` on ResultBlockResponse (not on unit),
+    # both on `/result` and on `/blocks/{block_id}`.
+    scenario = _pronunciation_results(application)
+    result_payload = client.get(f"/books/{scenario.book_id}/result").json()
+    first_block = result_payload["chapters"][0]["blocks"][0]
+    assert first_block["show_ipa_variant"] is False
+    assert "show_ipa_variant" not in first_block["units"][0]
+    assert "origin" not in first_block["units"][0]["notes"][0]
+
+    polled = client.get(f"/books/{scenario.book_id}/blocks/{first_block['block_id']}").json()
+    assert polled["show_ipa_variant"] is False
+    assert "show_ipa_variant" not in polled["units"][0]
+    assert "origin" not in polled["units"][0]["notes"][0]
 
 
 

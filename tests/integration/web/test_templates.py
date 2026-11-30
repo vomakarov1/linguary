@@ -130,13 +130,18 @@ def test_pronunciation_template_shows_one_ipa_note_per_block_without_repeat_or_a
     assert len(notes) == 1
     assert not tree.xpath('//a[@class="pronunciation-repeat"]')
     note = notes[0]
+    assert {"lg-note-plain", "lg-ipa-group"} <= set((note.get("class") or "").split())
     kind = note.xpath('./span[@class="lg-kind"]')[0]
-    term = note.xpath('./span[@class="lg-term"]')[0]
-    ipa = note.xpath('./span[@class="lg-ipa"]')[0]
-    assert kind.text == "Произношение."
+    ipa_item, = note.xpath('./span[@class="lg-ipa-item"]')
+    term = ipa_item.xpath('./span[@class="lg-term"]')[0]
+    ipa = ipa_item.xpath('./span[@class="lg-ipa"]')[0]
+    assert kind.text == "Произношение:"
     assert term.text == "zorp"
     assert ipa.text == "/zɔːp/"
-    assert (ipa.tail or "").strip() == f"({variant.upper()})"
+    assert (ipa.tail or "").strip() == ""
+    assert f"({variant.upper()})" not in note.text_content()
+    ref, = tree.xpath('//a[contains(@class, "lg-ref-ipa")]')
+    assert ref.get("href") == f"#{ipa_item.get('id')}"
     assert response.text.count("/zɔːp/") == 1
     assert "Invented test data" not in response.text
     assert "entry-invented" not in response.text
@@ -165,7 +170,7 @@ def test_pronunciation_template_combines_dictionary_meaning(
 
     assert item.tag == "li"
     assert term.tail == " "
-    assert ipa.tail == " (UK) — "
+    assert ipa.tail == " — "
     assert "выдуманное значение" in item.text_content()
     assert "тестовая помета" in item.text_content()
     assert len(tree.xpath('//article//li')) == 1
@@ -228,6 +233,8 @@ def test_pronunciation_template_fragment_refresh(
     )
     primary = html.fromstring(primary_response.text)
     assert primary.xpath('//span[@class="lg-ipa"]')[0].text == "/zɔːp/"
+    assert "Произношение:" in primary.text_content()
+    assert "(UK)" not in primary.text_content()
     assert 'class="lg-key"' not in primary_response.text
     for _ in range(2):
         response = client.get(
@@ -1026,15 +1033,19 @@ def test_result_block_renders_ipa_form_standalone_class_and_adjacent_separator(
     assert len(ipa_refs) == 1
 
     notes_text = ["".join(li.itertext()) for li in tree.xpath('//ol[@class="lg-notes"]/li')]
-    assert any("to yawn (yawned /jɔːnd/) (UK) — зевать" in item for item in notes_text)
-    assert any("Произношение. colonel /ˈkɜːnəl/ (UK)" in item for item in notes_text)
+    assert any("to yawn (yawned /jɔːnd/) — зевать" in item for item in notes_text)
+    assert any("Произношение: " in item and "colonel /ˈkɜːnəl/" in item for item in notes_text)
+    assert all("(UK)" not in item for item in notes_text)
+    ipa_group = tree.xpath('//ol[@class="lg-notes"]/li[contains(@class, "lg-ipa-group")]')
+    assert len(ipa_group) == 1
+    assert len(ipa_group[0].xpath('./span[@class="lg-ipa-item"]')) == 1
 
 
 def test_result_page_versions_updated_script(client, application):
     scenario = _pronunciation_book(application)
     tree = html.fromstring(client.get(f'/books/{scenario.book_id}/result', headers=HTML_HEADERS).text)
     assert tree.xpath('//script/@src')[0].endswith('/static/linguary.js?v=5')
-    assert tree.xpath('//link[@rel="stylesheet"]/@href')[0].endswith('/static/linguary.css?v=5')
+    assert tree.xpath('//link[@rel="stylesheet"]/@href')[0].endswith('/static/linguary.css?v=6')
 
 
 def _units_book(application: Application) -> WebScenario:
@@ -1313,3 +1324,397 @@ def test_ipa_table_rendered_in_web(client: TestClient, application: Application)
     assert "Как устроена эта книга" not in page.text
     assert "Ключ к транскрипции" not in page.text
     assert 'class="lg-key"' not in page.text
+
+
+def test_result_block_groups_multiple_standalone_ipa_and_orders_mixed_unit_with_speaker(
+    client: TestClient, application: Application
+) -> None:
+    """Multiple standalone IPA collapse into one `lg-ipa-group`; mixed `1, 2, 3` keeps speaker last."""
+    from linguary.web.views import templates
+
+    text = "“Fancy seeing colonel beside whistle,” she whispered."
+    fancy_end = text.index("Fancy") + len("Fancy")
+    colonel_end = text.index("colonel") + len("colonel")
+    whistle_end = text.index("whistle") + len("whistle")
+    block = {
+        "block_id": "sec-1:b1",
+        "block_type": "paragraph",
+        "treatment_label": "С подсказками",
+        "regeneration_task": None,
+        "correction_candidates": (),
+        "show_ipa_variant": False,
+        "units": (
+            {
+                "start": 0,
+                "end": len(text),
+                "original": text,
+                "translation": None,
+                "speaker": "Алиса",
+                "continues": False,
+                "ends_paragraph": True,
+                "lines": False,
+                "notes": (
+                    {
+                        "number": 1,
+                        "labels": (),
+                        "term": "fancy",
+                        "ipa": None,
+                        "ipa_form": None,
+                        "variant": None,
+                        "body": ("надо же",),
+                        "marker_end": fancy_end,
+                        "is_standalone_ipa": False,
+                        "origin": "glossary_hint",
+                    },
+                    {
+                        "number": 2,
+                        "labels": ("Произношение.",),
+                        "term": "colonel",
+                        "ipa": "/ˈkɜːnəl/",
+                        "ipa_form": None,
+                        "variant": "uk",
+                        "body": (),
+                        "marker_end": colonel_end,
+                        "is_standalone_ipa": True,
+                        "origin": "pronunciation",
+                    },
+                    {
+                        "number": 3,
+                        "labels": (),
+                        "term": "whistle",
+                        "ipa": "/ˈwɪsəl/",
+                        "ipa_form": None,
+                        "variant": "uk",
+                        "body": ("свисток",),
+                        "marker_end": whistle_end,
+                        "is_standalone_ipa": False,
+                        "origin": "glossary_hint",
+                    },
+                    {
+                        "number": None,
+                        "labels": (),
+                        "term": None,
+                        "ipa": None,
+                        "ipa_form": None,
+                        "variant": None,
+                        "body": ("Говорит Алиса",),
+                        "marker_end": None,
+                        "is_standalone_ipa": False,
+                        "origin": "speaker",
+                    },
+                ),
+            },
+        ),
+    }
+    rendered = templates.env.get_template("partials/result_block.html").render(
+        block=block, book_id="book-mixed"
+    )
+    tree = html.fromstring(rendered)
+    refs = tree.xpath('//p[@class="lg-src"]//a[contains(@class, "lg-ref")]')
+    assert [ref.xpath("./sup")[0].text for ref in refs] == ["1", "2", "3"]
+    assert "lg-ref-ipa" not in (refs[0].get("class") or "").split()
+    assert "lg-ref-ipa" in (refs[1].get("class") or "").split()
+    assert "lg-ref-ipa" not in (refs[2].get("class") or "").split()
+
+    items = tree.xpath('//ol[@class="lg-notes"]/li')
+    assert len(items) == 4
+    assert items[0].xpath('./span[@class="lg-num"]')[0].text == "1"
+    assert items[1].xpath('./span[@class="lg-num"]')[0].text == "3"
+    assert {"lg-note-plain", "lg-ipa-group"} <= set((items[2].get("class") or "").split())
+    assert items[2].xpath('./span[@class="lg-kind"]')[0].text == "Произношение:"
+    ipa_item, = items[2].xpath('./span[@class="lg-ipa-item"]')
+    assert ipa_item.xpath('./span[@class="lg-num"]')[0].text == "2"
+    assert refs[1].get("href") == f"#{ipa_item.get('id')}"
+    assert "(UK)" not in items[2].text_content()
+    assert "(UK)" not in items[1].text_content()
+    assert "lg-note-plain" in (items[3].get("class") or "").split()
+    assert items[3].text_content().strip() == "Говорит Алиса"
+
+    # Multiple standalone IPA in one block collapse into one `lg-ipa-group` with `; ` separator.
+    multi_text = "The colonel met a queue."
+    scenario = store_book(
+        application,
+        book_id="book-multi-ipa",
+        status=BookStatus.COMPLETED,
+        chapters=((multi_text,),),
+        treatments={0: (BlockTreatment.READ_AS_IS,)},
+    )
+    b, = scenario.document.ordered_sections[0].ordered_blocks
+    c_at = multi_text.index("colonel")
+    q_at = multi_text.index("queue")
+    start_run(
+        application,
+        scenario,
+        results=(
+            BlockProcessingResult(
+                block_id=b.id,
+                treatment=BlockTreatment.READ_AS_IS,
+                pronunciation_assistances=(
+                    PronunciationAssistance(
+                        SourceAnchor(b.id, c_at, c_at + len("colonel"), "colonel"),
+                        "colonel", "kˈɜːnəl", "uk", "ph-colonel",
+                        PronunciationEvidence("s", "v1", "e1", "s1", "noun", "colonel", "kˈɜːnəl", "S"),
+                    ),
+                    PronunciationAssistance(
+                        SourceAnchor(b.id, q_at, q_at + len("queue"), "queue"),
+                        "queue", "kjˈuː", "uk", "ph-queue",
+                        PronunciationEvidence("s", "v1", "e2", "s1", "noun", "queue", "kjˈuː", "S"),
+                    ),
+                ),
+            ),
+        ),
+    )
+    page_tree = html.fromstring(
+        client.get(f"/books/{scenario.book_id}/result", headers=HTML_HEADERS).text
+    )
+    lis = page_tree.xpath('//ol[@class="lg-notes"]/li')
+    assert len(lis) == 1
+    assert {"lg-note-plain", "lg-ipa-group"} <= set((lis[0].get("class") or "").split())
+    assert [el.text for el in lis[0].xpath('./span[@class="lg-kind"]')] == ["Произношение:"]
+    ipa_items = lis[0].xpath('./span[@class="lg-ipa-item"]')
+    assert len(ipa_items) == 2
+    assert ipa_items[0].get("id") != ipa_items[1].get("id")
+    assert ipa_items[0].tail == "; "
+    assert "(UK)" not in lis[0].text_content()
+    for ref in page_tree.xpath('//a[contains(@class, "lg-ref-ipa")]'):
+        assert len(page_tree.xpath('//*[@id=$target]', target=ref.get("href")[1:])) == 1
+
+
+def test_result_block_shows_variant_on_mixed_book_and_hides_on_single_variant_fragments(
+    client: TestClient, application: Application
+) -> None:
+    """Mixed UK+US book shows `(UK)`/`(US)` on full page and fragment; single-variant hides it."""
+    t1 = "A colonel."
+    t2 = "A queue."
+    scenario = store_book(
+        application,
+        book_id="book-mixed-variants",
+        status=BookStatus.COMPLETED,
+        chapters=((t1, t2),),
+        treatments={0: (BlockTreatment.READ_AS_IS, BlockTreatment.READ_AS_IS)},
+    )
+    b1, b2 = scenario.document.ordered_sections[0].ordered_blocks
+    c_at = t1.index("colonel")
+    q_at = t2.index("queue")
+    start_run(
+        application,
+        scenario,
+        results=(
+            BlockProcessingResult(
+                block_id=b1.id,
+                treatment=BlockTreatment.READ_AS_IS,
+                pronunciation_assistances=(
+                    PronunciationAssistance(
+                        SourceAnchor(b1.id, c_at, c_at + len("colonel"), "colonel"),
+                        "colonel", "kˈɜːnəl", "uk", "ph-c",
+                        PronunciationEvidence("s", "v1", "e1", "s1", "noun", "colonel", "kˈɜːnəl", "S"),
+                    ),
+                ),
+            ),
+            BlockProcessingResult(
+                block_id=b2.id,
+                treatment=BlockTreatment.READ_AS_IS,
+                pronunciation_assistances=(
+                    PronunciationAssistance(
+                        SourceAnchor(b2.id, q_at, q_at + len("queue"), "queue"),
+                        "queue", "kjˈu", "us", "ph-q",
+                        PronunciationEvidence("s", "v1", "e2", "s1", "noun", "queue", "kjˈu", "S"),
+                    ),
+                ),
+            ),
+        ),
+    )
+    full = html.fromstring(
+        client.get(f"/books/{scenario.book_id}/result", headers=HTML_HEADERS).text
+    )
+    assert "(UK)" in full.text_content()
+    assert "(US)" in full.text_content()
+    frag_uk = html.fromstring(
+        client.get(f"/books/{scenario.book_id}/blocks/{b1.id}", headers=RESULT_FRAGMENT_HEADERS).text
+    )
+    frag_us = html.fromstring(
+        client.get(f"/books/{scenario.book_id}/blocks/{b2.id}", headers=RESULT_FRAGMENT_HEADERS).text
+    )
+    assert "(UK)" in frag_uk.text_content()
+    assert "(US)" in frag_us.text_content()
+
+    # Batch fragment `/books/{id}/blocks` on single-variant book also hides `(UK)`.
+    single = _pronunciation_book(application, texts=("zorp",), variant="uk")
+    single_bid = single.block_ids()[0]
+    batch = html.fromstring(
+        client.get(
+            f"/books/{single.book_id}/blocks",
+            params={"block_id": single_bid},
+            headers={**HTML_HEADERS, "x-linguary-fragment": "result-blocks"},
+        ).text
+    )
+    assert "Произношение:" in batch.text_content()
+    assert "(UK)" not in batch.text_content()
+
+
+def test_result_block_renders_language_note_ipa_heading_tr_and_clamped_start_marker() -> None:
+    """`result_block.html` renders `LanguageNote` IPA, `lg-heading-tr`, and marker at `unit.start`."""
+    from linguary.application.layout.notes import LayoutNote
+    from linguary.application.layout.units import LayoutUnit, NumberedNote
+    from linguary.web.schemas import ResultUnitResponse
+    from linguary.web.views import templates
+
+    # 1) LanguageNote with merged IPA (`term=None, ipa_form=..., ipa=...`) and heading `lg-heading-tr`.
+    heading_block = {
+        "block_id": "sec-1:h1",
+        "block_type": "heading",
+        "treatment_label": "Перевод",
+        "regeneration_task": None,
+        "correction_candidates": (),
+        "show_ipa_variant": False,
+        "units": (
+            {
+                "start": 0,
+                "end": 18,
+                "original": "A comprehensive.",
+                "translation": "Общеобразовательная.",
+                "speaker": None,
+                "continues": False,
+                "ends_paragraph": True,
+                "lines": False,
+                "notes": (
+                    {
+                        "number": 1,
+                        "labels": (),
+                        "term": None,
+                        "ipa": "/ˌkɒmprɪˈhɛnsɪv/",
+                        "ipa_form": "comprehensive",
+                        "variant": "uk",
+                        "body": ("общеобразовательная школа",),
+                        "marker_end": 15,
+                        "is_standalone_ipa": False,
+                        "origin": "language_note",
+                    },
+                    {
+                        "number": 2,
+                        "labels": (),
+                        "term": None,
+                        "ipa": "/skuːl/",
+                        "ipa_form": None,
+                        "variant": "uk",
+                        "body": ("школа",),
+                        "marker_end": 16,
+                        "is_standalone_ipa": False,
+                        "origin": "language_note",
+                    },
+                ),
+            },
+        ),
+    }
+    heading_tree = html.fromstring(
+        templates.env.get_template("partials/result_block.html").render(
+            block=heading_block, book_id="book-heading"
+        )
+    )
+    tr, = heading_tree.xpath('//p[contains(@class, "lg-tr")]')
+    assert {"lg-tr", "lg-heading-tr"} <= set((tr.get("class") or "").split())
+    li_with_form, li_without_form = heading_tree.xpath('//ol[@class="lg-notes"]/li')
+    assert li_with_form.xpath('./span[@class="lg-ipa-form"]')[0].text == "comprehensive"
+    assert li_with_form.xpath('./span[@class="lg-ipa"]')[0].text == "/ˌkɒmprɪˈhɛnsɪv/"
+    assert "comprehensive /ˌkɒmprɪˈhɛnsɪv/ — общеобразовательная школа" in li_with_form.text_content()
+    assert "(UK)" not in li_with_form.text_content()
+    assert li_without_form.xpath('./span[@class="lg-ipa-form"]') == []
+    assert "/skuːl/ — школа" in li_without_form.text_content()
+
+    # 2) Trimmed `continues=True` unit with marker clamped to `render_start == unit.start`.
+    full_text = "First.   Second. "
+    raw_unit = LayoutUnit(
+        block_id="sec-1:b2",
+        start=6,
+        end=len(full_text),
+        translation=None,
+        speaker=None,
+        notes=(
+            NumberedNote(
+                1,
+                LayoutNote(
+                    labels=(),
+                    term="first",
+                    ipa=None,
+                    variant=None,
+                    body=("первый",),
+                    marker_end=7,
+                    origin="glossary_hint",
+                    difficulty_kinds=(),
+                ),
+            ),
+        ),
+        continues=True,
+        ends_paragraph=True,
+        lines=False,
+    )
+    unit_dto = ResultUnitResponse.of_unit(raw_unit, full_text)
+    assert unit_dto.original == "Second."
+    assert unit_dto.start == 9
+    assert unit_dto.end == 16
+    assert unit_dto.notes[0].marker_end == 9
+
+    cont_tree = html.fromstring(
+        templates.env.get_template("partials/result_block.html").render(
+            block={
+                "block_id": "sec-1:b2",
+                "block_type": "paragraph",
+                "treatment_label": "С подсказками",
+                "regeneration_task": None,
+                "correction_candidates": (),
+                "show_ipa_variant": False,
+                "units": (unit_dto,),
+            },
+            book_id="book-trim",
+        )
+    )
+    refs = cont_tree.xpath('//p[@class="lg-src"]//a[contains(@class, "lg-ref")]')
+    assert len(refs) == 1
+    assert refs[0].xpath("./sup")[0].text == "1"
+    assert _plain_source(cont_tree.xpath('//p[@class="lg-src"]')[0]) == "Second."
+
+
+def test_web_stylesheet_eink_and_epub_parity(client: TestClient) -> None:
+    """`web/static/linguary.css` mirrors `_STYLESHEET` e-ink rules and `.lg-tr` ordering."""
+    import re
+
+    sheet = client.get("/static/linguary.css").text
+    lg_tr_match = re.search(r"(?:^|\n)\.lg-tr\s*\{([^}]+)\}", sheet)
+    assert lg_tr_match is not None
+    lg_tr_body = lg_tr_match.group(1)
+    assert "-webkit-hyphens: auto;" in lg_tr_body
+    assert "-epub-hyphens: auto;" in lg_tr_body
+    assert "hyphens: auto;" in lg_tr_body
+
+    heading_tr_match = re.search(r"\.lg-tr\.lg-heading-tr\s*\{([^}]+)\}", sheet)
+    center_tr_match = re.search(r"\.center\s+\.lg-tr,\s*\.center\s+\.lg-notes\s*\{([^}]+)\}", sheet)
+    assert heading_tr_match is not None
+    assert center_tr_match is not None
+    assert heading_tr_match.start() > lg_tr_match.end()
+    assert center_tr_match.start() > lg_tr_match.end()
+    assert "text-align: left;" in center_tr_match.group(1)
+
+    ipa_match = re.search(r"(?:^|\n)\.lg-ipa\s*\{([^}]+)\}", sheet)
+    assert ipa_match is not None
+    assert "Charis SIL" in ipa_match.group(1)
+    assert "DejaVu Sans" in ipa_match.group(1)
+    assert "hyphens: none;" in ipa_match.group(1)
+
+    ipa_group_match = re.search(r"\.lg-notes\s*>\s*li\.lg-ipa-group\s*\{([^}]+)\}", sheet)
+    assert ipa_group_match is not None
+    assert "margin-top: 0.25em;" in ipa_group_match.group(1)
+
+    assert ".lg-unit.lg-end.lg-unit-compact" in sheet
+
+    ref_ipa_match = re.search(r"(?:^|\n)a\.lg-ref-ipa\s*\{([^}]+)\}", sheet)
+    assert ref_ipa_match is not None
+    assert "opacity" not in ref_ipa_match.group(1).lower()
+
+    ref_ipa_sup_match = re.search(
+        r"a\.lg-ref-ipa\s+sup,\s*\.lg-ipa-group\s+\.lg-num\s*\{([^}]+)\}", sheet
+    )
+    assert ref_ipa_sup_match is not None
+    sup_body = ref_ipa_sup_match.group(1)
+    assert "font-style: italic;" in sup_body
+    assert "border-bottom: 0.12em solid currentColor;" in sup_body
+    assert "padding-bottom: 0.06em;" in sup_body
