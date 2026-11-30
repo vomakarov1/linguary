@@ -4,10 +4,10 @@ A local Python application for adapting English EPUB fiction for language learne
 
 ## Features
 
-- **CEFR-adapted reading (`a2`, `b1`, `b2`, `c1`)**: combines original English text, selective Russian translations, and numbered inline notes per paragraph or segment.
+- **Two CEFR-adapted reading modes (`a2`, `b1`, `b2`, `c1`)**: default **bilingual mode** combines original English text with selective Russian translations and numbered inline Russian notes; optional **`--english-help` mode** keeps 100% original text without Russian paragraph or poem translations, providing simple English explanations plus targeted Russian notes (e.g. for wordplay, false friends, and cultural references).
 - **Staged chapter analysis**: runs separate narrative and pedagogical passes by default with pass caching, sequential context accumulation, and per-stage model overrides.
 - **Glossary & name strategies**: extracts characters, places, and recurring terms (`sound` or `meaning` strategy) with review via Web UI, CLI, or automatic approval.
-- **Optional English & IPA help**: per-book simple English explanations and UK/US IPA hints backed by pinned local `ipa-dict` snapshots.
+- **Optional IPA pronunciation help**: per-book UK/US IPA hints backed by pinned local `ipa-dict` snapshots.
 - **Resilient processing & QA**: per-book pause/resume, bounded automatic translation recovery, manual block regeneration, chapter correction review, optional quality review, and optional illustration prompt preparation.
 - **Reader-ready EPUB export**: generates adapted EPUBs with a book legend, optional IPA key, and optional EPUBCheck validation.
 
@@ -50,7 +50,7 @@ uv run python -m linguary.cli [--config PATH] [--reader-level LEVEL] <command>
 | `serve [--reload]` | Start the Web UI with the built-in background worker |
 | `doctor` | Check local configuration readiness (LLM, EPUBCheck, paths, server) without secrets |
 | `import <epub> [--book-id ID] [--source-language en] [--target-language ru]` | Register an EPUB and enqueue import |
-| `analyze <book_id> [--[no-]english-help] [--[no-]pronunciation-help] [--pronunciation-variant uk\|us\|auto] [--[no-]seed-first-chapter]` | Pin book options and enqueue chapter analysis |
+| `analyze <book_id> [--[no-]english-help] [--[no-]pronunciation-help] [--pronunciation-variant uk\|us\|auto] [--[no-]seed-first-chapter]` | Pin book options and enqueue chapter analysis (default: bilingual mode with selective Russian translation and Russian notes; `--english-help`: 100% original text with simple English explanations + targeted Russian notes, disabling Russian paragraph and poem translations) |
 | `glossary {list\|accept-all} <book_id>` | Inspect (`--pending-only`) or approve unresolved glossary items (`--json`) |
 | `process <book_id>` | Freeze the approved glossary and enqueue chapter processing |
 | `pause <book_id>` / `resume <book_id>` | Pause or resume claiming queued tasks for a book |

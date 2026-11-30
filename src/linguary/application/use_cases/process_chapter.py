@@ -33,6 +33,10 @@ from hashlib import sha256
 import threading
 from uuid import uuid4
 
+from linguary.application.analysis_merge import (
+    _collect_glossary_fact_conflicts,
+    glossary_context_constraints,
+)
 from linguary.application.block_processing import (
     BlockProcessingError,
     Sleep,
@@ -45,6 +49,7 @@ from linguary.application.block_processing import (
     total_usage,
 )
 from linguary.application.context_builder import ContextBuilder, textual_blocks
+from linguary.application.errors import GlossaryFactConflictError
 from linguary.application.ports.llm import LLMClient, LLMResponse
 from linguary.application.ports.pronunciation import PronunciationSource, PronunciationVariant
 from linguary.application.ports.persistence import UnitOfWork
@@ -611,6 +616,18 @@ class ProcessChapter:
                 raise ProcessChapterError(
                     f"у книги {command.book_id} нет активного запуска обработки"
                 )
+            if analysis.content_plan is not None and analysis.content_plan.version == 3:
+                mandatory_entries = run.glossary_snapshot.mandatory_entries
+                if mandatory_entries:
+                    details, _block_ids = _collect_glossary_fact_conflicts(
+                        analysis.content_plan.context_facts,
+                        glossary_context_constraints(mandatory_entries),
+                    )
+                    if details:
+                        raise GlossaryFactConflictError(
+                            section_id=section.id,
+                            conflicts=details,
+                        )
             list_for_section = getattr(tx.results, "list_for_section", None)
             stored = (
                 list_for_section(run.id, section.id)

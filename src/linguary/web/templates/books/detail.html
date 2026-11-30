@@ -46,7 +46,7 @@
             <option value="c1" {% if init_level == 'c1' %}selected{% endif %}>C1</option>
           </select>
         </label>
-        <label><input type="checkbox" name="english_help" value="true" {% if data.conditions.english_help %}checked{% endif %}> Пояснять сложные места простым английским</label>
+        <label><input type="checkbox" name="english_help" value="true" {% if data.conditions.english_help %}checked{% endif %}> Только оригинал + пояснения на простом английском (без русского перевода абзацев и стихов) <small>Для A2 по умолчанию рекомендуется обычный режим с выборочным русским переводом (оставьте выключенным).</small></label>
         {% if data.book.source_language == 'en' %}
           <label><input type="checkbox" name="pronunciation_help_enabled" value="true" {% if init_pronunciation %}checked{% endif %} {% if has_saved_conditions %}data-user-touched="true"{% endif %}
             onchange="this.dataset.userTouched = 'true'; const variant = this.form.querySelector('[data-pronunciation-variant]'); variant.closest('label').hidden = !this.checked; variant.required = this.checked; if (this.checked) { variant.name = 'pronunciation_variant'; if (!variant.value) { variant.value = variant.dataset.recommendedVariant || 'us'; } } else { variant.removeAttribute('name'); }"> Помогать с произношением</label>

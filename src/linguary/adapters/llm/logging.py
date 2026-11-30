@@ -8,7 +8,7 @@ while preserving diagnostics for status codes, token cost, and errors (PRD § 24
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -173,15 +173,23 @@ class LoggingLLMClient(LLMClient):
         diagnostics = diagnostics_for(self.unit_of_work)
         policy = diagnostics.policy
         if body_meta is not None:
-            supplied_meta = getattr(outcome, 'body_meta', None) or body_meta
+            supplied_meta = body_meta
         else:
             response_text, bounded_meta = bounded_body(
                 response_text, max_bytes=policy.max_body_bytes
             )
             supplied_meta = getattr(outcome, 'body_meta', None) or bounded_meta
         context = request.call_context
-        metadata = {'schema_version': 1, 'decision': 'unknown', 'body_meta': supplied_meta,
-                    'context': None if context is None else context.to_dict()}
+        metadata: dict[str, object] = {
+            'schema_version': 1,
+            'decision': 'unknown',
+            'body_meta': supplied_meta,
+            'context': None if context is None else context.to_dict(),
+        }
+        if isinstance(supplied_meta, Mapping) and supplied_meta.get('truncated'):
+            metadata['response_truncated'] = True
+            if 'original_bytes' in supplied_meta:
+                metadata['response_original_bytes'] = supplied_meta['original_bytes']
         if usage is not None:
             usage_details: dict[str, int] = {}
             if usage.cached_prompt_tokens is not None:
@@ -194,8 +202,11 @@ class LoggingLLMClient(LLMClient):
             metadata['repair_instructions'] = list(request.repair_instructions)
             if request.attempt > 1 and self.debug_payloads and policy.bodies_enabled:
                 raw_input = request.input_text + "\n\n" + "\n\n".join(request.repair_instructions)
-                bounded_input, _ = bounded_body(raw_input, max_bytes=policy.max_body_bytes)
+                bounded_input, input_meta = bounded_body(raw_input, max_bytes=policy.max_body_bytes)
                 metadata['input_text'] = bounded_input
+                if input_meta.get('truncated'):
+                    metadata['request_truncated'] = True
+                    metadata['request_original_bytes'] = input_meta['original_bytes']
         entry = LLMCallLog(
             id=call_id or self._new_id(),
             book_id=request.book_id,

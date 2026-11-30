@@ -38,7 +38,7 @@ from linguary.application.book_overview import (
     ProcessingPlanUnavailableError,
     ResultBlockNotFoundError,
 )
-from linguary.application.errors import ApplicationError
+from linguary.application.errors import ApplicationError, GlossaryFactConflictError
 from linguary.application.diagnostics import DiagnosticNotFoundError
 from linguary.application.ports.llm import LLMConfigurationError
 from linguary.application.recovery import RecoveryError
@@ -127,6 +127,7 @@ _ERROR_STATUSES: tuple[tuple[type[Exception], int], ...] = (
     (TaskTransitionError, status.HTTP_409_CONFLICT),
     (LLMConfigurationError, status.HTTP_409_CONFLICT),
     (RecoveryError, status.HTTP_409_CONFLICT),
+    (GlossaryFactConflictError, status.HTTP_409_CONFLICT),
     (GlossaryReviewError, status.HTTP_409_CONFLICT),
     (RegenerateBlockError, status.HTTP_409_CONFLICT),
     (ResetProcessingError, status.HTTP_404_NOT_FOUND),

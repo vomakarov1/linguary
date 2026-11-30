@@ -72,16 +72,39 @@ _TRAILING_SPACE_AFTER_ELLIPSIS = re.compile(
 )
 
 
+def ipa_marker_label(index: int) -> str:
+    """Bijective base-26 label for a 1-based standalone IPA marker (`1 -> 'a'`, `26 -> 'z'`, `27 -> 'aa'`)."""
+    if index < 1:
+        raise ValueError(f"index must be >= 1, got {index}")
+    chars: list[str] = []
+    remaining = index
+    while remaining > 0:
+        remaining, remainder = divmod(remaining - 1, 26)
+        chars.append(chr(ord("a") + remainder))
+    chars.reverse()
+    return "".join(chars)
+
+
 @dataclass(frozen=True, slots=True)
 class NumberedNote:
     """One note and its number inside its layout unit.
 
     `number` is none when the note has no marker. A speaker line shown because
-    the unit has no translation is also unnumbered.
+    the unit has no translation is also unnumbered. `marker_label` overrides the
+    rendered inline marker (e.g. `"a"`, `"b"` for standalone IPA notes); when
+    omitted, `display_marker` falls back to `str(number)`.
     """
 
     number: int | None
     note: LayoutNote
+    marker_label: str | None = None
+
+    @property
+    def display_marker(self) -> str | None:
+        """Display label for this note's inline marker (`1, 2, ...` or `a, b, ...`)."""
+        if self.marker_label is not None:
+            return self.marker_label
+        return None if self.number is None else str(self.number)
 
 
 @dataclass(frozen=True, slots=True)
@@ -476,13 +499,38 @@ def _notes_by_part(
 
 
 def _numbered(notes: Sequence[LayoutNote]) -> tuple[NumberedNote, ...]:
-    """Assign 1..n by increasing marker. Notes without a marker stay unnumbered."""
-    marked = sorted(
-        (index for index, note in enumerate(notes) if note.marker_end is not None),
+    """Assign `1..n` to regular notes and `a..z` to standalone IPA notes by increasing marker.
+
+    Notes without a marker stay unnumbered.
+    """
+    marked_regular = sorted(
+        (
+            index
+            for index, note in enumerate(notes)
+            if note.marker_end is not None and not note.is_standalone_ipa
+        ),
         key=lambda index: (notes[index].marker_end, index),
     )
-    numbers = {index: number for number, index in enumerate(marked, start=1)}
-    return tuple(NumberedNote(numbers.get(index), note) for index, note in enumerate(notes))
+    marked_ipa = sorted(
+        (
+            index
+            for index, note in enumerate(notes)
+            if note.marker_end is not None and note.is_standalone_ipa
+        ),
+        key=lambda index: (notes[index].marker_end, index),
+    )
+    regular_numbers = {index: number for number, index in enumerate(marked_regular, start=1)}
+    ipa_numbers = {index: number for number, index in enumerate(marked_ipa, start=1)}
+    numbered: list[NumberedNote] = []
+    for index, note in enumerate(notes):
+        if index in ipa_numbers:
+            ipa_number = ipa_numbers[index]
+            numbered.append(
+                NumberedNote(ipa_number, note, marker_label=ipa_marker_label(ipa_number))
+            )
+        else:
+            numbered.append(NumberedNote(regular_numbers.get(index), note))
+    return tuple(numbered)
 
 
 def _part_index(parts: Sequence[LayoutPart], marker_end: int | None) -> int:

@@ -334,6 +334,7 @@ class BookProgressResponse(BaseModel):
     percent_complete: int
     total_sections: int
     analyzed_sections: int
+    total_blocks: int = 0
     planned_blocks: int
     processed_blocks: int
     treatment_counts: tuple[TreatmentCount, ...] = ()
@@ -353,6 +354,7 @@ class BookProgressResponse(BaseModel):
             percent_complete=progress.percent_complete,
             total_sections=progress.total_sections,
             analyzed_sections=progress.analyzed_sections,
+            total_blocks=progress.total_blocks,
             planned_blocks=progress.planned_blocks,
             processed_blocks=progress.processed_blocks,
             treatment_counts=TreatmentCount.of_counts(progress.treatment_counts),
@@ -433,7 +435,9 @@ class BookDetailResponse(BaseModel):
     epub_ready: bool = False
     ordinary_cost: dict = Field(default_factory=dict)
     pending_corrections: int = 0
-    correction_mode: str = "full"
+    correction_mode: str | None = None
+    correction_mode_source: str | None = None
+    correction_skipped_reason: str | None = None
     pause_requested: bool = False
     is_paused: bool = False
     stage_estimate: dict = Field(default_factory=dict)
@@ -455,6 +459,8 @@ class BookDetailResponse(BaseModel):
             epub_ready=overview.epub_ready, ordinary_cost=dict(overview.ordinary_cost),
             pending_corrections=overview.pending_corrections,
             correction_mode=overview.correction_mode,
+            correction_mode_source=overview.correction_mode_source,
+            correction_skipped_reason=overview.correction_skipped_reason,
             pause_requested=overview.pause_requested,
             is_paused=overview.is_paused,
             stage_estimate=dict(overview.stage_estimate),
@@ -958,7 +964,9 @@ class BookResultResponse(BaseModel):
     epub_ready: bool = False
     ordinary_cost: dict = Field(default_factory=dict)
     pending_corrections: int = 0
-    correction_mode: str = "full"
+    correction_mode: str | None = None
+    correction_mode_source: str | None = None
+    correction_skipped_reason: str | None = None
     pause_requested: bool = False
     is_paused: bool = False
     reading_support: dict = Field(default_factory=dict)
@@ -977,6 +985,8 @@ class BookResultResponse(BaseModel):
             book_id=result.book.id,
             pending_corrections=result.pending_corrections,
             correction_mode=result.correction_mode,
+            correction_mode_source=result.correction_mode_source,
+            correction_skipped_reason=result.correction_skipped_reason,
             pause_requested=result.pause_requested,
             is_paused=result.is_paused,
             reading_support={**dict(result.reading_support), 'coverage_label': _READING_SUPPORT_COVERAGE_LABELS[

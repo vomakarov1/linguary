@@ -23,7 +23,7 @@ from hashlib import sha256
 from typing import Any
 
 from linguary.application.context_builder import TranslationContext
-from linguary.application.errors import ApplicationError
+from linguary.application.errors import ApplicationError, GlossaryFactConflictError
 from linguary.application.explained_expressions import ExplainedExpressions
 from linguary.application.llm_rejections import record_rejection, finalize_response
 from linguary.application.ports.llm import (
@@ -238,6 +238,31 @@ class TranslationCall:
                 request = replace(context.request, scope_id=unit.id,
                     ordered_block_ids=tuple(item.block.id for item in unit.items), run_id=None if run is None else run.id)
         resolved_glossary = glossary if glossary is not None else (None if run is None else run.glossary_snapshot)
+        if context.content_plan is not None and context.content_plan.version == 3:
+            if resolved_glossary is None and self._unit_of_work is not None and request.book_id:
+                with self._unit_of_work.transaction() as transaction:
+                    runs = getattr(transaction, 'runs', None)
+                    current_run = (
+                        runs.active_for_book(request.book_id)
+                        if runs is not None
+                        else None
+                    )
+                if current_run is not None:
+                    resolved_glossary = current_run.glossary_snapshot
+            if resolved_glossary is not None and resolved_glossary.mandatory_entries:
+                from linguary.application.analysis_merge import (
+                    _collect_glossary_fact_conflicts,
+                    glossary_context_constraints,
+                )
+                details, _block_ids = _collect_glossary_fact_conflicts(
+                    context.content_plan.context_facts,
+                    glossary_context_constraints(resolved_glossary.mandatory_entries),
+                )
+                if details:
+                    raise GlossaryFactConflictError(
+                        section_id=None if unit is None else unit.section_id,
+                        conflicts=details,
+                    )
         explained = ExplainedExpressions(
             context.explained_expressions, explanations=context.explained_entries
         )
@@ -403,14 +428,6 @@ class TranslationCall:
                 if validators_version == 4 and not a2_v4:
                     raise ConditionsError('conditions_unavailable')
                 if context.content_plan is not None and context.content_plan.version == 3:
-                    from linguary.application.analysis_merge import validate_fact_glossary, glossary_context_constraints
-                    if resolved_glossary is None and self._unit_of_work is not None and request.book_id:
-                        with self._unit_of_work.transaction() as transaction:
-                            current_run = transaction.runs.active_for_book(request.book_id)
-                        if current_run is not None:
-                            resolved_glossary = current_run.glossary_snapshot
-                    if resolved_glossary is not None:
-                        validate_fact_glossary(context.content_plan, glossary_context_constraints(resolved_glossary.mandatory_entries))
                     restored = []
                     for result in results:
                         raw = next(block for block in mapped.blocks if block.source_block_id == result.block_id)
@@ -524,7 +541,7 @@ class TranslationCall:
                         _finalize_cancelled_attempt(transaction.work, physical_context)
                 raise
             except Exception as error:
-                if isinstance(error, RecoveryError):
+                if isinstance(error, (RecoveryError, GlossaryFactConflictError)):
                     raise
                 if response is not None:
                     record_rejection(self._unit_of_work, response, error)

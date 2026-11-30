@@ -8,7 +8,7 @@ occur.
 
 from __future__ import annotations
 
-from linguary.application.layout.ipa_reference import IPA_REFERENCE, IpaSymbol, ipa_key
+from linguary.application.layout.ipa_reference import IPA_REFERENCE, ipa_key
 from linguary.application.layout.legend import LayoutFeatures, legend_lines
 
 _ORIGINAL = "Абзац оригинала всегда идёт первым."
@@ -48,7 +48,7 @@ _MOCKUP_SIGNS = (
     ("ɪ", "sit /sɪt/", "краткий, между «и» и «ы»"),
     ("æ", "cat /kæt/", "между «э» и «а», рот открыт шире"),
     ("ʌ", "cup /kʌp/", "краткое «а»"),
-    ("ɜː", "bird /bɜːd/", "похоже на «ё» без «й», губы не округлять"),
+    ("ɜː", "bird /bɜːd/", "долгое напряжённое «э» (похоже на «ё» без «й», губы не округлять)"),
     ("ə", "about /əˈbaʊt/", "безударный неясный звук"),
     ("eɪ", "day /deɪ/", "«эй»"),
     ("əʊ", "go /ɡəʊ/ (UK)", "от неясного звука к «у»; в US — /oʊ/"),
@@ -57,7 +57,7 @@ _MOCKUP_SIGNS = (
     ("ŋ", "sing /sɪŋ/", "«н» задней частью языка, без «г»"),
     ("j", "yes /jɛs/", "«й» (как в «йод», не «дж»)"),
     ("w", "well /wɛl/", "губы трубочкой, краткое «у»"),
-    ("tʃ", "chair /tʃeə/", "твёрдое «ч»"),
+    ("tʃ", "chair /tʃeə/", "более твёрдое, чем русское «ч»"),
 )
 
 
@@ -106,7 +106,9 @@ def test_ipa_key_lists_only_used_symbols() -> None:
     by_symbol = {item.symbol: item for item in IPA_REFERENCE}
     assert len(by_symbol) == len(IPA_REFERENCE)
     for symbol, example, description in _MOCKUP_SIGNS:
-        assert by_symbol[symbol] == IpaSymbol(symbol, example, description)
+        entry = by_symbol[symbol]
+        assert (entry.symbol, entry.example, entry.description) == (symbol, example, description)
+        assert entry.group
     order = tuple(item.symbol for item in IPA_REFERENCE)
     for longer, shorter in (
         ("tʃ", "ʃ"),
@@ -335,7 +337,7 @@ def test_legend_honest_ipa_variants_and_standalone_ipa_description() -> None:
     assert len(uk_only) == 2
     assert "Все транскрипции даны в британском варианте (UK)." in uk_only[1]
     assert "US" not in uk_only[1]
-    assert "Курсивная подчёркнутая цифра" in uk_only[1]
+    assert "Курсивная подчёркнутая буква после слова (a, b, c…)" in uk_only[1]
     assert "Произношение:" in uk_only[1]
     assert "Ключ к знакам — на следующей странице." in uk_only[1]
 
@@ -374,3 +376,64 @@ def test_layout_features_show_ipa_variant() -> None:
     assert LayoutFeatures(**base, ipa_variants=frozenset({"au"})).show_ipa_variant is True
     assert LayoutFeatures(**base, ipa_variants=frozenset({"uk", "us"})).show_ipa_variant is True
     assert LayoutFeatures(**base, ipa_variants=frozenset()).show_ipa_variant is True
+
+
+def test_legend_lines_english_help_no_translation() -> None:
+    """`english_help=True` without translation uses honest English-help notes, speaker wording, and letter IPA."""
+    lines = legend_lines(
+        LayoutFeatures(
+            has_translation=False,
+            has_notes=True,
+            labels=frozenset({"wordplay", "false_friend"}),
+            has_ipa=True,
+            has_poems=False,
+            has_speakers=True,
+            sections=frozenset({"who_is_who"}),
+            ipa_variants=frozenset({"uk"}),
+            has_standalone_ipa=True,
+            english_help=True,
+        )
+    )
+    joined = "\n".join(lines)
+    assert "Книга читается в оригинале без перевода абзацев." in joined
+    assert "объясняют трудные слова и выражения на простом английском" in joined
+    assert "быстрый перевод" not in joined
+    assert "В примечании «Говорит …» — кто произносит реплику, если это не названо в тексте." in joined
+    assert "если она дана без перевода" not in joined
+    assert "Стихи и песни в книге переведены" not in joined
+    assert "Курсивная подчёркнутая буква после слова (a, b, c…)" in joined
+    assert "Все транскрипции даны в британском варианте (UK)." in joined
+    assert "US" not in joined
+
+    # When translation IS present, standard bilingual notes and speaker wording stay active.
+    with_translation = legend_lines(
+        LayoutFeatures(
+            has_translation=True,
+            has_notes=True,
+            labels=frozenset(),
+            has_ipa=False,
+            has_poems=False,
+            has_speakers=True,
+            sections=frozenset(),
+            english_help=True,
+        )
+    )
+    assert _NOTES in with_translation
+    assert _SPEAKERS in with_translation
+
+    # `english_help=True` alone with no active layers still returns empty tuple.
+    assert (
+        legend_lines(
+            LayoutFeatures(
+                has_translation=False,
+                has_notes=False,
+                labels=frozenset(),
+                has_ipa=False,
+                has_poems=False,
+                has_speakers=False,
+                sections=frozenset(),
+                english_help=True,
+            )
+        )
+        == ()
+    )

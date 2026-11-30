@@ -52,7 +52,7 @@
       {% set reanalyze_seed = data.conditions.seed_first_chapter if data.conditions.conditions_id else default_seed_first_chapter|default(false) %}
       <form method="post" action="/books/{{ quality_book_id }}/conditions">
         <input type="hidden" name="action" value="reanalyze">
-      <label><input type="checkbox" name="english_help" value="true" {% if data.conditions.english_help %}checked{% endif %}> Пояснять сложные места простым английским</label>
+      <label><input type="checkbox" name="english_help" value="true" {% if data.conditions.english_help %}checked{% endif %}> Только оригинал + пояснения на простом английском (без русского перевода абзацев и стихов) <small>Для A2 по умолчанию рекомендуется обычный режим с выборочным русским переводом (оставьте выключенным).</small></label>
       <label>Уровень английского <select name="reader_level"><option value="a2" {% if reanalyze_level == 'a2' %}selected{% endif %}>A2</option><option value="b1" {% if reanalyze_level == 'b1' %}selected{% endif %}>B1</option><option value="b2" {% if reanalyze_level == 'b2' %}selected{% endif %}>B2</option><option value="c1" {% if reanalyze_level == 'c1' %}selected{% endif %}>C1</option></select></label>
         {% if data.conditions.source_language == 'en' %}
           <label><input type="checkbox" name="pronunciation_help_enabled" value="true" {% if data.conditions.pronunciation_help_enabled %}checked{% endif %}

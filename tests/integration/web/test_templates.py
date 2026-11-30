@@ -1838,3 +1838,40 @@ def test_correction_candidate_partial_renders_inline_italics_safely_and_escapes_
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered
     assert "<script>" not in rendered
 
+
+def test_english_help_checkbox_copy_states_no_translation_in_detail_and_reanalyze_forms(
+    configured_client: TestClient,
+    configured_application: Application,
+) -> None:
+    """Both `books/detail.html` and `partials/quality_review.html` clearly describe `english_help` as original-only without Russian translations."""
+    scenario = store_book(
+        configured_application,
+        book_id="book-eh-copy",
+        status=BookStatus.IMPORTED,
+    )
+    response = configured_client.get(f"/books/{scenario.book_id}", headers=HTML_HEADERS)
+    assert response.status_code == 200
+    tree = html.fromstring(response.text)
+
+    expected_label = (
+        "Только оригинал + пояснения на простом английском "
+        "(без русского перевода абзацев и стихов)"
+    )
+    expected_hint = (
+        "Для A2 по умолчанию рекомендуется обычный режим с выборочным русским переводом "
+        "(оставьте выключенным)."
+    )
+
+    checkboxes = tree.xpath('//input[@type="checkbox" and @name="english_help"]')
+    assert len(checkboxes) == 2
+    for checkbox in checkboxes:
+        label = checkbox.getparent()
+        assert label.tag == "label"
+        label_text = " ".join(label.text_content().split())
+        assert expected_label in label_text
+        assert expected_hint in label_text
+        smalls = label.xpath("./small")
+        assert len(smalls) == 1
+        assert expected_hint in " ".join(smalls[0].text_content().split())
+
+

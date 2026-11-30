@@ -269,6 +269,18 @@ class GlossaryReview:
                 f"{', '.join(repr(item.source_text) for item in pending[:3])}"
             )
 
+    def policy_summary_counts(self) -> dict[str, int]:
+        """Detailed glossary breakdown separating explicit decisions from policy auto-approvals."""
+        return {
+            "total_items": len(self.items),
+            "approved_explicit": sum(1 for item in self.items if item.decision is not None),
+            "auto_approved_by_policy": sum(
+                1 for item in self.items if item.decision is None and item.exempt_type_review
+            ),
+            "awaiting_decision": sum(1 for item in self.items if item.awaits_decision),
+            "model_flagged_review": sum(1 for item in self.items if item.model_flagged_review),
+        }
+
 
 def build_glossary_review(
     *,

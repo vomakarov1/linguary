@@ -258,12 +258,19 @@ def test_cli_status_reports_correction_mode_in_text_and_json(
                 yield SimpleNamespace(tasks=SimpleNamespace(list_for_book=lambda _bid: ()))
 
         unit_of_work = _UoW()
+        settings = SimpleNamespace(checks=SimpleNamespace(correction_mode="flagged_only"))
 
         async def aclose(self) -> None:
             return None
 
+    seen_configured: list[str | None] = []
+
+    def _fake_overview(_uow, _bid, *, configured_correction_mode: str | None = None):
+        seen_configured.append(configured_correction_mode)
+        return overview
+
     monkeypatch.setattr("linguary.cli.app._application", lambda _args: _StubApp())
-    monkeypatch.setattr("linguary.cli.app.book_overview", lambda _uow, _bid: overview)
+    monkeypatch.setattr("linguary.cli.app.book_overview", _fake_overview)
 
     parser = _parser()
     text_args = parser.parse_args(["status", "book-st"])
@@ -275,6 +282,7 @@ def test_cli_status_reports_correction_mode_in_text_and_json(
     assert _status(json_args) == 0
     json_payload = json.loads(capsys.readouterr().out)
     assert json_payload["correction_mode"] == "flagged_only"
+    assert seen_configured == ["flagged_only", "flagged_only"]
 
 
 @pytest.mark.asyncio

@@ -27,6 +27,11 @@ from uuid import uuid4
 
 from linguary.domain.book_conditions import thaw
 
+from linguary.application.analysis_merge import (
+    _collect_glossary_fact_conflicts,
+    glossary_context_constraints,
+)
+from linguary.application.errors import GlossaryFactConflictError
 from linguary.application.glossary_review import (
     GlossaryNotFoundError,
     GlossaryReview,
@@ -512,23 +517,28 @@ class StartProcessing:
                     temperature=payload['llm_parameters']['temperature'], max_output_tokens=payload['llm_parameters']['max_output_tokens'])
             if transaction.runs.active_for_book(book.id) is not None:
                 raise GlossaryReviewError(f"у книги {book.id} уже идёт обработка")
+            analyses = transaction.analyses.list_for_book(book.id)
             review = _load_review(
                 transaction,
                 book.id,
                 confidence_threshold=self._glossary_confidence_threshold,
                 min_mentions=self._glossary_review_min_mentions,
                 min_chapters=self._glossary_review_min_chapters,
+                analyses=analyses,
                 conditions=conditions,
             )
             review.ensure_complete()
+            frozen_glossary = glossary_snapshot(review, language=book.target_language)
+            _ensure_no_glossary_fact_conflicts(
+                analyses,
+                frozen_glossary.mandatory_entries,
+            )
             started = _status_after_start(book.status)
             run = ProcessingRun(
                 id=self._id_factory(),
                 book_id=book.id,
                 status=ProcessingRunStatus.ACTIVE,
-                glossary_snapshot=glossary_snapshot(
-                    review, language=book.target_language
-                ),
+                glossary_snapshot=frozen_glossary,
                 llm_settings_snapshot=snapshot,
             )
             transaction.runs.add(run)
@@ -536,14 +546,27 @@ class StartProcessing:
                 from dataclasses import asdict
                 from linguary.application.book_conditions import payload_digest
                 glossary = asdict(run.glossary_snapshot)
+                is_english_help = bool(conditions.payload.get('english_help', False))
+                skip_correction_for_english_help = (
+                    is_english_help and self._correction_mode != "off"
+                )
+                effective_correction_mode = (
+                    "off" if skip_correction_for_english_help else self._correction_mode
+                )
                 payload_dict: dict[str, object] = {
                     'schema_version': 1,
                     'glossary_snapshot': glossary,
                     'glossary_sha256': payload_digest(glossary),
                     'note_numbering': 'story-v1',
-                    'correction_mode': self._correction_mode,
+                    'correction_mode': effective_correction_mode,
                 }
-                if self._correction_mode != "off" and self._correction_snapshot is not None:
+                if skip_correction_for_english_help:
+                    payload_dict['configured_correction_mode'] = self._correction_mode
+                    payload_dict['correction_skipped_reason'] = 'english_help_unsupported'
+                if (
+                    effective_correction_mode != "off"
+                    and self._correction_snapshot is not None
+                ):
                     corr_payload = self._correction_snapshot.to_payload()
                     pinned_route = conditions.payload.get('route')
                     if (
@@ -556,6 +579,39 @@ class StartProcessing:
                     payload=payload_dict)
             transaction.books.save(replace(book, status=started))
         return run
+
+
+def _ensure_no_glossary_fact_conflicts(
+    analyses: Sequence[ChapterAnalysis],
+    mandatory_entries: Sequence[Any],
+) -> None:
+    """Rejects contradictory glossary gender/speaker facts before creating a run."""
+    if not mandatory_entries:
+        return
+    mandatory_facts = glossary_context_constraints(mandatory_entries)
+    if not mandatory_facts:
+        return
+    per_section: list[tuple[str, list[str]]] = []
+    for analysis in analyses:
+        plan = analysis.content_plan
+        if plan is None or plan.version != 3:
+            continue
+        details, _block_ids = _collect_glossary_fact_conflicts(
+            plan.context_facts, mandatory_facts
+        )
+        if details:
+            per_section.append((analysis.section_id, details))
+    if not per_section:
+        return
+    if len(per_section) == 1:
+        section_id, details = per_section[0]
+        raise GlossaryFactConflictError(section_id=section_id, conflicts=details)
+    combined = [
+        f"{section_id} / {detail}"
+        for section_id, details in per_section
+        for detail in details
+    ]
+    raise GlossaryFactConflictError(section_id=None, conflicts=combined)
 
 
 def _load_review(

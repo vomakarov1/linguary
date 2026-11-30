@@ -115,6 +115,8 @@ def get_book(
     request: Request, application: CurrentApplication, book_id: str
 ) -> BookDetailResponse | object:
     """Book details: state, progress, treatment counters, and errors (PRD § 21.4)."""
+    checks_settings = getattr(getattr(application, "settings", None), "checks", None)
+    configured_correction_mode = getattr(checks_settings, "correction_mode", None)
     overview = book_overview(
         application.unit_of_work,
         book_id,
@@ -122,6 +124,7 @@ def get_book(
         requests_per_minute=application.settings.llm.requests_per_minute,
         input_price_per_mtok=application.settings.llm.input_price_per_mtok,
         output_price_per_mtok=application.settings.llm.output_price_per_mtok,
+        configured_correction_mode=configured_correction_mode,
     )
     response = BookDetailResponse.of_overview(overview)
     if wants_html(request):

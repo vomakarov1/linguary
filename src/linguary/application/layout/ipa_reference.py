@@ -19,63 +19,114 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True, slots=True)
 class IpaSymbol:
-    """One IPA sign with a fixed example and a Russian description."""
+    """One IPA sign with a fixed example, a Russian description, and a group id."""
 
     symbol: str
     example: str
     description: str
+    group: str = ""
 
+
+IPA_GROUP_LABELS: tuple[tuple[str, str], ...] = (
+    ("short_vowels", "Краткие гласные"),
+    ("long_vowels", "Долгие гласные"),
+    ("diphthongs", "Дифтонги"),
+    ("consonants", "Согласные"),
+    ("stress", "Ударение и долгота"),
+)
 
 IPA_REFERENCE: tuple[IpaSymbol, ...] = (
-    IpaSymbol("tʃ", "chair /tʃeə/", "твёрдое «ч»"),
-    IpaSymbol("dʒ", "jump /dʒʌmp/", "звонкое «дж»"),
-    IpaSymbol("eɪ", "day /deɪ/", "«эй»"),
-    IpaSymbol("aɪ", "my /maɪ/", "«ай»"),
-    IpaSymbol("ɔɪ", "boy /bɔɪ/", "«ой»"),
-    IpaSymbol("aʊ", "now /naʊ/", "«ау»"),
-    IpaSymbol("əʊ", "go /ɡəʊ/ (UK)", "от неясного звука к «у»; в US — /oʊ/"),
-    IpaSymbol("oʊ", "go /ɡoʊ/ (US)", "от «о» к «у»; в UK — /əʊ/"),
-    IpaSymbol("ɪə", "near /nɪə/", "от краткого «и» к неясному звуку"),
-    IpaSymbol("eə", "square /skweə/", "от «э» к неясному звуку"),
-    IpaSymbol("ʊə", "cure /kjʊə/", "от краткого «у» к неясному звуку"),
-    IpaSymbol("iː", "see /siː/", "долгое «и»"),
-    IpaSymbol("uː", "food /fuːd/", "долгое «у»"),
-    IpaSymbol("ɑː", "car /kɑː/", "долгое глубокое «а»"),
-    IpaSymbol("ɔː", "law /lɔː/", "долгое «о»"),
-    IpaSymbol("ɜː", "bird /bɜːd/", "похоже на «ё» без «й», губы не округлять"),
-    IpaSymbol("ˈ", "about /əˈbaʊt/", "ударение на следующем слоге"),
-    IpaSymbol("ˌ", "afternoon /ˌɑːftəˈnuːn/", "побочное ударение на следующем слоге"),
-    IpaSymbol("ː", "see /siː/", "звук долгий"),
-    IpaSymbol("ɪ", "sit /sɪt/", "краткий, между «и» и «ы»"),
+    IpaSymbol("tʃ", "chair /tʃeə/", "более твёрдое, чем русское «ч»", "consonants"),
+    IpaSymbol("dʒ", "jump /dʒʌmp/", "звонкое «дж»", "consonants"),
+    IpaSymbol("eɪ", "day /deɪ/", "«эй»", "diphthongs"),
+    IpaSymbol("aɪ", "my /maɪ/", "«ай»", "diphthongs"),
+    IpaSymbol("ɔɪ", "boy /bɔɪ/", "«ой»", "diphthongs"),
+    IpaSymbol("aʊ", "now /naʊ/", "«ау»", "diphthongs"),
+    IpaSymbol("əʊ", "go /ɡəʊ/ (UK)", "от неясного звука к «у»; в US — /oʊ/", "diphthongs"),
+    IpaSymbol("oʊ", "go /ɡoʊ/ (US)", "от «о» к «у»; в UK — /əʊ/", "diphthongs"),
+    IpaSymbol("ɪə", "near /nɪə/", "от краткого «и» к неясному звуку", "diphthongs"),
+    IpaSymbol("eə", "square /skweə/", "от «э» к неясному звуку", "diphthongs"),
+    IpaSymbol("ʊə", "cure /kjʊə/", "от краткого «у» к неясному звуку", "diphthongs"),
+    IpaSymbol("iː", "see /siː/", "долгое «и»", "long_vowels"),
+    IpaSymbol("uː", "food /fuːd/", "долгое «у»", "long_vowels"),
+    IpaSymbol("ɑː", "car /kɑː/", "долгое глубокое «а»", "long_vowels"),
+    IpaSymbol("ɔː", "law /lɔː/", "долгое «о»", "long_vowels"),
+    IpaSymbol(
+        "ɜː",
+        "bird /bɜːd/",
+        "долгое напряжённое «э» (похоже на «ё» без «й», губы не округлять)",
+        "long_vowels",
+    ),
+    IpaSymbol("ˈ", "about /əˈbaʊt/", "ударение на следующем слоге", "stress"),
+    IpaSymbol("ˌ", "afternoon /ˌɑːftəˈnuːn/", "побочное ударение на следующем слоге", "stress"),
+    IpaSymbol("ː", "see /siː/", "звук долгий", "stress"),
+    IpaSymbol("ɪ", "sit /sɪt/", "краткий, между «и» и «ы»", "short_vowels"),
     IpaSymbol(
         "i",
         "happy /ˈhæpi/",
         "чистое «и» (в UK безударное в конце слова; в US также долгое)",
+        "short_vowels",
     ),
-    IpaSymbol("e", "bed /bed/", "краткое «э»"),
-    IpaSymbol("ɛ", "bed /bɛd/", "открытое «э»"),
-    IpaSymbol("æ", "cat /kæt/", "между «э» и «а», рот открыт шире"),
-    IpaSymbol("ʌ", "cup /kʌp/", "краткое «а»"),
-    IpaSymbol("ɒ", "hot /hɒt/ (UK)", "краткое открытое «о»"),
-    IpaSymbol("ɑ", "father /ˈfɑðɝ/ (US)", "глубокое «а»"),
-    IpaSymbol("ɔ", "law /lɔ/ (US)", "открытое «о»"),
-    IpaSymbol("ʊ", "book /bʊk/", "краткое «у»"),
-    IpaSymbol("ə", "about /əˈbaʊt/", "безударный неясный звук"),
-    IpaSymbol("ɜ", "nurse /nɜs/", "как /ɜː/, но короткий"),
-    IpaSymbol("ɝ", "bird /bɝd/ (US)", "«ё» с призвуком «р» (US)"),
-    IpaSymbol("θ", "think /θɪŋk/", "глухой: кончик языка между зубами"),
-    IpaSymbol("ð", "this /ðɪs/", "звонкий: кончик языка между зубами"),
-    IpaSymbol("ʃ", "ship /ʃɪp/", "«ш»"),
-    IpaSymbol("ʒ", "vision /ˈvɪʒən/", "мягкое «ж»"),
-    IpaSymbol("ŋ", "sing /sɪŋ/", "«н» задней частью языка, без «г»"),
-    IpaSymbol("ɡ", "go /ɡəʊ/", "твёрдое «г»"),
-    IpaSymbol("j", "yes /jɛs/", "«й» (как в «йод», не «дж»)"),
-    IpaSymbol("w", "well /wɛl/", "губы трубочкой, краткое «у»"),
+    IpaSymbol("e", "bed /bed/", "краткое «э»", "short_vowels"),
+    IpaSymbol("ɛ", "bed /bɛd/", "открытое «э»", "short_vowels"),
+    IpaSymbol("æ", "cat /kæt/", "между «э» и «а», рот открыт шире", "short_vowels"),
+    IpaSymbol("ʌ", "cup /kʌp/", "краткое «а»", "short_vowels"),
+    IpaSymbol("ɒ", "hot /hɒt/ (UK)", "краткое открытое «о»", "short_vowels"),
+    IpaSymbol("ɑ", "father /ˈfɑðɝ/ (US)", "глубокое «а»", "short_vowels"),
+    IpaSymbol("ɔ", "law /lɔ/ (US)", "открытое «о»", "short_vowels"),
+    IpaSymbol("ʊ", "book /bʊk/", "краткое «у»", "short_vowels"),
+    IpaSymbol("ə", "about /əˈbaʊt/", "безударный неясный звук", "short_vowels"),
+    IpaSymbol("ɜ", "nurse /nɜs/", "как /ɜː/, но короткий", "short_vowels"),
+    IpaSymbol("ɝ", "bird /bɝd/ (US)", "«ё» с призвуком «р» (US)", "short_vowels"),
+    IpaSymbol("θ", "think /θɪŋk/", "глухой: кончик языка между зубами", "consonants"),
+    IpaSymbol("ð", "this /ðɪs/", "звонкий: кончик языка между зубами", "consonants"),
+    IpaSymbol("ʃ", "ship /ʃɪp/", "«ш»", "consonants"),
+    IpaSymbol("ʒ", "vision /ˈvɪʒən/", "мягкое «ж»", "consonants"),
+    IpaSymbol("ŋ", "sing /sɪŋ/", "«н» задней частью языка, без «г»", "consonants"),
+    IpaSymbol("ɡ", "go /ɡəʊ/", "твёрдое «г»", "consonants"),
+    IpaSymbol("j", "yes /jɛs/", "«й» (как в «йод», не «дж»)", "consonants"),
+    IpaSymbol("w", "well /wɛl/", "губы трубочкой, краткое «у»", "consonants"),
 )
+
+_GROUP_BY_SYMBOL: dict[str, str] = {item.symbol: item.group for item in IPA_REFERENCE}
+
+_UK_ONLY_DISPLAY: dict[str, tuple[str, str]] = {
+    "əʊ": ("go /ɡəʊ/", "от неясного звука к «у»"),
+    "i": ("happy /ˈhæpi/", "чистое безударное «и» в конце слова"),
+    "ɒ": ("hot /hɒt/", "краткое открытое «о»"),
+}
+
+_US_ONLY_DISPLAY: dict[str, tuple[str, str]] = {
+    "oʊ": ("go /ɡoʊ/", "от «о» к «у»"),
+    "i": ("happy /ˈhæpi/", "чистое «и» (безударное в конце слова или долгое)"),
+    "ɑ": ("father /ˈfɑðɝ/", "глубокое «а»"),
+    "ɔ": ("law /lɔ/", "открытое «о»"),
+    "ɝ": ("bird /bɝd/", "«ё» с призвуком «р»"),
+}
 
 _BY_LENGTH: tuple[IpaSymbol, ...] = tuple(
     sorted(IPA_REFERENCE, key=lambda item: len(item.symbol), reverse=True)
 )
+
+
+def ipa_symbol_display(
+    symbol: IpaSymbol,
+    *,
+    ipa_variants: Iterable[str] | None = None,
+    variants: Iterable[str] | None = None,
+) -> tuple[str, str]:
+    """Return variant-clean `(example, description)` for `symbol`."""
+    raw = ipa_variants if ipa_variants is not None else variants
+    active = (
+        {item.strip().lower() for item in raw if item and item.strip()}
+        if raw is not None
+        else set()
+    )
+    if active == {"uk"}:
+        return _UK_ONLY_DISPLAY.get(symbol.symbol, (symbol.example, symbol.description))
+    if active == {"us"}:
+        return _US_ONLY_DISPLAY.get(symbol.symbol, (symbol.example, symbol.description))
+    return (symbol.example, symbol.description)
 
 
 def ipa_key(ipas: Iterable[str]) -> tuple[IpaSymbol, ...]:

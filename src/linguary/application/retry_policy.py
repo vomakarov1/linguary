@@ -27,7 +27,7 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 
 from linguary.application.analysis_merge import AnalysisMergeError
-from linguary.application.errors import ApplicationError
+from linguary.application.errors import ApplicationError, GlossaryFactConflictError
 from linguary.application.llm_dto import LLMPayloadError
 from linguary.application.ports.epub import EpubExportFatalError, EpubImportFatalError
 from linguary.application.ports.llm import (
@@ -310,6 +310,8 @@ _ERROR_TYPES: tuple[tuple[type[Exception], ErrorType], ...] = (
     (LLMPayloadError, ErrorType.MODEL_OUTPUT),
     # response parsed but invalid: missing block, unknown block, wrong treatment, wrong language
     (ResultValidationError, ErrorType.VALIDATION),
+    # frozen glossary snapshot contradicts chapter content-plan context facts
+    (GlossaryFactConflictError, ErrorType.VALIDATION),
     # chapter fragments do not assemble cleanly: foreign blocks, overlapping numbers
     (AnalysisMergeError, ErrorType.VALIDATION),
     (TranslationUnitError, ErrorType.VALIDATION),
@@ -323,6 +325,8 @@ _ERROR_TYPES: tuple[tuple[type[Exception], ErrorType], ...] = (
 def _give_up_without_automatic_retry(error: Exception) -> bool:
     """Unproven sends, provider blocks, and errors outside `_ERROR_TYPES` are not retried."""
     if isinstance(error, LLMTransportError) and error.outcome == "unknown":
+        return True
+    if isinstance(error, GlossaryFactConflictError):
         return True
     violation = getattr(error, "violation", None)
     if getattr(violation, "rule_code", None) in {"provider_refusal", "provider_content_filter"}:

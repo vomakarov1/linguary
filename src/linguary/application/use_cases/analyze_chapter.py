@@ -33,7 +33,7 @@ import json
 import logging
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Any, cast
 from uuid import uuid4
 
@@ -540,6 +540,8 @@ class AnalyzeChapter:
 
     def _pedagogical_max_fragment_blocks(self) -> int:
         """Maximum blocks per pedagogical fragment scaled by output token budget."""
+        if getattr(self._context_builder, "_english_help", False):
+            return min(self._max_fragment_blocks, 32, max(24, self._max_output_tokens // 650))
         return min(self._max_fragment_blocks, 65, max(45, self._max_output_tokens // 380))
 
     async def _run_staged_narrative_pass(
@@ -612,9 +614,10 @@ class AnalyzeChapter:
         expected_conditions_id = (getattr(self._llm_client, 'conditions_id', None)
                                   or self._conditions_id or (conditions.id if conditions else None))
         dependencies = conditions.payload if conditions else {}
+        narrative_model_deps = _pass_model_dependencies(dependencies, AnalysisPassKind.NARRATIVE)
         narrative_hash = self._context_builder.narrative_input_sha256(document, section,
             accumulated, user_decisions, suggestions,
-            model_dependencies=_pass_model_dependencies(dependencies, AnalysisPassKind.NARRATIVE),
+            model_dependencies=narrative_model_deps,
             max_fragment_blocks=self._narrative_max_fragment_blocks())
         if previous_narrative is not None and previous_narrative.input_sha256 == narrative_hash:
             saved = previous_narrative
@@ -629,6 +632,7 @@ class AnalyzeChapter:
                 command, document, section, accumulated, user_decisions, suggestions, concepts,
                 pass_kind=AnalysisPassKind.NARRATIVE,
                 chapter_input_sha=narrative_hash,
+                model_dependencies=narrative_model_deps,
                 expected_conditions_id=expected_conditions_id,
                 known_names=known_names)
             attempts += count
@@ -845,12 +849,13 @@ class AnalyzeChapter:
             narrative,
             scenes,
         )
+        pedagogical_model_deps = _pass_model_dependencies(dependencies, AnalysisPassKind.PEDAGOGICAL)
         pedagogical_hash = self._context_builder.pedagogical_input_sha256(document, section,
             narrative_output_sha256=saved.output_sha256, narrative_summary=narrative.chapter_summary,
             narrative_instructions=narrative.translation_instructions,
             context_facts=facts, glossary_candidates=narrative.glossary_candidates,
             accumulated_candidates=accumulated, user_decisions=user_decisions,
-            model_dependencies=_pass_model_dependencies(dependencies, AnalysisPassKind.PEDAGOGICAL),
+            model_dependencies=pedagogical_model_deps,
             max_fragment_blocks=self._pedagogical_max_fragment_blocks(),
             cumulative_words_before=cumulative_words,
             total_story_words=total_story_words,
@@ -862,6 +867,7 @@ class AnalyzeChapter:
                 command, document, section, accumulated, user_decisions, suggestions, concepts,
                 pass_kind=AnalysisPassKind.PEDAGOGICAL, narrative=narrative, facts=facts,
                 chapter_input_sha=pedagogical_hash,
+                model_dependencies=pedagogical_model_deps,
                 expected_conditions_id=expected_conditions_id,
                 cumulative_words_before=cumulative_words,
                 total_story_words=total_story_words,
@@ -1053,6 +1059,7 @@ class AnalyzeChapter:
         suggestions: Sequence[TermConcept], concepts: Sequence[TermConcept], *, pass_kind: AnalysisPassKind,
         narrative: NarrativeAnalysisResponse | None = None, facts: Sequence[ContextFact] = (),
         chapter_input_sha: str | None = None, expected_conditions_id: str | None = None,
+        model_dependencies: Mapping[str, object] | None = None,
         cumulative_words_before: int = 0,
         total_story_words: int = 0,
         book_progress: float = 0.0,
@@ -1136,6 +1143,8 @@ class AnalyzeChapter:
             fragment, byr_quota, note_quota = queue.pop(0)
             fragment = replace(fragment, order=len(parts))
             total = len(parts) + 1 + len(queue)
+            fragment_text = "\n".join(b.text for b in fragment.blocks)
+            previous_a2_summary: str | None = None
             if is_narrative:
                 previous = None
                 if parts:
@@ -1174,14 +1183,17 @@ class AnalyzeChapter:
                         summary=raw.chapter_summary,
                         instructions=_bounded_findings_instructions(instruction_lines, scene_line),
                         expressions=(),
-                        candidates=_merge_fragment_candidates(parts),
+                        candidates=_compact_fragment_candidates(
+                            _merge_fragment_candidates(parts),
+                            fragment_text=fragment_text,
+                        ),
                     )
                 context = self._context_builder.for_chapter_narrative_analysis(document, section,
                     accumulated, user_decisions, suggestions, fragment=fragment if total > 1 else None,
                     fragment_count=total, findings=previous)
             else:
                 assert narrative is not None
-                prior_topics = _prior_explained_topics(parts)
+                prior_topics = _prior_explained_topics(parts, fragment_text=fragment_text)
                 context = self._context_builder.for_chapter_pedagogical_analysis(document, section,
                     narrative_summary=narrative.chapter_summary,
                     narrative_instructions=narrative.translation_instructions,
@@ -1203,9 +1215,18 @@ class AnalyzeChapter:
                         if self._is_a2_reader()
                         else parts[-1].chapter_summary
                     )
+                    if self._is_a2_reader() and previous_summary:
+                        previous_a2_summary = previous_summary
+                        summary_block = (
+                            "Пересказ (уже утверждён в 1-й части, верни его дословно в "
+                            "reader_chapter_summary без изменений):\n"
+                            f"Пересказ: {previous_summary}"
+                        )
+                    else:
+                        summary_block = f"Пересказ: {previous_summary}"
                     context = replace(context, request=replace(context.request,
                         input_text=context.request.input_text + '\nУже найдено в предыдущих частях главы:\n' +
-                            'Пересказ: ' + previous_summary + '\nВыражения BYR: ' +
+                            summary_block + '\nВыражения BYR: ' +
                             ', '.join(e.expression for p in parts for e in p.before_you_read)))
             context = replace(context, request=context.request.with_logging(book_id=command.book_id,
                 stage=LLMCallStage.CHAPTER_ANALYSIS_NARRATIVE if is_narrative else LLMCallStage.CHAPTER_ANALYSIS_PEDAGOGICAL,
@@ -1247,6 +1268,7 @@ class AnalyzeChapter:
                 _context=context,
                 _fragment=fragment,
                 _fragment_known_names=fragment_known_names,
+                _previous_a2_summary=previous_a2_summary,
             ):
                 nonlocal incremental_merge_conflict
                 incremental_merge_conflict = False
@@ -1305,9 +1327,14 @@ class AnalyzeChapter:
                         payload = downgraded
                     return payload, resolved_narrative
                 assert narrative is not None
+                if self._is_a2_reader() and _previous_a2_summary:
+                    payload = replace(
+                        payload,
+                        reader_chapter_summary=_previous_a2_summary,
+                    )
                 combined = combine_staged_analysis_responses(
                     NarrativeAnalysisResponse(narrative.translation_instructions, narrative.chapter_summary), payload)
-                if self._is_a2_reader():
+                if self._is_a2_reader() and not _previous_a2_summary:
                     validate_a2_summary(
                         payload.reader_chapter_summary or '',
                         source_texts=_cumulative_source_texts_up_to(
@@ -1352,17 +1379,18 @@ class AnalyzeChapter:
 
             frag_scope_key = f"{fragment.blocks[0].id}:{fragment.blocks[-1].id}" if total > 1 else ""
             frag_input_sha = (
-                canonical_sha(
-                    dict(
-                        schema_version=1,
-                        chapter_input_sha256=chapter_input_sha,
-                        scope_key=frag_scope_key,
-                        instructions=context.request.instructions,
-                        input=_normalize_fragment_header_for_sha(context.request.input_text),
-                        contract_version=context.request.contract_version,
-                        before_you_read_limit=context.before_you_read_limit,
-                        notes=context.language_notes_per_chapter,
-                    )
+                _fragment_input_sha(
+                    pass_kind=pass_kind,
+                    scope_key=frag_scope_key,
+                    source_language=document.source_language,
+                    target_language=document.target_language,
+                    name_translation_policy=self._name_translation_policy,
+                    model_dependencies=model_dependencies,
+                    instructions=context.request.instructions,
+                    input_text=context.request.input_text,
+                    contract_version=context.request.contract_version,
+                    before_you_read_limit=context.before_you_read_limit,
+                    language_notes_per_chapter=context.language_notes_per_chapter,
                 )
                 if frag_scope_key and chapter_input_sha is not None
                 else None
@@ -1845,7 +1873,10 @@ class AnalyzeChapter:
                         for part in analysed
                         for entry in part.before_you_read
                     ),
-                    candidates=_merge_fragment_candidates(analysed),
+                    candidates=_compact_fragment_candidates(
+                        _merge_fragment_candidates(analysed),
+                        fragment_text="\n".join(b.text for b in fragment.blocks),
+                    ),
                 )
             total_fragments = len(analysed) + 1 + len(queue)
             context = self._context_builder.for_chapter_fragment(
@@ -2970,6 +3001,43 @@ def _normalize_fragment_header_for_sha(input_text: str) -> str:
     return _FRAGMENT_HEADER_RE.sub("Фрагмент главы.", input_text)
 
 
+def _fragment_input_sha(
+    *,
+    pass_kind: AnalysisPassKind,
+    scope_key: str,
+    source_language: str,
+    target_language: str,
+    name_translation_policy: NameTranslationPolicy | None,
+    model_dependencies: Mapping[str, object] | None,
+    instructions: str,
+    input_text: str,
+    contract_version: int,
+    before_you_read_limit: int,
+    language_notes_per_chapter: int,
+) -> str:
+    """Compute a self-contained cache fingerprint for one staged chapter fragment."""
+    return canonical_sha(
+        dict(
+            schema_version=2,
+            pass_kind=pass_kind.value,
+            scope_key=scope_key,
+            source_language=source_language,
+            target_language=target_language,
+            name_policy=(
+                asdict(name_translation_policy)
+                if name_translation_policy is not None
+                else None
+            ),
+            model=dict(model_dependencies or {}),
+            instructions=instructions,
+            input=_normalize_fragment_header_for_sha(input_text),
+            contract_version=contract_version,
+            before_you_read_limit=before_you_read_limit,
+            notes=language_notes_per_chapter,
+        )
+    )
+
+
 def _recover_cached_fragment_split(
     fragment: ChapterFragment,
     saved_fragment_passes: Sequence[AnalysisPassResult],
@@ -3098,6 +3166,133 @@ def _merge_fragment_candidates(
             )
         )
     return tuple(merged)
+
+
+DEFAULT_MAX_FINDINGS_CANDIDATES_BYTES = 6_000
+_MAX_FINDINGS_CANDIDATE_NOTE_CHARS = 120
+_FINDINGS_CANDIDATES_HEADER_BYTES = len(
+    (
+        "Кандидаты глоссария из предыдущих частей этой главы:\n"
+        "Сохраняй единообразие этих переводов и меняй перевод только при явных новых сведениях в тексте.\n"
+    ).encode("utf-8")
+)
+
+
+def _candidate_rendered_line(candidate: GlossaryCandidateResponse) -> str:
+    line = (
+        f"- {candidate.source_text} [{candidate.type.value}] -> "
+        f"{candidate.suggested_translation}"
+    )
+    note = (candidate.note or "").strip()
+    if note:
+        line = f"{line} ({note})"
+    details: list[str] = []
+    description = (candidate.description or "").strip()
+    if description:
+        details.append(f"описание: {description}")
+    if candidate.name_translation_assessment is not None:
+        opaque = "true" if candidate.name_translation_assessment.opaque_name else "false"
+        details.append(f"непрозрачное={opaque}")
+    if details:
+        line = f"{line} — {'; '.join(details)}"
+    return line
+
+
+def _candidate_matches_fragment(
+    candidate: GlossaryCandidateResponse,
+    frag_lower: str,
+    frag_words: set[str],
+) -> bool:
+    source = (candidate.source_text or "").strip()
+    if not source:
+        return False
+    if source.casefold() in frag_lower:
+        return True
+    tokens = [m.group(0).casefold() for m in _WORD_TOKEN_RE.finditer(source)]
+    for token in tokens:
+        if len(token) >= 3 and token not in _TOPIC_MATCH_STOPWORDS and token in frag_words:
+            return True
+    return False
+
+
+def _truncate_candidate_note(
+    note: str,
+    max_chars: int = _MAX_FINDINGS_CANDIDATE_NOTE_CHARS,
+) -> str:
+    compact = " ".join(note.split()).strip()
+    if len(compact) <= max_chars:
+        return compact
+    return compact[: max(0, max_chars - 3)].rstrip() + "..."
+
+
+def _compact_fragment_candidates(
+    candidates: Sequence[GlossaryCandidateResponse],
+    *,
+    fragment_text: str = "",
+    max_bytes: int = DEFAULT_MAX_FINDINGS_CANDIDATES_BYTES,
+) -> tuple[GlossaryCandidateResponse, ...]:
+    """Filter and compact prior-fragment glossary candidates within a UTF-8 byte budget."""
+    if not candidates or max_bytes <= 0:
+        return ()
+    has_fragment_text = bool(fragment_text.strip())
+    frag_lower = fragment_text.casefold() if has_fragment_text else ""
+    frag_words = (
+        {m.group(0).casefold() for m in _WORD_TOKEN_RE.finditer(fragment_text)}
+        if has_fragment_text
+        else set()
+    )
+    matched: list[GlossaryCandidateResponse] = []
+    unmatched: list[GlossaryCandidateResponse] = []
+    for candidate in candidates:
+        if has_fragment_text and _candidate_matches_fragment(
+            candidate, frag_lower, frag_words
+        ):
+            matched.append(
+                replace(
+                    candidate,
+                    note=_truncate_candidate_note(candidate.note or ""),
+                    description="",
+                )
+            )
+        else:
+            unmatched.append(
+                replace(
+                    candidate,
+                    note="",
+                    description="",
+                    name_translation_assessment=None,
+                )
+            )
+
+    line_budget = (
+        max_bytes - _FINDINGS_CANDIDATES_HEADER_BYTES
+        if max_bytes > _FINDINGS_CANDIDATES_HEADER_BYTES
+        else max_bytes
+    )
+    selected: list[GlossaryCandidateResponse] = []
+    used_bytes = 0
+
+    for candidate in (*matched, *unmatched):
+        rendered_line = _candidate_rendered_line(candidate)
+        item_bytes = len(rendered_line.encode("utf-8")) + (1 if selected else 0)
+        if used_bytes + item_bytes <= line_budget:
+            selected.append(candidate)
+            used_bytes += item_bytes
+            continue
+        if candidate.note or candidate.name_translation_assessment is not None:
+            compact_fallback = replace(
+                candidate,
+                note="",
+                description="",
+                name_translation_assessment=None,
+            )
+            fallback_bytes = len(
+                _candidate_rendered_line(compact_fallback).encode("utf-8")
+            ) + (1 if selected else 0)
+            if used_bytes + fallback_bytes <= line_budget:
+                selected.append(compact_fallback)
+                used_bytes += fallback_bytes
+    return tuple(selected)
 
 
 _A2_NOTE_PROPER_NAME_RE = re.compile(r"\b[A-Z][a-z]{2,}\b")
@@ -3329,9 +3524,95 @@ def _collect_explained_topics(
     return tuple(topics)
 
 
-def _prior_explained_topics(parts: Sequence[FragmentAnalysis]) -> tuple[str, ...]:
-    """Collect deduplicated lemmas and grammar topics explained in earlier chapter fragments."""
-    return _collect_explained_topics(parts)
+DEFAULT_MAX_PRIOR_FRAGMENT_TOPICS = 60
+DEFAULT_MAX_PRIOR_TOPICS_BYTES = 4_000
+_MAX_PRIOR_GRAMMAR_TOPICS = 20
+_TOPIC_MATCH_STOPWORDS = frozenset(
+    {
+        "the", "and", "that", "with", "for", "was", "were", "had", "his", "her",
+        "him", "she", "you", "not", "but", "all", "are", "has", "have", "from",
+        "this", "they", "into", "very", "just", "when", "then", "what", "out",
+        "about", "over", "under", "been", "being", "their", "there", "which",
+        "would", "could", "should", "will", "your", "some", "them",
+    }
+)
+
+
+def _topic_matches_fragment(
+    topic: str,
+    frag_lower: str,
+    frag_words: set[str],
+    frag_lemmas: set[str],
+) -> bool:
+    topic_lower = topic.casefold().strip()
+    if not topic_lower:
+        return False
+    if topic_lower in frag_lower:
+        return True
+    words = [m.group(0).casefold() for m in _WORD_TOKEN_RE.finditer(topic)]
+    if not words:
+        return False
+    significant = [
+        word for word in words if len(word) >= 3 and word not in _TOPIC_MATCH_STOPWORDS
+    ]
+    for word in significant or words:
+        if word in frag_words or vocabulary_dedup_key(word) in frag_lemmas:
+            return True
+    return False
+
+
+def _prior_explained_topics(
+    parts: Sequence[FragmentAnalysis],
+    *,
+    fragment_text: str = "",
+    max_topics: int = DEFAULT_MAX_PRIOR_FRAGMENT_TOPICS,
+    max_bytes: int = DEFAULT_MAX_PRIOR_TOPICS_BYTES,
+) -> tuple[str, ...]:
+    """Collect bounded deduplicated lemmas and grammar topics explained in earlier chapter fragments."""
+    all_topics = _collect_explained_topics(parts)
+    if not all_topics or max_topics <= 0 or max_bytes <= 0:
+        return ()
+
+    grammar_topics = [
+        topic for topic in all_topics if topic.casefold().startswith("grammar:")
+    ]
+    lexical_topics = [
+        topic for topic in all_topics if not topic.casefold().startswith("grammar:")
+    ]
+    recent_grammar = list(reversed(grammar_topics[-_MAX_PRIOR_GRAMMAR_TOPICS:]))
+
+    matched_lexical: list[str] = []
+    other_lexical: list[str] = []
+    if fragment_text.strip():
+        frag_lower = fragment_text.casefold()
+        frag_words = {
+            m.group(0).casefold() for m in _WORD_TOKEN_RE.finditer(fragment_text)
+        }
+        frag_lemmas = {vocabulary_dedup_key(word) for word in frag_words}
+        for topic in lexical_topics:
+            if _topic_matches_fragment(topic, frag_lower, frag_words, frag_lemmas):
+                matched_lexical.append(topic)
+            else:
+                other_lexical.append(topic)
+    else:
+        other_lexical = list(lexical_topics)
+
+    ordered_candidates = [
+        *matched_lexical,
+        *recent_grammar,
+        *reversed(other_lexical),
+    ]
+    selected: list[str] = []
+    used_bytes = 0
+    for topic in ordered_candidates:
+        if len(selected) >= max_topics:
+            break
+        item_bytes = len(f"- {topic}".encode("utf-8")) + (1 if selected else 0)
+        if used_bytes + item_bytes > max_bytes:
+            continue
+        selected.append(topic)
+        used_bytes += item_bytes
+    return tuple(selected)
 
 
 DEFAULT_PRIOR_CHAPTER_TOPICS_WINDOW = 5

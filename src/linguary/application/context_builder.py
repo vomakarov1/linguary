@@ -740,6 +740,7 @@ class ContextBuilder:
         nonbinding_suggestions: Iterable[TermConcept | GlossaryCandidate] = (),
         name_translation_policy: NameTranslationPolicy | Mapping[str, object] | None = None,
         extract_scene_visual_facts: bool = False,
+        pronunciation_variant: str | None = None,
     ) -> None:
         if content_plan_profile != "content-plan-v3":
             raise ContextBuildError("неизвестный профиль содержательного плана")
@@ -750,6 +751,11 @@ class ContextBuilder:
         self._max_unit_source_chars = max_unit_source_chars
         self._max_unit_blocks = max_unit_blocks
         self._extract_scene_visual_facts = bool(extract_scene_visual_facts)
+        self._pronunciation_variant: str | None = (
+            pronunciation_variant.strip().lower()
+            if isinstance(pronunciation_variant, str) and pronunciation_variant.strip()
+            else None
+        )
         self._content_plan_profile = "content-plan-v3"
         self._reader_level = reader_level.strip().lower()
         self._prompt_templates = MappingProxyType(dict(prompt_templates or {}))
@@ -1239,6 +1245,7 @@ class ContextBuilder:
             instructions = self._prompt_templates.get("english_help_processing") or english_help_translation_prompt(
                 self._reader_level,
                 target_language=document.target_language,
+                source_dialect=self._pronunciation_variant,
             )
             if pronunciation_version is not None:
                 pron_rule = (
@@ -3435,6 +3442,7 @@ def snapshot_prompt_templates(
     analysis_contract_version: Any = _UNSET,
     prompt_pack_version: int | None = None,
     extract_scene_visual_facts: bool = False,
+    source_dialect: str | None = None,
 ):
     """Render immutable v9 instruction templates without book text or secrets."""
     if profile != "content-plan-v3":
@@ -3462,4 +3470,5 @@ def snapshot_prompt_templates(
         pronunciation_level=pronunciation_level,
         analysis_contract_version=analysis_contract_version,
         extract_scene_visual_facts=extract_scene_visual_facts,
+        source_dialect=source_dialect,
     )

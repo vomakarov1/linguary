@@ -27,17 +27,28 @@ _NOTES = (
     "Слово жирным через тире — быстрый перевод; текст без тире — пояснение выражения или грамматики. "
     "Не пытайтесь заучивать все подсказки подряд: достаточно понять смысл и читать дальше."
 )
+_NOTES_ENGLISH_HELP = (
+    "Книга читается в оригинале без перевода абзацев. "
+    "Маленькая цифра после слова — номер примечания сразу под абзацем "
+    "(в каждом абзаце нумерация начинается с единицы). "
+    "Большинство примечаний объясняют трудные слова и выражения на простом английском; "
+    "для игры слов, ложных друзей переводчика и культурных реалий даются короткие пояснения на русском. "
+    "Не пытайтесь заучивать все подсказки подряд: достаточно понять смысл и читать дальше."
+)
 _IPA_PREFIX = "Транскрипция дана в косых чертах."
 _IPA_UK_ONLY = "Все транскрипции даны в британском варианте (UK)."
 _IPA_US_ONLY = "Все транскрипции даны в американском варианте (US)."
 _IPA_BOTH = "UK и US — британское и американское произношение."
 _IPA_STANDALONE = (
-    "Курсивная подчёркнутая цифра после слова — подсказка только произношения (без перевода); "
-    "такие слова собраны в строке «Произношение:» под абзацем."
+    "Курсивная подчёркнутая буква после слова (a, b, c…) — подсказка только произношения "
+    "(без перевода); такие слова собраны в строке «Произношение:» под абзацем."
 )
 _IPA_KEY_TAIL = "Ключ к знакам — на следующей странице."
 _IPA = f"{_IPA_PREFIX} {_IPA_BOTH} {_IPA_KEY_TAIL}"
 _SPEAKERS = "В примечании «Говорит …» — кто произносит реплику, если она дана без перевода."
+_SPEAKERS_NO_TRANSLATION = (
+    "В примечании «Говорит …» — кто произносит реплику, если это не названо в тексте."
+)
 _POEM = "Стихи и песни в книге переведены цельными строками с сохранением смысла и живого ритма оригинала."
 _LABEL_ORDER: tuple[tuple[str, str], ...] = (
     ("wordplay", "Игра слов."),
@@ -72,6 +83,7 @@ class LayoutFeatures:
     fades_translation: bool = True
     ipa_variants: frozenset[str] = frozenset()
     has_standalone_ipa: bool = False
+    english_help: bool = False
 
     @property
     def show_ipa_variant(self) -> bool:
@@ -110,7 +122,11 @@ def legend_lines(features: LayoutFeatures) -> tuple[str, ...]:
             _TRANSLATION_FADING if features.fades_translation else _TRANSLATION_STEADY
         )
     if features.has_notes:
-        lines.append(_NOTES)
+        lines.append(
+            _NOTES_ENGLISH_HELP
+            if features.english_help and not features.has_translation
+            else _NOTES
+        )
     if labels:
         listed = ", ".join(label.rstrip(".") for label in labels) + "."
         lines.append(
@@ -120,7 +136,9 @@ def legend_lines(features: LayoutFeatures) -> tuple[str, ...]:
     if features.has_ipa:
         lines.append(_ipa_line(features))
     if features.has_speakers:
-        lines.append(_SPEAKERS)
+        lines.append(
+            _SPEAKERS_NO_TRANSLATION if not features.has_translation else _SPEAKERS
+        )
     if features.has_poems:
         lines.append(_POEM)
     if sections:

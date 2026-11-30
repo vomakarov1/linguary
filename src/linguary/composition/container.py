@@ -839,7 +839,13 @@ def _processing_sequence(
             validator=_validator(settings, english_help=english_help),
             max_unit_source_chars=settings.llm.max_unit_source_chars,
             max_unit_blocks=settings.llm.max_unit_blocks,
-            context_builder=_context_builder(settings, content_plan_profile=content_plan_profile, prompt_templates=prompt_templates, name_translation_policy=name_translation_policy),
+            context_builder=_context_builder(
+                settings,
+                content_plan_profile=content_plan_profile,
+                prompt_templates=prompt_templates,
+                name_translation_policy=name_translation_policy,
+                pronunciation_variant=pronunciation_variant,
+            ),
         ),
     )
 
@@ -870,7 +876,13 @@ def _regeneration_sequence(
             pronunciation_variant=pronunciation_variant,
             retry_policy=RetryPolicy(max_attempts=settings.llm.max_attempts),
             validator=_validator(settings, english_help=english_help),
-            context_builder=_context_builder(settings, content_plan_profile=content_plan_profile, prompt_templates=prompt_templates, name_translation_policy=name_translation_policy),
+            context_builder=_context_builder(
+                settings,
+                content_plan_profile=content_plan_profile,
+                prompt_templates=prompt_templates,
+                name_translation_policy=name_translation_policy,
+                pronunciation_variant=pronunciation_variant,
+            ),
         ),
     )
 
@@ -906,8 +918,14 @@ def _resolve_correction_mode(
     raise ValueError(f"неподдерживаемый режим коррекции: {override!r}")
 
 
-def _context_builder(settings: AppSettings, *, content_plan_profile: str = "content-plan-v3", prompt_templates=None,
-                     name_translation_policy: NameTranslationPolicy | None = None) -> ContextBuilder:
+def _context_builder(
+    settings: AppSettings,
+    *,
+    content_plan_profile: str = "content-plan-v3",
+    prompt_templates=None,
+    name_translation_policy: NameTranslationPolicy | None = None,
+    pronunciation_variant: str | None = None,
+) -> ContextBuilder:
     """Model request context policy (PRD § 13)."""
     return ContextBuilder(
         content_plan_profile=content_plan_profile,
@@ -919,6 +937,7 @@ def _context_builder(settings: AppSettings, *, content_plan_profile: str = "cont
         language_notes_per_chapter=settings.checks.language_notes_per_chapter,
         reader_level=settings.reading.normalized_level,
         extract_scene_visual_facts=settings.checks.extract_scene_visual_facts,
+        pronunciation_variant=pronunciation_variant,
     )
 
 
