@@ -485,7 +485,10 @@ class IllustrationSource:
         default_sequential = bool(checks.get("sequential_analysis", True))
         default_seed = bool(checks.get("seed_first_chapter", False))
         prompts_version = versions.get("prompts", 9)
-        max_fragment_blocks = narrative_max_fragment_blocks_for(llm_params)
+        extract_visual = bool(checks.get("extract_scene_visual_facts", True))
+        max_fragment_blocks = narrative_max_fragment_blocks_for(
+            llm_params, extract_scene_visual_facts=extract_visual
+        )
         model_deps = _pass_model_dependencies(payload)
 
         context_builder = ContextBuilder(
@@ -495,6 +498,7 @@ class IllustrationSource:
             max_unit_source_chars=int(llm_params.get("max_unit_source_chars", 6000)),
             language_notes_per_chapter=int(checks.get("language_notes_per_chapter", 10)),
             reader_level=str(payload.get("reader_level", "b1")),
+            extract_scene_visual_facts=extract_visual,
         )
 
         analyses = tx.analyses.list_for_book(book_id)

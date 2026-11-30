@@ -433,6 +433,7 @@ class BookDetailResponse(BaseModel):
     epub_ready: bool = False
     ordinary_cost: dict = Field(default_factory=dict)
     pending_corrections: int = 0
+    correction_mode: str = "full"
     pause_requested: bool = False
     is_paused: bool = False
     stage_estimate: dict = Field(default_factory=dict)
@@ -453,6 +454,7 @@ class BookDetailResponse(BaseModel):
             recovery=dict(overview.recovery), quality_review=dict(overview.quality_review),
             epub_ready=overview.epub_ready, ordinary_cost=dict(overview.ordinary_cost),
             pending_corrections=overview.pending_corrections,
+            correction_mode=overview.correction_mode,
             pause_requested=overview.pause_requested,
             is_paused=overview.is_paused,
             stage_estimate=dict(overview.stage_estimate),
@@ -711,6 +713,7 @@ class ResultNoteResponse(BaseModel):
     body: tuple[str, ...] = ()
     marker_end: int | None = None
     is_standalone_ipa: bool = False
+    origin: str | None = Field(default=None, exclude=True)
 
     @classmethod
     def of_note(cls, item: NumberedNote) -> ResultNoteResponse:
@@ -725,6 +728,7 @@ class ResultNoteResponse(BaseModel):
             body=tuple(note.body),
             marker_end=note.marker_end,
             is_standalone_ipa=note.is_standalone_ipa,
+            origin=note.origin,
         )
 
 
@@ -743,13 +747,39 @@ class ResultUnitResponse(BaseModel):
 
     @classmethod
     def of_unit(cls, unit: LayoutUnit, text: str) -> ResultUnitResponse:
+        text_len = len(text)
+        trim_chars = " \t" if unit.lines else " \t\r\n"
+        render_start = unit.start
+        if unit.continues:
+            while (
+                render_start < unit.end
+                and render_start < text_len
+                and text[render_start] in trim_chars
+            ):
+                render_start += 1
+        render_end = unit.end
+        while (
+            render_end > render_start
+            and render_end - 1 < text_len
+            and text[render_end - 1] in trim_chars
+        ):
+            render_end -= 1
+        notes: list[ResultNoteResponse] = []
+        for item in unit.notes:
+            note_dto = ResultNoteResponse.of_note(item)
+            marker_end = note_dto.marker_end
+            if marker_end is not None and unit.start < marker_end <= unit.end:
+                clamped = min(max(marker_end, render_start), render_end)
+                if clamped != marker_end:
+                    note_dto = note_dto.model_copy(update={"marker_end": clamped})
+            notes.append(note_dto)
         return cls(
-            start=unit.start,
-            end=unit.end,
-            original=text[unit.start:unit.end],
+            start=render_start,
+            end=render_end,
+            original=text[render_start:render_end],
             translation=unit.translation,
             speaker=unit.speaker,
-            notes=tuple(ResultNoteResponse.of_note(item) for item in unit.notes),
+            notes=tuple(notes),
             continues=unit.continues,
             ends_paragraph=unit.ends_paragraph,
             lines=unit.lines,
@@ -775,6 +805,7 @@ class ResultBlockResponse(BaseModel):
     correction_candidates: tuple[dict, ...] = ()
     fragment_assistance: tuple[dict[str, Any], ...] = ()
     units: tuple[ResultUnitResponse, ...] = ()
+    show_ipa_variant: bool = True
 
     @classmethod
     def of_block(
@@ -784,10 +815,16 @@ class ResultBlockResponse(BaseModel):
         regeneration_task: ProcessingTask | None = None,
         pronunciations: Sequence[PronunciationOccurrence] = (),
         units: Sequence[LayoutUnit] = (),
+        show_ipa_variant: bool | None = None,
     ) -> ResultBlockResponse:
         """Assembles result block or target fragment for regeneration."""
         result = summary.result
         treatment = summary.treatment
+        effective_show_ipa_variant = (
+            getattr(summary, "show_ipa_variant", True)
+            if show_ipa_variant is None
+            else show_ipa_variant
+        )
         return cls(
             correction_candidates=tuple(dict(c) for c in summary.correction_candidates),
             pronunciation_assistances=tuple(PronunciationOccurrenceResponse.of_occurrence(item)
@@ -798,6 +835,7 @@ class ResultBlockResponse(BaseModel):
                 else ()
             ),
             units=tuple(ResultUnitResponse.of_unit(unit, summary.block.text) for unit in units),
+            show_ipa_variant=effective_show_ipa_variant,
             block_id=summary.block.id,
             section_id=summary.block.section_id,
             chapter_number=summary.chapter_number,
@@ -920,6 +958,7 @@ class BookResultResponse(BaseModel):
     epub_ready: bool = False
     ordinary_cost: dict = Field(default_factory=dict)
     pending_corrections: int = 0
+    correction_mode: str = "full"
     pause_requested: bool = False
     is_paused: bool = False
     reading_support: dict = Field(default_factory=dict)
@@ -937,6 +976,7 @@ class BookResultResponse(BaseModel):
         return cls(
             book_id=result.book.id,
             pending_corrections=result.pending_corrections,
+            correction_mode=result.correction_mode,
             pause_requested=result.pause_requested,
             is_paused=result.is_paused,
             reading_support={**dict(result.reading_support), 'coverage_label': _READING_SUPPORT_COVERAGE_LABELS[

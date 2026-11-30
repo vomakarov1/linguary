@@ -182,6 +182,12 @@ def _parser() -> argparse.ArgumentParser:
         "process", parents=[common_parent], help="enqueue book processing tasks"
     )
     process.add_argument("book_id")
+    process.add_argument(
+        "--correction-mode",
+        choices=("full", "flagged_only", "off"),
+        default=None,
+        help="override chapter correction mode for this processing run",
+    )
     process.set_defaults(handler=_process)
 
     pause = subparsers.add_parser(
@@ -495,6 +501,7 @@ def _status(args: argparse.Namespace) -> int:
         }
         sorted_by_status = dict(sorted(tasks_by_status.items()))
         title = overview.book.metadata.title
+        correction_mode = getattr(overview, "correction_mode", None)
         if getattr(args, "json_output", False):
             payload = {
                 "book_id": overview.book.id,
@@ -520,11 +527,15 @@ def _status(args: argparse.Namespace) -> int:
                 "awaiting_human": overview.pending_corrections,
                 "warnings": overview.warning_count,
             }
+            if isinstance(correction_mode, str) and correction_mode.strip():
+                payload["correction_mode"] = correction_mode
             print(json.dumps(payload, ensure_ascii=False))
             return 0
         print(f"Book: {overview.book.id}")
         print(f"Title: {title}")
         print(f"Status: {overview.book.status.value}")
+        if isinstance(correction_mode, str) and correction_mode.strip():
+            print(f"Correction mode: {correction_mode}")
         if overview.is_paused or overview.pause_requested:
             print(f"Paused: {overview.is_paused} (requested: {overview.pause_requested})")
         print(
@@ -736,7 +747,9 @@ def _process(args: argparse.Namespace) -> int:
     """Freeze glossary and enqueue processing tasks."""
     application = _application(args)
     try:
-        run = application.start_processing()(StartProcessingCommand(book_id=args.book_id))
+        run = application.start_processing(
+            correction_mode=getattr(args, "correction_mode", None)
+        )(StartProcessingCommand(book_id=args.book_id))
         with application.unit_of_work.transaction() as tx:
             set_book_paused = getattr(tx.work, "set_book_paused", None)
             if callable(set_book_paused):

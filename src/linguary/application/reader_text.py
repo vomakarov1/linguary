@@ -1,8 +1,10 @@
 """A conservative policy for final learner text; it makes no semantic guarantees."""
+from collections.abc import Sequence
 from dataclasses import replace
 import re
 import unicodedata
 
+from linguary.application.a2_core_vocab import non_core_a2_words
 from linguary.application.analysis_merge import _significant_summary_stems, dominant_script
 from linguary.application.ports.language_detection import LanguageDetector
 from linguary.application.retry_policy import ResultValidationError
@@ -94,6 +96,110 @@ _A2_THAT_SUBJECT_PAST_VERB = re.compile(
     r")"
     rf"\s+(?:[a-z]{{2,}}ed|{_A2_IRREGULAR_PAST})\b"
 )
+_A2_SUMMARY_DIRECT_QUOTES_RE = re.compile(
+    r'"[^"]*"|“[^”]*”|‘(?:[^‘’]|(?<=[A-Za-z])[’\'](?=[A-Za-z]))*’'
+)
+_A2_SUMMARY_NON_PARTICIPLE_ED = (
+    r"(?!indeed\b|wicked\b|naked\b|sacred\b|hundred\b|speed\b|need\b|seed\b|"
+    r"feed\b|bleed\b|breed\b|crooked\b|ragged\b|jagged\b|rugged\b|wretched\b|beloved\b)"
+)
+_A2_SUMMARY_PP_ADVERB = r"(?:not|never|already|just|always|ever|still|recently)"
+_A2_SUMMARY_PP_V3 = (
+    r"(?:been|stayed|lived|arrived|gone|seen|done|made|taken|given|come|found|"
+    r"told|heard|left|kept|got|gotten|known|felt|thought|brought|caught|written|"
+    r"spoken|broken|stolen|forgotten|lost|met|worked|waited|helped|asked|"
+    r"had|begun|become|run|sat|stood|slept|built|bought|taught|sent|spent|grown|"
+    r"flown|drawn|driven|ridden|risen|fallen|chosen|eaten|drunk|sung|swum|won|"
+    r"hidden|shown|shaken|thrown|worn|held|paid|laid|understood|"
+    rf"{_A2_SUMMARY_NON_PARTICIPLE_ED}[a-z]{{3,}}ed)\b"
+)
+_A2_SUMMARY_PP_AFTER_RE = re.compile(
+    rf"^\s+(?:{_A2_SUMMARY_PP_ADVERB}\s+){{0,2}}{_A2_SUMMARY_PP_V3}",
+    re.IGNORECASE,
+)
+_A2_SUMMARY_PRESENT_AUX_RE = re.compile(
+    r"\b(?:is|are|does|has|isn't|aren't|doesn't|don't|(?:he|she|it|there)'s)\b",
+    re.IGNORECASE,
+)
+_A2_SUMMARY_PRESENT_3SG_VERBS = (
+    "goes|finds|arrives|tells|tries|meets|asks|takes|gives|learns|discovers|"
+    "runs|helps|wants|needs|knows|thinks|lives|works|sees|hears|says|gets|"
+    "makes|comes|leaves|opens|starts|plays|wins|loses|falls|escapes|catches|"
+    "shows|explains|warns|promises|decides|refuses|hides|follows|enters|"
+    "watches|waits|brings|sends|writes|reads|speaks|talks|looks|turns|moves|"
+    "stays|keeps|holds|calls|feels|seems|becomes|walks|wakes|mutters|"
+    "continues|stands|travels|sails|begins|pulls|pushes|drops|picks|carries|"
+    "reaches|notices|realizes|realises|believes|remembers|forgets|agrees|"
+    "laughs|cries|shouts|whispers|burns|drives|rows|shakes|knocks|scares|"
+    "locks|throws|breaks|steals|fights|flies|climbs|jumps|wears|kills|saves|dies"
+)
+_A2_SUMMARY_PRESENT_3SG_RE = re.compile(
+    rf"\b({_A2_SUMMARY_PRESENT_3SG_VERBS})\b",
+    re.IGNORECASE,
+)
+_A2_SUMMARY_AMBIGUOUS_PLURAL_NOUNS = frozenset({
+    "works", "leaves", "looks", "falls", "lives", "rows", "locks", "breaks", "flies",
+    "runs", "starts", "plays", "wins", "shows", "watches", "talks", "turns", "moves",
+    "stays", "keeps", "holds", "calls", "walks", "stands", "travels", "sails",
+    "pulls", "pushes", "drops", "picks", "reaches", "laughs", "cries", "shouts",
+    "whispers", "burns", "drives", "shakes", "knocks", "throws", "fights",
+    "climbs", "jumps", "needs", "finds", "hides", "saves", "reads",
+    "promises", "notices", "escapes", "scares", "catches", "waits",
+})
+_A2_SUMMARY_MODIFIER_WORD = (
+    r"(?!(?:and|but|or|so|because|when|while|that|which|who|where)\b)[a-z]+"
+)
+_A2_SUMMARY_PLURAL_OR_PREP_BEFORE_RE = re.compile(
+    r"\b(?:these|those|some|many|several|two|three|few|all|both|other|no|any|"
+    rf"of|in|on|at|with|from|into|by|for|to|about|under|over)\s+(?:{_A2_SUMMARY_MODIFIER_WORD}\s+){{0,2}}$",
+    re.IGNORECASE,
+)
+_A2_SUMMARY_DIRECT_DET_BEFORE_RE = re.compile(
+    r"\b(?:the|a|an|his|her|their|our|my|its|every|each|another)\s+$",
+    re.IGNORECASE,
+)
+_A2_SUMMARY_MODIFIED_DET_BEFORE_RE = re.compile(
+    r"(?P<before>.*?)\b(?:the|a|an|his|her|their|our|my|its|this|that|every|each|another)"
+    rf"\s+(?:{_A2_SUMMARY_MODIFIER_WORD}\s+){{1,2}}$",
+    re.IGNORECASE,
+)
+_A2_SUMMARY_CLAUSE_START_BEFORE_DET_RE = re.compile(
+    r"(?:^|[,:;(\[\u2014\u2013-]|\b(?:and|but|or|so|yet|that|when|while|where|"
+    r"because|although|though|if|unless|before|after|until|as|since|then))\s*$",
+    re.IGNORECASE,
+)
+_A2_SUMMARY_CLAUSE_SPLIT_RE = re.compile(
+    r"[,;:\u2014\u2013]|\b(?:and|but|or|so|because|when|while|that|which|who|where)\b",
+    re.IGNORECASE,
+)
+_A2_SUMMARY_PAST_VERB_RE = re.compile(
+    rf"\b(?:was|were|had|did|could|would|might|should|shone|{_A2_IRREGULAR_PAST}|"
+    rf"{_A2_SUMMARY_NON_PARTICIPLE_ED}[a-z]{{2,}}ed)\b",
+    re.IGNORECASE,
+)
+_A2_SUMMARY_PRESENT_BASE_VERBS = (
+    "have|do|go|find|arrive|tell|try|meet|ask|take|give|learn|discover|"
+    "run|help|want|need|know|think|live|work|see|hear|say|get|make|come|"
+    "leave|open|start|play|win|lose|fall|escape|catch|show|explain|warn|"
+    "promise|decide|refuse|hide|follow|enter|watch|wait|bring|send|write|"
+    "speak|talk|look|turn|move|stay|keep|hold|call|feel|seem|become|walk|"
+    "wake|mutter|continue|stand|travel|sail|begin|pull|push|drop|pick|"
+    "carry|reach|notice|realize|realise|believe|remember|forget|agree|"
+    "laugh|cry|shout|whisper|burn|drive|row|shake|knock|scare|lock|throw|"
+    "break|steal|fight|fly|climb|jump|wear|kill|save|die"
+)
+_A2_SUMMARY_PRESENT_BASE_RE = re.compile(
+    rf"\b(?:they|we|I|you)\s+({_A2_SUMMARY_PRESENT_BASE_VERBS})\b",
+    re.IGNORECASE,
+)
+_A2_SUMMARY_BASE_AUX_BEFORE_RE = re.compile(
+    r"\b(?:did|didn't|will|won't|would|wouldn't|can|can't|could|couldn't|"
+    r"may|might|must|should|shouldn't|shall|shan't|had|hadn't|"
+    r"made|let|helped|saw|heard|watched)(?:\s+not)?\s*$",
+    re.IGNORECASE,
+)
+_A2_SUMMARY_STORY_WORD_RE = re.compile(r"[A-Za-z]+(?:['’-][A-Za-z]+)*")
+_A2_SUMMARY_MAX_EXTRA_B1_WORDS = 2
 
 
 class ReaderTextError(ResultValidationError):
@@ -188,6 +294,175 @@ def _has_ungrammatical_present_for(sentence: str) -> bool:
     return False
 
 
+def _has_past_verb_in_clause(text: str, *, from_end: bool = False) -> bool:
+    if from_end:
+        same_clause = _A2_SUMMARY_CLAUSE_SPLIT_RE.split(text)[-1]
+    else:
+        same_clause = _A2_SUMMARY_CLAUSE_SPLIT_RE.split(text, maxsplit=1)[0]
+    for past_match in _A2_SUMMARY_PAST_VERB_RE.finditer(same_clause):
+        if past_match.start() > 0 and same_clause[past_match.start() - 1] == "-":
+            continue
+        prefix = same_clause[:past_match.start()]
+        if _A2_DETERMINER_BEFORE.search(prefix):
+            continue
+        return True
+    return False
+
+
+def _is_plural_noun_use(word: str, prefix: str, after: str) -> bool:
+    if word not in _A2_SUMMARY_AMBIGUOUS_PLURAL_NOUNS:
+        return False
+    if _A2_SUMMARY_PLURAL_OR_PREP_BEFORE_RE.search(prefix) is not None:
+        return True
+    if _A2_SUMMARY_DIRECT_DET_BEFORE_RE.search(prefix) is not None:
+        return True
+    if _has_past_verb_in_clause(prefix, from_end=True):
+        return True
+    mod_match = _A2_SUMMARY_MODIFIED_DET_BEFORE_RE.search(prefix)
+    if mod_match is None:
+        return False
+    before_det = mod_match.group("before")
+    if _A2_SUMMARY_CLAUSE_START_BEFORE_DET_RE.search(before_det) is None:
+        return True
+    return _has_past_verb_in_clause(after)
+
+
+def _strip_direct_quotes_for_tense(text: str) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        quoted = match.group(0)
+        inner = quoted[1:-1].rstrip()
+        after = text[match.end():].lstrip()
+        if inner and inner[-1] in ".!?" and (not after or after[0].isupper()):
+            return ". "
+        return " "
+
+    return _A2_SUMMARY_DIRECT_QUOTES_RE.sub(_replace, text)
+
+
+def _has_disallowed_present_tense_in_a2_summary(
+    sentences: Sequence[str],
+) -> tuple[int, str] | None:
+    """Detect narrative Present Simple in English A2 chapter summaries.
+
+    Strips direct quotes, permits Present Perfect (`has`/`have`/`'s` + V3),
+    and avoids false positives on plural nouns preceded by determiners/prepositions
+    and 0-2 modifiers.
+    """
+    for index, sentence in enumerate(sentences, start=1):
+        without_quotes = _A2_SUMMARY_DIRECT_QUOTES_RE.sub(" ", sentence)
+        normalized = without_quotes.translate(_APOSTROPHES)
+
+        for aux_match in _A2_SUMMARY_PRESENT_AUX_RE.finditer(normalized):
+            aux = aux_match.group(0).casefold()
+            if (aux == "has" or aux.endswith("'s")) and _A2_SUMMARY_PP_AFTER_RE.match(
+                normalized[aux_match.end():]
+            ):
+                continue
+            return index, aux_match.group(0)
+
+        for verb_match in _A2_SUMMARY_PRESENT_3SG_RE.finditer(normalized):
+            verb = verb_match.group(1).casefold()
+            prefix = normalized[:verb_match.start()]
+            after = normalized[verb_match.end():]
+            if _is_plural_noun_use(verb, prefix, after):
+                continue
+            return index, verb_match.group(1)
+
+        for base_match in _A2_SUMMARY_PRESENT_BASE_RE.finditer(normalized):
+            verb = base_match.group(1).casefold()
+            prefix = normalized[:base_match.start()]
+            if _A2_SUMMARY_BASE_AUX_BEFORE_RE.search(prefix) is not None:
+                continue
+            if verb == "have" and _A2_SUMMARY_PP_AFTER_RE.match(normalized[base_match.end():]):
+                continue
+            return index, base_match.group(0)
+
+    return None
+
+
+def _allowed_story_words(
+    source_texts: Sequence[str],
+    narrative_summary: str | None,
+    known_names: Sequence[str],
+) -> frozenset[str]:
+    words: set[str] = set()
+    sources: list[str] = list(source_texts)
+    if narrative_summary and narrative_summary.strip():
+        sources.append(narrative_summary)
+    sources.extend(known_names)
+    for text in sources:
+        for match in _A2_SUMMARY_STORY_WORD_RE.finditer(text):
+            norm = match.group(0).translate(_APOSTROPHES).casefold().strip("'-")
+            if not norm:
+                continue
+            words.add(norm)
+            if norm.endswith("'s") and len(norm) > 2:
+                words.add(norm[:-2])
+            if "-" in norm:
+                for part in norm.split("-"):
+                    clean = part.strip("'")
+                    if clean:
+                        words.add(clean)
+                        if clean.endswith("'s") and len(clean) > 2:
+                            words.add(clean[:-2])
+    return frozenset(words)
+
+
+def _story_word_stems(word: str) -> set[str]:
+    stems: set[str] = {word}
+    if word.endswith("ies") and len(word) > 4:
+        stems.add(f"{word[:-3]}y")
+    if word.endswith("ied") and len(word) > 4:
+        stems.add(f"{word[:-3]}y")
+    if word.endswith("es") and len(word) > 3:
+        stems.add(word[:-2])
+    if word.endswith("s") and len(word) > 2:
+        stems.add(word[:-1])
+    if word.endswith("ed") and len(word) >= 4:
+        stems.add(word[:-1])
+        if len(word) >= 5:
+            base = word[:-2]
+            stems.add(base)
+            if len(base) >= 4 and base[-1] == base[-2]:
+                stems.add(base[:-1])
+    if word.endswith("ing") and len(word) >= 5:
+        base = word[:-3]
+        if len(base) >= 3:
+            stems.add(base)
+            stems.add(f"{base}e")
+            if len(base) >= 4 and base[-1] == base[-2]:
+                stems.add(base[:-1])
+        elif len(base) == 2:
+            stems.add(f"{base}e")
+    return stems
+
+
+def _in_allowed_story_words(word: str, allowed: frozenset[str]) -> bool:
+    if word in allowed:
+        return True
+    for stem in _story_word_stems(word):
+        if stem in allowed:
+            return True
+        if (
+            f"{stem}s" in allowed
+            or f"{stem}es" in allowed
+            or f"{stem}ed" in allowed
+            or f"{stem}ing" in allowed
+        ):
+            return True
+        if stem.endswith("e") and len(stem) >= 3:
+            if f"{stem}d" in allowed or f"{stem[:-1]}ing" in allowed:
+                return True
+        if stem.endswith("y") and len(stem) > 2:
+            if f"{stem[:-1]}ies" in allowed or f"{stem[:-1]}ied" in allowed:
+                return True
+        if len(stem) >= 3 and stem[-1] not in "aeiouywx":
+            doubled = f"{stem}{stem[-1]}"
+            if f"{doubled}ed" in allowed or f"{doubled}ing" in allowed:
+                return True
+    return False
+
+
 def validate_a2_summary(
     body: str,
     *,
@@ -195,6 +470,7 @@ def validate_a2_summary(
     source_language: str,
     language_detector: LanguageDetector,
     narrative_summary: str | None = None,
+    known_names: Sequence[str] = (),
 ) -> None:
     """Validate an A2 chapter summary.
 
@@ -316,6 +592,33 @@ def validate_a2_summary(
                         'требуется пересказ строго по фактам главы'
                     ),
                 )
+    if source_language.strip().lower() == 'en':
+        tense_sentences = _split_sentences(_strip_direct_quotes_for_tense(paragraph))
+        present_issue = _has_disallowed_present_tense_in_a2_summary(tense_sentences)
+        if present_issue is not None:
+            idx, verb = present_issue
+            raise ReaderTextError(
+                'a2_summary_present_tense_not_allowed',
+                detail=(
+                    f'предложение {idx}: обнаружено настоящее время ({verb!r}); '
+                    'перепишите пересказ в прошедшем времени (Past Simple)'
+                ),
+            )
+        allowed_story = _allowed_story_words(source_texts, narrative_summary, known_names)
+        extra_b1 = [
+            word
+            for word in non_core_a2_words(paragraph, known_names=known_names)
+            if not _in_allowed_story_words(word, allowed_story)
+        ]
+        if len(extra_b1) > _A2_SUMMARY_MAX_EXTRA_B1_WORDS:
+            sample = ', '.join(extra_b1[:5])
+            raise ReaderTextError(
+                'a2_summary_non_a2_vocabulary',
+                detail=(
+                    f'слишком много несюжетных слов выше уровня A2 ({len(extra_b1)}: {sample}); '
+                    'замените их на простую лексику A1–A2'
+                ),
+            )
 
 
 class ReaderTextPolicy:

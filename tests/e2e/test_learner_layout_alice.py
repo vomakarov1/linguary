@@ -679,7 +679,11 @@ def _assert_unit(unit_div, unit: LayoutUnit, block: DocumentBlock) -> None:
     assert ("lg-cont" in classes) is unit.continues
     assert ("lg-end" in classes) is unit.ends_paragraph
     source = _source_element(unit_div)
-    assert plain_text(source).replace("\n", "") == block.text[unit.start : unit.end].replace("\n", "")
+    expected_slice = block.text[unit.start : unit.end]
+    if unit.continues:
+        expected_slice = expected_slice.lstrip(" \t")
+    expected_slice = expected_slice.rstrip(" \t")
+    assert plain_text(source).replace("\n", "") == expected_slice.replace("\n", "")
     translated = unit.translation.strip() if unit.translation else ""
     rows = [child for child in unit_div if "lg-tr" in _classes(child)]
     if translated:
@@ -689,9 +693,21 @@ def _assert_unit(unit_div, unit: LayoutUnit, block: DocumentBlock) -> None:
         assert rows == []
     for row in rows:
         assert _labeled(row, "lg-speaker") == []
-    assert _labeled(unit_div, "lg-kind") == [
-        label for numbered in unit.notes for label in numbered.note.labels
+    expected_labels = [
+        label
+        for numbered in unit.notes
+        if not numbered.note.is_standalone_ipa and numbered.note.origin != "speaker"
+        for label in numbered.note.labels
     ]
+    if any(numbered.note.is_standalone_ipa for numbered in unit.notes):
+        expected_labels.append("Произношение:")
+    expected_labels.extend(
+        label
+        for numbered in unit.notes
+        if not numbered.note.is_standalone_ipa and numbered.note.origin == "speaker"
+        for label in numbered.note.labels
+    )
+    assert _labeled(unit_div, "lg-kind") == expected_labels
 
 
 def test_alice_export_matches_layout_structure(alice_book: AliceRun):

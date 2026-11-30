@@ -47,6 +47,11 @@ IPA_REFERENCE: tuple[IpaSymbol, ...] = (
     IpaSymbol("ˌ", "afternoon /ˌɑːftəˈnuːn/", "побочное ударение на следующем слоге"),
     IpaSymbol("ː", "see /siː/", "звук долгий"),
     IpaSymbol("ɪ", "sit /sɪt/", "краткий, между «и» и «ы»"),
+    IpaSymbol(
+        "i",
+        "happy /ˈhæpi/",
+        "чистое «и» (в UK безударное в конце слова; в US также долгое)",
+    ),
     IpaSymbol("e", "bed /bed/", "краткое «э»"),
     IpaSymbol("ɛ", "bed /bɛd/", "открытое «э»"),
     IpaSymbol("æ", "cat /kæt/", "между «э» и «а», рот открыт шире"),
@@ -64,9 +69,8 @@ IPA_REFERENCE: tuple[IpaSymbol, ...] = (
     IpaSymbol("ʒ", "vision /ˈvɪʒən/", "мягкое «ж»"),
     IpaSymbol("ŋ", "sing /sɪŋ/", "«н» задней частью языка, без «г»"),
     IpaSymbol("ɡ", "go /ɡəʊ/", "твёрдое «г»"),
-    IpaSymbol("j", "yes /jes/", "«й» (как в «йод», не «дж»)"),
-    IpaSymbol("w", "well /wel/", "губы трубочкой, краткое «у»"),
-    IpaSymbol("t", "sit /sɪt/", "«т»"),
+    IpaSymbol("j", "yes /jɛs/", "«й» (как в «йод», не «дж»)"),
+    IpaSymbol("w", "well /wɛl/", "губы трубочкой, краткое «у»"),
 )
 
 _BY_LENGTH: tuple[IpaSymbol, ...] = tuple(

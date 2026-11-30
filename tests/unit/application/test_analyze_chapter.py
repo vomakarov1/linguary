@@ -553,8 +553,8 @@ async def test_a2_analysis_retries_when_summary_contains_russian_translation_par
     unit_of_work = two_block_book()
     client = FakeLLMClient.replying(
         (
-            analysis_reply(chapter_summary="The story continues.\n\nИстория продолжается."),
-            analysis_reply(chapter_summary="The story continues."),
+            analysis_reply(chapter_summary="The story continued.\n\nИстория продолжалась."),
+            analysis_reply(chapter_summary="The story continued."),
         )
     )
     scenario, _ = make_analyze_chapter(unit_of_work, client, reader_level="a2")
@@ -563,7 +563,7 @@ async def test_a2_analysis_retries_when_summary_contains_russian_translation_par
 
     assert result.attempts == 2
     assert client.call_count == 2
-    assert result.analysis.chapter_summary == "The story continues."
+    assert result.analysis.chapter_summary == "The story continued."
 
 
 async def test_a2_analysis_retries_when_summary_is_in_another_latin_language() -> None:
@@ -571,7 +571,7 @@ async def test_a2_analysis_retries_when_summary_is_in_another_latin_language() -
     client = FakeLLMClient.replying(
         (
             analysis_reply(chapter_summary="La historia continúa."),
-            analysis_reply(chapter_summary="The story continues."),
+            analysis_reply(chapter_summary="The story continued."),
         )
     )
     scenario, _ = make_analyze_chapter(unit_of_work, client, reader_level="a2")
@@ -580,16 +580,16 @@ async def test_a2_analysis_retries_when_summary_is_in_another_latin_language() -
 
     assert result.attempts == 2
     assert client.call_count == 2
-    assert result.analysis.chapter_summary == "The story continues."
+    assert result.analysis.chapter_summary == "The story continued."
 
 
 async def test_a2_analysis_rejects_two_paragraph_summary_even_with_old_prompt_text() -> None:
     unit_of_work = two_block_book()
-    legacy_summary = "The story continues.\n\nИстория продолжается."
+    legacy_summary = "The story continued.\n\nИстория продолжалась."
     client = FakeLLMClient.replying(
         (
             analysis_reply(chapter_summary=legacy_summary),
-            analysis_reply(chapter_summary="The story continues."),
+            analysis_reply(chapter_summary="The story continued."),
         )
     )
     scenario, _ = make_analyze_chapter(unit_of_work, client, reader_level="a2")
@@ -598,7 +598,7 @@ async def test_a2_analysis_rejects_two_paragraph_summary_even_with_old_prompt_te
     result = await scenario(command())
 
     assert result.attempts == 2
-    assert result.analysis.chapter_summary == "The story continues."
+    assert result.analysis.chapter_summary == "The story continued."
 
 
 async def test_unknown_block_in_plan_is_rejected() -> None:
@@ -1748,7 +1748,7 @@ def _staged_narrative_reply(
 def _staged_pedagogical_reply(
     aliases: tuple[str, ...] = ("b1",),
     *,
-    summary: str = "Harry walks down the hall.",
+    summary: str = "Harry walked down the hall.",
     treatment: str = "TRANSLATE",
     before_you_read: list[dict[str, object]] | None = None,
     difficulties: list[dict[str, object]] | None = None,
@@ -2031,7 +2031,7 @@ async def test_analyze_chapter_passes_cumulative_words_to_sha_and_pedagogical_pa
             r for r in ch1_client.requests if r.stage is LLMCallStage.CHAPTER_ANALYSIS_PEDAGOGICAL
         )
         assert "прочитано до этой главы: 0 слов" in ch1_ped_req.input_text
-        assert "70–82%" in ch1_ped_req.input_text
+        assert "82–88%" in ch1_ped_req.input_text
 
         # Chapter 2: strictly before = 12,000 words from Chapter 1 (neither front matter nor Chapter 3).
         sha_words_seen.clear()
@@ -2055,15 +2055,15 @@ async def test_analyze_chapter_passes_cumulative_words_to_sha_and_pedagogical_pa
             r for r in ch2_client.requests if r.stage is LLMCallStage.CHAPTER_ANALYSIS_PEDAGOGICAL
         )
         assert "прочитано до этой главы: 12000 слов" in ch2_ped_req.input_text
-        assert "72–80%" in ch2_ped_req.input_text
+        assert "74–80%" in ch2_ped_req.input_text
 
-        # Growing Chapter 1 to 30,000 words changes pedagogical_input_sha256 -> recomputes only pedagogical pass.
+        # Growing Chapter 1 to 40,000 words changes pedagogical_input_sha256 -> recomputes only pedagogical pass.
         from linguary.adapters.db.models import DocumentBlockRow
 
         with uow.transaction() as tx:
             row = tx.documents._session.get(DocumentBlockRow, ch1.ordered_blocks[0].id)
             assert row is not None
-            row.text = " ".join(["story"] * 30_000)
+            row.text = " ".join(["story"] * 40_000)
         sha_words_seen.clear()
         ped_words_seen.clear()
         ch2_recompute_client = FakeLLMClient([_staged_pedagogical_reply(("b1",))])
@@ -2082,9 +2082,9 @@ async def test_analyze_chapter_passes_cumulative_words_to_sha_and_pedagogical_pa
         assert [r.stage for r in ch2_recompute_client.requests] == [
             LLMCallStage.CHAPTER_ANALYSIS_PEDAGOGICAL
         ]
-        assert sha_words_seen == [30_000]
-        assert ped_words_seen == [30_000, 30_000, 30_000]
-        assert "68–76%" in ch2_recompute_client.requests[0].input_text
+        assert sha_words_seen == [40_000]
+        assert ped_words_seen == [40_000, 40_000, 40_000]
+        assert "64–72%" in ch2_recompute_client.requests[0].input_text
     finally:
         engine.dispose()
 
@@ -2204,7 +2204,7 @@ async def test_assemble_staged_passes_resolved_blocks_and_mandatory_facts_for_pr
             before_you_read=(),
             difficulties=(),
             before_you_read_evidence=(),
-            reader_chapter_summary="Harry speaks to Hermione.",
+            reader_chapter_summary="Harry spoke to Hermione.",
         )
         scene = Scene(
             id="s1",

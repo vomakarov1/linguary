@@ -47,9 +47,10 @@ def pronunciation_source_for(conditions, *, injected_source=None):
 def check_settings_from_mapping(raw_checks: Mapping[str, Any]) -> CheckSettings:
     """Build `CheckSettings` from a persisted payload mapping, ignoring unknown keys."""
     allowed = {f.name for f in fields(CheckSettings)}
-    return CheckSettings(
-        **{key: value for key, value in raw_checks.items() if key in allowed}
-    )
+    kwargs = {key: value for key, value in raw_checks.items() if key in allowed}
+    if "extract_scene_visual_facts" not in kwargs:
+        kwargs["extract_scene_visual_facts"] = True
+    return CheckSettings(**kwargs)
 
 
 def public_url(value):
@@ -73,6 +74,7 @@ _OPERATIONAL_LLM_FIELDS = (
     'debug_llm_payloads',
     'input_price_per_mtok',
     'output_price_per_mtok',
+    'max_correction_request_bytes',
 )
 
 
@@ -116,7 +118,8 @@ def conditions_payload(book, settings, revision, profile='content-plan-v3'):
         target_language=book.target_language, reader_level=settings.reading.normalized_level, profile=profile,
         validators_version=3,
         name_translation_policy={'version': 1, 'strategy': settings.reading.name_translation_strategy},
-        analysis_contract_version=5)
+        analysis_contract_version=5,
+        extract_scene_visual_facts=settings.checks.extract_scene_visual_facts)
     llm = asdict(settings.llm)
     for key in ('api_key', 'proxy_url', 'base_url'):
         llm.pop(key)
@@ -500,6 +503,7 @@ class BookRuntimeResolver:
             getattr(llm, 'max_attempts', None),
             getattr(llm, 'input_price_per_mtok', None),
             getattr(llm, 'output_price_per_mtok', None),
+            getattr(llm, 'max_correction_request_bytes', None),
         )
 
     def validate_route(self, pinned_route: Mapping[str, Any] | None) -> None:

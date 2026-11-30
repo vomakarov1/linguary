@@ -51,6 +51,12 @@ class _InitialAnalysisInput(BaseModel):
     seed_first_chapter: bool | None = None
 
 
+class _StartProcessingInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    correction_mode: Literal["full", "flagged_only", "off"] | None = None
+
+
 class _RestartRecoveryInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -96,6 +102,41 @@ async def _parse_initial_analysis_input(request: Request) -> _InitialAnalysisInp
         return _InitialAnalysisInput()
     try:
         return _InitialAnalysisInput.model_validate(raw)
+    except (ValidationError, ValueError, TypeError):
+        raise HTTPException(422, detail={"reason_code": "invalid_request"}) from None
+
+
+async def _parse_start_processing_input(request: Request) -> _StartProcessingInput:
+    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    raw: dict[str, Any] | None = None
+    if content_type == "application/json":
+        body = (await request.body()).strip()
+        if body:
+            try:
+                parsed = json.loads(body)
+            except ValueError:
+                raise HTTPException(422, detail={"reason_code": "invalid_request"}) from None
+            if not isinstance(parsed, dict):
+                raise HTTPException(422, detail={"reason_code": "invalid_request"})
+            raw = parsed
+    elif content_type in {
+        "application/x-www-form-urlencoded",
+        "multipart/form-data",
+    }:
+        form = await request.form()
+        raw = {
+            key: (None if key == "correction_mode" and value == "" else value)
+            for key, value in form.items()
+        }
+    if raw is None:
+        query_mode = request.query_params.get("correction_mode")
+        if query_mode is None or query_mode == "":
+            return _StartProcessingInput()
+        raw = {"correction_mode": query_mode}
+    elif not raw:
+        return _StartProcessingInput()
+    try:
+        return _StartProcessingInput.model_validate(raw)
     except (ValidationError, ValueError, TypeError):
         raise HTTPException(422, detail={"reason_code": "invalid_request"}) from None
 
@@ -174,7 +215,16 @@ async def start_processing(
 ) -> ProcessingStartResponse | RedirectResponse:
     """Freeze the glossary and enqueue processing tasks for all chapters."""
     try:
-        run = application.start_processing()(StartProcessingCommand(book_id=book_id))
+        options = await _parse_start_processing_input(request)
+    except HTTPException as error:
+        return input_error_response(request, error)
+    try:
+        starter = (
+            application.start_processing(correction_mode=options.correction_mode)
+            if options.correction_mode is not None
+            else application.start_processing()
+        )
+        run = starter(StartProcessingCommand(book_id=book_id))
         with application.unit_of_work.transaction() as tx:
             set_book_paused = getattr(tx.work, "set_book_paused", None)
             if callable(set_book_paused):

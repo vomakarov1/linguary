@@ -41,7 +41,6 @@ from lxml import etree  # ty: ignore[missing-module-member]
 from linguary.adapters.epub.inline import clean_dc_text, local_name
 from linguary.adapters.epub.resources import package_path
 from linguary.adapters.epub.pronunciation_notices import (
-    IPA_KEY_LINK_LABEL,
     PronunciationNoticeBundle,
     pronunciation_notice_bundle,
     sources_ipa_key_href,
@@ -74,6 +73,7 @@ _EPUB_NAMESPACE = "http://www.idpf.org/2007/ops"
 _OPF_NAMESPACE = "http://www.idpf.org/2007/opf"
 _DC_NAMESPACE = "http://purl.org/dc/elements/1.1/"
 _CONTAINER_NAMESPACE = "urn:oasis:names:tc:opendocument:xmlns:container"
+_XML_LANG = "{http://www.w3.org/XML/1998/namespace}lang"
 
 #: Package directory inside archive: documents and resources reside relative to it.
 _PACKAGE_DIRECTORY = "OEBPS"
@@ -112,12 +112,26 @@ _ANNOTATION_TAGS: Mapping[InlineAnnotationType, str] = {
 #: Reading-unit styling. The left line stays on the translation. Parts have no boxes,
 #: no background, and no generated text. Type stays at least 0.85em except the marker.
 _STYLESHEET = """/* Linguary: оформление учебных слоёв поверх оригинала книги. */
-.linguary-previously,
+img {
+  max-width: 100%;
+  height: auto;
+}
+
 .linguary-before-you-read {
   margin: 1.5em 0;
   padding: 0.2em 0 0.2em 0.9em;
   border-left: 0.2em solid;
   font-size: 1em;
+  color: inherit;
+}
+
+.linguary-previously {
+  margin: 0.8em 0 1.4em;
+  padding: 0.5em 0;
+  border-top: 0.06em solid;
+  border-bottom: 0.06em solid;
+  border-left: none;
+  font-size: 0.86em;
   color: inherit;
 }
 
@@ -160,12 +174,22 @@ _STYLESHEET = """/* Linguary: оформление учебных слоёв п�
   margin-bottom: 1.4em;
 }
 
+.lg-unit.lg-end.lg-unit-compact {
+  margin-bottom: 0.3em;
+}
+
 .lg-poem {
   margin-left: 1.2em;
 }
 
 .lg-unit.lg-end.lg-poem {
   margin-bottom: 0.45em;
+}
+
+.lg-src {
+  -webkit-hyphens: auto;
+  -epub-hyphens: auto;
+  hyphens: auto;
 }
 
 .lg-cont > .lg-src {
@@ -178,9 +202,19 @@ _STYLESHEET = """/* Linguary: оформление учебных слоёв п�
   border-left: 0.12em solid;
   font-size: 0.88em;
   color: inherit;
+  -webkit-hyphens: auto;
+  -epub-hyphens: auto;
   hyphens: auto;
   page-break-before: avoid;
   break-before: avoid;
+}
+
+.lg-tr.lg-heading-tr {
+  margin: 0.25em 0 0;
+  padding-left: 0;
+  border-left: none;
+  font-style: italic;
+  font-size: 0.92em;
 }
 
 .lg-notes {
@@ -189,6 +223,9 @@ _STYLESHEET = """/* Linguary: оформление учебных слоёв п�
   padding-left: 1.7em;
   font-size: 0.85em;
   color: inherit;
+  -webkit-hyphens: auto;
+  -epub-hyphens: auto;
+  hyphens: auto;
   page-break-before: avoid;
   break-before: avoid;
 }
@@ -206,8 +243,25 @@ _STYLESHEET = """/* Linguary: оформление учебных слоёв п�
   text-indent: 0;
 }
 
+.lg-notes > li.lg-ipa-group {
+  margin-top: 0.25em;
+}
+
 .center {
   text-align: center;
+  text-indent: 0;
+}
+
+.center .lg-tr,
+.center .lg-notes {
+  text-align: left;
+}
+
+.lg-frontmatter-centered {
+  text-align: center;
+}
+
+.lg-frontmatter-centered .lg-src {
   text-indent: 0;
 }
 
@@ -222,9 +276,12 @@ p.pagebreak {
   line-height: 0;
 }
 
-a.lg-ref {
+a.lg-ref,
+a.lg-ref:link,
+a.lg-ref:visited {
   text-decoration: none;
   color: inherit;
+  -webkit-text-fill-color: currentColor;
 }
 
 a.lg-ref + a.lg-ref {
@@ -232,15 +289,22 @@ a.lg-ref + a.lg-ref {
 }
 
 a.lg-ref-ipa {
-  opacity: 0.72;
   font-style: italic;
 }
 
 a.lg-ref sup,
 .lg-num {
   font-size: 0.7em;
+  font-style: normal;
   vertical-align: super;
   line-height: 0;
+}
+
+a.lg-ref-ipa sup,
+.lg-ipa-group .lg-num {
+  font-style: italic;
+  border-bottom: 0.12em solid currentColor;
+  padding-bottom: 0.06em;
 }
 
 sup.lg-ref-sep {
@@ -260,12 +324,33 @@ sup.lg-ref-sep {
   font-weight: bold;
 }
 
+.lg-ipa {
+  font-family: "Charis SIL", "Doulos SIL", "Gentium Plus", "DejaVu Sans", "Liberation Sans", "Noto Sans", "Segoe UI", "Arial Unicode MS", sans-serif;
+  hyphens: none;
+  -webkit-hyphens: none;
+  -epub-hyphens: none;
+}
+
+.lg-ipa-item {
+  white-space: normal;
+}
+
 .lg-ipa-form {
   font-style: italic;
 }
 
 .lg-kind {
   font-style: italic;
+}
+
+h1,
+h2,
+h3,
+h4,
+.lg-num {
+  hyphens: none;
+  -webkit-hyphens: none;
+  -epub-hyphens: none;
 }
 
 p {
@@ -282,6 +367,8 @@ p {
   margin: 0.4em 0 1.6em;
   font-size: 0.9em;
   color: inherit;
+  -webkit-hyphens: auto;
+  -epub-hyphens: auto;
   hyphens: auto;
 }
 
@@ -323,8 +410,7 @@ p {
   font-weight: bold;
 }
 
-.lg-src-ref,
-.lg-method {
+.lg-src-ref {
   font-style: italic;
 }
 
@@ -343,6 +429,18 @@ p {
   vertical-align: top;
   border-bottom: 0.04em solid;
   color: inherit;
+}
+
+.lg-url {
+  word-break: break-all;
+  overflow-wrap: anywhere;
+  font-family: monospace;
+  font-size: 0.9em;
+}
+
+.lg-license {
+  margin-top: 0.8em;
+  font-size: 0.92em;
 }
 
 .lg-newpage {
@@ -393,7 +491,7 @@ class EpubExportWriter(EpubWriter):
                 notices,
                 href=notices_href,
                 provenance_href=provenance_href,
-                language=request.document.source_language,
+                language=request.document.target_language,
                 ipa_key_href=_ipa_key_link(notices_href, pages.ipa),
             ),)
         nav_root = _navigation(chapters, document=request.document)
@@ -408,9 +506,10 @@ class EpubExportWriter(EpubWriter):
             for href, media_type in _resource_media_types(request).items()
             if href in payloads
         }
+        metadata_records: dict[str, str] = {}
         if notices is not None and provenance_href is not None:
             payloads[provenance_href] = notices.provenance_json()
-            media_types[provenance_href] = 'application/json'
+            metadata_records[provenance_href] = "application/json"
         known_files = (
             set(payloads)
             | {chapter.href for chapter in chapters}
@@ -430,6 +529,7 @@ class EpubExportWriter(EpubWriter):
             media_types=media_types,
             nav_root=nav_root,
             source_dc=source_dc,
+            metadata_records=metadata_records,
         )
         target = Path(request.target_path)
         draft = target.with_name(f"{target.name}.part")
@@ -458,6 +558,7 @@ class _Chapter:
     title: str
     root: etree._Element
     linear: bool = True
+    language: str | None = None
 
 
 def _pronunciation_notices_chapter(
@@ -468,23 +569,25 @@ def _pronunciation_notices_chapter(
     language: str,
     ipa_key_href: str | None = None,
 ) -> _Chapter:
-    title = 'Источники транскрипций и лицензии'
-    root = _xhtml_document(title=title, language=language,
-                           stylesheet=_relative_href(href, _STYLESHEET_FILE))
-    body = root.find(f'{{{_XHTML_NAMESPACE}}}body')
-    section = _sub(body, 'section', {'id': 'pronunciation-sources', 'class': 'linguary-pronunciation-sources'})
-    _sub(section, 'h1').text = title
-    _sub(section, 'p').text = 'Сведения об источнике добавленных транскрипций и условия использования словарных данных.'
-    link_href = sources_ipa_key_href(ipa_key_href)
-    if link_href is not None:
-        paragraph = _sub(section, 'p')
-        link = _sub(paragraph, 'a', {'href': link_href})
-        link.text = IPA_KEY_LINK_LABEL
-    provenance_para = _sub(section, 'p')
-    provenance_para.text = 'Использованные транскрипции (JSON): '
-    _sub(provenance_para, 'code').text = _relative_href(href, provenance_href)
-    _sub(section, 'pre').text = notices.text
-    return _Chapter('linguary-pronunciation-sources', href, title, root, linear=False)
+    from linguary.adapters.epub.book_pages import pronunciation_sources_document
+
+    title = "Источники транскрипций и лицензии"
+    root = pronunciation_sources_document(
+        notices.text,
+        title=title,
+        language=language,
+        stylesheet=_relative_href(href, _STYLESHEET_FILE),
+        provenance_href=_relative_href(href, provenance_href),
+        ipa_key_href=ipa_key_href,
+    )
+    return _Chapter(
+        "linguary-pronunciation-sources",
+        href,
+        title,
+        root,
+        linear=False,
+        language=language,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -558,6 +661,7 @@ def _insert_book_pages(
                         and source == "en"
                     ),
                 ),
+                language=target,
             )
         )
     if pages.ipa is not None:
@@ -577,7 +681,9 @@ def _insert_book_pages(
                     example_language=source,
                     stylesheet=_relative_href(pages.ipa, _STYLESHEET_FILE),
                     sources_href=sources_link,
+                    has_standalone_ipa=layout.features.has_standalone_ipa,
                 ),
+                language=target,
             )
         )
     who: tuple[_Chapter, ...] = ()
@@ -593,6 +699,7 @@ def _insert_book_pages(
                     source_language=source,
                     stylesheet=_relative_href(pages.who, _STYLESHEET_FILE),
                 ),
+                language=target,
             ),
         )
     return tuple(leading) + tuple(front) + tuple(rest) + who
@@ -1099,6 +1206,139 @@ def _render_chapters(
     return tuple(chapters)
 
 
+_CENTERED_FRONT_MATTER_STEMS = frozenset(
+    {
+        "title",
+        "titlepage",
+        "title_page",
+        "halftitle",
+        "half_title",
+        "dedication",
+        "epigraph",
+    }
+)
+
+_CENTERED_FRONT_MATTER_TITLES = frozenset(
+    {
+        "title",
+        "title page",
+        "titlepage",
+        "half title",
+        "half-title",
+        "титул",
+        "титульный лист",
+        "dedication",
+        "посвящение",
+        "epigraph",
+        "эпиграф",
+    }
+)
+
+_COPYRIGHT_STEMS = frozenset({"copyright", "colophon", "imprint"})
+_ADDRESS_TITLE_ABBREV_RE = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|St|No)\.$")
+_DIALOGUE_QUOTE_CHARS = frozenset({'"', "“", "”", "‘", "«", "»"})
+
+
+def _is_centered_front_matter(
+    section: DocumentSection, document: CanonicalDocument
+) -> bool:
+    """Whether a front-matter section is a title/dedication/epigraph page to center (not copyright)."""
+    if document.section_role(section) is not SectionRole.FRONT_MATTER:
+        return False
+    filename = section.source_resource_path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    stem = filename.rsplit(".", 1)[0].casefold()
+    stem_tokens = set(re.split(r"[-_\s]+", stem))
+    if stem in _COPYRIGHT_STEMS or (stem_tokens & _COPYRIGHT_STEMS):
+        return False
+    title_norm = " ".join(section.title.split()).casefold().strip("\"'«»")
+    all_text_lower = " ".join(
+        (title_norm, *(block.text.casefold() for block in section.blocks if block.text))
+    )
+    if any(marker in all_text_lower for marker in _COPYRIGHT_MARKERS):
+        return False
+    return bool(
+        stem in _CENTERED_FRONT_MATTER_STEMS
+        or (stem_tokens & _CENTERED_FRONT_MATTER_STEMS)
+        or title_norm in _CENTERED_FRONT_MATTER_TITLES
+    )
+
+
+def _split_leading_headings(
+    roots: Sequence[DocumentBlock],
+) -> tuple[tuple[DocumentBlock, ...], tuple[DocumentBlock, ...]]:
+    """Extract leading heading/vignette prefix before chapter front matter; trim trailing images."""
+    last_heading = -1
+    for index, block in enumerate(roots):
+        if block.type is BlockType.HEADING:
+            last_heading = index
+        elif block.type is BlockType.IMAGE and not block.text.strip():
+            continue
+        elif (
+            block.type is BlockType.OTHER
+            and block.support_status is not SupportStatus.PRESERVE_OPAQUE
+            and not block.text.strip()
+        ):
+            continue
+        else:
+            break
+    if last_heading < 0:
+        return (), tuple(roots)
+    split_at = last_heading + 1
+    return tuple(roots[:split_at]), tuple(roots[split_at:])
+
+
+def _is_short_address_line(block: DocumentBlock) -> bool:
+    """Whether a block looks like a short address/signature/list line eligible for compact spacing."""
+    if block.type not in (BlockType.PARAGRAPH, BlockType.QUOTE):
+        return False
+    text = " ".join(block.text.split())
+    if not text or len(text) > 55:
+        return False
+    if any(ch in _DIALOGUE_QUOTE_CHARS for ch in text):
+        return False
+    if text[-1] in ".!?…":
+        return bool(_ADDRESS_TITLE_ABBREV_RE.search(text))
+    return True
+
+
+def _compact_block_ids(
+    blocks: Sequence[DocumentBlock], *, is_centered_frontmatter: bool = False
+) -> set[str]:
+    """Blocks that should receive ``lg-unit-compact`` for tighter vertical rhythm."""
+    compact: set[str] = set()
+    total = len(blocks)
+    for index, block in enumerate(blocks):
+        if is_centered_frontmatter and index < total - 1:
+            compact.add(block.id)
+        if (
+            block.type is BlockType.HEADING
+            and index + 1 < total
+            and blocks[index + 1].type is BlockType.HEADING
+        ):
+            compact.add(block.id)
+        if (
+            block.type is BlockType.LIST_ITEM
+            and index + 1 < total
+            and blocks[index + 1].type is BlockType.LIST_ITEM
+        ):
+            compact.add(block.id)
+
+    run_start: int | None = None
+    for index, block in enumerate(blocks):
+        if _is_short_address_line(block):
+            if run_start is None:
+                run_start = index
+        else:
+            if run_start is not None and index - run_start >= 2:
+                for run_idx in range(run_start, index - 1):
+                    compact.add(blocks[run_idx].id)
+            run_start = None
+    if run_start is not None and total - run_start >= 2:
+        for run_idx in range(run_start, total - 1):
+            compact.add(blocks[run_idx].id)
+    return compact
+
+
 class _ChapterRenderer:
     """Renders a single chapter XHTML document."""
 
@@ -1113,6 +1353,11 @@ class _ChapterRenderer:
         self._opaque = opaque
         self._warnings = warnings
         self._document = request.document
+
+    @property
+    def _show_ipa_variant(self) -> bool:
+        layout = self._request.layout
+        return layout.features.show_ipa_variant if layout is not None else True
 
     def render(
         self,
@@ -1152,22 +1397,44 @@ class _ChapterRenderer:
                 body, section, href=href, number=number, source_only=False
             )
         elif resolved_epub_type in ("frontmatter", "backmatter"):
-            container = _sub(
-                body, "section", {f"{{{_EPUB_NAMESPACE}}}type": resolved_epub_type}
+            is_centered = resolved_epub_type == "frontmatter" and _is_centered_front_matter(
+                section, self._document
             )
+            section_attrs = {f"{{{_EPUB_NAMESPACE}}}type": resolved_epub_type}
+            if is_centered:
+                section_attrs["class"] = "lg-frontmatter-centered"
+            container = _sub(body, "section", section_attrs)
             self._append_blocks(
                 container,
                 section,
                 href=href,
                 number=number,
                 source_only=resolved_source_only,
+                is_centered_frontmatter=is_centered,
             )
         else:
             container = _sub(body, "section", {f"{{{_EPUB_NAMESPACE}}}type": "chapter"})
-            self._append_chapter_front(container, section, previous)
-            self._append_blocks(
-                container, section, href=href, number=number, source_only=False
+            roots, children, state = self._prepare_section_blocks(
+                container, section, href=href, number=number
             )
+            leading_headings, body_roots = _split_leading_headings(roots)
+            if leading_headings:
+                self._append_siblings(
+                    container,
+                    leading_headings,
+                    children=children,
+                    state=state,
+                    source_only=False,
+                )
+            self._append_chapter_front(container, section, previous)
+            if body_roots:
+                self._append_siblings(
+                    container,
+                    body_roots,
+                    children=children,
+                    state=state,
+                    source_only=False,
+                )
         return _Chapter(
             section_id=section.id, href=href, title=section.title, root=root
         )
@@ -1207,14 +1474,14 @@ class _ChapterRenderer:
     def _append_previously(
         self, container: etree._Element, previous: DocumentSection | None
     ) -> None:
-        """`Previously in Chapter ...` section from previous chapter summary (PRD § 19.2)."""
+        """`Previously in Chapter ...` aside from previous chapter summary (PRD § 19.2)."""
         if previous is None:
             return
         material = self._request.learning_materials.get(previous.id)
         summary = material.chapter_summary.strip() if material else ""
         if not summary:
             return
-        block = _sub(container, "section", {"class": "linguary-previously"})
+        block = _sub(container, "aside", {"class": "linguary-previously"})
         _sub(block, "h2").text = _previously_heading(previous.title)
         for index, paragraph in enumerate(_paragraphs(summary)):
             attributes = (
@@ -1242,16 +1509,17 @@ class _ChapterRenderer:
                 else sanitize_before_you_read_explanation(entry.explanation)
             )
 
-    def _append_blocks(
+    def _prepare_section_blocks(
         self,
         container: etree._Element,
         section: DocumentSection,
         *,
         href: str,
         number: int,
-        source_only: bool = False,
-    ) -> None:
-        """Chapter blocks in source order, each one rendered as reading units."""
+    ) -> tuple[
+        tuple[DocumentBlock, ...], dict[str, list[DocumentBlock]], _SectionState
+    ]:
+        """Build root/child index, strip leading empty pagebreak, and reserve opaque ids once."""
         blocks = section.ordered_blocks
         children: dict[str, list[DocumentBlock]] = {}
         for block in blocks:
@@ -1272,12 +1540,29 @@ class _ChapterRenderer:
                 roots = roots[1:]
                 self._attach_section_anchors(container, leading_ids, state=state)
         self._reserve_opaque_ids(blocks_for_reserve, state)
+        return roots, children, state
+
+    def _append_blocks(
+        self,
+        container: etree._Element,
+        section: DocumentSection,
+        *,
+        href: str,
+        number: int,
+        source_only: bool = False,
+        is_centered_frontmatter: bool = False,
+    ) -> None:
+        """Chapter blocks in source order, each one rendered as reading units."""
+        roots, children, state = self._prepare_section_blocks(
+            container, section, href=href, number=number
+        )
         self._append_siblings(
             container,
             roots,
             children=children,
             state=state,
             source_only=source_only,
+            is_centered_frontmatter=is_centered_frontmatter,
         )
 
     def _extract_leading_empty_pagebreak_ids(
@@ -1426,6 +1711,7 @@ class _ChapterRenderer:
         state: _SectionState,
         parent_type: BlockType | None = None,
         source_only: bool = False,
+        is_centered_frontmatter: bool = False,
     ) -> None:
         """Sibling blocks. Consecutive list items and quotes share one wrapper."""
         from linguary.adapters.epub.layout_render import render_verse_stanza
@@ -1436,6 +1722,9 @@ class _ChapterRenderer:
             state=state,
             parent_type=parent_type,
             source_only=source_only,
+        )
+        compact_ids = _compact_block_ids(
+            blocks, is_centered_frontmatter=is_centered_frontmatter
         )
         group: etree._Element | None = None
         grouped: BlockType | None = None
@@ -1458,6 +1747,7 @@ class _ChapterRenderer:
                     state=state,
                     source_language=self._document.source_language,
                     target_language=self._document.target_language,
+                    show_ipa_variant=self._show_ipa_variant,
                 )
                 index += len(stanza_run)
                 continue
@@ -1478,6 +1768,7 @@ class _ChapterRenderer:
                 state=state,
                 parent_type=parent_type,
                 source_only=source_only,
+                compact=block.id in compact_ids,
             )
             index += 1
 
@@ -1490,6 +1781,7 @@ class _ChapterRenderer:
         state: _SectionState,
         parent_type: BlockType | None,
         source_only: bool = False,
+        compact: bool = False,
     ) -> None:
         """One block: opaque markup, or a shell plus reading units and nested blocks."""
         nested = tuple(children.get(block.id, ()))
@@ -1510,7 +1802,7 @@ class _ChapterRenderer:
             self._attach_anchors(parent, host, block, state=state, inside=True)
         if _renders_units(block, nested=bool(nested)):
             self._render_units(
-                host, block, state=state, source_only=source_only
+                host, block, state=state, source_only=source_only, compact=compact
             )
         if nested:
             self._append_siblings(
@@ -1563,6 +1855,7 @@ class _ChapterRenderer:
         *,
         state: _SectionState,
         source_only: bool,
+        compact: bool = False,
     ) -> None:
         """Units from the request layout. Source-only sections and missing entries stay source-only."""
         from linguary.adapters.epub.layout_render import render_cover_image, render_unit
@@ -1575,6 +1868,7 @@ class _ChapterRenderer:
             render_cover_image(host, block, state=state)
             return
 
+        show_ipa_variant = self._show_ipa_variant
         for unit in self._units_for(block, state=state, source_only=source_only):
             render_unit(
                 host,
@@ -1583,6 +1877,8 @@ class _ChapterRenderer:
                 state=state,
                 source_language=self._document.source_language,
                 target_language=self._document.target_language,
+                show_ipa_variant=show_ipa_variant,
+                compact=compact,
             )
 
     def _units_for(
@@ -1842,8 +2138,10 @@ def _append_book_payloads(
     media_types: Mapping[str, str],
     nav_root: etree._Element | None = None,
     source_dc: tuple[str | None, str | None] = (None, None),
+    metadata_records: Mapping[str, str] | None = None,
 ) -> None:
     """Appends chapter documents, navigation, stylesheet, and package file to book resources."""
+    records = dict(metadata_records) if metadata_records else {}
     payloads.update(
         {chapter.href: _serialize(chapter.root) for chapter in chapters}
     )
@@ -1858,6 +2156,7 @@ def _append_book_payloads(
             payloads=payloads,
             media_types=media_types,
             source_dc=source_dc,
+            metadata_records=records,
         )
     )
 
@@ -1865,7 +2164,7 @@ def _append_book_payloads(
 def _navigation(
     chapters: Sequence[_Chapter], *, document: CanonicalDocument
 ) -> etree._Element:
-    """EPUB3 navigation document: table of contents links to chapters in reading order."""
+    """EPUB3 navigation document: table of contents and valid spine-backed landmarks."""
     root = _xhtml_document(
         title=document.metadata.title,
         language=document.source_language,
@@ -1898,8 +2197,81 @@ def _navigation(
         seen_entries.add(entry_key)
         if title_norm:
             seen_titles.add(title_norm)
-        link = _sub(_sub(listing, "li"), "a", {"href": chapter.href})
+        li_attrs: dict[str, str] | None = None
+        if chapter.language and chapter.language != document.source_language:
+            li_attrs = {"lang": chapter.language, _XML_LANG: chapter.language}
+        link = _sub(_sub(listing, "li", li_attrs), "a", {"href": chapter.href})
         link.text = chapter.title
+
+    landmarks: list[tuple[str, str, str, str | None]] = []
+    cover_chapter = next(
+        (
+            ch
+            for ch in chapters
+            if (sec := sections_by_id.get(ch.section_id)) is not None
+            and document.section_role(sec) is SectionRole.COVER
+        ),
+        None,
+    )
+    if cover_chapter is not None:
+        landmarks.append(
+            ("cover", cover_chapter.href, cover_chapter.title or "Cover", cover_chapter.language)
+        )
+    body_chapter = next(
+        (
+            ch
+            for ch in chapters
+            if (sec := sections_by_id.get(ch.section_id)) is not None
+            and document.section_role(sec) is SectionRole.STORY_CHAPTER
+        ),
+        None,
+    )
+    if body_chapter is not None:
+        landmarks.append(
+            ("bodymatter", body_chapter.href, "Start of Content", None)
+        )
+    back_chapter = next(
+        (ch for ch in chapters if ch.section_id == "linguary-who-is-who"),
+        None,
+    )
+    if back_chapter is None:
+        back_chapter = next(
+            (
+                ch
+                for ch in chapters
+                if (sec := sections_by_id.get(ch.section_id)) is not None
+                and document.section_role(sec) is SectionRole.BACK_MATTER
+            ),
+            None,
+        )
+    if back_chapter is not None:
+        landmarks.append(
+            (
+                "backmatter",
+                back_chapter.href,
+                back_chapter.title or "Back Matter",
+                back_chapter.language,
+            )
+        )
+    if landmarks:
+        landmarks_nav = _sub(
+            body,
+            "nav",
+            {f"{{{_EPUB_NAMESPACE}}}type": "landmarks", "id": "landmarks", "hidden": ""},
+        )
+        _sub(landmarks_nav, "h2").text = "Landmarks"
+        landmarks_list = _sub(landmarks_nav, "ol")
+        for landmark_type, href, label, lang in landmarks:
+            lm_attrs = (
+                {"lang": lang, _XML_LANG: lang}
+                if lang and lang != document.source_language
+                else None
+            )
+            li = _sub(landmarks_list, "li", lm_attrs)
+            link = _sub(
+                li, "a", {f"{{{_EPUB_NAMESPACE}}}type": landmark_type, "href": href}
+            )
+            link.text = label
     return root
 
 
@@ -1910,6 +2282,7 @@ def _package(
     payloads: Mapping[str, bytes],
     media_types: Mapping[str, str],
     source_dc: tuple[str | None, str | None] = (None, None),
+    metadata_records: Mapping[str, str] | None = None,
 ) -> etree._Element:
     """OPF package file: book metadata, manifest, and reading order spine."""
     root = _element(
@@ -1917,18 +2290,28 @@ def _package(
         {"version": "3.0", "unique-identifier": "pub-id"},
         nsmap={None: _OPF_NAMESPACE, "dc": _DC_NAMESPACE},
     )
-    _append_metadata(_sub(root, f"{{{_OPF_NAMESPACE}}}metadata"), document, source_dc=source_dc)
+    _append_metadata(
+        _sub(root, f"{{{_OPF_NAMESPACE}}}metadata"),
+        document,
+        source_dc=source_dc,
+        metadata_records=metadata_records,
+    )
     manifest = _sub(root, f"{{{_OPF_NAMESPACE}}}manifest")
+    manifest_payloads = (
+        {href: data for href, data in payloads.items() if href not in metadata_records}
+        if metadata_records
+        else payloads
+    )
     cover_image_href = _cover_image_href(
         chapters=chapters,
         document=document,
-        payloads=payloads,
+        payloads=manifest_payloads,
         media_types=media_types,
     )
     identifiers = _manifest_items(
         manifest,
         chapters=chapters,
-        payloads=payloads,
+        payloads=manifest_payloads,
         media_types=media_types,
         cover_image_href=cover_image_href,
     )
@@ -1946,6 +2329,7 @@ def _append_metadata(
     document: CanonicalDocument,
     *,
     source_dc: tuple[str | None, str | None] = (None, None),
+    metadata_records: Mapping[str, str] | None = None,
 ) -> None:
     """Book metadata: retains metadata parsed by importer (PRD § 20)."""
     book_metadata = document.metadata
@@ -1953,6 +2337,8 @@ def _append_metadata(
     identifier.text = book_metadata.identifier or f"urn:uuid:{document.id}"
     _sub(metadata, f"{{{_DC_NAMESPACE}}}title").text = book_metadata.title
     _sub(metadata, f"{{{_DC_NAMESPACE}}}language").text = document.source_language
+    if document.target_language and document.target_language != document.source_language:
+        _sub(metadata, f"{{{_DC_NAMESPACE}}}language").text = document.target_language
     for author in book_metadata.authors:
         _sub(metadata, f"{{{_DC_NAMESPACE}}}creator").text = author
     if book_metadata.publisher:
@@ -1967,6 +2353,12 @@ def _append_metadata(
         metadata, f"{{{_OPF_NAMESPACE}}}meta", {"property": "dcterms:modified"}
     )
     modified.text = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for href, media_type in sorted((metadata_records or {}).items()):
+        _sub(
+            metadata,
+            f"{{{_OPF_NAMESPACE}}}link",
+            {"rel": "record", "href": href, "media-type": media_type},
+        )
 
 
 def _cover_image_href(
@@ -2142,6 +2534,9 @@ def _verify_archive(
     manifest = _manifest(package, directory=directory, failures=failures)
     spine = _spine(package, manifest=manifest, failures=failures)
     failures.extend(_missing_manifest_files(manifest, names=names))
+    failures.extend(
+        _missing_metadata_record_files(package, directory=directory, names=names)
+    )
     documents = _parsed_documents(archive, manifest=manifest, failures=failures)
     failures.extend(
         _navigation_failures(manifest=manifest, documents=documents, spine=spine)
@@ -2286,6 +2681,31 @@ def _missing_manifest_files(
         for item in manifest.values()
         if item.name not in names
     ]
+
+
+def _missing_metadata_record_files(
+    package: etree._Element, *, directory: str, names: frozenset[str]
+) -> list[ExportCheckFailure]:
+    """Local metadata record files declared via OPF ``<link rel="record">`` but absent from archive."""
+    base = posixpath.join(directory, _PACKAGE_FILE) if directory else _PACKAGE_FILE
+    failures: list[ExportCheckFailure] = []
+    for element in package.iter():
+        if local_name(element) != "link":
+            continue
+        if "record" not in (element.get("rel") or "").split():
+            continue
+        href = (element.get("href") or "").strip()
+        if not href or _is_external(href):
+            continue
+        path, _ = _resolve_target(href, base=base)
+        if _match_known_path(path, names) is None:
+            failures.append(
+                ExportCheckFailure(
+                    ExportCheckKind.RESOURCE,
+                    f'файл метаданных {path} объявлен в <link rel="record">, но отсутствует в архиве',
+                )
+            )
+    return failures
 
 
 def _parsed_documents(
@@ -2570,7 +2990,7 @@ def _xhtml_document(*, title: str, language: str, stylesheet: str) -> etree._Ele
     """Book document scaffold: title, encoding, and stylesheet link."""
     root = _element(
         "html",
-        {"lang": language},
+        {"lang": language, _XML_LANG: language},
         nsmap={None: _XHTML_NAMESPACE, "epub": _EPUB_NAMESPACE},
     )
     head = _sub(root, "head")

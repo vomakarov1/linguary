@@ -1594,6 +1594,7 @@ _SUPERSCRIPTS = (
     "a.lg-ref sup,\n"
     ".lg-num {\n"
     "  font-size: 0.7em;\n"
+    "  font-style: normal;\n"
     "  vertical-align: super;\n"
     "  line-height: 0;\n"
     "}"
@@ -2148,7 +2149,7 @@ def test_a2_student_linguist_and_teacher_review_fixes_end_to_end(tmp_path: Path)
     marked = (
         (flutter, ("to flutter",), ("flutter",), "owl flutter"),
         (hugged, ("to hug", "to walk off"), ("hugged", "walked off"), "hugged"),
-        (bowed, ("to bow one's head",), ("bowed his head",), "bowed his head"),
+        (bowed, ("to bow one’s head",), ("bowed his head",), "bowed his head"),
         (
             grab,
             ("to make a grab for", "to knock out of the way"),
@@ -2833,9 +2834,10 @@ def test_a2_ch1_ch7_reading_quality_fixes_end_to_end(tmp_path: Path) -> None:
     ch7_must_4 = _blk(sec_ids[6], 0, "Snape must have noticed the potion fumes.")
     chapters_blocks[sec_ids[6]] = (ch7_must_4,)
 
-    # Chapter 8: quill reintroduced after gap > 3 chapters since last shown (ch2 -> ch8, gap 6).
-    ch8_quill_re = _blk(sec_ids[7], 0, "Harry picked up his quill once more.")
-    chapters_blocks[sec_ids[7]] = (ch8_quill_re,)
+    # Chapter 8: TRANSLATE does NOT reintroduce quill; GLOSSARY_ONLY reintroduces once after gap > 3 (ch2 -> ch8).
+    ch8_quill_tr = _blk(sec_ids[7], 0, "Harry waved his quill in the air.")
+    ch8_quill_re = _blk(sec_ids[7], 1, "Harry picked up his quill once more.")
+    chapters_blocks[sec_ids[7]] = (ch8_quill_tr, ch8_quill_re)
 
     # Populate results
     seg_count = len(long_segments)
@@ -2986,8 +2988,14 @@ def test_a2_ch1_ch7_reading_quality_fixes_end_to_end(tmp_path: Path) -> None:
     results[ch4_quill_4.id] = BlockProcessingResult(
         ch4_quill_4.id, BlockTreatment.TRANSLATE, translated_text="Гермиона аккуратно очинила перо.", glossary_hints=(quill_hint,)
     )
+    results[ch8_quill_tr.id] = BlockProcessingResult(
+        ch8_quill_tr.id,
+        BlockTreatment.TRANSLATE,
+        translated_text="Гарри взмахнул пером в воздухе.",
+        glossary_hints=(quill_hint,),
+    )
     results[ch8_quill_re.id] = BlockProcessingResult(
-        ch8_quill_re.id, BlockTreatment.TRANSLATE, translated_text="Гарри снова взял перо.", glossary_hints=(quill_hint,)
+        ch8_quill_re.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(quill_hint,)
     )
 
     for idx, blk in enumerate((ch1_used_1, ch3_used_2, ch5_used_3), start=1):
@@ -3117,6 +3125,7 @@ def test_a2_ch1_ch7_reading_quality_fixes_end_to_end(tmp_path: Path) -> None:
     assert len(ch2_q_notes) == 1 and "Птичье перо" not in " ".join(ch2_q_notes[0].note.body)
     assert layout.chapters[sec_ids[2]].units[ch3_quill_tr.id][0].notes == ()
     assert layout.chapters[sec_ids[3]].units[ch4_quill_4.id][0].notes == ()
+    assert layout.chapters[sec_ids[7]].units[ch8_quill_tr.id][0].notes == ()
     assert len(layout.chapters[sec_ids[7]].units[ch8_quill_re.id][0].notes) == 1
 
     # P1.T2: 11-pattern grammar caps (used_to cap=2; modal_must_have cap=3, gap>=2)
@@ -3405,8 +3414,8 @@ def test_a2_ch1_ch7_reading_quality_fixes_end_to_end(tmp_path: Path) -> None:
         narrative_summary="Summary.",
         cumulative_words_before=50_000,
     )
-    assert "70–82%" in ped_early.request.input_text
-    assert "62–72%" in ped_late.request.input_text
+    assert "82–88%" in ped_early.request.input_text
+    assert "64–72%" in ped_late.request.input_text
     assert "used to" in ped_early.request.input_text
     sha_early = cb.pedagogical_input_sha256(
         document, sections[0], narrative_output_sha256="nsha", cumulative_words_before=0
@@ -3681,7 +3690,7 @@ def test_a2_ch1_ch7_reading_quality_fixes_end_to_end(tmp_path: Path) -> None:
                     }
                 ],
                 "before_you_read_evidence": [],
-                "reader_chapter_summary": "Harry looks at a sign.",
+                "reader_chapter_summary": "Harry looked at a sign.",
             }
         )
         ped_frag2 = FakeReply.of_payload(
@@ -3690,7 +3699,7 @@ def test_a2_ch1_ch7_reading_quality_fixes_end_to_end(tmp_path: Path) -> None:
                 "before_you_read": [],
                 "difficulties": [],
                 "before_you_read_evidence": [],
-                "reader_chapter_summary": "Aunt Petunia mutters quietly.",
+                "reader_chapter_summary": "Aunt Petunia muttered quietly.",
             }
         )
         fake_llm = FakeLLMClient.replying((narr_reply_1, narr_reply_2, ped_frag1, ped_frag2))
@@ -3714,7 +3723,7 @@ def test_a2_ch1_ch7_reading_quality_fixes_end_to_end(tmp_path: Path) -> None:
         asyncio.run(analyze(AnalyzeChapterCommand(book_id="st-book", section_id="st-2")))
         assert len(fake_llm.requests) == 4
         ped_req_1, ped_req_2 = fake_llm.requests[2], fake_llm.requests[3]
-        assert "72–80%" in ped_req_1.input_text
+        assert "82–88%" in ped_req_1.input_text
         assert "Уже объяснено в предыдущих фрагментах этой главы" in ped_req_2.input_text
         assert "used to" in ped_req_2.input_text
     finally:

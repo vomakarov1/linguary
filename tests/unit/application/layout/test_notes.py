@@ -1876,7 +1876,7 @@ def test_wp5_suppress_hints_covered_by_notes_preserves_ipa_and_glossary_segment_
     long_projected = block_notes(long_block, long_res, None, ())
     assert [item.origin for item in long_projected] == ["glossary_hint", "language_note"]
 
-    # 3. Suppressed hint with IPA preserves PronunciationOccurrence as a standalone pronunciation note.
+    # 3. Suppressed hint with IPA merges PronunciationOccurrence into the covering language note.
     ipa_text = "Fancy seeing you here!"
     ipa_block = _block(ipa_text)
     ipa_hint = GlossaryHint("Fancy", "надо же")
@@ -1889,10 +1889,10 @@ def test_wp5_suppress_hints_covered_by_notes_preserves_ipa_and_glossary_segment_
         notes=(ipa_note,),
     )
     ipa_projected = block_notes(ipa_block, ipa_res, None, (ipa_occ,))
-    assert [(item.origin, item.term, item.ipa) for item in ipa_projected] == [
-        ("pronunciation", "Fancy", "ˈfænsi"),
-        ("language_note", None, None),
+    assert [(item.origin, item.term, item.ipa, item.ipa_form) for item in ipa_projected] == [
+        ("language_note", None, "ˈfænsi", "Fancy"),
     ]
+    assert ipa_projected[0].is_standalone_ipa is False
 
     # 4. Segment-level GLOSSARY_ONLY invariant: if covering note marker lands outside the GLOSSARY_ONLY segment,
     #    the sole hint in that GLOSSARY_ONLY segment is NOT suppressed.
@@ -1957,6 +1957,464 @@ def test_wp5_trim_terminal_punctuation_places_sup_before_period_and_protects_apo
     # 5. Punctuation-only anchor keeps original `end` (lower-bound guard).
     assert _trim_terminal_punctuation("...", 0, 3) == 3
     assert _trim_terminal_punctuation("‘.’", 0, 3) == 3
+
+
+def test_ipa_merges_into_enclosing_phrasal_hint_and_prevents_double_superscript() -> None:
+    """`blurted` IPA inside `to blurt out` merges into the single glossary hint with `ipa_form`."""
+    text = "He blurted out the secret."
+    block = _block(text)
+    hint = GlossaryHint("to blurt out", "выпалить, сболтнуть")
+    occ = _pron(block, "blurted", "/ˈblɜːtɪd/", "uk")
+    result = _result(block, treatment=BlockTreatment.GLOSSARY_ONLY, hints=(hint,))
+
+    notes = block_notes(block, result, None, (occ,))
+
+    assert len(notes) == 1
+    assert notes[0].origin == "glossary_hint"
+    assert notes[0].term == "to blurt out"
+    assert notes[0].ipa == "/ˈblɜːtɪd/"
+    assert notes[0].variant == "uk"
+    assert notes[0].ipa_form == "blurted"
+    assert notes[0].marker_end == _end(text, "blurted out")
+    assert notes[0].is_standalone_ipa is False
+
+
+def test_ipa_merges_into_language_note_and_fragment_assistance() -> None:
+    """Overlapping IPA merges into `LanguageNote` and `FragmentAssistance` without duplicate notes."""
+    # 1. LanguageNote on exact word or multi-word phrase absorbs overlapping IPA.
+    text_ln = "Harry would go to Stonewall High, the local comprehensive school."
+    block_ln = _block(text_ln)
+    ln = LanguageNote(
+        "n-comp",
+        block_ln.id,
+        "comprehensive school",
+        "Государственная общеобразовательная школа в Великобритании.",
+    )
+    occ_comp = _pron(block_ln, "comprehensive", "/ˌkɒmprɪˈhɛnsɪv/", "uk")
+    res_ln = _result(block_ln, notes=(ln,))
+    notes_ln = block_notes(block_ln, res_ln, None, (occ_comp,))
+
+    assert len(notes_ln) == 1
+    assert notes_ln[0].origin == "language_note"
+    assert notes_ln[0].term is None
+    assert notes_ln[0].ipa == "/ˌkɒmprɪˈhɛnsɪv/"
+    assert notes_ln[0].variant == "uk"
+    assert notes_ln[0].ipa_form == "comprehensive"
+    assert notes_ln[0].is_standalone_ipa is False
+
+    # 2. FragmentAssistance merges first overlapping IPA; duplicate quote on same span does not leak.
+    text_fa = "He studied at a comprehensive school, comprehensive indeed."
+    block_fa = _block(text_fa)
+    anchor_fa = _anchor(block_fa, "comprehensive school")
+    diff_fa = _difficulty(block_fa.id, (anchor_fa,), "cultural_reference", difficulty_id="d-fa")
+    assist = _assistance(diff_fa, "Британская общеобразовательная школа.")
+    occ_first = _pron(block_fa, "comprehensive", "/ˌkɒmprɪˈhɛnsɪv/", "uk", start=text_fa.find("comprehensive"))
+    occ_dup_same = _pron(block_fa, "comprehensive", "/ˌkɑːmprəˈhɛnsɪv/", "us", start=text_fa.find("comprehensive"))
+    res_fa = _result(block_fa, assistances=(assist,))
+    notes_fa = block_notes(block_fa, res_fa, _plan(diff_fa), (occ_first, occ_dup_same))
+
+    assert len(notes_fa) == 1
+    assert notes_fa[0].origin == "assistance"
+    assert notes_fa[0].term is None
+    assert notes_fa[0].ipa == "/ˌkɒmprɪˈhɛnsɪv/"
+    assert notes_fa[0].variant == "uk"
+    assert notes_fa[0].ipa_form == "comprehensive"
+    assert notes_fa[0].is_standalone_ipa is False
+
+
+def test_long_translate_hint_with_term_none_sets_ipa_form_from_pronunciation_quote() -> None:
+    """A long (>5 words) TRANSLATE hint (`term=None`) carries `ipa_form = pronunciation.quote`."""
+    phrase = "a very peculiar comprehensive school nearby"
+    text = f"He attended {phrase} in Surrey."
+    block = _block(text)
+    hint = GlossaryHint(
+        phrase,
+        "весьма странная общеобразовательная школа поблизости",
+        "В Великобритании так называют обычную государственную школу.",
+    )
+    occ = _pron(block, "comprehensive", "/ˌkɒmprɪˈhɛnsɪv/", "uk")
+    result = _result(
+        block,
+        treatment=BlockTreatment.TRANSLATE,
+        translation="Он ходил в весьма странную школу поблизости в Суррее.",
+        hints=(hint,),
+    )
+
+    notes = block_notes(block, result, None, (occ,))
+
+    assert len(notes) == 1
+    assert notes[0].origin == "glossary_hint"
+    assert notes[0].term is None
+    assert notes[0].ipa == "/ˌkɒmprɪˈhɛnsɪv/"
+    assert notes[0].variant == "uk"
+    assert notes[0].ipa_form == "comprehensive"
+
+
+def test_note_from_collapses_ipa_tuple_atomically_from_first_owner() -> None:
+    """`_note_from` takes `(ipa, variant, ipa_form)` atomically from the first draft with `ipa`."""
+    from linguary.application.layout.notes import _Draft, _note_from
+
+    block = _block("The comprehensive school stood nearby.")
+    shared = (_anchor(block, "comprehensive school"),)
+    first = _Draft(
+        label_ids=(),
+        kind_ids=(),
+        term="comprehensive",
+        ipa="/ˌkɒmprɪˈhɛnsɪv/",
+        variant="uk",
+        body=("общеобразовательный",),
+        marker_end=shared[0].end,
+        origin="glossary_hint",
+        anchors=shared,
+        ipa_form=None,
+    )
+    second = _Draft(
+        label_ids=(),
+        kind_ids=(),
+        term=None,
+        ipa="/skuːl/",
+        variant="us",
+        body=("Государственная школа.",),
+        marker_end=shared[0].end,
+        origin="language_note",
+        anchors=shared,
+        ipa_form="school",
+    )
+
+    merged = _note_from((first, second), None)
+
+    assert merged.ipa == "/ˌkɒmprɪˈhɛnsɪv/"
+    assert merged.variant == "uk"
+    assert merged.ipa_form is None
+
+
+def test_pass2_skips_empty_body_notes_and_assistances_leaving_standalone_ipa() -> None:
+    """`LanguageNote`/`FragmentAssistance` with empty `_body(...)` is skipped in Pass 2 (`S1-R2-P1-1`)."""
+    text = "The comprehensive school had a cauldron."
+    block = _block(text)
+    empty_ln = LanguageNote("n-empty", block.id, "comprehensive", "Языковая справка:")
+    diff = _difficulty(block.id, (_anchor(block, "cauldron"),), "vocabulary", difficulty_id="d-cauld")
+    empty_assist = _assistance(diff, "Имя не склоняется.")
+    occ_comp = _pron(block, "comprehensive", "/ˌkɒmprɪˈhɛnsɪv/", "uk")
+    occ_cauld = _pron(block, "cauldron", "/ˈkɔːldrən/", "uk")
+    result = _result(block, notes=(empty_ln,), assistances=(empty_assist,))
+
+    notes = block_notes(block, result, _plan(diff), (occ_comp, occ_cauld))
+
+    assert [(n.origin, n.term, n.ipa, n.is_standalone_ipa) for n in notes] == [
+        ("pronunciation", "comprehensive", "/ˌkɒmprɪˈhɛnsɪv/", True),
+        ("pronunciation", "cauldron", "/ˈkɔːldrən/", True),
+    ]
+
+
+def test_note_draft_filters_dropped_difficulty_ids_and_uses_active_anchors_and_fallback_marker() -> None:
+    """`_note_draft` filters `dropped_difficulty_ids` before `_note_span_in_block`, uses active anchors, and Pass 2 sets fallback `occ.end`."""
+    from linguary.application.layout.notes import _Draft, _PronunciationTarget, _attach_pronunciations
+
+    text = "The comprehensive hall was silent."
+    block = _block(text)
+    # 1. Direct `block_notes(..., dropped_difficulty_ids=...)` with unfiltered `plan`:
+    #    note excerpt is missing from text, linked to one active (foreign anchor) + one dropped (local anchor).
+    dropped_diff = _difficulty(
+        block.id,
+        (_anchor(block, "comprehensive"),),
+        "wordplay",
+        difficulty_id="d-dropped",
+    )
+    active_diff = _difficulty(
+        "other-block",
+        (SourceAnchor("other-block", 0, 5, "other"),),
+        "grammar",
+        difficulty_id="d-active",
+    )
+    plan = _plan(dropped_diff, active_diff)
+    ln_dropped = LanguageNote("n-mix", block.id, "absent excerpt", "Активное пояснение.")
+    ev_dropped = ContentEvidence(
+        plan.sha256,
+        (
+            HelpEvidence(
+                dropped_diff.id,
+                dropped_diff.required_points[0].id,
+                "language_note.note",
+                block.id,
+                _note_key(ln_dropped),
+                ln_dropped.note,
+            ),
+            HelpEvidence(
+                active_diff.id,
+                active_diff.required_points[0].id,
+                "language_note.note",
+                block.id,
+                _note_key(ln_dropped),
+                ln_dropped.note,
+            ),
+        ),
+    )
+    res_dropped = _result(block, notes=(ln_dropped,), evidence=ev_dropped)
+    projected_dropped = block_notes(
+        block,
+        res_dropped,
+        plan,
+        (),
+        dropped_difficulty_ids=frozenset({dropped_diff.id}),
+    )
+    assert len(projected_dropped) == 1
+    assert projected_dropped[0].marker_end is None
+    assert projected_dropped[0].labels == ()
+    assert projected_dropped[0].difficulty_kinds == ("grammar",)
+
+    # 2. Active difficulty anchor supplies `marker_end` when `original_excerpt` is not found by `_find_span`,
+    #    and overlapping IPA merges into that language note without losing the marker.
+    active_local = _difficulty(
+        block.id,
+        (_anchor(block, "comprehensive hall"),),
+        "cultural_reference",
+        difficulty_id="d-active-local",
+    )
+    plan_local = _plan(active_local)
+    ln_local = LanguageNote("n-anchor", block.id, "non-verbatim excerpt", "Описание зала.")
+    ev_local = ContentEvidence(
+        plan_local.sha256,
+        (
+            HelpEvidence(
+                active_local.id,
+                active_local.required_points[0].id,
+                "language_note.note",
+                block.id,
+                _note_key(ln_local),
+                ln_local.note,
+            ),
+        ),
+    )
+    occ = _pron(block, "comprehensive", "/ˌkɒmprɪˈhɛnsɪv/", "uk")
+    res_local = _result(block, notes=(ln_local,), evidence=ev_local)
+    projected_local = block_notes(block, res_local, plan_local, (occ,))
+    assert len(projected_local) == 1
+    assert projected_local[0].origin == "language_note"
+    assert projected_local[0].marker_end == _end(text, "comprehensive hall")
+    assert projected_local[0].ipa == "/ˌkɒmprɪˈhɛnsɪv/"
+    assert projected_local[0].ipa_form == "comprehensive"
+
+    # 3. Defensive fallback: if a Pass 2 target has `marker_end=None`, attaching `occ` sets `marker_end = occ.end`.
+    unmarked_target = _PronunciationTarget(
+        draft=_Draft(
+            label_ids=(),
+            kind_ids=(),
+            term=None,
+            ipa=None,
+            variant=None,
+            body=("Заметка без маркера.",),
+            marker_end=None,
+            origin="language_note",
+            anchors=None,
+        ),
+        spans=((text.index("comprehensive"), _end(text, "comprehensive hall")),),
+    )
+    unmatched = _attach_pronunciations([], [unmarked_target], (occ,), block.id)
+    assert unmatched == ()
+    assert unmarked_target.draft.ipa == "/ˌkɒmprɪˈhɛnsɪv/"
+    assert unmarked_target.draft.marker_end == occ.end
+
+
+def test_second_overlapping_ipa_or_same_marker_end_is_absorbed_without_double_note() -> None:
+    """Two pronunciations inside one note (`ticket barrier`) or sharing `marker_end` (`removed`) produce only 1 note."""
+    text = "He crossed the ticket barrier and was removed."
+    block = _block(text)
+    ln_barrier = LanguageNote("n-tb", block.id, "ticket barrier", "Турникет на вокзале.")
+    ln_removed = LanguageNote("n-rm", block.id, "removed", "Убран, снят.")
+    occ_ticket = _pron(block, "ticket", "/ˈtɪkɪt/", "uk")
+    occ_barrier = _pron(block, "barrier", "/ˈbærɪə/", "uk")
+    occ_removed_1 = _pron(block, "removed", "/rɪˈmuːvd/", "uk")
+    occ_removed_2 = _pron(block, "removed", "/rɪˈmuːvd/", "us")
+    result = _result(block, notes=(ln_barrier, ln_removed))
+
+    notes = block_notes(
+        block,
+        result,
+        None,
+        (occ_ticket, occ_barrier, occ_removed_1, occ_removed_2),
+    )
+
+    assert len(notes) == 2
+    assert [(n.origin, n.ipa, n.ipa_form, n.is_standalone_ipa) for n in notes] == [
+        ("language_note", "/ˈtɪkɪt/", "ticket", False),
+        ("language_note", "/rɪˈmuːvd/", "removed", False),
+    ]
+
+
+def test_contextual_anchors_determiners_possessives_and_colloquial_in_without_breaking_quotes() -> None:
+    """Contextual anchors match `to dampen spirits`, `Dursleys’ house`, `rabbitin’`, preserving British quotes `‘…’`."""
+    from linguary.application.layout.notes import _hint_matches_pronunciation, find_hint_marker_end
+
+    # Determiner and plural possessive fillers inside `_match_phrase`:
+    t_dampen = "Nothing could dampen his spirits."
+    assert find_hint_marker_end(t_dampen, "to dampen spirits") == _end(t_dampen, "spirits")
+
+    t_dursleys = "He visited the Dursleys’ house."
+    assert find_hint_marker_end(t_dursleys, "to visit house") == _end(t_dursleys, "house")
+
+    # Colloquial `-in’` participle anchor:
+    t_rabbit = "He was rabbitin’ about dragons."
+    assert find_hint_marker_end(t_rabbit, "to rabbit") == _end(t_rabbit, "rabbitin’")
+
+    # British single quotes must NOT be consumed by `_SURFACE_WORD` or `-in’`:
+    t_come_in = "‘Come on in’"
+    assert find_hint_marker_end(t_come_in, "to come in") == _end(t_come_in, "Come on in")
+    assert t_come_in[find_hint_marker_end(t_come_in, "to come in") or 0] == "’"
+
+    t_train = "‘He took the train’"
+    assert find_hint_marker_end(t_train, "to train") == _end(t_train, "train")
+    assert t_train[find_hint_marker_end(t_train, "to train") or 0] == "’"
+
+    # Unrelated `-in` nouns (`cabin`, `robin`) do NOT match verbs:
+    assert find_hint_marker_end("He sat in the cabin.", "to cab") is None
+    assert find_hint_marker_end("‘cabin’", "to cab") is None
+    assert find_hint_marker_end("A robin sang.", "to rob") is None
+    assert find_hint_marker_end("‘robin’", "to rob") is None
+
+    # `_hint_matches_pronunciation` supports `-in’` and determiner/possessive fillers via `text=stripped_quote`:
+    assert _hint_matches_pronunciation("to rabbit", "rabbitin’") is True
+    assert _hint_matches_pronunciation("to rabbit", "rabbitin") is False
+    assert _hint_matches_pronunciation("to dampen spirits", "dampen his spirits") is True
+    assert _hint_matches_pronunciation("to visit house", "visit the Dursleys’ house") is True
+
+    # Pass 3 (`excluded_hints`) also consumes colloquial `-in’` pronunciations for suppressed hints:
+    block_r = _block(t_rabbit)
+    suppressed_rabbit = GlossaryHint("to rabbit", "болтать")
+    occ_rabbit = _pron(block_r, "rabbitin’", "/ˈræbɪtɪn/", "uk")
+    res_r = _result(block_r, treatment=BlockTreatment.GLOSSARY_ONLY, hints=(suppressed_rabbit,))
+    notes_r = block_notes(
+        block_r,
+        res_r,
+        None,
+        (occ_rabbit,),
+        suppressed_hint_indices=frozenset({0}),
+    )
+    assert notes_r == ()
+
+
+def test_leading_kind_labels_promoted_from_note_body_into_labels() -> None:
+    """Leading `KIND_LABELS` prefixes without `difficulty_id` are promoted into `note.labels`."""
+    cases = (
+        ("Речь персонажа. Разговорное сокращение.", "Речь персонажа.", "Разговорное сокращение."),
+        ("Игра слов: двойной смысл.", "Игра слов.", "Двойной смысл."),
+        ("Ложный друг. Не путать с русским словом.", "Ложный друг.", "Не путать с русским словом."),
+        ("Пародия. Комическая переделка цитаты.", "Пародия.", "Комическая переделка цитаты."),
+    )
+    for raw_note, expected_label, expected_body in cases:
+        block = _block("He spoke quickly.")
+        ln = LanguageNote("n-kind", block.id, "spoke", raw_note)
+        result = _result(block, notes=(ln,))
+        notes = block_notes(block, result, None, ())
+        assert len(notes) == 1
+        assert notes[0].labels == (expected_label,)
+        assert notes[0].body == (expected_body,)
+
+
+def test_collect_block_notes_and_standalone_candidates_separates_base_and_unmatched() -> None:
+    """`collect_block_notes_and_standalone_candidates` splits base notes and non-overlapping standalone IPA."""
+    from linguary.application.layout.notes import (
+        collect_block_notes_and_standalone_candidates,
+        finalize_block_notes_with_standalone,
+    )
+
+    text = "He blurted out a comprehensive secret near the cauldron."
+    block = _block(text)
+    hint = GlossaryHint("to blurt out", "выпалить")
+    ln = LanguageNote("n-comp", block.id, "comprehensive", "Полный, всесторонний.")
+    occ_blurted = _pron(block, "blurted", "/ˈblɜːtɪd/", "uk")
+    occ_comp = _pron(block, "comprehensive", "/ˌkɒmprɪˈhɛnsɪv/", "uk")
+    occ_cauldron = _pron(block, "cauldron", "/ˈkɔːldrən/", "uk")
+    result = _result(block, treatment=BlockTreatment.GLOSSARY_ONLY, hints=(hint,), notes=(ln,))
+
+    base_notes, candidates = collect_block_notes_and_standalone_candidates(
+        block,
+        result,
+        None,
+        (occ_blurted, occ_comp, occ_cauldron),
+    )
+
+    assert len(base_notes) == 2
+    assert [(n.origin, n.ipa, n.ipa_form) for n in base_notes] == [
+        ("glossary_hint", "/ˈblɜːtɪd/", "blurted"),
+        ("language_note", "/ˌkɒmprɪˈhɛnsɪv/", "comprehensive"),
+    ]
+    assert candidates == (occ_cauldron,)
+
+    finalized = finalize_block_notes_with_standalone(base_notes, candidates)
+    assert len(finalized) == 3
+    assert finalized[-1].origin == "pronunciation"
+    assert finalized[-1].term == "cauldron"
+    assert finalized[-1].is_standalone_ipa is True
+
+
+def test_pass2_only_merges_span_overlap_for_compact_notes_or_exact_marker_end() -> None:
+    """Long (>6 words) notes/assistances keep inner IPA in `unmatched`, merging only exact `marker_end`."""
+    from linguary.application.layout.notes import collect_block_notes_and_standalone_candidates
+
+    # 1. Long LanguageNote (9 words > 6): inner IPA (`meadow`) stays unmatched,
+    #    while `marker_end`-aligned IPA (`colonel`) merges cleanly without duplicating the marker.
+    long_phrase = "He walked quickly across the wide meadow toward colonel."
+    block_long = _block(long_phrase)
+    ln_long = LanguageNote("n-long", block_long.id, long_phrase, "Длинная грамматическая заметка.")
+    occ_inner = _pron(block_long, "meadow", "/ˈmɛdəʊ/", "uk")
+    occ_end = _pron(block_long, "colonel", "/ˈkɜːnəl/", "uk")
+    occ_end_dup = _pron(block_long, "colonel", "/ˈkɜːrnəl/", "us")
+    res_long = _result(block_long, notes=(ln_long,))
+
+    base_long, unmatched_long = collect_block_notes_and_standalone_candidates(
+        block_long,
+        res_long,
+        None,
+        (occ_inner, occ_end, occ_end_dup),
+    )
+    assert len(base_long) == 1
+    assert base_long[0].origin == "language_note"
+    assert base_long[0].ipa == "/ˈkɜːnəl/"
+    assert base_long[0].ipa_form == "colonel"
+    assert unmatched_long == (occ_inner,)
+
+    # 2. Long FragmentAssistance (7 words > 6): inner IPA stays in `unmatched` and is not eaten.
+    fa_text = "She calmly walked past the bright cauldron."
+    block_fa = _block(fa_text)
+    long_anchor = _anchor(block_fa, "She calmly walked past the bright cauldron")
+    diff_fa = _difficulty(block_fa.id, (long_anchor,), "grammar", difficulty_id="d-long-fa")
+    assist_long = _assistance(diff_fa, "Пояснение длинной конструкции.")
+    occ_mid = _pron(block_fa, "calmly", "/ˈkɑːmli/", "uk")
+    res_fa = _result(block_fa, assistances=(assist_long,))
+
+    base_fa, unmatched_fa = collect_block_notes_and_standalone_candidates(
+        block_fa,
+        res_fa,
+        _plan(diff_fa),
+        (occ_mid,),
+    )
+    assert len(base_fa) == 1
+    assert base_fa[0].ipa is None
+    assert unmatched_fa == (occ_mid,)
+
+    # 3. Compact 6-word note (`<= 6` words) still merges inner IPA.
+    compact_text = "He saw a very quiet meadow today."
+    block_compact = _block(compact_text)
+    ln_compact = LanguageNote(
+        "n-compact",
+        block_compact.id,
+        "a very quiet meadow today",
+        "Компактная заметка из пяти слов.",
+    )
+    occ_compact = _pron(block_compact, "meadow", "/ˈmɛdəʊ/", "uk")
+    base_compact, unmatched_compact = collect_block_notes_and_standalone_candidates(
+        block_compact,
+        _result(block_compact, notes=(ln_compact,)),
+        None,
+        (occ_compact,),
+    )
+    assert len(base_compact) == 1
+    assert base_compact[0].ipa == "/ˈmɛdəʊ/"
+    assert base_compact[0].ipa_form == "meadow"
+    assert unmatched_compact == ()
+
+
 
 
 

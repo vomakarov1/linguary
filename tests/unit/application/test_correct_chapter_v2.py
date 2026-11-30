@@ -4589,6 +4589,280 @@ def test_validate_response_forwards_covering_glossary_suppressing_subterm_warnin
     assert candidates[0].warnings == ()
 
 
+@pytest.mark.asyncio
+async def test_review_group_respects_custom_max_request_bytes(monkeypatch):
+    """_review_group passes self._max_request_bytes (not hardcoded constant) into _chunk_correction_blocks."""
+    import linguary.application.use_cases.correct_chapter as mod
+
+    section = make_analysis_section(
+        texts=("First sentence " * 10, "Second sentence " * 10, "Third sentence " * 10),
+    )
+    doc = make_analysis_document((section,))
+    blocks = section.blocks
+    plan = TreatmentPlan.of_treatments(
+        section.id, tuple((b.id, BlockTreatment.TRANSLATE) for b in blocks)
+    )
+    analysis = ChapterAnalysis.create(
+        id="an-bytes",
+        section_id=section.id,
+        treatment_plan=plan,
+        translation_instructions="",
+        chapter_summary="",
+        expected_block_ids=tuple(b.id for b in blocks),
+    )
+    snapshot = CorrectionSnapshotV2(
+        model="gpt-test",
+        route={"provider": "openai_compatible", "base_url": "https://example.test/v1", "proxy": "", "route_id": "r1"},
+        parameters={
+            "temperature": 0.0,
+            "max_output_tokens": 1000,
+            "timeout_seconds": 30,
+            "max_attempts": 1,
+            "max_unit_source_chars": 8000,
+            "input_price_per_mtok": 0,
+            "output_price_per_mtok": 0,
+        },
+        prompt="Propose.",
+        review_prompt="Review.",
+        versions=CORRECTION_VERSIONS_V2,
+    )
+    run = SimpleNamespace(id="run-bytes", glossary_snapshot=GlossarySnapshot())
+    conditions = SimpleNamespace(id=str(uuid4()), payload={"schema_version": 1, "versions": {"validators": 3}})
+    results = {
+        b.id: BlockProcessingResult(block_id=b.id, treatment=BlockTreatment.TRANSLATE, translated_text="Перевод " * 10)
+        for b in blocks
+    }
+    bindings = {
+        b.id: {
+            "book_id": doc.id,
+            "conditions_id": conditions.id,
+            "attempt_id": str(uuid4()),
+            "artifact_revision_id": str(uuid4()),
+        }
+        for b in blocks
+    }
+    inputs = CorrectionInputs(
+        document=doc,
+        section=section,
+        analysis=analysis,
+        run=run,
+        conditions=conditions,
+        snapshot=snapshot,
+        blocks=blocks,
+        results=results,
+        bindings=bindings,
+        input_generations={b.id: 1 for b in blocks},
+    )
+    gid = str(uuid4())
+    cands = {}
+    for b in blocks:
+        old_res = results[b.id]
+        new_res = replace(old_res, translated_text="Новый перевод " * 10)
+        payload = json.loads(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "book_id": doc.id,
+                    "run_id": run.id,
+                    "conditions_id": conditions.id,
+                    "section_id": section.id,
+                    "block_id": b.id,
+                    "input_sha256": inputs.checksums[b.id],
+                    "input_generation": 1,
+                    "group_id": gid,
+                    "proposal_attempt_id": gid,
+                    "context_sha256": inputs.context_sha256,
+                    "source_binding": bindings[b.id],
+                    "original": {"text": b.text},
+                    "current_result": asdict(old_res),
+                    "result": asdict(new_res),
+                    "proposal": {"block_id": b.id, "status": "proposed", "issues": []},
+                    "evidence_valid": True,
+                }
+            )
+        )
+        cid = str(uuid4())
+        cands[cid] = CorrectionCandidate(
+            cid, doc.id, run.id, conditions.id, section.id, b.id,
+            inputs.checksums[b.id], 1, canonical_sha(payload), payload, gid, gid,
+        )
+
+    observed_max_bytes: list[int | None] = []
+    real_chunker = mod._chunk_correction_blocks
+
+    def _spy_chunker(*args, **kwargs):
+        observed_max_bytes.append(kwargs.get("max_request_bytes"))
+        return real_chunker(*args, **kwargs)
+
+    monkeypatch.setattr(mod, "_chunk_correction_blocks", _spy_chunker)
+
+    task = SimpleNamespace(
+        id="task-bytes",
+        book_id=doc.id,
+        scope_id=section.id,
+        task_type=TaskType.CHAPTER_CORRECTION,
+        status=TaskStatus.RUNNING,
+        attempts=1,
+        operation_id="op-bytes",
+    )
+    fake_tx = SimpleNamespace(
+        work=SimpleNamespace(
+            get_correction_candidate=lambda cid: cands.get(cid),
+            bind=lambda *a, **kw: None,
+        )
+    )
+    handler = CorrectChapterV2(
+        unit_of_work=SimpleNamespace(transaction=lambda: nullcontext(fake_tx)),
+        llm_client=SimpleNamespace(),
+        snapshot=snapshot,
+        validator=make_validator(),
+        max_request_bytes=25_000,
+    )
+    monkeypatch.setattr(handler, "_load", lambda tx, cmd, **kw: (inputs, task, {"input_generation": "g1"}))
+
+    async def _stop_after_chunk(_req):
+        raise RuntimeError("stop-here")
+
+    handler.client = SimpleNamespace(generate=_stop_after_chunk)
+    with pytest.raises(RuntimeError, match="stop-here"):
+        await handler._review_group(
+            CorrectChapterCommand(doc.id, section.id, task.id),
+            tuple(cands.keys()),
+        )
+    assert observed_max_bytes
+    assert all(val == 25_000 for val in observed_max_bytes)
+
+
+def test_owned_response_keeps_exact_receipt_check_and_relaxes_only_current_manifest_on_watched_blocks(
+    monkeypatch,
+):
+    from linguary.application.recovery import RecoveryError
+    from linguary.domain.llm_log import CallContext
+    from linguary.domain.recovery import CallAttempt
+
+    section = make_analysis_section(texts=("Alpha.", "Beta.", "Gamma."))
+    doc = make_analysis_document((section,))
+    b1, b2, b3 = section.blocks
+    snapshot = CorrectionSnapshotV2(
+        model="gpt-test",
+        route={"provider": "openai_compatible", "base_url": "https://example.test/v1", "proxy": "", "route_id": "r1"},
+        parameters={
+            "temperature": 0.0,
+            "max_output_tokens": 1000,
+            "timeout_seconds": 30,
+            "max_attempts": 1,
+            "max_unit_source_chars": 8000,
+            "input_price_per_mtok": 0,
+            "output_price_per_mtok": 0,
+        },
+        prompt="Propose.",
+        review_prompt="Review.",
+        versions=CORRECTION_VERSIONS_V2,
+    )
+    expected = {
+        "checksums": {b1.id: "h1", b2.id: "h2", b3.id: "h3"},
+        "bindings": {b1.id: {"v": 1}, b2.id: {"v": 1}, b3.id: {"v": 1}},
+        "input_generations": {b1.id: 1, b2.id: 1, b3.id: 1},
+    }
+    changed_b3 = {
+        "checksums": {b1.id: "h1", b2.id: "h2", b3.id: "h3-new"},
+        "bindings": {b1.id: {"v": 1}, b2.id: {"v": 1}, b3.id: {"v": 2}},
+        "input_generations": {b1.id: 1, b2.id: 1, b3.id: 1},
+    }
+    cond_id = str(uuid4())
+    att_id = str(uuid4())
+    task = SimpleNamespace(id="t1", attempts=1, operation_id="op1")
+    ctx = CallContext(
+        conditions_id=cond_id,
+        stage="chapter_correction_review",
+        scope_id=section.id,
+        ordered_block_ids=(b1.id,),
+        attempt_id=att_id,
+        generation=1,
+        assigned_model="gpt-test",
+        prompt_hash="a" * 64,
+        run_id="r1",
+        task_id="t1",
+        policy_version=snapshot.policy_version,
+    )
+    attempt = CallAttempt(
+        id=att_id,
+        book_id=doc.id,
+        state="validated",
+        conditions_id=cond_id,
+        run_id="r1",
+        task_id="t1",
+        context={**ctx.to_dict(), "task_attempt": 1, "operation_id": "op1"},
+    )
+    handler = CorrectChapterV2(
+        unit_of_work=SimpleNamespace(transaction=lambda: nullcontext(None)),
+        llm_client=SimpleNamespace(),
+        snapshot=snapshot,
+        validator=make_validator(),
+    )
+    cmd = CorrectChapterCommand(doc.id, section.id, task.id)
+
+    current_state = SimpleNamespace(
+        manifest=changed_b3,
+        context_sha256="ctx-sha",
+        run=SimpleNamespace(id="r1"),
+        conditions=SimpleNamespace(id=cond_id),
+    )
+    monkeypatch.setattr(handler, "_load", lambda tx, c, **kw: (current_state, task, {}))
+
+    # 1. Receipt manifest mismatch MUST still raise RecoveryError even with watched_block_ids!
+    tx_bad_receipt = SimpleNamespace(
+        work=SimpleNamespace(
+            get_attempt=lambda _id: attempt,
+            get_binding=lambda _k, _id: {"payload_json": {"manifest": changed_b3}},
+        )
+    )
+    with pytest.raises(RecoveryError, match="interrupted"):
+        handler._owned_response(
+            tx_bad_receipt,
+            cmd,
+            task,
+            expected,
+            ctx,
+            kind="correction_review_request",
+            watched_block_ids=frozenset({b1.id}),
+            expected_context_sha256="ctx-sha",
+        )
+
+    # 2. Valid receipt + b3 changed outside watched_block_ids={b1} -> succeeds
+    tx_good_receipt = SimpleNamespace(
+        work=SimpleNamespace(
+            get_attempt=lambda _id: attempt,
+            get_binding=lambda _k, _id: {"payload_json": {"manifest": expected}},
+        )
+    )
+    cur, att = handler._owned_response(
+        tx_good_receipt,
+        cmd,
+        task,
+        expected,
+        ctx,
+        kind="correction_review_request",
+        watched_block_ids=frozenset({b1.id, b2.id}),
+        expected_context_sha256="ctx-sha",
+    )
+    assert cur is current_state and att is attempt
+
+    # 3. Valid receipt + b3 IS in watched_block_ids -> raises RecoveryError
+    with pytest.raises(RecoveryError, match="interrupted"):
+        handler._owned_response(
+            tx_good_receipt,
+            cmd,
+            task,
+            expected,
+            ctx,
+            kind="correction_review_request",
+            watched_block_ids=frozenset({b1.id, b3.id}),
+            expected_context_sha256="ctx-sha",
+        )
+
+
+
 
 
 

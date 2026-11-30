@@ -2856,6 +2856,68 @@ def test_shape_instructions_verse_paragraphs_across_chapter_and_glossary_only_re
     assert _GLOSSARY_ONLY_HINTS_RULE not in eh_ctx.request.instructions
 
 
+def test_stage3_single_segment_italics_only_for_translate_and_prior_lemmas() -> None:
+    """Single-segment blocks receive <i>…</i> strictly when treatment is TRANSLATE; prior lemmas are unit-filtered."""
+    from linguary.application.context_builder import _ITALIC_TRANSLATION_RULE
+    from linguary.domain import InlineAnnotation, InlineAnnotationType
+
+    tr_block = replace(
+        make_block(order=0, text="Never touch that cauldron!"),
+        inline_annotations=(InlineAnnotation(InlineAnnotationType.ITALIC, 0, 5),),
+    )
+    glossary_block = replace(
+        make_block(order=1, text="Always check the lantern."),
+        inline_annotations=(InlineAnnotation(InlineAnnotationType.ITALIC, 0, 6),),
+    )
+    read_block = replace(
+        make_block(order=2, text="Really!"),
+        inline_annotations=(InlineAnnotation(InlineAnnotationType.EMPHASIS, 0, 6),),
+    )
+    blocks = (tr_block, glossary_block, read_block)
+    section = make_section(blocks)
+    document = make_document(section)
+    unit = make_unit(
+        blocks,
+        treatments=(
+            BlockTreatment.TRANSLATE,
+            BlockTreatment.GLOSSARY_ONLY,
+            BlockTreatment.READ_AS_IS,
+        ),
+    )
+    ctx = ContextBuilder().for_translation_unit(
+        document=document,
+        section=section,
+        unit=unit,
+        analysis=make_analysis(unit),
+        glossary=make_snapshot(),
+        previously_glossed_lemmas=("cauldron", "lantern", "absentword"),
+    )
+    text = ctx.request.input_text
+    assert "[b1] режим TRANSLATE\n<i>Never</i> touch that cauldron!" in text
+    assert "[b2] режим GLOSSARY_ONLY\nAlways check the lantern." in text
+    assert "<i>Always</i>" not in text
+    assert "<i>Really</i>" not in text
+    assert _ITALIC_TRANSLATION_RULE in text
+    assert "Лексика, уже объяснённая в прошлых главах" in text
+    assert "cauldron, lantern" in text
+    assert "absentword" not in text
+
+    # Unit with italic ONLY on GLOSSARY_ONLY/READ_AS_IS gets neither <i> nor italic rule.
+    non_tr_unit = make_unit(
+        (glossary_block, read_block),
+        treatments=(BlockTreatment.GLOSSARY_ONLY, BlockTreatment.READ_AS_IS),
+    )
+    non_tr_ctx = ContextBuilder().for_translation_unit(
+        document=document,
+        section=section,
+        unit=non_tr_unit,
+        analysis=make_analysis(non_tr_unit),
+        glossary=make_snapshot(),
+    )
+    assert "<i>" not in non_tr_ctx.request.input_text
+    assert _ITALIC_TRANSLATION_RULE not in non_tr_ctx.request.input_text
+
+
 
 
 

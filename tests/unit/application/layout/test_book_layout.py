@@ -2208,11 +2208,15 @@ def test_vocab_dedup_no_translate_flip_or_double_count_and_mixed_segment_preserv
     c4_blocks = [_block("c4", 0, "Quiet chapter four.")]
 
     # Ch 5: "cauldron" was shown in Ch 1 (count=1), suppressed in Ch 2 (count=2),
-    # and now appears in two adjacent TRANSLATE blocks in Ch 5 (gap 5 - 1 = 4 > 3).
-    # First Ch 5 block should reintroduce cleanly; second adjacent block must stay suppressed!
+    # and now appears in two adjacent TRANSLATE blocks in Ch 5 (gap 5 - 1 = 4 > 3),
+    # followed by two GLOSSARY_ONLY blocks in Ch 5.
+    # TRANSLATE blocks must NOT reintroduce; first GLOSSARY_ONLY reintroduces once cleanly
+    # and the second GLOSSARY_ONLY block with another hint stays suppressed (no suppress->full flip!).
     c5_tr_1 = _block("c5", 0, "A cauldron gleamed.")
     c5_tr_2 = _block("c5", 1, "The cauldron fell.")
-    c5_blocks = [c5_tr_1, c5_tr_2]
+    c5_gl_1 = _block("c5", 2, "The cauldron bubbled.")
+    c5_gl_2 = _block("c5", 3, "A cauldron and a goblet shone.")
+    c5_blocks = [c5_tr_1, c5_tr_2, c5_gl_1, c5_gl_2]
 
     c6_blocks = [_block("c6", 0, "Quiet chapter six.")]
     c7_blocks = [_block("c7", 0, "Quiet chapter seven.")]
@@ -2313,6 +2317,7 @@ def test_vocab_dedup_no_translate_flip_or_double_count_and_mixed_segment_preserv
         segment_translations=("Он держал перо.", None),
     )
     # Scenario 1a in Ch 5: cauldron was shown in Ch 1 (count=1), suppressed in Ch 2 (count=2), gap 5-1=4 > 3.
+    # TRANSLATE blocks do not reintroduce; GLOSSARY_ONLY reintroduces once without suppress->full flip.
     results[c5_tr_1.id] = BlockProcessingResult(
         c5_tr_1.id,
         BlockTreatment.TRANSLATE,
@@ -2324,6 +2329,16 @@ def test_vocab_dedup_no_translate_flip_or_double_count_and_mixed_segment_preserv
         BlockTreatment.TRANSLATE,
         translated_text="Котёл упал.",
         glossary_hints=(cauldron_h,),
+    )
+    results[c5_gl_1.id] = BlockProcessingResult(
+        c5_gl_1.id,
+        BlockTreatment.GLOSSARY_ONLY,
+        glossary_hints=(cauldron_h,),
+    )
+    results[c5_gl_2.id] = BlockProcessingResult(
+        c5_gl_2.id,
+        BlockTreatment.GLOSSARY_ONLY,
+        glossary_hints=(cauldron_h, goblet_h),
     )
 
     sections = (
@@ -2345,11 +2360,14 @@ def test_vocab_dedup_no_translate_flip_or_double_count_and_mixed_segment_preserv
         ("wand", ("палочка", "Волшебная палочка.")),
     ]
 
-    # Finding 1a: Ch 5 blk 0 reintroduces cauldron cleanly; Ch 5 blk 1 stays suppressed (no suppress->full flip!).
-    assert [(n.term, n.body) for n in _notes(layout, c5_tr_1.id)] == [
+    # Finding 1a: Ch 5 TRANSLATE blocks do NOT reintroduce cauldron; Ch 5 GLOSSARY_ONLY
+    # reintroduces cauldron once cleanly and does not flip suppress->full on the next block.
+    assert _notes(layout, c5_tr_1.id) == ()
+    assert _notes(layout, c5_tr_2.id) == ()
+    assert [(n.term, n.body) for n in _notes(layout, c5_gl_1.id)] == [
         ("cauldron", ("котёл", "Большой металлический котёл.")),
     ]
-    assert _notes(layout, c5_tr_2.id) == ()
+    assert [n.term for n in _notes(layout, c5_gl_2.id)] == ["goblet"]
 
     # Finding 2: Mixed-segment blocks preserve hints on untranslated GLOSSARY_ONLY segments.
     assert [(n.term, n.body) for n in _notes(layout, c3_mixed_strip.id)] == [
@@ -4034,6 +4052,445 @@ def test_standalone_ipa_lemma_dedup_a1_filter_and_chapter_budget() -> None:
 
     # Chapter 2 skips whisper (already seen in ch1) and quux16/quux17 (non-primary repeats in ch2).
     assert _notes(layout, b_ch2.id) == ()
+
+
+def test_standalone_ipa_quintile_distribution_and_phonetic_difficulty_ranking() -> None:
+    """50-block chapter with 30 standalone IPA candidates (6/quintile) selects 3 per quintile by difficulty."""
+    from linguary.application.layout.book import MAX_STANDALONE_IPA_PER_CHAPTER
+    from linguary.domain.pronunciation import PronunciationAssistance, PronunciationEvidence
+
+    hard_pool = [
+        ("colonel", "kˈɜːnəl"),
+        ("moustache", "məstˈɑːʃ"),
+        ("draught", "dɹˈɑːft"),
+        ("queue", "kjˈuː"),
+        ("cupboard", "kˈʌbəd"),
+        ("whistle", "wˈɪsəl"),
+        ("aisle", "ˈaɪl"),
+        ("salmon", "sˈæmən"),
+        ("biscuit", "bˈɪskɪt"),
+        ("sword", "sˈɔːd"),
+        ("debt", "dˈɛt"),
+        ("doubt", "dˈaʊt"),
+        ("castle", "kˈɑːsəl"),
+        ("knitting", "nˈɪtɪŋ"),
+        ("bury", "bˈɛɹi"),
+    ]
+    easy_pool = [
+        ("lantern", "lˈæntən"),
+        ("sunset", "sˈʌnsɛt"),
+        ("goblet", "ɡˈɒblət"),
+        ("cauldron", "kˈɔːldɹən"),
+        ("parchment", "pˈɑːtʃmənt"),
+        ("mantel", "mˈæntəl"),
+        ("bunk", "bˈʌŋk"),
+        ("plump", "plˈʌmp"),
+        ("crust", "kɹˈʌst"),
+        ("brisk", "bɹˈɪsk"),
+        ("clump", "klˈʌmp"),
+        ("plank", "plˈæŋk"),
+        ("tramp", "tɹˈæmp"),
+        ("flank", "flˈæŋk"),
+        ("frost", "fɹˈɒst"),
+    ]
+
+    blocks: list[DocumentBlock] = []
+    results: dict[str, BlockProcessingResult] = {}
+    hard_by_quintile: dict[int, set[str]] = {q: set() for q in range(5)}
+
+    def _p(blk: DocumentBlock, word: str, ipa: str, hint_id: str) -> PronunciationAssistance:
+        start = blk.text.index(word)
+        return PronunciationAssistance(
+            SourceAnchor(blk.id, start, start + len(word), word),
+            word,
+            ipa,
+            "uk",
+            hint_id,
+            PronunciationEvidence(
+                "synthetic", "v1", f"e-{hint_id}", "s-1", "noun", word, ipa, "Synthetic"
+            ),
+        )
+
+    for block_idx in range(50):
+        q = block_idx // 10
+        offset = block_idx % 10
+        if offset < 3:
+            word, ipa = easy_pool[q * 3 + offset]
+            blk = _block("ch1", block_idx, f"Plain sentence with {word} inside.")
+            results[blk.id] = BlockProcessingResult(
+                blk.id,
+                BlockTreatment.READ_AS_IS,
+                pronunciation_assistances=(_p(blk, word, ipa, f"easy-{block_idx}"),),
+            )
+        elif offset < 6:
+            word, ipa = hard_pool[q * 3 + (offset - 3)]
+            hard_by_quintile[q].add(word)
+            blk = _block("ch1", block_idx, f"Tricky sentence with {word} inside.")
+            results[blk.id] = BlockProcessingResult(
+                blk.id,
+                BlockTreatment.READ_AS_IS,
+                pronunciation_assistances=(_p(blk, word, ipa, f"hard-{block_idx}"),),
+            )
+        else:
+            blk = _block("ch1", block_idx, f"Filler sentence number {block_idx}.")
+            results[blk.id] = BlockProcessingResult(blk.id, BlockTreatment.READ_AS_IS)
+        blocks.append(blk)
+
+    sec = _section("ch1", 0, "Chapter 1", tuple(blocks))
+    layout = build_book_layout(_inputs(_document((sec,)), results=results))
+
+    chosen_by_quintile: dict[int, set[str]] = {q: set() for q in range(5)}
+    for block_idx, blk in enumerate(blocks):
+        for note in _notes(layout, blk.id):
+            if note.is_standalone_ipa and note.term is not None:
+                chosen_by_quintile[block_idx // 10].add(note.term)
+
+    total_chosen = sum(len(words) for words in chosen_by_quintile.values())
+    assert total_chosen == MAX_STANDALONE_IPA_PER_CHAPTER
+    for q in range(5):
+        assert len(chosen_by_quintile[q]) == 3
+        assert chosen_by_quintile[q] == hard_by_quintile[q]
+
+
+def test_repeated_verbs_capped_across_15_chapters_and_never_reintroduced_on_translate() -> None:
+    """`to gasp`/`to stare` across ch 1, 2, 5, 9, 13, 17 show <= 3 times and never return on TRANSLATE."""
+    gasp_h = GlossaryHint("to gasp", "ахнуть", "Громко вдохнуть от удивления.")
+    stare_h = GlossaryHint("to stare", "уставиться", "Смотреть пристально.")
+    chapter_anchors = {
+        2: GlossaryHint("goblet", "кубок", "Большая чаша."),
+        9: GlossaryHint("cauldron", "котёл", "Металлический котёл."),
+        13: GlossaryHint("parchment", "пергамент", "Лист пергамента."),
+        17: GlossaryHint("lantern", "фонарь", "Ручной фонарь."),
+    }
+
+    results: dict[str, BlockProcessingResult] = {}
+    sections: list[DocumentSection] = []
+    tracked_blocks: dict[int, DocumentBlock] = {}
+    translate_recheck_blocks: dict[int, DocumentBlock] = {}
+
+    for ch_num in range(1, 18):
+        blks: list[DocumentBlock] = []
+        if ch_num == 1:
+            blk = _block(f"c{ch_num}", 0, "He gasped and stared at the door.")
+            results[blk.id] = BlockProcessingResult(
+                blk.id,
+                BlockTreatment.TRANSLATE,
+                translated_text="Он ахнул и уставился на дверь.",
+                glossary_hints=(gasp_h, stare_h),
+            )
+            blks.append(blk)
+            tracked_blocks[ch_num] = blk
+        elif ch_num == 2:
+            other_h = chapter_anchors[ch_num]
+            blk = _block(f"c{ch_num}", 0, f"She gasped and stared beside the {other_h.original}.")
+            results[blk.id] = BlockProcessingResult(
+                blk.id,
+                BlockTreatment.GLOSSARY_ONLY,
+                glossary_hints=(gasp_h, stare_h, other_h),
+            )
+            blks.append(blk)
+            tracked_blocks[ch_num] = blk
+        elif ch_num == 5:
+            blk = _block(f"c{ch_num}", 0, "They gasped and stared at the ceiling.")
+            results[blk.id] = BlockProcessingResult(
+                blk.id,
+                BlockTreatment.TRANSLATE,
+                translated_text="Они ахнули и уставились в потолок.",
+                glossary_hints=(gasp_h, stare_h),
+            )
+            blks.append(blk)
+            tracked_blocks[ch_num] = blk
+        elif ch_num in (9, 13, 17):
+            other_h = chapter_anchors[ch_num]
+            tr_blk = _block(f"c{ch_num}", 0, "He gasped and stared in translation.")
+            results[tr_blk.id] = BlockProcessingResult(
+                tr_blk.id,
+                BlockTreatment.TRANSLATE,
+                translated_text="Он ахнул и уставился в переводе.",
+                glossary_hints=(gasp_h, stare_h),
+            )
+            gl_blk = _block(f"c{ch_num}", 1, f"She gasped and stared beside the {other_h.original}.")
+            results[gl_blk.id] = BlockProcessingResult(
+                gl_blk.id,
+                BlockTreatment.GLOSSARY_ONLY,
+                glossary_hints=(gasp_h, stare_h, other_h),
+            )
+            blks.extend([tr_blk, gl_blk])
+            translate_recheck_blocks[ch_num] = tr_blk
+            tracked_blocks[ch_num] = gl_blk
+        else:
+            # Pad enough filler blocks to stay outside the 20-block local window.
+            for idx in range(25):
+                f_blk = _block(f"c{ch_num}", idx, f"Filler paragraph {ch_num}-{idx}.")
+                results[f_blk.id] = BlockProcessingResult(f_blk.id, BlockTreatment.READ_AS_IS)
+                blks.append(f_blk)
+        # Ensure gap > 20 blocks between chapter 1 and chapter 2 as well.
+        if ch_num in (1, 2, 5):
+            for idx in range(1, 23):
+                f_blk = _block(f"c{ch_num}", idx, f"Chapter {ch_num} filler {idx}.")
+                results[f_blk.id] = BlockProcessingResult(f_blk.id, BlockTreatment.READ_AS_IS)
+                blks.append(f_blk)
+        sections.append(_section(f"c{ch_num}", ch_num - 1, f"Chapter {ch_num}", tuple(blks)))
+
+    layout = build_book_layout(_inputs(_document(tuple(sections)), results=results))
+
+    # Never shown again on TRANSLATE after chapter 1.
+    assert _notes(layout, tracked_blocks[5].id) == ()
+    for ch_num in (9, 13, 17):
+        assert _notes(layout, translate_recheck_blocks[ch_num].id) == ()
+
+    # Count total appearances of `to gasp` and `to stare` across the whole book.
+    gasp_shown_chapters: list[int] = []
+    stare_shown_chapters: list[int] = []
+    for ch_num, blk in tracked_blocks.items():
+        terms = {n.term for n in _notes(layout, blk.id)}
+        if "to gasp" in terms:
+            gasp_shown_chapters.append(ch_num)
+        if "to stare" in terms:
+            stare_shown_chapters.append(ch_num)
+
+    assert gasp_shown_chapters == [1, 2, 9]
+    assert stare_shown_chapters == [1, 2, 9]
+
+
+def test_late_chapter_core_a2_suppression_respects_rx5_translate_vs_glossary_only() -> None:
+    """In ch 6+ for A2, single-word `is_core_a2_word` drops unconditionally on TRANSLATE,
+    but on GLOSSARY_ONLY only when `key in history` (first appearances of homonyms stay!)."""
+    mirror_bare = GlossaryHint("mirror", "зеркало")
+    mirror_verb = GlossaryHint("to mirror", "отражать")
+    mirror_art = GlossaryHint("the mirror", "зеркало")
+    goblet_h = GlossaryHint("goblet", "кубок")
+    first_time_core = (
+        GlossaryHint("boils", "нарывы"),
+        GlossaryHint("to duck", "пригнуться"),
+        GlossaryHint("to jam", "заклинить"),
+        GlossaryHint("to inch", "медленно продвигаться"),
+        GlossaryHint("jumper", "свитер"),
+        GlossaryHint("to manage", "справляться"),
+    )
+
+    results: dict[str, BlockProcessingResult] = {}
+    sections: list[DocumentSection] = []
+    blocks_by_key: dict[str, DocumentBlock] = {}
+
+    for ch_num in range(1, 18):
+        blks: list[DocumentBlock] = []
+        if ch_num == 6:
+            tr_blk = _block("c6", 0, "The mirror seemed to mirror the mirror in the hall.")
+            results[tr_blk.id] = BlockProcessingResult(
+                tr_blk.id,
+                BlockTreatment.TRANSLATE,
+                translated_text="Зеркало отражало зеркало в зале.",
+                glossary_hints=(mirror_bare, mirror_verb, mirror_art, goblet_h),
+            )
+            blks.append(tr_blk)
+            blocks_by_key["ch6_tr"] = tr_blk
+        elif ch_num == 7:
+            gl_new = _block(
+                "c7",
+                0,
+                "He had boils, had to duck, tried to jam the bolt, had to inch past, tore his jumper, and tried to manage.",
+            )
+            results[gl_new.id] = BlockProcessingResult(
+                gl_new.id,
+                BlockTreatment.GLOSSARY_ONLY,
+                glossary_hints=(*first_time_core, goblet_h),
+            )
+            blks.append(gl_new)
+            blocks_by_key["ch7_gl_first"] = gl_new
+        elif ch_num == 12:
+            gl_mirror_first = _block("c12", 0, "Harry stood before the mirror beside a goblet.")
+            results[gl_mirror_first.id] = BlockProcessingResult(
+                gl_mirror_first.id,
+                BlockTreatment.GLOSSARY_ONLY,
+                glossary_hints=(mirror_bare, goblet_h),
+            )
+            blks.append(gl_mirror_first)
+            blocks_by_key["ch12_gl_mirror_first"] = gl_mirror_first
+        elif ch_num == 17:
+            gl_mirror_repeat = _block("c17", 0, "The mirror gleamed beside the goblet.")
+            results[gl_mirror_repeat.id] = BlockProcessingResult(
+                gl_mirror_repeat.id,
+                BlockTreatment.GLOSSARY_ONLY,
+                glossary_hints=(mirror_bare, goblet_h),
+            )
+            blks.append(gl_mirror_repeat)
+            blocks_by_key["ch17_gl_mirror_repeat"] = gl_mirror_repeat
+        else:
+            f_blk = _block(f"c{ch_num}", 0, f"Plain chapter {ch_num}.")
+            results[f_blk.id] = BlockProcessingResult(f_blk.id, BlockTreatment.READ_AS_IS)
+            blks.append(f_blk)
+        sections.append(_section(f"c{ch_num}", ch_num - 1, f"Chapter {ch_num}", tuple(blks)))
+
+    layout = build_book_layout(
+        _inputs(_document(tuple(sections)), results=results, reader_level="a2")
+    )
+
+    # Ch 6 TRANSLATE: all three forms (`mirror`, `to mirror`, `the mirror`) are dropped; `goblet` kept.
+    assert [n.term for n in _notes(layout, blocks_by_key["ch6_tr"].id)] == ["goblet"]
+
+    # Ch 7 GLOSSARY_ONLY: first appearances of core A2 homonyms/verbs NOT in history are preserved!
+    ch7_terms = {n.term for n in _notes(layout, blocks_by_key["ch7_gl_first"].id)}
+    assert {"boils", "to duck", "to jam", "to inch", "jumper", "to manage"} <= ch7_terms
+
+    # Ch 12 GLOSSARY_ONLY: first appearance of `mirror` (was pre-suppressed in ch 6 so NOT in history) is kept!
+    ch12_terms = {n.term for n in _notes(layout, blocks_by_key["ch12_gl_mirror_first"].id)}
+    assert "mirror" in ch12_terms
+
+    # Ch 17 GLOSSARY_ONLY: `mirror` IS in history (from ch 12) -> dropped as late-chapter core A2 when goblet is present!
+    ch17_terms = {n.term for n in _notes(layout, blocks_by_key["ch17_gl_mirror_repeat"].id)}
+    assert "mirror" not in ch17_terms
+    assert "goblet" in ch17_terms
+
+
+def test_glossary_only_smart_reserve_respects_other_visible_help_per_segment() -> None:
+    """`GLOSSARY_ONLY` reserve skips rescue for both `count>=3` and recent `count<3` when
+    the segment already has visible LanguageNote/FragmentAssistance, but keeps reserve when
+    the LanguageNote belongs to an adjacent TRANSLATE segment or has empty body."""
+    from linguary.domain import LanguageNote
+    from linguary.domain.learning import FragmentAssistance
+
+    gasp_h = GlossaryHint("to gasp", "ахнуть", "Вдохнуть от удивления.")
+    cloak_h = GlossaryHint("cloak", "плащ", "Длинная накидка.")
+
+    # Chapter 1: introduce `to gasp` (count=1) and `cloak` (count=1).
+    # Then right within the 20-block local window (count=1 < 3):
+    # - b_recent_with_ln: GLOSSARY_ONLY with `cloak` + visible LanguageNote -> NO rescue of `cloak`.
+    # - b_recent_with_fa: GLOSSARY_ONLY with `cloak` + visible FragmentAssistance -> NO rescue of `cloak`.
+    # - b_recent_no_help: GLOSSARY_ONLY with `cloak` + empty-body LanguageNote -> RESCUES `cloak` compact!
+    # - b_mixed_seg: seg 0 TRANSLATE (has LanguageNote), seg 1 GLOSSARY_ONLY (`cloak`, no note in seg 1) -> RESCUES `cloak`!
+    b_intro = _block("c1", 0, "He gasped and wrapped his cloak.")
+    b_recent_with_ln = _block("c1", 1, "She pulled her cloak tighter and murmured softly.")
+    b_recent_with_fa = _block("c1", 2, "He dropped his cloak near the marble arch.")
+    b_recent_no_help = _block("c1", 3, "A dark cloak hung on the hook.")
+    mixed_text = "He spoke quite oddly in the hall. She clutched her cloak tightly."
+    mixed_cut = mixed_text.index(" She clutched")
+    b_mixed_seg = _block(
+        "c1",
+        4,
+        mixed_text,
+        segments=(BlockSegment(0, mixed_cut, 0), BlockSegment(mixed_cut, len(mixed_text), 1)),
+    )
+
+    fa_anchor = _anchor(b_recent_with_fa, "marble arch")
+    fa_diff = _difficulty(b_recent_with_fa, "marble arch", "idiom", "d-fa-1")
+    fa_plan = _plan(fa_diff)
+
+    c1_fillers = [_block("c1", 5 + i, f"Chapter 1 filler {i}.") for i in range(22)]
+
+    # Chapter 2 & 3: bring `to gasp` to count=3 (`ch1:1`, `ch2:2`, `ch3:3`), then ch4 4th repeat (`count>=3`)
+    # on GLOSSARY_ONLY with a visible LanguageNote -> NO rescue of `to gasp`!
+    b_c2_gasp = _block("c2", 0, "Ron gasped at the chess board.")
+    c2_fillers = [_block("c2", 1 + i, f"Chapter 2 filler {i}.") for i in range(22)]
+    b_c3_gasp = _block("c3", 0, "Hermione gasped at the spell.")
+    c3_fillers = [_block("c3", 1 + i, f"Chapter 3 filler {i}.") for i in range(22)]
+    b_c4_gasp_with_ln = _block("c4", 0, "Harry gasped at the strange riddle on the wall.")
+
+    results: dict[str, BlockProcessingResult] = {
+        b_intro.id: BlockProcessingResult(
+            b_intro.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Он ахнул и закутался в плащ.",
+            glossary_hints=(gasp_h, cloak_h),
+        ),
+        b_recent_with_ln.id: BlockProcessingResult(
+            b_recent_with_ln.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(cloak_h,),
+            language_notes=(
+                LanguageNote("ln-recent", b_recent_with_ln.id, "murmured softly", "Глагол murmur передаёт тихий шёпот."),
+            ),
+        ),
+        b_recent_with_fa.id: BlockProcessingResult(
+            b_recent_with_fa.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(cloak_h,),
+            fragment_assistances=(
+                FragmentAssistance(
+                    fa_diff.id,
+                    (fa_diff.required_points[0].id,),
+                    "russian_explanation",
+                    "Мраморная арка — архитектурный акцент.",
+                    (fa_anchor,),
+                ),
+            ),
+        ),
+        b_recent_no_help.id: BlockProcessingResult(
+            b_recent_no_help.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(cloak_h,),
+            # Empty-body note (only stripped reference phrase) must NOT block rescue.
+            language_notes=(
+                LanguageNote("ln-empty", b_recent_no_help.id, "dark", "Языковая справка"),
+            ),
+        ),
+        b_mixed_seg.id: BlockProcessingResult(
+            b_mixed_seg.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Он говорил довольно странно в зале.",
+            glossary_hints=(cloak_h,),
+            language_notes=(
+                LanguageNote("ln-seg0", b_mixed_seg.id, "quite oddly", "Наречие quite здесь усиливает значение."),
+            ),
+            segment_treatments=(BlockTreatment.TRANSLATE, BlockTreatment.GLOSSARY_ONLY),
+            segment_translations=("Он говорил довольно странно в зале.", None),
+        ),
+        b_c2_gasp.id: BlockProcessingResult(
+            b_c2_gasp.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(gasp_h,),
+        ),
+        b_c3_gasp.id: BlockProcessingResult(
+            b_c3_gasp.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(gasp_h,),
+        ),
+        b_c4_gasp_with_ln.id: BlockProcessingResult(
+            b_c4_gasp_with_ln.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(gasp_h,),
+            language_notes=(
+                LanguageNote("ln-c4", b_c4_gasp_with_ln.id, "strange riddle", "Слово riddle означает загадку."),
+            ),
+        ),
+    }
+    for f_blk in (*c1_fillers, *c2_fillers, *c3_fillers):
+        results[f_blk.id] = BlockProcessingResult(f_blk.id, BlockTreatment.READ_AS_IS)
+
+    sections = (
+        _section(
+            "c1",
+            0,
+            "Chapter 1",
+            (b_intro, b_recent_with_ln, b_recent_with_fa, b_recent_no_help, b_mixed_seg, *c1_fillers),
+        ),
+        _section("c2", 1, "Chapter 2", (b_c2_gasp, *c2_fillers)),
+        _section("c3", 2, "Chapter 3", (b_c3_gasp, *c3_fillers)),
+        _section("c4", 3, "Chapter 4", (b_c4_gasp_with_ln,)),
+    )
+    layout = build_book_layout(
+        _inputs(_document(sections), results=results, analyses=(_analysis("a1", "c1", plan=fa_plan),))
+    )
+
+    # Recent `count < 3` with visible LanguageNote or FragmentAssistance: NO rescue of `cloak`.
+    assert [n.origin for n in _notes(layout, b_recent_with_ln.id)] == ["language_note"]
+    assert [n.origin for n in _notes(layout, b_recent_with_fa.id)] == ["assistance"]
+
+    # Empty-body LanguageNote does NOT count as visible help -> `cloak` IS rescued compact!
+    assert [(n.origin, n.term, n.body) for n in _notes(layout, b_recent_no_help.id)] == [
+        ("glossary_hint", "cloak", ("плащ",)),
+    ]
+
+    # Multi-segment block: LanguageNote in seg 0 (TRANSLATE) does NOT suppress rescue in seg 1 (GLOSSARY_ONLY)!
+    mixed_units = layout.chapters["c1"].units[b_mixed_seg.id]
+    assert len(mixed_units) == 2
+    assert [item.note.origin for item in mixed_units[0].notes] == ["language_note"]
+    assert [(item.note.origin, item.note.term, item.note.body) for item in mixed_units[1].notes] == [
+        ("glossary_hint", "cloak", ("плащ",)),
+    ]
+
+    # 4th repeat (`count >= 3`) on GLOSSARY_ONLY with visible LanguageNote: NO rescue of `to gasp`!
+    assert [n.origin for n in _notes(layout, b_c4_gasp_with_ln.id)] == ["language_note"]
 
 
 

@@ -372,6 +372,7 @@ def _result_block_responses(
             regeneration_task=tasks.get(block.block.id),
             pronunciations=pronunciations,
             units=reading_units(chapter, block.block.id),
+            show_ipa_variant=getattr(block, "show_ipa_variant", True),
         )
         for chapter, block in selected_blocks
     )

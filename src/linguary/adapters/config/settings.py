@@ -23,11 +23,18 @@ from linguary.application.ports.llm import LLMConfigurationError
 from linguary.application.token_budget import (
     effective_output_token_budget_for as _effective_output_token_budget_for,
 )
-from linguary.application.translation_units import DEFAULT_MAX_UNIT_SOURCE_CHARS
+from linguary.application.translation_units import (
+    DEFAULT_MAX_UNIT_BLOCKS,
+    DEFAULT_MAX_UNIT_SOURCE_CHARS,
+)
+from linguary.domain.correction import DEFAULT_CORRECTION_MAX_REQUEST_BYTES
 from linguary.domain.name_translation import NameTranslationStrategy
 
 #: Supported reasoning effort levels for reasoning-capable LLM endpoints.
 SUPPORTED_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high"})
+
+#: Supported chapter correction execution modes.
+SUPPORTED_CORRECTION_MODES = frozenset({"full", "flagged_only", "off"})
 
 #: Provider of the initial implementation: HTTP API compatible with OpenAI chat completions
 #: and structured outputs (ADR § 3). The same adapter serves compatible gateways and local
@@ -169,7 +176,9 @@ class LLMSettings:
     temperature: float | None = None
     max_attempts: int = DEFAULT_MAX_ATTEMPTS
     max_fragment_blocks: int | None = None
+    max_unit_blocks: int = DEFAULT_MAX_UNIT_BLOCKS
     max_unit_source_chars: int = DEFAULT_MAX_UNIT_SOURCE_CHARS
+    max_correction_request_bytes: int = DEFAULT_CORRECTION_MAX_REQUEST_BYTES
     requests_per_minute: int | None = None
     debug_llm_payloads: bool = False
     input_price_per_mtok: float | None = None
@@ -216,9 +225,20 @@ class LLMSettings:
             raise SettingsError("число попыток вызова модели должно быть положительным")
         if self.max_fragment_blocks is not None and self.max_fragment_blocks < 1:
             raise SettingsError("размер фрагмента главы должен быть положительным")
-
+        if (
+            isinstance(self.max_unit_blocks, bool)
+            or not isinstance(self.max_unit_blocks, int)
+            or self.max_unit_blocks < 1
+        ):
+            raise SettingsError("предел числа блоков в группе должен быть положительным целым числом")
         if self.max_unit_source_chars < 1:
             raise SettingsError("размер группы блоков должен быть положительным")
+        if (
+            isinstance(self.max_correction_request_bytes, bool)
+            or not isinstance(self.max_correction_request_bytes, int)
+            or self.max_correction_request_bytes < 16_384
+        ):
+            raise SettingsError("лимит размера запроса коррекции должен быть не меньше 16384 байт")
         if self.requests_per_minute is not None and self.requests_per_minute < 1:
             raise SettingsError("предел частоты запросов к модели должен быть положительным")
         if (self.input_price_per_mtok is None) != (self.output_price_per_mtok is None):
@@ -336,6 +356,8 @@ class CheckSettings:
     auto_start_processing: bool = False
     seed_first_chapter: bool = False
     sequential_analysis: bool = True
+    correction_mode: Literal["full", "flagged_only", "off"] = "full"
+    extract_scene_visual_facts: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.auto_approve_glossary, bool):
@@ -346,6 +368,16 @@ class CheckSettings:
             raise SettingsError("seed_first_chapter должен быть булевым значением")
         if not isinstance(self.sequential_analysis, bool):
             raise SettingsError("sequential_analysis должен быть булевым значением")
+        if not isinstance(self.correction_mode, str):
+            raise SettingsError("режим коррекции должен быть строкой")
+        normalized_correction_mode = self.correction_mode.strip().lower()
+        if normalized_correction_mode not in SUPPORTED_CORRECTION_MODES:
+            raise SettingsError(
+                "недопустимый режим коррекции; допустимо: full, flagged_only, off"
+            )
+        object.__setattr__(self, "correction_mode", normalized_correction_mode)
+        if not isinstance(self.extract_scene_visual_facts, bool):
+            raise SettingsError("extract_scene_visual_facts должен быть булевым значением")
         for name in ("glossary_confidence_threshold", "target_language_min_share"):
             value: float = getattr(self, name)
             if not 0.0 <= value <= 1.0:
@@ -529,6 +561,7 @@ __all__ = [
     "DEFAULT_TIMEOUT_SECONDS",
     "DEFAULT_WORKER_CONCURRENCY",
     "OPENAI_COMPATIBLE_PROVIDER",
+    "SUPPORTED_CORRECTION_MODES",
     "SUPPORTED_READER_LEVELS",
     "SUPPORTED_REASONING_EFFORTS",
     "AppSettings",

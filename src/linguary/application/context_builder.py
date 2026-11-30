@@ -39,7 +39,7 @@ from __future__ import annotations
 import re
 import json
 from dataclasses import asdict, field
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any, cast
@@ -57,6 +57,7 @@ from linguary.application.chapter_instructions import (
     replace_rejected_glossary_variants,
 )
 from linguary.application.errors import ApplicationError
+from linguary.application.layout.notes import vocabulary_dedup_key
 from linguary.application.prompts import (
     build_v9_prompt_templates,
     english_help_reliability_v2,
@@ -287,6 +288,7 @@ class _LazyTranslationInput:
     segment_lines: bool = True
     explained_block: str | None = None
     shape_instructions: str = ""
+    previously_glossed_lemmas: frozenset[str] = frozenset()
 
     def __call__(self) -> str:
         return self.builder._translation_input(
@@ -304,6 +306,7 @@ class _LazyTranslationInput:
             segment_lines=self.segment_lines,
             explained_block=self.explained_block,
             shape_instructions=self.shape_instructions,
+            previously_glossed_lemmas=self.previously_glossed_lemmas,
         )
 
     def _fields_tuple(self) -> tuple[object, ...]:
@@ -322,6 +325,7 @@ class _LazyTranslationInput:
             self.segment_lines,
             self.explained_block,
             self.shape_instructions,
+            self.previously_glossed_lemmas,
         )
 
     def __eq__(self, other: object) -> bool:
@@ -729,17 +733,23 @@ class ContextBuilder:
         language_notes_per_chapter: int = 8,
         content_plan_profile: str = "content-plan-v3",
         max_unit_source_chars: int = 8000,
+        max_unit_blocks: int = 16,
         reader_level: str = "b2",
         prompt_templates: Mapping[str, Any] | None = None,
         user_decisions: Iterable[TermConcept] = (),
         nonbinding_suggestions: Iterable[TermConcept | GlossaryCandidate] = (),
         name_translation_policy: NameTranslationPolicy | Mapping[str, object] | None = None,
+        extract_scene_visual_facts: bool = False,
     ) -> None:
         if content_plan_profile != "content-plan-v3":
             raise ContextBuildError("неизвестный профиль содержательного плана")
         if max_unit_source_chars < 1:
             raise ContextBuildError("предел размера группы должен быть положительным")
+        if isinstance(max_unit_blocks, bool) or max_unit_blocks < 1:
+            raise ContextBuildError("предел числа блоков в группе должен быть положительным")
         self._max_unit_source_chars = max_unit_source_chars
+        self._max_unit_blocks = max_unit_blocks
+        self._extract_scene_visual_facts = bool(extract_scene_visual_facts)
         self._content_plan_profile = "content-plan-v3"
         self._reader_level = reader_level.strip().lower()
         self._prompt_templates = MappingProxyType(dict(prompt_templates or {}))
@@ -809,6 +819,7 @@ class ContextBuilder:
             document.source_language,
             document.target_language,
             self._name_translation_policy,
+            extract_scene_visual_facts=self._extract_scene_visual_facts,
         )
         if has_meaningful_part_title(section):
             dynamic_notes.append(
@@ -859,8 +870,10 @@ class ContextBuilder:
         before_you_read_limit: int | None = None,
         language_notes_limit: int | None = None,
         cumulative_words_before: int = 0,
+        total_story_words: int = 0,
         prior_explained_topics: Sequence[str] = (),
         prior_chapter_topics: Sequence[str] = (),
+        prior_glossed_lemmas: Sequence[str] = (),
     ) -> ChapterAnalysisContext:
         """Source-bound pedagogical context with existing chapter and group budgets."""
         if fragment_count < 1 or (fragment is not None and fragment.order >= fragment_count):
@@ -923,7 +936,23 @@ class ContextBuilder:
         ):
             extra_sections.append('\n\n' + fragment_a2_summary_check)
         if self._reader_level == 'a2' and not self._english_help:
-            extra_sections.append('\n\n' + _a2_progression_guidance(cumulative_words_before))
+            extra_sections.append(
+                '\n\n'
+                + _a2_progression_guidance(
+                    cumulative_words_before, total_story_words=total_story_words
+                )
+            )
+        cleaned_prior_lemmas = tuple(
+            dict.fromkeys(
+                lemma.strip() for lemma in prior_glossed_lemmas if lemma and lemma.strip()
+            )
+        )
+        if cleaned_prior_lemmas:
+            extra_sections.append(
+                '\n\nУже разобранная лексика прошлых глав '
+                '(не планируй повторно в TRANSLATE и не трать бюджет заметок без нового значения): '
+                + ', '.join(cleaned_prior_lemmas)
+            )
         cleaned_chapter_topics = tuple(
             dict.fromkeys(topic.strip() for topic in prior_chapter_topics if topic and topic.strip())
         )
@@ -974,7 +1003,9 @@ class ContextBuilder:
         model_dependencies: Mapping[str, object] | None = None,
         max_fragment_blocks: int = DEFAULT_MAX_FRAGMENT_BLOCKS,
         cumulative_words_before: int = 0,
+        total_story_words: int = 0,
         prior_chapter_topics: Sequence[str] = (),
+        prior_glossed_lemmas: Sequence[str] = (),
     ) -> str:
         context = self.for_chapter_pedagogical_analysis(document, section,
             narrative_summary=narrative_summary,
@@ -983,15 +1014,25 @@ class ContextBuilder:
             glossary_candidates=glossary_candidates,
             accumulated_candidates=accumulated_candidates, user_decisions=user_decisions,
             cumulative_words_before=cumulative_words_before,
-            prior_chapter_topics=prior_chapter_topics)
-        return canonical_sha(dict(schema_version=1, narrative_output_sha256=narrative_output_sha256,
+            total_story_words=total_story_words,
+            prior_chapter_topics=prior_chapter_topics,
+            prior_glossed_lemmas=prior_glossed_lemmas)
+        sha_payload: dict[str, Any] = dict(schema_version=1, narrative_output_sha256=narrative_output_sha256,
             source=[(b.id, b.text) for b in textual_blocks(section)],
             instructions=context.request.instructions, input=context.request.input_text,
             contract_version=context.request.contract_version, reader_level=self._reader_level,
             english_help=self._english_help, before_you_read_limit=context.before_you_read_limit,
             notes=context.language_notes_per_chapter, note_limits=dict(context.note_limits_by_block or {}),
             note_groups=context.note_group_limits, model=dict(model_dependencies or {}),
-            max_fragment_blocks=max_fragment_blocks))
+            max_fragment_blocks=max_fragment_blocks)
+        cleaned_lemmas = tuple(
+            dict.fromkeys(
+                lemma.strip() for lemma in prior_glossed_lemmas if lemma and lemma.strip()
+            )
+        )
+        if cleaned_lemmas:
+            sha_payload["prior_glossed_lemmas"] = cleaned_lemmas
+        return canonical_sha(sha_payload)
 
     def for_chapter_analysis(
         self,
@@ -1092,6 +1133,7 @@ class ContextBuilder:
         book_candidates: Iterable[GlossaryCandidate] = (),
         recovery_child: bool = False,
         policy_version: str = LEGACY_TRANSLATION_POLICY,
+        previously_glossed_lemmas: Collection[str] = (),
     ) -> TranslationContext:
         """Context for processing a single block group (PRD § 10, § 13, § 19.3, ALG-04).
 
@@ -1123,6 +1165,7 @@ class ContextBuilder:
             ),
             recovery_child=recovery_child,
             policy_version=policy.version,
+            previously_glossed_lemmas=previously_glossed_lemmas,
         )
 
     def for_block_regeneration(
@@ -1135,6 +1178,7 @@ class ContextBuilder:
         glossary: GlossarySnapshot,
         book_candidates: Iterable[GlossaryCandidate] = (),
         policy_version: str = LEGACY_TRANSLATION_POLICY,
+        previously_glossed_lemmas: Collection[str] = (),
     ) -> TranslationContext:
         """Context for regenerating a single block (PRD § 13, § 19.3, § 21.5).
 
@@ -1167,6 +1211,7 @@ class ContextBuilder:
             neighbours=self._neighbours(section, unit, policy_version=policy.version, document=document),
             policy_version=policy.version,
             regeneration=True,
+            previously_glossed_lemmas=previously_glossed_lemmas,
         )
 
     def _translation_context(
@@ -1183,6 +1228,7 @@ class ContextBuilder:
         recovery_child: bool = False,
         policy_version: str = LEGACY_TRANSLATION_POLICY,
         regeneration: bool = False,
+        previously_glossed_lemmas: Collection[str] = (),
     ) -> TranslationContext:
         """Ready translation request for given blocks along with response parsing setup."""
         if analysis.content_plan is not None and self._content_plan_profile != analysis.content_plan.profile:
@@ -1272,6 +1318,11 @@ class ContextBuilder:
         )
         a2_inline_notes = self._reader_level == "a2" and not self._english_help
         explained_block = "" if a2_inline_notes else _explained_expressions(analysis, section)
+        normalized_prior_lemmas = frozenset(
+            key
+            for raw in previously_glossed_lemmas
+            if isinstance(raw, str) and (key := vocabulary_dedup_key(raw))
+        )
         input_text = self._translation_input(
             document=document,
             section=section,
@@ -1287,6 +1338,7 @@ class ContextBuilder:
             explained_block=explained_block,
             neighbours=neighbours,
             shape_instructions=input_shape_instructions,
+            previously_glossed_lemmas=normalized_prior_lemmas,
         )
         mandatory_input = (
             _LazyTranslationInput(
@@ -1304,6 +1356,7 @@ class ContextBuilder:
                 segment_lines=segment_lines,
                 explained_block=explained_block,
                 shape_instructions=input_shape_instructions,
+                previously_glossed_lemmas=normalized_prior_lemmas,
             )
             if neighbours and policy_version != LEGACY_TRANSLATION_POLICY
             else None
@@ -1365,6 +1418,7 @@ class ContextBuilder:
         segment_lines: bool = True,
         explained_block: str | None = None,
         shape_instructions: str = "",
+        previously_glossed_lemmas: Collection[str] = (),
     ) -> str:
         """Processing request prompt text: header, chapter digest, glossary, and blocks.
 
@@ -1423,6 +1477,17 @@ class ContextBuilder:
                 else f"В этом запросе — не больше {budget} языковых заметок."
             )
         )
+        matched_prior_lemmas = _matched_previously_glossed_lemmas(
+            previously_glossed_lemmas, unit
+        )
+        prior_lemmas_line = (
+            "Лексика, уже объяснённая в прошлых главах (встречается в этом фрагменте; "
+            "не дублируй в glossary_hints/language_notes без нового значения, "
+            "кроме обязательной подсказки в GLOSSARY_ONLY): "
+            + ", ".join(matched_prior_lemmas)
+            if matched_prior_lemmas
+            else ""
+        )
         parts = [
             _chapter_header(document=document, section=section),
             _chapter_digest(analysis, glossary, candidates),
@@ -1439,6 +1504,7 @@ class ContextBuilder:
                 ),
                 target_language=document.target_language,
             ),
+            prior_lemmas_line,
             _neighbour_context(neighbours),
             (
                 f"Требования к форме блоков этого запроса:\n{shape_instructions}"
@@ -1450,6 +1516,7 @@ class ContextBuilder:
                 pure_read_as_is_aliases=pure_read_as_is_aliases,
                 pronunciation_version=pronunciation_version,
                 segment_lines=segment_lines,
+                allow_italics=not self._english_help,
             ),
             _owned_content_plan(
                 analysis,
@@ -1653,6 +1720,7 @@ class ContextBuilder:
         units = plan_translation_units(
             chapter, plan, id_factory=lambda: "budget",
             max_source_chars=self._max_unit_source_chars,
+            max_blocks=self._max_unit_blocks,
         )
         visible = {b.id for b in blocks}
         chapter_chars = sum(len(b.text) for b in chapter)
@@ -2273,8 +2341,122 @@ def _neighbour_context(neighbours: Sequence[_NeighbourBlocks]) -> str:
     return "\n\n".join(lines)
 
 
+_ITALIC_ANNOTATION_TYPES = frozenset({
+    InlineAnnotationType.ITALIC,
+    InlineAnnotationType.EMPHASIS,
+})
+
+
+def _italic_spans(
+    block: DocumentBlock,
+    *,
+    start: int = 0,
+    end: int | None = None,
+) -> tuple[tuple[int, int], ...]:
+    """Merged non-empty single-line ITALIC/EMPHASIS offset intervals clamped to `[start, end)`."""
+    text = block.text
+    limit = len(text) if end is None else min(len(text), end)
+    if start >= limit:
+        return ()
+    raw: list[tuple[int, int]] = []
+    for annotation in block.inline_annotations:
+        if annotation.type not in _ITALIC_ANNOTATION_TYPES:
+            continue
+        span_start = max(start, annotation.start)
+        span_end = min(limit, annotation.end)
+        if span_start < span_end:
+            raw.append((span_start, span_end))
+    if not raw:
+        return ()
+    raw.sort()
+    merged: list[tuple[int, int]] = []
+    cur_s, cur_e = raw[0]
+    for s, e in raw[1:]:
+        if s <= cur_e:
+            cur_e = max(cur_e, e)
+        else:
+            merged.append((cur_s, cur_e))
+            cur_s, cur_e = s, e
+    merged.append((cur_s, cur_e))
+    # Split on newlines and discard whitespace-only sub-spans.
+    result: list[tuple[int, int]] = []
+    for s, e in merged:
+        pos = s
+        while pos < e:
+            nl = text.find("\n", pos, e)
+            sub_end = e if nl == -1 else nl
+            if text[pos:sub_end].strip():
+                result.append((pos, sub_end))
+            if nl == -1:
+                break
+            pos = nl + 1
+    return tuple(result)
+
+
+def _offset_in_spans(offset: int, spans: Sequence[tuple[int, int]]) -> bool:
+    return any(s <= offset < e for s, e in spans)
+
+
+def _wrap_italic_pieces(
+    pieces: Sequence[tuple[str, tuple[int, ...]]],
+    spans: Sequence[tuple[int, int]],
+) -> tuple[tuple[str, tuple[int, ...]], ...]:
+    """Wrap contiguous single-line italic runs in balanced `<i>…</i>` tags preserving origins."""
+    if not spans or not pieces:
+        return tuple(pieces)
+    chars: list[str] = []
+    origins: list[int] = []
+    for text_part, orig_part in pieces:
+        chars.extend(text_part)
+        origins.extend(orig_part)
+    if not chars:
+        return tuple(pieces)
+    wrapped: list[tuple[str, tuple[int, ...]]] = []
+    n = len(chars)
+    idx = 0
+    while idx < n:
+        is_italic = chars[idx] != "\n" and _offset_in_spans(origins[idx], spans)
+        end_idx = idx + 1
+        while end_idx < n:
+            next_italic = chars[end_idx] != "\n" and _offset_in_spans(origins[end_idx], spans)
+            if next_italic != is_italic:
+                break
+            end_idx += 1
+        chunk = "".join(chars[idx:end_idx])
+        chunk_origins = tuple(origins[idx:end_idx])
+        if not is_italic or not chunk.strip():
+            wrapped.append((chunk, chunk_origins))
+        else:
+            lead = len(chunk) - len(chunk.lstrip())
+            trail = len(chunk) - len(chunk.rstrip())
+            core_end = len(chunk) - trail
+            if lead > 0:
+                wrapped.append((chunk[:lead], chunk_origins[:lead]))
+            core = chunk[lead:core_end]
+            core_origins = chunk_origins[lead:core_end]
+            wrapped.append(("<i>", (core_origins[0],) * 3))
+            wrapped.append((core, core_origins))
+            wrapped.append(("</i>", (core_origins[-1],) * 4))
+            if trail > 0:
+                wrapped.append((chunk[core_end:], chunk_origins[core_end:]))
+        idx = end_idx
+    return tuple(wrapped)
+
+
+def _wrap_visible_italics(
+    visible: str,
+    origins: tuple[int, ...],
+    spans: Sequence[tuple[int, int]],
+) -> str:
+    """Wrap visible text with known source offsets in balanced single-line `<i>…</i>`."""
+    if not spans or not visible:
+        return visible
+    pieces = _wrap_italic_pieces(((visible, origins),), spans)
+    return "".join(part for part, _ in pieces)
+
+
 def _model_text_pieces(
-    block: DocumentBlock, *, footnote_markers: bool,
+    block: DocumentBlock, *, footnote_markers: bool, include_italics: bool = False,
 ) -> tuple[tuple[str, tuple[int, ...]], ...]:
     """Text shown to the model, with the original offset of every kept character.
 
@@ -2303,10 +2485,16 @@ def _model_text_pieces(
         position = reference.end
     if end > position:
         pieces.append((text[position:end], tuple(range(position, end))))
+    if include_italics:
+        spans = _italic_spans(block, start=0, end=end)
+        if spans:
+            return _wrap_italic_pieces(pieces, spans)
     return tuple(pieces)
 
 
-def source_text_for_model(block: DocumentBlock, *, footnote_markers: bool = False) -> str:
+def source_text_for_model(
+    block: DocumentBlock, *, footnote_markers: bool = False, include_italics: bool = False,
+) -> str:
     """Block text as presented to the model.
 
     Differs from `block.text` in two ways. First, footnote back links — '↩', 'back', and similar
@@ -2322,7 +2510,12 @@ def source_text_for_model(block: DocumentBlock, *, footnote_markers: bool = Fals
     inserts original links in their place. In other cases — chapter analysis, neighbouring paragraphs —
     the call reference is simply omitted.
     """
-    raw = "".join(piece for piece, _origins in _model_text_pieces(block, footnote_markers=footnote_markers))
+    raw = "".join(
+        piece
+        for piece, _origins in _model_text_pieces(
+            block, footnote_markers=footnote_markers, include_italics=include_italics
+        )
+    )
     return raw.strip()
 
 
@@ -2332,7 +2525,7 @@ def _analysis_visible_origins(block: DocumentBlock) -> tuple[str, tuple[int, ...
 
 
 def _visible_text_origins(
-    block: DocumentBlock, *, footnote_markers: bool,
+    block: DocumentBlock, *, footnote_markers: bool, include_italics: bool = False,
 ) -> tuple[str, tuple[int, ...]]:
     """Видимый текст и смещение в `block.text` каждого оставленного символа.
 
@@ -2341,7 +2534,9 @@ def _visible_text_origins(
     """
     chars: list[str] = []
     origins: list[int] = []
-    for piece, piece_origins in _model_text_pieces(block, footnote_markers=footnote_markers):
+    for piece, piece_origins in _model_text_pieces(
+        block, footnote_markers=footnote_markers, include_italics=include_italics
+    ):
         chars.extend(piece)
         origins.extend(piece_origins)
     raw = "".join(chars)
@@ -2350,13 +2545,22 @@ def _visible_text_origins(
     return visible, tuple(origins[lead:lead + len(visible)])
 
 
+def _span_chars_and_origins(
+    visible: str, origins: tuple[int, ...], start: int, end: int
+) -> tuple[str, tuple[int, ...]]:
+    kept_chars: list[str] = []
+    kept_origins: list[int] = []
+    for char, origin in zip(visible, origins, strict=True):
+        if start <= origin < end:
+            kept_chars.append(char)
+            kept_origins.append(origin)
+    return "".join(kept_chars), tuple(kept_origins)
+
+
 def _text_inside_span(visible: str, origins: tuple[int, ...], start: int, end: int) -> str:
     """Часть видимого текста со смещениями в полуинтервале [start, end)."""
-    return "".join(
-        char
-        for char, origin in zip(visible, origins, strict=True)
-        if start <= origin < end
-    )
+    text, _ = _span_chars_and_origins(visible, origins, start, end)
+    return text
 
 
 def _back_link_start(block: DocumentBlock) -> int:
@@ -2424,6 +2628,30 @@ _POEM_TRANSLATION_RULE = (
     "строго с тем же числом строк, что и в оригинале; пустые строки строф сохраняй как \\n\\n."
 )
 
+# Только для запроса, в котором хотя бы один переводимый блок/сегмент содержит исходный курсив.
+_ITALIC_TRANSLATION_RULE = (
+    "Курсив: фрагменты оригинала в тегах <i>…</i> (логическое ударение, мысли, названия, заклинания, письма) "
+    "передавай курсивом <i>…</i> в русском переводе. Используй только парные <i> и </i> без атрибутов, "
+    "без вложенности и строго внутри одной строки; другие HTML-теги запрещены."
+)
+
+
+def _unit_has_translatable_italics(
+    unit: TranslationUnit, *, segment_lines: bool
+) -> bool:
+    for item in unit.items:
+        modes = _stored_segment_modes(item) if segment_lines else ()
+        if not modes:
+            if item.treatment is BlockTreatment.TRANSLATE and _italic_spans(item.block):
+                return True
+        else:
+            for segment, mode in zip(item.block.segments, modes, strict=True):
+                if mode is BlockTreatment.TRANSLATE and _italic_spans(
+                    item.block, start=segment.start, end=segment.end
+                ):
+                    return True
+    return False
+
 
 def _shape_instructions(
     unit: TranslationUnit,
@@ -2432,7 +2660,7 @@ def _shape_instructions(
     english_help: bool = False,
     verse_block_ids: frozenset[str] = frozenset(),
 ) -> str:
-    """Дополнение инструкции: GLOSSARY_ONLY, стихи и сегменты только когда они есть в запросе.
+    """Дополнение инструкции: GLOSSARY_ONLY, стихи, сегменты и курсив только когда они есть в запросе.
 
     Контракт 1 не показывает строки сегментов и не просит поле segments.
     """
@@ -2458,6 +2686,8 @@ def _shape_instructions(
         parts.append(_SEGMENT_TRANSLATION_RULE)
     if any(item.block.type is BlockType.POEM for item in unit.items):
         parts.append(_POEM_TRANSLATION_RULE)
+    if _unit_has_translatable_italics(unit, segment_lines=segment_lines):
+        parts.append(_ITALIC_TRANSLATION_RULE)
     return "\n\n".join(parts)
 
 
@@ -2485,6 +2715,7 @@ def _format_unit_block(
     pure_read_as_is_aliases: frozenset[str],
     *,
     segment_lines: bool,
+    allow_italics: bool = True,
 ) -> str:
     """Строка блока и, для нескольких сегментов, пара строк на каждый сегмент."""
     alias = _alias(index)
@@ -2493,14 +2724,22 @@ def _format_unit_block(
         header += " (только для контекста, в blocks не возвращать)"
     modes = _stored_segment_modes(item) if segment_lines else ()
     if not modes:
-        return f"{header}\n{source_text_for_model(item.block, footnote_markers=True)}"
+        return (
+            f"{header}\n"
+            f"{source_text_for_model(item.block, footnote_markers=True, include_italics=(allow_italics and item.treatment is BlockTreatment.TRANSLATE))}"
+        )
     visible, origins = _visible_text_origins(item.block, footnote_markers=True)
     parts = [header]
     for number, (segment, mode) in enumerate(
         zip(item.block.segments, modes, strict=True), start=1,
     ):
-        segment_text = _text_inside_span(visible, origins, segment.start, segment.end)
-        parts.append(f"[{alias}.{number}] режим {mode}\n{segment_text}")
+        seg_text, seg_origins = _span_chars_and_origins(
+            visible, origins, segment.start, segment.end
+        )
+        if allow_italics and mode is BlockTreatment.TRANSLATE:
+            seg_spans = _italic_spans(item.block, start=segment.start, end=segment.end)
+            seg_text = _wrap_visible_italics(seg_text, seg_origins, seg_spans)
+        parts.append(f"[{alias}.{number}] режим {mode}\n{seg_text}")
     return "\n".join(parts)
 
 
@@ -2510,6 +2749,7 @@ def _unit_blocks(
     *,
     pronunciation_version: int | None = None,
     segment_lines: bool = True,
+    allow_italics: bool = True,
 ) -> str:
     """Блоки группы с псевдонимами и режимами.
 
@@ -2519,7 +2759,11 @@ def _unit_blocks(
     lines = ["Блоки для обработки:"]
     lines.extend(
         _format_unit_block(
-            index, item, pure_read_as_is_aliases, segment_lines=segment_lines,
+            index,
+            item,
+            pure_read_as_is_aliases,
+            segment_lines=segment_lines,
+            allow_italics=allow_italics,
         )
         for index, item in enumerate(unit.items, start=1)
     )
@@ -3061,30 +3305,117 @@ def _pedagogical_context_facts(
     return facts
 
 
-def _a2_word_share_corridor(cumulative_words_before: int) -> tuple[int, int]:
-    """Target A2 translated-word share band by cumulative words read before the chapter."""
+_UNIT_LEMMA_TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9]+(?:['’-][A-Za-zА-Яа-яЁё0-9]+)*")
+
+
+def _matched_previously_glossed_lemmas(
+    previously_glossed_lemmas: Collection[str],
+    unit: TranslationUnit,
+) -> tuple[str, ...]:
+    """Filter previously glossed lemmas down to those actually present in `unit.items`."""
+    if not previously_glossed_lemmas:
+        return ()
+    unit_text = " ".join(item.block.text for item in unit.items)
+    tokens = _UNIT_LEMMA_TOKEN_RE.findall(unit_text)
+    if not tokens:
+        return ()
+    unit_lemmas = {
+        key for tok in tokens if (key := vocabulary_dedup_key(tok))
+    }
+    unit_stems = _extract_word_stems(unit_text)
+    ngram_cache: dict[int, set[str]] = {}
+    matched: set[str] = set()
+    for raw in previously_glossed_lemmas:
+        if not isinstance(raw, str):
+            continue
+        key = vocabulary_dedup_key(raw)
+        if not key:
+            continue
+        key_words = key.split()
+        if len(key_words) == 1:
+            if key in unit_lemmas or key in unit_stems:
+                matched.add(key)
+        else:
+            width = len(key_words)
+            if width not in ngram_cache:
+                ngram_cache[width] = {
+                    vocabulary_dedup_key(" ".join(tokens[i : i + width]))
+                    for i in range(len(tokens) - width + 1)
+                }
+            if key in ngram_cache[width]:
+                matched.add(key)
+    return tuple(sorted(matched))
+
+
+_A2_RELATIVE_PROGRESS_MIN_STORY_WORDS = 15_000
+
+
+def _a2_word_share_corridor(
+    cumulative_words_before: int,
+    *,
+    total_story_words: int = 0,
+) -> tuple[int, int]:
+    """Target A2 translated-word share band by relative book progress (or raw words for short books)."""
     words = max(0, cumulative_words_before)
-    if words < 10_000:
-        return (70, 82)
-    if words < 25_000:
-        return (72, 80)
+    if total_story_words >= _A2_RELATIVE_PROGRESS_MIN_STORY_WORDS:
+        progress = max(0.0, min(1.0, words / total_story_words))
+        if progress < 0.25:
+            return (82, 88)
+        if progress < 0.65:
+            return (74, 80)
+        return (64, 72)
+    if words < 15_000:
+        return (82, 88)
     if words < 45_000:
-        return (68, 76)
-    return (62, 72)
+        return (74, 80)
+    return (64, 72)
 
 
-def _a2_progression_guidance(cumulative_words_before: int) -> str:
+def _a2_progression_guidance(
+    cumulative_words_before: int,
+    *,
+    total_story_words: int = 0,
+) -> str:
     """Dynamic A2 progression corridor injected into pedagogical `input_text`."""
     words = max(0, cumulative_words_before)
-    low, high = _a2_word_share_corridor(words)
+    low, high = _a2_word_share_corridor(words, total_story_words=total_story_words)
+    if total_story_words >= _A2_RELATIVE_PROGRESS_MIN_STORY_WORDS:
+        progress = max(0.0, min(1.0, words / total_story_words))
+        pct = round(progress * 100)
+        stage_label = (
+            "начало книги"
+            if progress < 0.25
+            else ("середина книги" if progress < 0.65 else "финал книги")
+        )
+        position_note = f"{stage_label}, {pct}% прочитано, прочитано до этой главы: {words} слов"
+    else:
+        progress = 0.0
+        stage_label = (
+            "начало книги"
+            if words < 15_000
+            else ("середина книги" if words < 45_000 else "финал книги")
+        )
+        position_note = f"{stage_label}, прочитано до этой главы: {words} слов"
+    reply_window = "1–10 слов" if progress >= 0.35 else "1–8 слов"
     return (
-        f"Ориентир адаптивной прогрессии A2 (прочитано до этой главы: {words} слов): "
-        f"целевая доля слов в режиме TRANSLATE — {low}–{high}% объёма главы "
-        "(по мере чтения книги доля перевода постепенно снижается). "
+        f"Ориентир адаптивной прогрессии A2 ({position_note}): "
+        f"ориентировочный потолок для неадаптированной художественной прозы — обычно до ~{high}% "
+        f"(типичный коридор {low}–{high}% слов главы в режиме TRANSLATE; по мере чтения книги доля перевода "
+        "постепенно снижается). "
         "Простые реплики без диалекта (до 15 слов) и прозрачный нарратив (до 30 слов при ≤ 3 трудностях) "
         "переводи в GLOSSARY_ONLY, чтобы читатель тренировал чтение. "
-        "Предохранитель: если глава объективно труднее обычного (плотный диалект, сложный синтаксис, "
-        "письма или архаика), не снимай TRANSLATE с трудных блоков ради процента."
+        f"Не переводить (оставлять READ_AS_IS): элементарные короткие реплики и простые фразы A1 "
+        f"({reply_window} в Present/Past Simple из базовой лексики без диалекта, придаточных и идиом). "
+        "Не оставлять bare (READ_AS_IS / GLOSSARY_ONLY без разбора): фразовые глаголы B1 "
+        "(round on, put off, make out, get away with, turn out, give in, come across), "
+        "идиоматические формулы (There was nothing else for it, out of the question, in no time), "
+        "пассивный залог (was reminded of, were told, had been stolen), Past Perfect (had + V3) "
+        "и газетный/вывесочный телеграфный синтаксис (GRINGOTTS BREAK-IN LATEST). "
+        "Предохранитель: это НЕ обязательный минимум — если книга или глава объективно простая "
+        "(детская книга вроде Peppa Pig, graded reader, короткие базовые фразы A1/A2), "
+        "переводи существенно меньше и не добавляй TRANSLATE к простым абзацам ради попадания в процент; "
+        "если же глава объективно труднее обычного (плотный диалект, сложный синтаксис, письма или архаика), "
+        "не снимай TRANSLATE с трудных блоков ради процента."
     )
 
 
@@ -3103,6 +3434,7 @@ def snapshot_prompt_templates(
     validators_version=3,
     analysis_contract_version: Any = _UNSET,
     prompt_pack_version: int | None = None,
+    extract_scene_visual_facts: bool = False,
 ):
     """Render immutable v9 instruction templates without book text or secrets."""
     if profile != "content-plan-v3":
@@ -3129,4 +3461,5 @@ def snapshot_prompt_templates(
         pronunciation_help_enabled=pronunciation_help_enabled,
         pronunciation_level=pronunciation_level,
         analysis_contract_version=analysis_contract_version,
+        extract_scene_visual_facts=extract_scene_visual_facts,
     )

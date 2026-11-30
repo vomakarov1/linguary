@@ -29,6 +29,7 @@ from linguary.domain import (
     TranslationUnit,
     TranslationUnitItem,
 )
+from linguary.domain.inline_markup import strip_inline_italics
 
 #: Target languages whose alphabet is known to the application. Key is the book language code without region.
 _TARGET_ALPHABETS: dict[str, tuple[str, str]] = {"ru": ("Ѐ", "ӿ")}
@@ -57,6 +58,11 @@ _INDECLINABLE_YOU_KNOW_WHO = re.compile(
     r"возле|около|на|за|до|при|по|в|во)"
     r"\s+сам-знаешь-кто(?![А-ЯЁа-яё-])",
     re.IGNORECASE,
+)
+
+#: Glued sentence punctuation without space in Russian prose (avoids initials like `А.Б.`, `Дж.К.`).
+_GLUED_SENTENCE_PUNCT = re.compile(
+    r"[!?…][А-ЯЁ]|(?<![А-ЯЁ])\.[А-ЯЁ][а-яё]|[.!?…]—"
 )
 
 #: Word tokens used for Russian inflection-aware mandatory glossary matching.
@@ -92,7 +98,10 @@ def language_violation(
     for block in payload.blocks:
         # One check on the join a segmented result stores, not on each slice.
         text = joined_segment_translation(block)
-        if text is None or len(text) <= min_length:
+        if text is None:
+            continue
+        text = strip_inline_italics(text)
+        if len(text) <= min_length:
             continue
         share = _alphabet_share(text, alphabet=alphabet)
         if share is not None and share < min_share:
@@ -134,7 +143,10 @@ def translation_quality_warnings(
         block_id = block.source_block_id
         item = items.get(block_id)
         source_text = _translated_source_text(block, item)
-        translated_text = joined_segment_translation(block)
+        raw_translated = joined_segment_translation(block)
+        translated_text = (
+            strip_inline_italics(raw_translated) if raw_translated is not None else None
+        )
         prose_texts = _russian_prose_texts(payload, block=block, translated_text=translated_text)
 
         if (
@@ -161,6 +173,11 @@ def translation_quality_warnings(
             if indec_match is not None:
                 add(
                     f"блок {block_id}: несклоняемое «Сам-Знаешь-Кто» после предлога ({indec_match.group(0)!r})"
+                )
+            glued_match = _GLUED_SENTENCE_PUNCT.search(text)
+            if glued_match is not None:
+                add(
+                    f"блок {block_id}: склейка пунктуации без пробела ({glued_match.group(0)!r})"
                 )
 
         if translated_text is not None and mandatory_glossary:
@@ -209,12 +226,12 @@ def _russian_prose_texts(
     """Russian prose texts of a block inspected for spelling and grammar warnings."""
     texts: list[str] = []
     if translated_text is not None:
-        texts.append(translated_text)
+        texts.append(strip_inline_italics(translated_text))
     for hint in block.glossary_hints:
         if hint.note is not None:
-            texts.append(hint.note)
+            texts.append(strip_inline_italics(hint.note))
     for note in payload.notes_for(block.source_block_id):
-        texts.append(note.note)
+        texts.append(strip_inline_italics(note.note))
     return texts
 
 

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import re
 
+from linguary.domain.inline_markup import strip_inline_italics
+
 #: Translated word: sequence of letters or digits. Punctuation and quotes are ignored —
 #: the same phrase in different surroundings remains the same phrase.
 _WORD = re.compile(r"\w+", re.UNICODE)
@@ -17,7 +19,7 @@ _WORD = re.compile(r"\w+", re.UNICODE)
 
 def repetition_warning(text: str, *, ngram_size: int, min_repeats: int) -> str | None:
     """Description of the most frequent repetition in text, or `None` if no repetitions found."""
-    words = _WORD.findall(text.lower())
+    words = _WORD.findall(strip_inline_italics(text).lower())
     if len(words) < ngram_size:
         return None
     counts: dict[tuple[str, ...], int] = {}

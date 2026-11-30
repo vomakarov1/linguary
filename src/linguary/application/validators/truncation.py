@@ -30,6 +30,7 @@ from linguary.domain import (
     TranslationUnitItem,
     without_footnote_markers,
 )
+from linguary.domain.inline_markup import strip_inline_italics
 
 #: Punctuation marks that conclude a completed sentence.
 _TERMINAL_PUNCTUATION = frozenset(".!?…:;")
@@ -103,14 +104,15 @@ def _slice_truncation_issue(
     check_quotes: bool = True,
 ) -> tuple[str, str, str] | None:
     """Return `(message, rule_code, safe_message)` for one slice, or `None`."""
+    plain_text = strip_inline_italics(text)
     subject = _subject(block_id, segment_index)
-    if _ends_with_punctuation(source) and not _ends_with_punctuation(text):
+    if _ends_with_punctuation(source) and not _ends_with_punctuation(plain_text):
         return (
             f"перевод {subject} не заканчивается терминальной пунктуацией",
             "terminal_punctuation",
             "Перевод не завершён терминальной пунктуацией",
         )
-    unbalanced = _unbalanced(text, source=source, check_quotes=check_quotes)
+    unbalanced = _unbalanced(plain_text, source=source, check_quotes=check_quotes)
     if unbalanced is not None:
         code = "quote_balance" if unbalanced == "кавычки" else "bracket_balance"
         safe_message = (
@@ -186,13 +188,14 @@ def _block_truncation_issue(
         bad_indices: list[int | None] = []
         nonzero_indices: list[int | None] = []
         for segment_index, source, text in run:
-            tr_bal = _balances(text, allow_midline_british_open=True)["кавычки"]
+            plain_text = strip_inline_italics(text)
+            tr_bal = _balances(plain_text, allow_midline_british_open=True)["кавычки"]
             src_bal = _balances(source, allow_midline_british_open=True)["кавычки"]
             if tr_bal != 0:
                 nonzero_indices.append(segment_index)
             if not _quote_balance_matches(tr_bal, source=source, source_balance=src_bal):
                 bad_indices.append(segment_index)
-        joined_tr = " ".join(tr for _, _, tr in run)
+        joined_tr = " ".join(strip_inline_italics(tr) for _, _, tr in run)
         joined_src = " ".join(src for _, src, _ in run)
         total_tr = _balances(joined_tr, allow_midline_british_open=True)["кавычки"]
         total_src = _balances(joined_src, allow_midline_british_open=True)["кавычки"]
@@ -216,7 +219,12 @@ def _block_truncation_issue(
 
 def _ends_with_punctuation(text: str) -> bool:
     """Whether the text ends with a sentence-terminal punctuation mark."""
-    stripped = without_footnote_markers(text).rstrip().rstrip(_TRAILING_CLOSERS).rstrip()
+    stripped = (
+        without_footnote_markers(strip_inline_italics(text))
+        .rstrip()
+        .rstrip(_TRAILING_CLOSERS)
+        .rstrip()
+    )
     return bool(stripped) and stripped[-1] in _TERMINAL_PUNCTUATION
 
 

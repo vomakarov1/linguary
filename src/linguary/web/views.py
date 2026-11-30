@@ -16,7 +16,9 @@ from urllib.parse import urlsplit
 from fastapi import Request
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
+from markupsafe import Markup, escape
 
+from linguary.domain.inline_markup import parse_inline_italic_runs
 from linguary.web import labels
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
@@ -25,7 +27,25 @@ STATIC_DIRECTORY = PACKAGE_ROOT / "static"
 
 templates = Jinja2Templates(directory=str(TEMPLATE_DIRECTORY))
 
+
+def render_translation_italics(text: str, lines: bool = False) -> Markup:
+    """Render validated inline ``<i>…</i>`` runs while escaping all other HTML."""
+    parts = text.split("\n") if lines else [text]
+    rendered_lines: list[Markup] = []
+    for part in parts:
+        chunks: list[Markup] = []
+        for chunk, is_italic in parse_inline_italic_runs(part):
+            escaped = escape(chunk)
+            chunks.append(
+                Markup("<i>") + escaped + Markup("</i>") if is_italic else escaped
+            )
+        rendered_lines.append(Markup("").join(chunks))
+    return Markup("<br>").join(rendered_lines)
+
+
 _template_globals = cast(dict[str, Any], templates.env.globals)
+_template_filters = cast(dict[str, Any], templates.env.filters)
+_template_filters["render_translation_italics"] = render_translation_italics
 
 #: Warning about transmitting book text to external provider is needed by screens that
 #: show nothing about LLM configuration themselves (PRD § 4.1, § 21.2), so it is
@@ -123,6 +143,7 @@ __all__ = [
     "back_url",
     "render",
     "render_error",
+    "render_translation_italics",
     "templates",
     "wants_html",
 ]

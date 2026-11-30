@@ -41,6 +41,7 @@ KIND_LABELS: Mapping[str, str | None] = {
     "parody": "Пародия.",
     "vocabulary": None,
 }
+_CANONICAL_KIND_LABELS = tuple(dict.fromkeys(v for v in KIND_LABELS.values() if v))
 STANDALONE_IPA_LABEL = "Произношение."
 
 _REFERENCE_COLON = "Языковая справка:"
@@ -312,6 +313,28 @@ _PERSONAL_OBJECT_WORDS = frozenset(
 )
 _THING_OBJECT_WORDS = frozenset({"it", "them", "this", "that", "something", "sth"})
 _PLACEHOLDER_SLOTS = _OBJECT_SLOTS | frozenset({_ONE_SLOT, _REFLEXIVE_SLOT})
+_OBJECT_DETERMINER_FILLERS = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "my",
+        "your",
+        "his",
+        "her",
+        "its",
+        "our",
+        "their",
+        "this",
+        "that",
+        "these",
+        "those",
+        "some",
+        "any",
+        "no",
+        "own",
+    }
+)
 _DOUBLED_CONSONANTS = frozenset("bdgmnprt")
 _LE_CONSONANTS = frozenset("bcdfgkpstz")
 _SILENT_E_TAILS = (
@@ -547,7 +570,16 @@ class _Draft:
     is_standalone_ipa: bool = False
 
 
-def block_notes(
+@dataclass(slots=True)
+class _PronunciationTarget:
+    """One base note draft paired with its block spans for IPA attachment."""
+
+    draft: _Draft
+    spans: tuple[tuple[int, int], ...]
+    original: str | None = None
+
+
+def collect_block_notes_and_standalone_candidates(
     block: DocumentBlock,
     result: BlockProcessingResult,
     plan: ContentPlan | None,
@@ -558,21 +590,8 @@ def block_notes(
     suppressed_hint_indices: frozenset[int] = frozenset(),
     stripped_hint_indices: frozenset[int] = frozenset(),
     suppressed_note_indices: frozenset[int] = frozenset(),
-    standalone_ipa_filter: Callable[[PronunciationOccurrence], bool] | None = None,
-) -> tuple[LayoutNote, ...]:
-    """Project help for `block` into notes ordered by marker.
-
-    Glossary hints, language notes, and resolved assistance keep the order
-    they have on `result`. A pronunciation whose `quote` equals a hint's
-    `original` fills that hint. Any other pronunciation of this block follows
-    them. `origin` is `glossary_hint`, `language_note`, `assistance`, or
-    `pronunciation`. Items backed exclusively by `dropped_difficulty_ids` are
-    omitted (for `GLOSSARY_ONLY`, a hint keeps its translation without the
-    repeated dialect note). Hints in `suppressed_hint_indices` and language
-    notes in `suppressed_note_indices` are skipped without mutating `result`;
-    hints in `stripped_hint_indices` drop their explanatory note text while
-    preserving `artifact_key` linkage. Empty notes are omitted before numbering.
-    """
+) -> tuple[tuple[LayoutNote, ...], tuple[PronunciationOccurrence, ...]]:
+    """Collect base notes (with merged IPA) and non-overlapping standalone IPA candidates."""
     evidences = _evidences(result)
     known = {} if plan is None else {item.id: item for item in plan.difficulties}
     requires_hints = result.treatment.requires_glossary_hints or any(
@@ -607,46 +626,144 @@ def block_notes(
         dropped_difficulty_ids=dropped_difficulty_ids,
         preferred_spans=preferred_spans,
     )
-    assigned, unmatched = _assign_pronunciations(
-        [hint for hint, _ in visible_hints],
-        pronunciations,
-        block.id,
-        excluded_hints=omitted_hints,
-    )
-    drafts: list[_Draft] = []
-    for (hint, strip_note), pronunciation in zip(visible_hints, assigned, strict=True):
-        drafts.append(
-            _hint_draft(
-                hint,
-                pronunciation,
-                block.text,
-                result.block_id,
-                evidences,
-                known,
-                result.treatment,
-                strip_note=strip_note,
-                dropped_difficulty_ids=dropped_difficulty_ids,
-                preferred_spans=preferred_spans,
+    hint_targets: list[_PronunciationTarget] = []
+    for hint, strip_note in visible_hints:
+        h_draft, h_span = _hint_draft_with_span(
+            hint,
+            None,
+            block.text,
+            result.block_id,
+            evidences,
+            known,
+            result.treatment,
+            strip_note=strip_note,
+            dropped_difficulty_ids=dropped_difficulty_ids,
+            preferred_spans=preferred_spans,
+        )
+        hint_targets.append(
+            _PronunciationTarget(
+                draft=h_draft,
+                spans=() if h_span is None else (h_span,),
+                original=hint.original,
             )
         )
+    secondary_targets: list[_PronunciationTarget] = []
     for note in visible_notes:
-        drafts.append(_note_draft(note, block.text, evidences, known))
+        n_draft, n_span = _note_draft_with_span(
+            note,
+            block.text,
+            evidences,
+            known,
+            dropped_difficulty_ids=dropped_difficulty_ids,
+        )
+        secondary_targets.append(
+            _PronunciationTarget(
+                draft=n_draft,
+                spans=() if n_span is None else (n_span,),
+            )
+        )
     for assistance in result.fragment_assistances:
         if not assistance.resolved or assistance.difficulty_id in dropped_difficulty_ids:
             continue
-        drafts.append(
-            _assistance_draft(assistance, block.id, known, english_help=english_help)
+        a_draft = _assistance_draft(assistance, block.id, known, english_help=english_help)
+        a_spans = tuple(
+            (anchor.start, anchor.end)
+            for anchor in assistance.anchors
+            if anchor.block_id == block.id and anchor.start < anchor.end
         )
-    for item in unmatched:
-        if standalone_ipa_filter is not None and not standalone_ipa_filter(item):
-            continue
-        drafts.append(_pronunciation_draft(item))
+        secondary_targets.append(_PronunciationTarget(draft=a_draft, spans=a_spans))
+    excluded_hints_meta: list[tuple[GlossaryHint, tuple[int, int] | None, int | None]] = []
+    for hint in omitted_hints:
+        raw_ids = _ids_for(evidences, _hint_evidence_keys(hint, result.block_id))
+        anchor_spans = _hint_anchor_spans(raw_ids, known, result.block_id)
+        e_span = find_hint_marker_span(
+            block.text,
+            hint.original,
+            anchor_spans=anchor_spans,
+            preferred_spans=preferred_spans,
+        )
+        e_marker = (
+            None
+            if e_span is None
+            else _trim_terminal_punctuation(block.text, e_span[0], e_span[1])
+        )
+        excluded_hints_meta.append((hint, e_span, e_marker))
+    unmatched = _attach_pronunciations(
+        hint_targets,
+        secondary_targets,
+        pronunciations,
+        block.id,
+        excluded_hints=excluded_hints_meta,
+        block_text=block.text,
+    )
+    drafts = [*(target.draft for target in hint_targets), *(target.draft for target in secondary_targets)]
     notes = [
         note
         for note in _collapse(drafts, plan)
         if note.body or note.ipa
     ]
-    return tuple(sorted(notes, key=_marker_key))
+    return tuple(sorted(notes, key=_marker_key)), unmatched
+
+
+def finalize_block_notes_with_standalone(
+    base_notes: Sequence[LayoutNote],
+    standalone: Sequence[PronunciationOccurrence],
+) -> tuple[LayoutNote, ...]:
+    """Append selected standalone IPA occurrences to `base_notes` in marker order."""
+    if not standalone:
+        return tuple(sorted(base_notes, key=_marker_key))
+    extra = [
+        note
+        for item in standalone
+        if (note := _note_from((_pronunciation_draft(item),), None)).body or note.ipa
+    ]
+    return tuple(sorted((*base_notes, *extra), key=_marker_key))
+
+
+def block_notes(
+    block: DocumentBlock,
+    result: BlockProcessingResult,
+    plan: ContentPlan | None,
+    pronunciations: Sequence[PronunciationOccurrence],
+    *,
+    english_help: bool = False,
+    dropped_difficulty_ids: frozenset[str] = frozenset(),
+    suppressed_hint_indices: frozenset[int] = frozenset(),
+    stripped_hint_indices: frozenset[int] = frozenset(),
+    suppressed_note_indices: frozenset[int] = frozenset(),
+    standalone_ipa_filter: Callable[[PronunciationOccurrence], bool] | None = None,
+) -> tuple[LayoutNote, ...]:
+    """Project help for `block` into notes ordered by marker.
+
+    Glossary hints, language notes, and resolved assistance keep the order
+    they have on `result`. A pronunciation that matches or falls within a hint,
+    language note, or resolved assistance merges into it without creating a
+    second footnote on the same span. Any other pronunciation of this block
+    follows them. `origin` is `glossary_hint`, `language_note`, `assistance`, or
+    `pronunciation`. Items backed exclusively by `dropped_difficulty_ids` are
+    omitted (for `GLOSSARY_ONLY`, a hint keeps its translation without the
+    repeated dialect note). Hints in `suppressed_hint_indices` and language
+    notes in `suppressed_note_indices` are skipped without mutating `result`;
+    hints in `stripped_hint_indices` drop their explanatory note text while
+    preserving `artifact_key` linkage. Empty notes are omitted before numbering.
+    """
+    base_notes, unmatched = collect_block_notes_and_standalone_candidates(
+        block,
+        result,
+        plan,
+        pronunciations,
+        english_help=english_help,
+        dropped_difficulty_ids=dropped_difficulty_ids,
+        suppressed_hint_indices=suppressed_hint_indices,
+        stripped_hint_indices=stripped_hint_indices,
+        suppressed_note_indices=suppressed_note_indices,
+    )
+    selected = (
+        unmatched
+        if standalone_ipa_filter is None
+        else tuple(item for item in unmatched if standalone_ipa_filter(item))
+    )
+    return finalize_block_notes_with_standalone(base_notes, selected)
 
 
 _LEADING_ARTICLES = frozenset({"a", "an", "the"})
@@ -754,38 +871,143 @@ def _evidences(result: BlockProcessingResult) -> tuple[HelpEvidence, ...]:
     return tuple(item for item in evidence.evidence if isinstance(item, HelpEvidence))
 
 
-def _assign_pronunciations(
-    hints: Sequence[GlossaryHint],
+def _with_pronunciation(draft: _Draft, occ: PronunciationOccurrence) -> _Draft:
+    """Attach `occ` to `draft`, preserving `term` and inheriting fallback `marker_end`."""
+    if draft.term is None:
+        ipa_form = occ.quote.strip() or None
+    else:
+        ipa_form = _mismatching_ipa_form(draft.term, occ.quote)
+    marker_end = occ.end if draft.marker_end is None else draft.marker_end
+    return _Draft(
+        label_ids=draft.label_ids,
+        kind_ids=draft.kind_ids,
+        term=draft.term,
+        ipa=occ.ipa,
+        variant=occ.variant,
+        body=draft.body,
+        marker_end=marker_end,
+        origin=draft.origin,
+        anchors=draft.anchors,
+        ipa_form=ipa_form,
+        explicit_labels=draft.explicit_labels,
+        is_standalone_ipa=draft.is_standalone_ipa,
+    )
+
+
+def _occ_matches_hint_target(
+    occ: PronunciationOccurrence,
+    original: str,
+    span: tuple[int, int] | None,
+    marker_end: int | None,
+) -> bool:
+    if _hint_matches_pronunciation(original, occ.quote):
+        return True
+    if span is not None and span[0] <= occ.start and occ.end <= span[1]:
+        return True
+    return marker_end is not None and occ.end == marker_end
+
+
+def _occ_overlaps_target(
+    occ: PronunciationOccurrence,
+    spans: Sequence[tuple[int, int]],
+    marker_end: int | None,
+    *,
+    block_text: str | None = None,
+) -> bool:
+    if marker_end is not None and occ.end == marker_end:
+        return True
+    for start, end in spans:
+        if (
+            block_text is not None
+            and len(expression_words(block_text[start:end])) > _COMPACT_COVERING_NOTE_WORD_LIMIT
+        ):
+            continue
+        if (start <= occ.start and occ.end <= end) or (max(start, occ.start) < min(end, occ.end)):
+            return True
+    return False
+
+
+def _attach_pronunciations(
+    hint_targets: Sequence[_PronunciationTarget],
+    secondary_targets: Sequence[_PronunciationTarget],
     pronunciations: Sequence[PronunciationOccurrence],
     block_id: str,
     *,
-    excluded_hints: Sequence[GlossaryHint] = (),
-) -> tuple[list[PronunciationOccurrence | None], tuple[PronunciationOccurrence, ...]]:
-    """Pair each hint with the first pronunciation of the same quote.
+    excluded_hints: Sequence[tuple[GlossaryHint, tuple[int, int] | None, int | None]] = (),
+    block_text: str | None = None,
+) -> tuple[PronunciationOccurrence, ...]:
+    """Attach pronunciations to hints, language notes, and assistances without duplicate notes.
 
-    A quote that matches some hint `original` (including case-insensitive or
-    infinitive `to` + verb forms, or a suppressed/dropped hint) does not become
-    its own standalone note, even when a later copy is left over. Other blocks
-    are ignored.
+    Pass 1 pairs visible glossary hints (by quote match, enclosed span, or marker end),
+    consuming extra copies of the same hint so they never leak as standalone IPA.
+    Pass 2 merges remaining pronunciations into non-empty language notes and fragment
+    assistances (skipping empty-body drafts) only when the target span is compact
+    (`<= 6` words, matching `_suppress_hints_covered_by_notes`) or when `occ.end`
+    matches `target.draft.marker_end`. Non-conflicting candidates inside longer
+    grammar/style notes stay in `unmatched`.
+    Pass 3 consumes pronunciations belonging to suppressed/dropped hints.
     """
     local = [item for item in pronunciations if item.block_id == block_id]
     used: set[int] = set()
-    assigned: list[PronunciationOccurrence | None] = []
-    for hint in hints:
-        match = None
-        for index, item in enumerate(local):
-            if index in used or not _hint_matches_pronunciation(hint.original, item.quote):
+    # Pass 1: visible glossary hints (first matching pronunciation fills the hint).
+    for target in hint_targets:
+        if not target.draft.body:
+            continue
+        span = target.spans[0] if target.spans else None
+        original = target.original or ""
+        for index, occ in enumerate(local):
+            if index in used:
                 continue
-            match = item
+            if not _occ_matches_hint_target(occ, original, span, target.draft.marker_end):
+                continue
+            target.draft = _with_pronunciation(target.draft, occ)
             used.add(index)
             break
-        assigned.append(match)
-    all_hints = (*hints, *excluded_hints)
-    for index, item in enumerate(local):
-        if any(_hint_matches_pronunciation(hint.original, item.quote) for hint in all_hints):
+    for index, occ in enumerate(local):
+        if index in used:
+            continue
+        if any(
+            target.draft.body
+            and _occ_matches_hint_target(
+                occ,
+                target.original or "",
+                target.spans[0] if target.spans else None,
+                target.draft.marker_end,
+            )
+            for target in hint_targets
+        ):
             used.add(index)
-    unmatched = tuple(item for index, item in enumerate(local) if index not in used)
-    return assigned, unmatched
+    # Pass 2: visible language notes and resolved assistances (strictly skipping empty bodies).
+    non_empty_secondary = [target for target in secondary_targets if target.draft.body]
+    for index, occ in enumerate(local):
+        if index in used:
+            continue
+        overlapping = [
+            target
+            for target in non_empty_secondary
+            if _occ_overlaps_target(
+                occ,
+                target.spans,
+                target.draft.marker_end,
+                block_text=block_text,
+            )
+        ]
+        if not overlapping:
+            continue
+        available = next((target for target in overlapping if target.draft.ipa is None), None)
+        if available is not None:
+            available.draft = _with_pronunciation(available.draft, occ)
+        used.add(index)
+    # Pass 3: suppressed/dropped hints consume matching pronunciations.
+    for index, occ in enumerate(local):
+        if index in used:
+            continue
+        if any(
+            _occ_matches_hint_target(occ, hint.original, span, marker_end)
+            for hint, span, marker_end in excluded_hints
+        ):
+            used.add(index)
+    return tuple(item for index, item in enumerate(local) if index not in used)
 
 
 def _hint_matches_pronunciation(original: str, quote: str) -> bool:
@@ -801,13 +1023,18 @@ def _hint_matches_pronunciation(original: str, quote: str) -> bool:
     pattern = _verbal_infinitive_words(stripped_original)
     if not pattern:
         return False
-    tokens = _surface_tokens(stripped_quote)
-    if not tokens or not _same_verb(tokens[0][0], pattern[0]):
+    token_spans = _surface_token_spans(stripped_quote)
+    if not token_spans:
+        return False
+    first_word, first_start, first_end = token_spans[0]
+    matched_end = _match_verb_span(stripped_quote, first_word, first_start, first_end, pattern[0])
+    if matched_end is None:
         return False
     rest = pattern[1:]
     if not rest:
-        return len(tokens) == 1
-    return _match_phrase(tokens, 1, rest) == tokens[-1][1]
+        return len(token_spans) == 1 and matched_end == len(stripped_quote)
+    tokens = [(word, end) for word, _, end in token_spans]
+    return _match_phrase(tokens, 1, rest, text=stripped_quote) == tokens[-1][1]
 
 
 def _preferred_hint_spans(
@@ -918,11 +1145,14 @@ def _suppress_hints_covered_by_notes(
     """Suppress glossary hints already covered by an overlapping visible language note.
 
     A hint is eligible for suppression only when an overlapping visible language note
-    (with non-empty cleaned body) either has a compact excerpt (`<= 6` words), shares a
-    `difficulty_id` with the hint, or directly covers the hint's translation.
-    Suppressed hints are NOT added to `excluded_hints`, so matching pronunciations remain
-    available as standalone IPA notes. Every `GLOSSARY_ONLY` segment (or whole block)
-    keeps at least one visible hint/note/assistance inside its bounds.
+    (with non-empty cleaned body) either strictly encloses the hint with a compact
+    excerpt (`<= 6` words), shares a `difficulty_id` with the hint, or directly covers
+    the hint's translation. Suppressed hints are NOT added to `excluded_hints`, so
+    matching pronunciations can merge into a compact covering note (or a note ending
+    at the same `marker_end`) in Pass 2, or remain available as standalone IPA when
+    covered only by a long (`> 6` words) note at a different `marker_end`. Every
+    `GLOSSARY_ONLY` segment (or whole block) keeps at least one visible
+    hint/note/assistance inside its bounds.
     """
     if not visible_hints or not visible_notes:
         return visible_hints
@@ -1126,7 +1356,7 @@ def _is_tautological_gloss(translation: str, note: str) -> bool:
     return all(note_word.startswith(_TAUTOLOGY_FILLER_STEMS) for note_word in remaining)
 
 
-def _hint_draft(
+def _hint_draft_with_span(
     hint: GlossaryHint,
     pronunciation: PronunciationOccurrence | None,
     text: str,
@@ -1138,23 +1368,19 @@ def _hint_draft(
     strip_note: bool = False,
     dropped_difficulty_ids: frozenset[str] = frozenset(),
     preferred_spans: Sequence[tuple[int, int]] = (),
-) -> _Draft:
-    """A glossary hint. The marker uses explicit anchors, then preferred spans, then `text`.
-
-    Evidence keys use the stored hint fields, before the marker search and
-    before a leading translation is cut out of the note or `strip_note` hides
-    it. `term` and `body` may then drop a repeated sentence, a quoted or
-    leading translation, or a headword gloss, and show a past-tense verb as an
-    infinitive.
-    """
+) -> tuple[_Draft, tuple[int, int] | None]:
+    """Build a glossary hint draft together with its located span in `text`."""
     raw_ids = _ids_for(evidences, _hint_evidence_keys(hint, block_id))
     ids = tuple(item_id for item_id in raw_ids if item_id not in dropped_difficulty_ids)
     anchor_spans = _hint_anchor_spans(ids, known, block_id)
-    marker_end = find_hint_marker_end(
+    span = find_hint_marker_span(
         text,
         hint.original,
         anchor_spans=anchor_spans,
         preferred_spans=preferred_spans,
+    )
+    marker_end = (
+        None if span is None else _trim_terminal_punctuation(text, span[0], span[1])
     )
     cleaned_note = "" if strip_note else _cleaned_hint_note(hint.note)
     lexical = _plain_lexical(hint.original, ids, known)
@@ -1211,23 +1437,63 @@ def _hint_draft(
         parts = [translation]
         if kept_note:
             parts.append(kept_note)
-    ipa_form = (
-        None
-        if pronunciation is None or term is None
-        else _mismatching_ipa_form(term, pronunciation.quote)
+    if pronunciation is None:
+        ipa_form = None
+    elif term is None:
+        ipa_form = pronunciation.quote.strip() or None
+    else:
+        ipa_form = _mismatching_ipa_form(term, pronunciation.quote)
+    return (
+        _Draft(
+            label_ids=ids,
+            kind_ids=ids,
+            term=term,
+            ipa=None if pronunciation is None else pronunciation.ipa,
+            variant=None if pronunciation is None else pronunciation.variant,
+            body=_body(*parts),
+            marker_end=marker_end,
+            origin="glossary_hint",
+            anchors=_shared_anchors(ids, known),
+            ipa_form=ipa_form,
+        ),
+        span,
     )
-    return _Draft(
-        label_ids=ids,
-        kind_ids=ids,
-        term=term,
-        ipa=None if pronunciation is None else pronunciation.ipa,
-        variant=None if pronunciation is None else pronunciation.variant,
-        body=_body(*parts),
-        marker_end=marker_end,
-        origin="glossary_hint",
-        anchors=_shared_anchors(ids, known),
-        ipa_form=ipa_form,
+
+
+def _hint_draft(
+    hint: GlossaryHint,
+    pronunciation: PronunciationOccurrence | None,
+    text: str,
+    block_id: str,
+    evidences: Sequence[HelpEvidence],
+    known: Mapping[str, Difficulty],
+    treatment: BlockTreatment,
+    *,
+    strip_note: bool = False,
+    dropped_difficulty_ids: frozenset[str] = frozenset(),
+    preferred_spans: Sequence[tuple[int, int]] = (),
+) -> _Draft:
+    """A glossary hint. The marker uses explicit anchors, then preferred spans, then `text`.
+
+    Evidence keys use the stored hint fields, before the marker search and
+    before a leading translation is cut out of the note or `strip_note` hides
+    it. `term` and `body` may then drop a repeated sentence, a quoted or
+    leading translation, or a headword gloss, and show a past-tense verb as an
+    infinitive.
+    """
+    draft, _ = _hint_draft_with_span(
+        hint,
+        pronunciation,
+        text,
+        block_id,
+        evidences,
+        known,
+        treatment,
+        strip_note=strip_note,
+        dropped_difficulty_ids=dropped_difficulty_ids,
+        preferred_spans=preferred_spans,
     )
+    return draft
 
 
 def _mismatching_ipa_form(term: str, surface_form: str) -> str | None:
@@ -1242,29 +1508,54 @@ def _mismatching_ipa_form(term: str, surface_form: str) -> str | None:
     return quote_text
 
 
+def _note_draft_with_span(
+    note: LanguageNote,
+    text: str,
+    evidences: Sequence[HelpEvidence],
+    known: Mapping[str, Difficulty],
+    *,
+    dropped_difficulty_ids: frozenset[str] = frozenset(),
+) -> tuple[_Draft, tuple[int, int] | None]:
+    """A language note paired with its resolved block span."""
+    raw_ids = _ids_for(evidences, {_note_evidence_key(note)})
+    ids = tuple(item_id for item_id in raw_ids if item_id not in dropped_difficulty_ids)
+    span = _note_span_in_block(note, text, note.block_id, ids, known)
+    marker_end = (
+        None if span is None else _trim_terminal_punctuation(text, span[0], span[1])
+    )
+    return (
+        _Draft(
+            label_ids=ids,
+            kind_ids=ids,
+            term=None,
+            ipa=None,
+            variant=None,
+            body=_body(note.note),
+            marker_end=marker_end,
+            origin="language_note",
+            anchors=_shared_anchors(ids, known),
+        ),
+        span,
+    )
+
+
 def _note_draft(
     note: LanguageNote,
     text: str,
     evidences: Sequence[HelpEvidence],
     known: Mapping[str, Difficulty],
+    *,
+    dropped_difficulty_ids: frozenset[str] = frozenset(),
 ) -> _Draft:
     """A language note. A missing excerpt is kept, with no marker."""
-    ids = _ids_for(evidences, {_note_evidence_key(note)})
-    span = _find_span(text, note.original_excerpt)
-    marker_end = (
-        None if span is None else _trim_terminal_punctuation(text, span[0], span[1])
+    draft, _ = _note_draft_with_span(
+        note,
+        text,
+        evidences,
+        known,
+        dropped_difficulty_ids=dropped_difficulty_ids,
     )
-    return _Draft(
-        label_ids=ids,
-        kind_ids=ids,
-        term=None,
-        ipa=None,
-        variant=None,
-        body=_body(note.note),
-        marker_end=marker_end,
-        origin="language_note",
-        anchors=_shared_anchors(ids, known),
-    )
+    return draft
 
 
 def _assistance_draft(
@@ -1456,6 +1747,28 @@ def _verbal_infinitive_words(original: str) -> tuple[str, ...] | None:
     return words[1:]
 
 
+def _match_verb_span(
+    text: str,
+    word: str,
+    start: int,
+    end: int,
+    verb: str,
+) -> int | None:
+    """End offset of `word` matching `verb`, including colloquial `-in’` participles."""
+    del start
+    if _same_verb(word, verb):
+        return end
+    if (
+        word.endswith("in")
+        and len(word) >= 4
+        and end < len(text)
+        and text[end] in "'’"
+        and _regular_present_or_participle(f"{word}g", verb)
+    ):
+        return end + 1
+    return None
+
+
 def _infinitive_span(text: str, quote: str) -> tuple[int, int] | None:
     """Span of `to` + verb matched to an inflected phrase in `text`."""
     pattern = _verbal_infinitive_words(quote)
@@ -1465,11 +1778,12 @@ def _infinitive_span(text: str, quote: str) -> tuple[int, int] | None:
     token_spans = _surface_token_spans(text)
     tokens = [(word, end) for word, _, end in token_spans]
     for index, (word, start, end) in enumerate(token_spans):
-        if not _same_verb(word, verb):
+        matched_end = _match_verb_span(text, word, start, end, verb)
+        if matched_end is None:
             continue
         if not rest:
-            return (start, end)
-        found = _match_phrase(tokens, index + 1, rest)
+            return (start, matched_end)
+        found = _match_phrase(tokens, index + 1, rest, text=text)
         if found is not None:
             return (start, found)
     return None
@@ -1581,10 +1895,25 @@ def _same_verb(surface: str, verb: str) -> bool:
     return False
 
 
+def _is_determiner_filler(word: str, *, end: int, text: str) -> bool:
+    """Whether `word` is an inserted determiner or possessive before a noun phrase."""
+    if word in _OBJECT_DETERMINER_FILLERS or word.endswith("'s"):
+        return True
+    return (
+        word.endswith("s")
+        and end < len(text)
+        and text[end] in "'’"
+        and end + 1 < len(text)
+        and text[end + 1].isspace()
+    )
+
+
 def _match_phrase(
     tokens: Sequence[tuple[str, int]],
     index: int,
     pattern: tuple[str, ...],
+    *,
+    text: str = "",
 ) -> int | None:
     """End of `pattern` in `tokens` from `index`, allowing an object gap."""
     if pattern and pattern[0] in _PHRASE_PREPOSITIONS:
@@ -1596,6 +1925,14 @@ def _match_phrase(
     found = _match_fixed(tokens, index, pattern)
     if found is not None:
         return found
+    for skip in (1, 2):
+        if index + skip < len(tokens) and all(
+            _is_determiner_filler(word, end=end, text=text)
+            for word, end in tokens[index : index + skip]
+        ):
+            found = _match_fixed(tokens, index + skip, pattern)
+            if found is not None:
+                return found
     return _match_shifted_object(tokens, index, pattern)
 
 
@@ -2096,6 +2433,41 @@ def _collapse(drafts: Sequence[_Draft], plan: ContentPlan | None) -> list[Layout
     return notes
 
 
+def _extract_leading_kind_labels(
+    body: tuple[str, ...],
+    labels: tuple[str, ...],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Promote leading canonical `KIND_LABELS` prefixes from `body[0]` into `labels`."""
+    if not body:
+        return body, labels
+    label_list = list(labels)
+    first = body[0]
+    changed = True
+    while changed:
+        changed = False
+        stripped = first.lstrip()
+        folded = stripped.casefold()
+        for canonical in _CANONICAL_KIND_LABELS:
+            stem = canonical.strip().rstrip(".:").casefold()
+            for sep in (".", ":"):
+                prefix = f"{stem}{sep}"
+                if folded.startswith(prefix):
+                    rest = stripped[len(prefix) :].lstrip()
+                    if rest:
+                        if "а" <= rest[0] <= "я" or rest[0] == "ё":
+                            rest = rest[0].upper() + rest[1:]
+                        if canonical not in label_list:
+                            label_list.append(canonical)
+                        first = rest
+                        changed = True
+                        break
+            if changed:
+                break
+    if first == body[0] and len(label_list) == len(labels):
+        return body, labels
+    return (first, *body[1:]), tuple(label_list)
+
+
 def _strip_duplicate_kind_prefixes(
     body: tuple[str, ...],
     labels: tuple[str, ...],
@@ -2153,16 +2525,19 @@ def _note_from(drafts: Sequence[_Draft], plan: ContentPlan | None) -> LayoutNote
     )
     all_labels = (*labels, *extra_labels)
     raw_body = tuple(piece for draft in drafts for piece in draft.body)
+    promoted_body, promoted_labels = _extract_leading_kind_labels(raw_body, all_labels)
+    cleaned_body = _strip_duplicate_kind_prefixes(promoted_body, promoted_labels)
+    ipa_owner = next((draft for draft in drafts if draft.ipa is not None), None)
     return LayoutNote(
-        labels=all_labels,
+        labels=promoted_labels,
         term=_first(draft.term for draft in drafts),
-        ipa=_first(draft.ipa for draft in drafts),
-        variant=_first(draft.variant for draft in drafts),
-        body=_strip_duplicate_kind_prefixes(raw_body, all_labels),
+        ipa=None if ipa_owner is None else ipa_owner.ipa,
+        variant=None if ipa_owner is None else ipa_owner.variant,
+        body=cleaned_body,
         marker_end=_earliest(drafts),
         origin=drafts[0].origin,
         difficulty_kinds=kinds,
-        ipa_form=_first(draft.ipa_form for draft in drafts),
+        ipa_form=None if ipa_owner is None else ipa_owner.ipa_form,
         is_standalone_ipa=any(draft.is_standalone_ipa for draft in drafts),
     )
 

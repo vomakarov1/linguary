@@ -193,6 +193,7 @@ class BookOverview:
     epub_ready: bool = False
     ordinary_cost: Mapping = field(default_factory=dict)
     pending_corrections: int = 0
+    correction_mode: str = 'full'
     pause_requested: bool = False
     is_paused: bool = False
     stage_estimate: Mapping[str, object] = field(default_factory=dict)
@@ -273,6 +274,7 @@ class ResultBlockSummary:
     treatment: BlockTreatment | None = None
     result: BlockProcessingResult | None = None
     correction_candidates: tuple[Mapping, ...] = ()
+    show_ipa_variant: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,6 +315,7 @@ class BookResultSummary:
     ordinary_cost: Mapping = field(default_factory=dict)
     tasks: tuple[ProcessingTask, ...] = ()
     pending_corrections: int = 0
+    correction_mode: str = 'full'
     pause_requested: bool = False
     is_paused: bool = False
     reading_support: Mapping = field(default_factory=dict)
@@ -596,9 +599,20 @@ def _quality_projection(transaction, book, document, analyses, run, tasks, *, st
         unknown_calls=sum(call.cost is None for call in ordinary), regeneration_spent_usd=str(regeneration_cost),
         regeneration_unknown_calls=sum(call.cost is None for call in ordinary if call.stage == LLMCallStage.BLOCK_REGENERATION),
         analysis=_analysis_call_statistics(ordinary))
+    get_binding = getattr(transaction.work, 'get_binding', None)
+    run_binding = None if run is None or not callable(get_binding) else get_binding('run', run.id)
+    run_payload = run_binding.get('payload_json') if isinstance(run_binding, Mapping) else None
+    raw_correction_mode = (
+        run_payload.get('correction_mode') if isinstance(run_payload, Mapping) else None
+    )
+    correction_mode = (
+        str(raw_correction_mode)
+        if isinstance(raw_correction_mode, str) and raw_correction_mode.strip()
+        else 'full'
+    )
     return dict(conditions=summary, reproducibility='unknown' if conditions is None else conditions.reproducibility,
         recovery=recovery, quality_review=quality_review_state(transaction, book.id),
-        epub_ready=epub_ready, ordinary_cost=ordinary_cost)
+        epub_ready=epub_ready, ordinary_cost=ordinary_cost, correction_mode=correction_mode)
 
 
 _ANALYSIS_STAGES = {
@@ -1210,11 +1224,13 @@ def book_result(
     chapter_layouts: Mapping[str, ChapterLayout] = {}
     legend: tuple[str, ...] = ()
     ipa_key: tuple[IpaSymbol, ...] = ()
+    show_ipa_variant = True
     if document is not None and selected_sections:
         layout = build_book_layout(build_layout_inputs(unit_of_work, book_id))
         chapter_layouts = layout.chapters
         legend = layout.legend
         ipa_key = layout.ipa_key
+        show_ipa_variant = layout.features.show_ipa_variant
     treatments = {
         item.block_id: item.treatment
         for analysis in analyses
@@ -1253,6 +1269,7 @@ def book_result(
                         treatment=treatments.get(block.id),
                         result=results.get(block.id),
                         correction_candidates=tuple(candidates_by_block.get(block.id, ())),
+                        show_ipa_variant=show_ipa_variant,
                     )
                     for block in section.ordered_blocks
                 ),
@@ -1389,6 +1406,8 @@ def _correction_candidates_projection(transaction, book_id, run, *, document, an
 
     binding = None if run is None else transaction.work.get_binding('run', run.id)
     if binding is None:
+        return ()
+    if binding['payload_json'].get('correction_mode') == 'off':
         return ()
     policy = binding['payload_json'].get('correction', {})
     if not is_candidate_correction_policy(policy.get('policy_version')):

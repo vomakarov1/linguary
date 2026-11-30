@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from uuid import uuid4
 
 from linguary.application.block_processing import (
@@ -36,6 +36,7 @@ from linguary.application.block_processing import (
     complete_processing,
     note_chapter_number,
     note_id_factory,
+    prior_glossed_lemmas_from_analyses,
     run_note_numbering,
 )
 from linguary.application.context_builder import ContextBuilder, is_textual
@@ -123,6 +124,7 @@ class _BlockWork:
     used_note_ids: frozenset[str]
     task_id: str | None = None
     note_numbering: str = "reading-order"
+    prior_glossed_lemmas: frozenset[str] = field(default_factory=frozenset)
 
     @property
     def target_language(self) -> str:
@@ -196,6 +198,7 @@ class RegenerateBlock:
             glossary=work.run.glossary_snapshot,
             book_candidates=work.book_candidates,
             policy_version=root.policy_version,
+            previously_glossed_lemmas=getattr(work, "prior_glossed_lemmas", ()),
         )
         context = replace(
             context,
@@ -324,6 +327,9 @@ class RegenerateBlock:
                 for candidate in chapter.glossary_candidates
             )
             note_numbering = run_note_numbering(transaction, run.id)
+            prior_glossed_lemmas = prior_glossed_lemmas_from_analyses(
+                document, section, all_analyses
+            )
         section_block_ids = {item.id for item in section.ordered_blocks}
         return _BlockWork(
             document=document,
@@ -340,6 +346,7 @@ class RegenerateBlock:
             ),
             task_id=command.task_id,
             note_numbering=note_numbering,
+            prior_glossed_lemmas=prior_glossed_lemmas,
         )
 
 

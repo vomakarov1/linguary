@@ -13,7 +13,41 @@ from dataclasses import dataclass, replace
 
 from linguary.application.layout.notes import LayoutNote
 from linguary.application.layout.parts import LayoutPart, compose_parts
-from linguary.domain import BlockProcessingResult, BlockTreatment, BlockType, DocumentBlock
+from linguary.application.layout.sentences import (
+    has_balanced_guillemets,
+    has_balanced_italics,
+    split_aligned_sentence_spans,
+)
+from linguary.domain import (
+    BlockProcessingResult,
+    BlockTreatment,
+    BlockType,
+    DocumentBlock,
+    InlineAnnotationType,
+)
+from linguary.domain.inline_markup import strip_inline_italics
+
+_LAYOUT_SPLIT_MIN_SRC_CHARS = 400
+_LAYOUT_SPLIT_MIN_TOTAL_CHARS = 900
+_LAYOUT_SPLIT_MIN_SRC_FLOOR = 340
+_LAYOUT_SPLIT_TARGET_CHARS = 280
+_LAYOUT_SPLIT_MIN_PART_CHARS = 120
+_LAYOUT_SPLIT_MAX_PART_CHARS = 360
+_LAYOUT_SPLIT_MAX_SHARE_DRIFT = 0.15
+_LAYOUT_SPLIT_MIN_RATIO_FACTOR = 0.45
+_LAYOUT_SPLIT_MAX_RATIO_FACTOR = 2.2
+_UNSPLITTABLE_ANNOTATION_TYPES = frozenset(
+    {InlineAnnotationType.LINK, InlineAnnotationType.FOOTNOTE_REFERENCE}
+)
+_ENGLISH_APOSTROPHE_RE = re.compile(
+    r"(?P<quoted>(?<![A-Za-z])'[A-Za-z]+')"
+    r"|(?P<apos>(?<=[A-Za-z])'(?=[A-Za-z])|(?<=[A-Za-z]s)'(?!\w)|(?<=[A-Za-z]in)'(?!\w))",
+    re.IGNORECASE,
+)
+_GLOSS_ABBREV_END_RE = re.compile(
+    r"(?:^|\s)(?:др|см|ср|г|в|руб|тыс|млн)\.$",
+    re.IGNORECASE,
+)
 
 _SOFT_HYPHEN = re.compile("\u00ad")
 _COMBINING_ACUTE = re.compile("\u0301")
@@ -21,10 +55,10 @@ _INLINE_EN_DASH = re.compile(" – ")
 _GERMAN_QUOTES = re.compile(r"„([^„“”]+)[“”]")
 _ASCII_ELLIPSIS = re.compile(r"(?<![.?!])\.{3}(?!\.)")
 _INTERRUPTED_DASH = re.compile(
-    r"(?<=[А-Яа-яЁёA-Za-z])[–—](?=[ \t\u00a0]*(?:$|\n|[»”\"“])|,|[ \t\u00a0]+—)"
+    r"(?<=[А-Яа-яЁёA-Za-z])[–—](?=(?:[ \t\u00a0]*</i>)?[ \t\u00a0]*(?:$|\n|[»”\"“])|(?:</i>)?(?:,|[ \t\u00a0]+—))"
 )
 _TRAILING_DANGLING_DASH = re.compile(
-    r"(?<=[А-Яа-яЁёA-Za-z0-9])[ \t\u00a0]+[–—][ \t\u00a0]*(?=$|\n)"
+    r"(?<=[А-Яа-яЁёA-Za-z0-9])[ \t\u00a0]+[–—][ \t\u00a0]*(?=(?:</i>)?[ \t\u00a0]*(?:$|\n))"
 )
 _SPACE_BEFORE_ELLIPSIS = re.compile(r"(?<=[\w«(\[])[ \t\u00a0]+…")
 _MULTI_SPACE_AFTER_DASH_ELLIPSIS = re.compile(r"(?<=—)[ \t\u00a0]{2,}(?=…)")
@@ -33,7 +67,9 @@ _SPACE_AFTER_LEADING_ELLIPSIS = re.compile(
     r"((?:^|\n|—[ \t\u00a0]|[«(\[]|[.!?][ \t\u00a0])…)[ \t\u00a0]+(?=\w)"
 )
 _MULTI_SPACE_AFTER_ELLIPSIS = re.compile(r"…[ \t\u00a0]{2,}")
-_TRAILING_SPACE_AFTER_ELLIPSIS = re.compile(r"…[ \t\u00a0]+(?=$|\n)")
+_TRAILING_SPACE_AFTER_ELLIPSIS = re.compile(
+    r"…[ \t\u00a0]+(?=(?:</i>)?[ \t\u00a0]*(?:$|\n))"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +106,7 @@ def block_units(
     notes: Sequence[LayoutNote],
     speakers: Mapping[tuple[int, int], str | tuple[str, ...]],
     *,
+    source_language: str | None = None,
     target_language: str | None = None,
     is_poem: bool = False,
 ) -> tuple[LayoutUnit, ...]:
@@ -122,15 +159,31 @@ def block_units(
     normalized_notes = tuple(
         _normalize_display_note(note, target_language) for note in notes
     )
-    note_buckets = _notes_by_part(parts, normalized_notes)
-    speaker_names = _speakers_by_part(parts, speakers)
-    poem = block.type is BlockType.POEM or is_poem
-    last = len(parts) - 1
-    units: list[LayoutUnit] = []
-    for index, part in enumerate(parts):
+    part_pairs: list[tuple[LayoutPart, str | None]] = []
+    for part in parts:
         translation = whole if whole is not None else _part_translation(part, result, chosen)
         if translation is not None:
             translation = _normalize_display_translation(translation, target_language)
+        part_pairs.append((part, translation))
+    poem = block.type is BlockType.POEM or is_poem
+    if len(part_pairs) == 1:
+        part_pairs = _split_long_translated_part(
+            block,
+            part_pairs[0][0],
+            part_pairs[0][1],
+            normalized_notes,
+            source_language=source_language,
+            target_language=target_language,
+            is_poem=poem,
+        )
+    elif len(part_pairs) > 1:
+        part_pairs = _merge_unbalanced_quote_parts(part_pairs)
+    effective_parts = tuple(part for part, _ in part_pairs)
+    note_buckets = _notes_by_part(effective_parts, normalized_notes)
+    speaker_names = _speakers_by_part(effective_parts, speakers)
+    last = len(part_pairs) - 1
+    units: list[LayoutUnit] = []
+    for index, (part, translation) in enumerate(part_pairs):
         speaker_entry = speaker_names[index]
         speaker = None if speaker_entry is None else _format_speaker_names(speaker_entry)
         part_notes = list(note_buckets[index])
@@ -150,6 +203,203 @@ def block_units(
             )
         )
     return tuple(units)
+
+
+def _split_long_translated_part(
+    block: DocumentBlock,
+    part: LayoutPart,
+    translation: str | None,
+    notes: Sequence[LayoutNote],
+    *,
+    source_language: str | None,
+    target_language: str | None,
+    is_poem: bool,
+) -> list[tuple[LayoutPart, str | None]]:
+    """Split a long monolithic translated paragraph into balanced sentence-aligned subparts."""
+    if (
+        block.type not in {BlockType.PARAGRAPH, BlockType.QUOTE}
+        or is_poem
+        or translation is None
+        or not translation.strip()
+    ):
+        return [(part, translation)]
+    src_slice = block.text[part.start : part.end]
+    src_len = len(src_slice)
+    plain_tr_len = len(strip_inline_italics(translation))
+    notes_chars = sum(
+        len(note.term or "")
+        + len(note.ipa or "")
+        + sum(len(label) for label in note.labels)
+        + sum(len(piece) for piece in note.body)
+        for note in notes
+    )
+    total_chars = src_len + plain_tr_len + notes_chars
+    if not (
+        src_len >= _LAYOUT_SPLIT_MIN_SRC_CHARS
+        or (
+            src_len >= _LAYOUT_SPLIT_MIN_SRC_FLOOR
+            and total_chars >= _LAYOUT_SPLIT_MIN_TOTAL_CHARS
+        )
+    ):
+        return [(part, translation)]
+    en_spans = split_aligned_sentence_spans(src_slice, language=source_language or "en")
+    ru_spans = split_aligned_sentence_spans(translation, language=target_language or "ru")
+    n = len(en_spans)
+    if n != len(ru_spans) or n < 2:
+        return [(part, translation)]
+    unsplittable = tuple(
+        ann
+        for ann in block.inline_annotations
+        if ann.type in _UNSPLITTABLE_ANNOTATION_TYPES
+    )
+    total_en = max(1, src_len)
+    total_ru = max(1, plain_tr_len)
+    total_ratio = plain_tr_len / total_en
+
+    ru_cum_plain = [0] * (n + 1)
+    for idx, (r_start, r_end) in enumerate(ru_spans):
+        ru_cum_plain[idx + 1] = ru_cum_plain[idx] + len(
+            strip_inline_italics(translation[r_start:r_end])
+        )
+
+    valid_cut = [False] * (n + 1)
+    valid_cut[0] = True
+    valid_cut[n] = True
+    for cut in range(1, n):
+        abs_cut = part.start + en_spans[cut][0]
+        if any(ann.start < abs_cut < ann.end for ann in unsplittable):
+            continue
+        en_cum_share = en_spans[cut][0] / total_en
+        ru_cum_share = ru_cum_plain[cut] / total_ru
+        if abs(en_cum_share - ru_cum_share) > _LAYOUT_SPLIT_MAX_SHARE_DRIFT:
+            continue
+        valid_cut[cut] = True
+
+    min_ratio = _LAYOUT_SPLIT_MIN_RATIO_FACTOR * total_ratio
+    max_ratio = _LAYOUT_SPLIT_MAX_RATIO_FACTOR * total_ratio
+    best_cost: list[float | None] = [None] * (n + 1)
+    prev_cut: list[int] = [-1] * (n + 1)
+    best_cost[0] = 0.0
+    for end_idx in range(1, n + 1):
+        if not valid_cut[end_idx]:
+            continue
+        for start_idx in range(end_idx):
+            start_cost = best_cost[start_idx]
+            if start_cost is None:
+                continue
+            if start_idx == 0 and end_idx == n:
+                continue
+            en_chunk = src_slice[en_spans[start_idx][0] : en_spans[end_idx - 1][1]].strip()
+            en_len = len(en_chunk)
+            if en_len < _LAYOUT_SPLIT_MIN_PART_CHARS:
+                continue
+            if end_idx - start_idx > 1 and en_len > _LAYOUT_SPLIT_MAX_PART_CHARS:
+                continue
+            ru_chunk = translation[ru_spans[start_idx][0] : ru_spans[end_idx - 1][1]].strip()
+            plain_ru_chunk = strip_inline_italics(ru_chunk).strip()
+            if not plain_ru_chunk:
+                continue
+            if not (has_balanced_guillemets(ru_chunk) and has_balanced_italics(ru_chunk)):
+                continue
+            ratio_chunk = len(plain_ru_chunk) / max(1, en_len)
+            if not (min_ratio <= ratio_chunk <= max_ratio):
+                continue
+            cost = start_cost + float((en_len - _LAYOUT_SPLIT_TARGET_CHARS) ** 2)
+            current_best = best_cost[end_idx]
+            if current_best is None or cost < current_best:
+                best_cost[end_idx] = cost
+                prev_cut[end_idx] = start_idx
+
+    if best_cost[n] is None:
+        return [(part, translation)]
+
+    groups: list[tuple[int, int]] = []
+    cursor = n
+    while cursor > 0:
+        prev = prev_cut[cursor]
+        if prev < 0:
+            return [(part, translation)]
+        groups.append((prev, cursor))
+        cursor = prev
+    groups.reverse()
+    if len(groups) < 2:
+        return [(part, translation)]
+
+    subparts: list[tuple[LayoutPart, str | None]] = []
+    for start_idx, end_idx in groups:
+        sub_start = part.start + en_spans[start_idx][0]
+        sub_end = part.start + en_spans[end_idx - 1][1]
+        sub_tr = translation[ru_spans[start_idx][0] : ru_spans[end_idx - 1][1]].strip()
+        subparts.append(
+            (
+                LayoutPart(
+                    start=sub_start,
+                    end=sub_end,
+                    treatment=part.treatment,
+                    segments=part.segments,
+                ),
+                sub_tr,
+            )
+        )
+    return subparts
+
+
+def _unclosed_guillemet_depth(text: str) -> int:
+    """Count unclosed `«` depth at the end of `text`."""
+    depth = 0
+    for ch in text:
+        if ch == "«":
+            depth += 1
+        elif ch == "»":
+            depth = max(0, depth - 1)
+    return depth
+
+
+def _merge_unbalanced_quote_parts(
+    part_pairs: Sequence[tuple[LayoutPart, str | None]],
+) -> list[tuple[LayoutPart, str | None]]:
+    """Merge adjacent translated parts when an opening `«` is closed in a following translated part."""
+    merged: list[tuple[LayoutPart, str | None]] = []
+    n = len(part_pairs)
+    index = 0
+    while index < n:
+        part, tr = part_pairs[index]
+        if tr is None:
+            merged.append((part, tr))
+            index += 1
+            continue
+        depth = _unclosed_guillemet_depth(tr)
+        if depth <= 0:
+            merged.append((part, tr))
+            index += 1
+            continue
+        end_index = index
+        cur_depth = depth
+        while end_index + 1 < n and cur_depth > 0:
+            _next_part, next_tr = part_pairs[end_index + 1]
+            if next_tr is None:
+                break
+            end_index += 1
+            for ch in next_tr:
+                if ch == "«":
+                    cur_depth += 1
+                elif ch == "»":
+                    cur_depth = max(0, cur_depth - 1)
+        if cur_depth == 0 and end_index > index:
+            chain = part_pairs[index : end_index + 1]
+            combined_part = LayoutPart(
+                start=chain[0][0].start,
+                end=chain[-1][0].end,
+                treatment=chain[0][0].treatment,
+                segments=tuple(seg for p, _ in chain for seg in p.segments),
+            )
+            combined_tr = " ".join(piece for _, piece in chain if piece is not None)
+            merged.append((combined_part, combined_tr))
+            index = end_index + 1
+        else:
+            merged.append((part, tr))
+            index += 1
+    return merged
 
 
 def _whole_block_translation(
@@ -290,17 +540,61 @@ def _is_russian(target_language: str | None) -> bool:
     return (target_language or "").strip().lower() == "ru"
 
 
-def _normalize_display_note(note: LayoutNote, target_language: str | None) -> LayoutNote:
-    """Normalize Russian display typography in `note.body`, leaving `term` and `ipa` intact."""
-    if not _is_russian(target_language) or not note.body:
-        return note
-    normalized_body = tuple(
-        _normalize_outer_note_quotes(_normalize_display_translation(paragraph, target_language))
-        for paragraph in note.body
+def _normalize_english_apostrophes(text: str) -> str:
+    """Replace English inner/possessive/colloquial apostrophes with `’`, keeping paired `'word'` intact."""
+    if "'" not in text:
+        return text
+    return _ENGLISH_APOSTROPHE_RE.sub(
+        lambda match: match.group("quoted") if match.group("quoted") is not None else "’",
+        text,
     )
-    if normalized_body == note.body:
+
+
+def _strip_gloss_trailing_period(text: str) -> str:
+    """Drop a redundant trailing period from a short translation gloss before a second note piece."""
+    stripped = text.strip()
+    if not stripped.endswith(".") or stripped.endswith("..") or stripped.endswith("…"):
+        return text
+    if len(stripped) > 45 or len(stripped.split()) > 6:
+        return text
+    if any(ch in stripped[:-1] for ch in ".!?…;"):
+        return text
+    if _GLOSS_ABBREV_END_RE.search(stripped) is not None:
+        return text
+    return stripped[:-1].rstrip()
+
+
+def _normalize_display_note(note: LayoutNote, target_language: str | None) -> LayoutNote:
+    """Normalize Russian display typography in `term`, `ipa_form`, and `body`, leaving `ipa` intact."""
+    if not _is_russian(target_language):
         return note
-    return replace(note, body=normalized_body)
+    normalized_term = (
+        None if note.term is None else _normalize_english_apostrophes(note.term)
+    )
+    normalized_ipa_form = (
+        None if note.ipa_form is None else _normalize_english_apostrophes(note.ipa_form)
+    )
+    normalized_body_list = [
+        _normalize_english_apostrophes(
+            _normalize_outer_note_quotes(_normalize_display_translation(paragraph, target_language))
+        )
+        for paragraph in note.body
+    ]
+    if normalized_term is not None and len(normalized_body_list) >= 2:
+        normalized_body_list[0] = _strip_gloss_trailing_period(normalized_body_list[0])
+    normalized_body = tuple(normalized_body_list)
+    if (
+        normalized_term == note.term
+        and normalized_ipa_form == note.ipa_form
+        and normalized_body == note.body
+    ):
+        return note
+    return replace(
+        note,
+        term=normalized_term,
+        ipa_form=normalized_ipa_form,
+        body=normalized_body,
+    )
 
 
 def _normalize_outer_note_quotes(text: str) -> str:

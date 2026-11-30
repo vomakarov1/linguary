@@ -1,5 +1,5 @@
 {% macro correction_fields(result) -%}
-  {% if result.translated_text %}<p>{{ result.translated_text }}</p>{% else %}<p>Полного перевода нет.</p>{% endif %}
+  {% if result.translated_text %}<p>{{ result.translated_text|render_translation_italics }}</p>{% else %}<p>Полного перевода нет.</p>{% endif %}
   {% if result.glossary_hints %}
     <ul>{% for hint in result.glossary_hints %}<li>{{ hint.original }} — {{ hint.translation }}{% if hint.note %}: {{ hint.note }}{% endif %}</li>{% endfor %}</ul>
   {% endif %}

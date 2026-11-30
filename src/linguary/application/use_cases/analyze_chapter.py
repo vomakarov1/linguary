@@ -87,6 +87,7 @@ from linguary.application.context_builder import (
     source_text_for_model,
 )
 from linguary.application.errors import ApplicationError
+from linguary.application.layout.notes import vocabulary_dedup_key
 from linguary.application.reader_text import (
     prepare_analysis_payload,
     record_reader_warnings,
@@ -160,6 +161,26 @@ _MAX_FRAGMENT_FINDINGS_INSTRUCTIONS_BYTES = 4_000
 _MAX_LAST_SCENE_VISUAL_FACTS = 8
 _MAX_REPAIR_ASSISTANT_BYTES = 20_000
 _MAX_REPAIR_TOTAL_BYTES = 65_000
+DEFAULT_MAX_NARRATIVE_FRAGMENT_CHARS = 28_000
+DEFAULT_MAX_NARRATIVE_FRAGMENT_WEIGHT = 36_000
+DEFAULT_MAX_PEDAGOGICAL_FRAGMENT_WEIGHT = 32_000
+DEFAULT_MAX_PRIOR_GLOSSED_LEMMAS = 120
+_A2_RELATIVE_PROGRESS_MIN_STORY_WORDS = 15_000
+
+
+def _cumulative_source_texts_up_to(
+    section_blocks: Sequence[DocumentBlock],
+    fragment_blocks: Sequence[DocumentBlock],
+) -> tuple[str, ...]:
+    if not fragment_blocks:
+        return ()
+    last_id = fragment_blocks[-1].id
+    collected: list[str] = []
+    for block in section_blocks:
+        collected.append(block.text)
+        if block.id == last_id:
+            return tuple(collected)
+    return tuple(block.text for block in fragment_blocks)
 
 
 def _bounded_findings_instructions(
@@ -239,6 +260,7 @@ class AnalyzeChapter:
         sequential_analysis: bool = True,
         max_output_tokens: int | None = 32_768,
         staged_analysis: bool = False,
+        extract_scene_visual_facts: bool = False,
         on_narrative_ready: Callable[[str, str], None] | None = None,
         on_narrative_persisted: Callable[[str, str, str | None], Awaitable[None] | None] | None = None,
     ) -> None:
@@ -256,6 +278,7 @@ class AnalyzeChapter:
         self._sequential_analysis = bool(sequential_analysis)
         self._max_output_tokens = int(max_output_tokens) if max_output_tokens is not None else 32_768
         self._staged_analysis = staged_analysis
+        self._extract_scene_visual_facts = bool(extract_scene_visual_facts)
         self._on_narrative_ready = on_narrative_ready
         self._on_narrative_persisted = on_narrative_persisted
         self._section_finished_events: dict[tuple[str, str], asyncio.Event] = {}
@@ -511,11 +534,13 @@ class AnalyzeChapter:
 
     def _narrative_max_fragment_blocks(self) -> int:
         """Maximum blocks per narrative fragment scaled by output token budget."""
+        if not self._extract_scene_visual_facts:
+            return min(self._max_fragment_blocks, 85, max(35, self._max_output_tokens // 400))
         return min(self._max_fragment_blocks, max(20, self._max_output_tokens // 650))
 
     def _pedagogical_max_fragment_blocks(self) -> int:
         """Maximum blocks per pedagogical fragment scaled by output token budget."""
-        return min(self._max_fragment_blocks, 50, max(40, self._max_output_tokens // 400))
+        return min(self._max_fragment_blocks, 65, max(45, self._max_output_tokens // 380))
 
     async def _run_staged_narrative_pass(
         self, command: AnalyzeChapterCommand, document: CanonicalDocument, section: DocumentSection,
@@ -806,7 +831,11 @@ class AnalyzeChapter:
         usages: list[TokenUsage | None] = [narrative_usage]
         await self._wait_for_previous_story_section(command, document, section)
         cumulative_words = _cumulative_words_before(document, section)
-        prior_chapter_topics = self._load_prior_chapter_topics(command, document, section)
+        total_story_words = _total_story_words(document)
+        book_progress = _book_progress(cumulative_words, total_story_words)
+        prior_chapter_topics, prior_glossed_lemmas = self._load_prior_chapter_context(
+            command, document, section
+        )
         pedagogical_known_names = _a2_vocab_known_names_with_narrative(
             _a2_vocab_known_names_from_glossary(
                 accumulated,
@@ -824,7 +853,9 @@ class AnalyzeChapter:
             model_dependencies=_pass_model_dependencies(dependencies, AnalysisPassKind.PEDAGOGICAL),
             max_fragment_blocks=self._pedagogical_max_fragment_blocks(),
             cumulative_words_before=cumulative_words,
-            prior_chapter_topics=prior_chapter_topics)
+            total_story_words=total_story_words,
+            prior_chapter_topics=prior_chapter_topics,
+            prior_glossed_lemmas=prior_glossed_lemmas)
         cached_pedagogical = self._cached_pass(command, AnalysisPassKind.PEDAGOGICAL, pedagogical_hash)
         if cached_pedagogical is None:
             parts, count, usage = await self._run_staged_fragments(
@@ -833,8 +864,11 @@ class AnalyzeChapter:
                 chapter_input_sha=pedagogical_hash,
                 expected_conditions_id=expected_conditions_id,
                 cumulative_words_before=cumulative_words,
+                total_story_words=total_story_words,
+                book_progress=book_progress,
                 known_names=pedagogical_known_names,
-                prior_chapter_topics=prior_chapter_topics)
+                prior_chapter_topics=prior_chapter_topics,
+                prior_glossed_lemmas=prior_glossed_lemmas)
             attempts += count
             usages.append(usage)
             try:
@@ -855,8 +889,11 @@ class AnalyzeChapter:
                                                  accumulated, user_decisions,
                                                  concepts=concepts,
                                                  cumulative_words_before=cumulative_words,
+                                                 total_story_words=total_story_words,
+                                                 book_progress=book_progress,
                                                  known_names=pedagogical_known_names,
-                                                 prior_chapter_topics=prior_chapter_topics)
+                                                 prior_chapter_topics=prior_chapter_topics,
+                                                 prior_glossed_lemmas=prior_glossed_lemmas)
             except (AnalysisMergeError, DomainError, ResultValidationError):
                 self._clear_fragment_passes(
                     command.book_id, command.section_id, AnalysisPassKind.PEDAGOGICAL
@@ -876,8 +913,11 @@ class AnalyzeChapter:
                                              accumulated, user_decisions,
                                              concepts=concepts,
                                              cumulative_words_before=cumulative_words,
+                                             total_story_words=total_story_words,
+                                             book_progress=book_progress,
                                              known_names=pedagogical_known_names,
-                                             prior_chapter_topics=prior_chapter_topics)
+                                             prior_chapter_topics=prior_chapter_topics,
+                                             prior_glossed_lemmas=prior_glossed_lemmas)
         return analysis, attempts, _total_usage(usages)
 
     def _assemble_staged(
@@ -887,8 +927,11 @@ class AnalyzeChapter:
         *,
         concepts: Sequence[TermConcept] = (),
         cumulative_words_before: int = 0,
+        total_story_words: int = 0,
+        book_progress: float = 0.0,
         known_names: Sequence[str] = (),
         prior_chapter_topics: Sequence[str] = (),
+        prior_glossed_lemmas: Sequence[str] = (),
     ) -> ChapterAnalysis:
         blocks = textual_blocks(section)
         context = self._context_builder.for_chapter_pedagogical_analysis(document, section,
@@ -898,7 +941,9 @@ class AnalyzeChapter:
             accumulated_candidates=accumulated,
             user_decisions=user_decisions,
             cumulative_words_before=cumulative_words_before,
-            prior_chapter_topics=prior_chapter_topics)
+            total_story_words=total_story_words,
+            prior_chapter_topics=prior_chapter_topics,
+            prior_glossed_lemmas=prior_glossed_lemmas)
         # Both saved DTOs use stable references scoped to this chapter.
         context = replace(context, block_ids_by_alias={b.id: b.id for b in blocks},
             visible_texts_by_alias={b.id: source_text_for_model(b) for b in blocks},
@@ -919,13 +964,18 @@ class AnalyzeChapter:
             )
         )
         pedagogical = self._normalize_a2_dialogue(
-            pedagogical, blocks, context.block_ids_by_alias, known_names=resolved_known_names,
+            pedagogical,
+            blocks,
+            context.block_ids_by_alias,
+            known_names=resolved_known_names,
+            book_progress=book_progress,
         )
         if self._is_a2_reader():
             validate_a2_summary(pedagogical.reader_chapter_summary or '',
                 source_texts=tuple(b.text for b in blocks), source_language=document.source_language,
                 language_detector=self._language_detector,
-                narrative_summary=narrative.chapter_summary)
+                narrative_summary=narrative.chapter_summary,
+                known_names=resolved_known_names)
         mandatory_facts = glossary_context_constraints((*concepts, *user_decisions))
         payload = combine_staged_analysis_responses(
             narrative,
@@ -983,6 +1033,7 @@ class AnalyzeChapter:
         block_ids_by_alias,
         *,
         known_names: Sequence[str] = (),
+        book_progress: float = 0.0,
     ):
         if not isinstance(payload, (ChapterAnalysisResponse, PedagogicalAnalysisResponse)):
             return payload
@@ -993,6 +1044,7 @@ class AnalyzeChapter:
             reader_level=getattr(self._context_builder, '_reader_level', None),
             english_help=bool(self._context_builder._english_help),
             known_names=known_names,
+            book_progress=book_progress,
         )
 
     async def _run_staged_fragments(
@@ -1002,25 +1054,38 @@ class AnalyzeChapter:
         narrative: NarrativeAnalysisResponse | None = None, facts: Sequence[ContextFact] = (),
         chapter_input_sha: str | None = None, expected_conditions_id: str | None = None,
         cumulative_words_before: int = 0,
+        total_story_words: int = 0,
+        book_progress: float = 0.0,
         known_names: Sequence[str] = (),
         prior_chapter_topics: Sequence[str] = (),
+        prior_glossed_lemmas: Sequence[str] = (),
     ) -> tuple[list, int, TokenUsage | None]:
         is_narrative = pass_kind is AnalysisPassKind.NARRATIVE
+        section_blocks = textual_blocks(section)
         if is_narrative:
-            fragments = plan_fragments(
-                textual_blocks(section),
-                max_blocks=self._narrative_max_fragment_blocks(),
-                max_chars=DEFAULT_MAX_FRAGMENT_CHARS,
-                block_overhead=450,
-                max_weight=DEFAULT_MAX_FRAGMENT_WEIGHT,
-            )
+            if not self._extract_scene_visual_facts:
+                fragments = plan_fragments(
+                    section_blocks,
+                    max_blocks=self._narrative_max_fragment_blocks(),
+                    max_chars=DEFAULT_MAX_NARRATIVE_FRAGMENT_CHARS,
+                    block_overhead=220,
+                    max_weight=DEFAULT_MAX_NARRATIVE_FRAGMENT_WEIGHT,
+                )
+            else:
+                fragments = plan_fragments(
+                    section_blocks,
+                    max_blocks=self._narrative_max_fragment_blocks(),
+                    max_chars=DEFAULT_MAX_FRAGMENT_CHARS,
+                    block_overhead=450,
+                    max_weight=DEFAULT_MAX_FRAGMENT_WEIGHT,
+                )
         else:
             fragments = plan_fragments(
-                textual_blocks(section),
+                section_blocks,
                 max_blocks=self._pedagogical_max_fragment_blocks(),
                 max_chars=DEFAULT_MAX_FRAGMENT_CHARS,
-                block_overhead=280,
-                max_weight=DEFAULT_MAX_FRAGMENT_WEIGHT,
+                block_overhead=240,
+                max_weight=DEFAULT_MAX_PEDAGOGICAL_FRAGMENT_WEIGHT,
             )
         saved_fragment_passes: tuple[AnalysisPassResult, ...] = ()
         with self._unit_of_work.transaction() as tx:
@@ -1087,17 +1152,20 @@ class AnalyzeChapter:
                     last_scene = next((s[-1] for _, s, _ in reversed(parts) if s), None)
                     scene_line: str | None = None
                     if last_scene is not None:
+                        scene_payload: dict[str, Any] = dict(
+                            summary=last_scene.summary,
+                            location=last_scene.location,
+                            participants=list(last_scene.participants),
+                        )
+                        if last_scene.visual_facts:
+                            scene_payload["visual_facts"] = [
+                                dict(quote=f.anchor.quote, subject=f.subject, detail=f.detail)
+                                for f in last_scene.visual_facts[-_MAX_LAST_SCENE_VISUAL_FACTS:]
+                            ]
+                        if last_scene.visual_assumptions:
+                            scene_payload["visual_assumptions"] = list(last_scene.visual_assumptions)
                         scene_info = json.dumps(
-                            dict(
-                                summary=last_scene.summary,
-                                location=last_scene.location,
-                                participants=list(last_scene.participants),
-                                visual_facts=[
-                                    dict(quote=f.anchor.quote, subject=f.subject, detail=f.detail)
-                                    for f in last_scene.visual_facts[-_MAX_LAST_SCENE_VISUAL_FACTS:]
-                                ],
-                                visual_assumptions=list(last_scene.visual_assumptions),
-                            ),
+                            scene_payload,
                             ensure_ascii=False,
                             sort_keys=True,
                         )
@@ -1123,8 +1191,10 @@ class AnalyzeChapter:
                     fragment=fragment if total > 1 else None, fragment_count=total,
                     before_you_read_limit=byr_quota, language_notes_limit=note_quota,
                     cumulative_words_before=cumulative_words_before,
+                    total_story_words=total_story_words,
                     prior_explained_topics=prior_topics,
-                    prior_chapter_topics=prior_chapter_topics)
+                    prior_chapter_topics=prior_chapter_topics,
+                    prior_glossed_lemmas=prior_glossed_lemmas)
                 if parts:
                     previous_summary = (
                         select_staged_a2_summary(
@@ -1238,10 +1308,16 @@ class AnalyzeChapter:
                 combined = combine_staged_analysis_responses(
                     NarrativeAnalysisResponse(narrative.translation_instructions, narrative.chapter_summary), payload)
                 if self._is_a2_reader():
-                    validate_a2_summary(payload.reader_chapter_summary or '',
-                        source_texts=tuple(b.text for b in _fragment.blocks), source_language=document.source_language,
+                    validate_a2_summary(
+                        payload.reader_chapter_summary or '',
+                        source_texts=_cumulative_source_texts_up_to(
+                            section_blocks, _fragment.blocks
+                        ),
+                        source_language=document.source_language,
                         language_detector=self._language_detector,
-                        narrative_summary=narrative.chapter_summary)
+                        narrative_summary=narrative.chapter_summary,
+                        known_names=ped_known_names or _fragment_known_names,
+                    )
                 _ensure_plan_covers_chapter(combined, _context)
                 resolved_plan = self._validate_pedagogical(combined, _context, _fragment.blocks)
                 # The first fragment has no prior parts, but segment indexes are still rejected here.
@@ -1320,6 +1396,7 @@ class AnalyzeChapter:
                             fragment.blocks,
                             context.block_ids_by_alias,
                             known_names=ped_known_names,
+                            book_progress=book_progress,
                         )
                     cache_hit_result = validate(cached_payload, from_cache=True)
                 except (
@@ -1352,6 +1429,7 @@ class AnalyzeChapter:
                         blocks=fragment.blocks,
                         normalize_dialogue=not is_narrative,
                         known_names=ped_known_names,
+                        book_progress=book_progress,
                     )
                 except (LLMResponseFormatError, LLMContextCapacityError) as error:
                     is_trunc = isinstance(error, LLMResponseFormatError) and error.truncated
@@ -1414,6 +1492,7 @@ class AnalyzeChapter:
         blocks: Sequence[DocumentBlock] = (),
         normalize_dialogue: bool = False,
         known_names: Sequence[str] = (),
+        book_progress: float = 0.0,
     ) -> tuple[NarrativeAnalysisResponse | PedagogicalAnalysisResponse, ResolutionT, int, TokenUsage | None]:
         request, attempts, usages = context.request, 0, []
         while True:
@@ -1435,6 +1514,7 @@ class AnalyzeChapter:
                             blocks,
                             context.block_ids_by_alias,
                             known_names=known_names,
+                            book_progress=book_progress,
                         ))
                     normalized_payload, resolved = validate(response.payload)
                     response = replace(response, payload=normalized_payload)
@@ -1678,12 +1758,17 @@ class AnalyzeChapter:
             user_decisions,
             (*nonbinding_suggestions, *(concepts or ())),
         )
+        book_progress = _book_progress(
+            _cumulative_words_before(document, section),
+            _total_story_words(document),
+        )
         payload, attempts, usage = await self._request_analysis(
             context,
             blocks=blocks,
             source_language=document.source_language,
             concepts=concepts,
             known_names=known_names,
+            book_progress=book_progress,
         )
         analysis = self._to_analysis(
             payload,
@@ -1717,6 +1802,7 @@ class AnalyzeChapter:
         analysed: list[FragmentAnalysis] = []
         attempts = 0
         usages: list[TokenUsage | None] = []
+        section_blocks = textual_blocks(section)
         queue: list[ChapterFragment] = list(fragments)
         base_notes = self._context_builder._language_notes_per_chapter
         logger.info(
@@ -1731,6 +1817,10 @@ class AnalyzeChapter:
             accumulated,
             user_decisions,
             (*nonbinding_suggestions, *(concepts or ())),
+        )
+        book_progress = _book_progress(
+            _cumulative_words_before(document, section),
+            _total_story_words(document),
         )
         while queue:
             fragment = queue.pop(0)
@@ -1798,6 +1888,10 @@ class AnalyzeChapter:
                     source_language=document.source_language,
                     concepts=concepts,
                     known_names=fragment_known_names,
+                    book_progress=book_progress,
+                    summary_source_texts=_cumulative_source_texts_up_to(
+                        section_blocks, fragment.blocks
+                    ),
                 )
             except LLMResponseFormatError as error:
                 if error.truncated and len(fragment.blocks) > 1:
@@ -1890,6 +1984,31 @@ class AnalyzeChapter:
             seed_active = bool(self._seed_first_chapter)
         return parallel_batch, seed_active
 
+    def _load_prior_chapter_context(
+        self,
+        command: AnalyzeChapterCommand,
+        document: CanonicalDocument,
+        section: DocumentSection,
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        with self._unit_of_work.transaction() as transaction:
+            analyses = transaction.analyses.list_for_book(command.book_id)
+            parallel_batch, seed_active = self._parallel_batch_and_seed(transaction, command)
+        topics = _prior_chapter_topics(
+            document,
+            section,
+            analyses,
+            parallel_batch=parallel_batch,
+            seed_active=seed_active,
+        )
+        lemmas = _prior_glossed_lemmas(
+            document,
+            section,
+            analyses,
+            parallel_batch=parallel_batch,
+            seed_active=seed_active,
+        )
+        return topics, lemmas
+
     def _load_prior_chapter_topics(
         self,
         command: AnalyzeChapterCommand,
@@ -1981,6 +2100,8 @@ class AnalyzeChapter:
         concepts: Sequence[TermConcept] | None = None,
         part_divider: bool = False,
         known_names: Sequence[str] = (),
+        book_progress: float = 0.0,
+        summary_source_texts: tuple[str, ...] | None = None,
     ) -> tuple[ChapterAnalysisResponse, int, TokenUsage | None]:
         """Executes model call with retries per policy (ALG-05).
 
@@ -2048,13 +2169,19 @@ class AnalyzeChapter:
                             blocks,
                             context.block_ids_by_alias,
                             known_names=response_known_names,
+                            book_progress=book_progress,
                         ))
                         if self._context_builder._reader_level == "a2":
                             validate_a2_summary(
                                 response.payload.chapter_summary,
-                                source_texts=tuple(block.text for block in blocks),
+                                source_texts=(
+                                    summary_source_texts
+                                    if summary_source_texts is not None
+                                    else tuple(block.text for block in blocks)
+                                ),
                                 source_language=source_language,
                                 language_detector=self._language_detector,
+                                known_names=response_known_names,
                             )
                         if request.contract_version in {3, 5}:
                             record_reader_warnings(self._unit_of_work, response,
@@ -3107,6 +3234,24 @@ def _cumulative_words_before(
     return total
 
 
+def _total_story_words(document: CanonicalDocument) -> int:
+    """Total words across all story/content sections of `document`."""
+    total = 0
+    for other in getattr(document, "ordered_sections", document.sections):
+        if not _is_content_section(document, other):
+            continue
+        for block in textual_blocks(other):
+            total += len(_WORD_TOKEN_RE.findall(block.text))
+    return total
+
+
+def _book_progress(cumulative_words_before: int, total_story_words: int) -> float:
+    """Relative book reading progress in [0.0, 1.0], or 0.0 for short books (< 15,000 story words)."""
+    if total_story_words < _A2_RELATIVE_PROGRESS_MIN_STORY_WORDS:
+        return 0.0
+    return max(0.0, min(1.0, max(0, cumulative_words_before) / total_story_words))
+
+
 def _known_names_from_glossary(
     accumulated: Sequence[GlossaryCandidate],
     user_decisions: Sequence[TermConcept],
@@ -3253,6 +3398,65 @@ def _prior_chapter_topics(
             kept_by_chapter.append(chosen)
     kept_by_chapter.reverse()
     return tuple(topic for chapter_topics in kept_by_chapter for topic in chapter_topics)
+
+
+def _prior_glossed_lemmas(
+    document: CanonicalDocument,
+    section: DocumentSection,
+    analyses: Sequence[ChapterAnalysis],
+    *,
+    parallel_batch: bool,
+    seed_active: bool,
+    max_lemmas: int = DEFAULT_MAX_PRIOR_GLOSSED_LEMMAS,
+) -> tuple[str, ...]:
+    """Collect deduplicated vocabulary lemmas from ALL earlier story chapters ranked by frequency and recency."""
+    ordered_sections = getattr(document, "ordered_sections", document.sections)
+    if parallel_batch:
+        if not seed_active:
+            return ()
+        seed_section = _first_content_section(document)
+        if seed_section is None or seed_section.order >= section.order:
+            return ()
+        eligible_sections = (seed_section,)
+    else:
+        eligible_sections = tuple(
+            other
+            for other in ordered_sections
+            if other.order < section.order and _is_content_section(document, other)
+        )
+    if not eligible_sections:
+        return ()
+    analyses_by_section = {analysis.section_id: analysis for analysis in analyses}
+    counts: dict[str, int] = {}
+    last_order: dict[str, int] = {}
+    for other in eligible_sections:
+        analysis = analyses_by_section.get(other.id)
+        if analysis is None:
+            continue
+        chapter_lemmas: list[str] = []
+        for entry in analysis.before_you_read:
+            key = vocabulary_dedup_key(entry.expression)
+            if key:
+                chapter_lemmas.append(key)
+        plan = analysis.content_plan
+        if plan is not None:
+            for difficulty in plan.difficulties:
+                if difficulty.kind != "vocabulary":
+                    continue
+                for anchor in difficulty.anchors:
+                    key = vocabulary_dedup_key(anchor.quote)
+                    if key:
+                        chapter_lemmas.append(key)
+        for key in chapter_lemmas:
+            counts[key] = counts.get(key, 0) + 1
+            last_order[key] = other.order
+    ranked = sorted(
+        counts,
+        key=lambda lemma: (-counts[lemma], -last_order[lemma], lemma),
+    )
+    if max_lemmas > 0 and len(ranked) > max_lemmas:
+        ranked = ranked[:max_lemmas]
+    return tuple(ranked)
 
 
 def _has_meaningful_part_title(

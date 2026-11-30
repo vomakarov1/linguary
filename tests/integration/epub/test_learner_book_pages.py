@@ -69,7 +69,9 @@ def test_legend_and_ipa_key_in_spine_and_nav(tmp_path: Path) -> None:
     ).endswith("ipa-key.xhtml#ipa-key")
     # Bidirectional link: ipa-key.xhtml -> pronunciation-sources.xhtml + linear="no" on sources spine itemref.
     ipa_root = _document(path, "ipa-key.xhtml")
-    assert "Произношение." in "".join(ipa_root.itertext())
+    ipa_text = "".join(ipa_root.itertext())
+    assert "Произношение:" in ipa_text
+    assert "Курсивная подчёркнутая цифра" in ipa_text
     assert _one_link(ipa_root, "Источники транскрипций и лицензии").get(
         "href", ""
     ).endswith("pronunciation-sources.xhtml#pronunciation-sources")
@@ -147,14 +149,17 @@ def test_chapter_front_order(tmp_path: Path) -> None:
         feature_sections=frozenset({"before_you_read", "review"}),
     )
     chapter = _chapter_section(_document(path, "chapter2.xhtml"))
-    assert chapter[0].get("class") == "lg-front"
-    front = chapter[0]
+    assert "lg-unit" in (chapter[0].get("class") or "").split()
+    assert [node.text for node in elements(chapter[0], "h1")] == ["Chapter Two"]
+    assert chapter[1].get("class") == "lg-front"
+    front = chapter[1]
     assert [child.get("class") for child in front] == [
         "linguary-previously",
         "lg-review",
         "linguary-before-you-read",
     ]
     previously, review, before = list(front)
+    assert previously.tag.rpartition("}")[2] == "aside"
     assert _heading(elements(previously, "h2")[0]) == "Previously in Chapter One"
     assert "".join(elements(previously, "p")[0].itertext()) == _SUMMARY
     chapter_text = "".join(chapter.itertext())
@@ -170,7 +175,7 @@ def test_chapter_front_order(tmp_path: Path) -> None:
 
     a2_path = _export(tmp_path, "front-a2", feature_sections=frozenset({"review"}))
     a2_chapter = _chapter_section(_document(a2_path, "chapter2.xhtml"))
-    a2_front = a2_chapter[0]
+    a2_front = a2_chapter[1]
     assert [child.get("class") for child in a2_front] == [
         "linguary-previously",
         "lg-review",
@@ -182,7 +187,7 @@ def test_chapter_front_order(tmp_path: Path) -> None:
         "front-no-review",
         feature_sections=frozenset({"before_you_read"}),
     )
-    hidden_front = _chapter_section(_document(hidden, "chapter2.xhtml"))[0]
+    hidden_front = _chapter_section(_document(hidden, "chapter2.xhtml"))[1]
     assert [child.get("class") for child in hidden_front] == [
         "linguary-previously",
         "linguary-before-you-read",
@@ -274,6 +279,22 @@ def test_wp5_legend_includes_neutral_english_example_when_translation_or_notes_p
     assert verify_exported_epub(path, expected_spine=spine_hrefs(path)) == ()
 
 
+def test_ipa_key_omits_standalone_note_when_no_standalone_ipa(tmp_path: Path) -> None:
+    """A book with `has_ipa=True, has_standalone_ipa=False` omits `_IPA_STANDALONE_NOTE` from `ipa-key.xhtml`."""
+    path = _export(
+        tmp_path,
+        "ipa-no-standalone",
+        has_ipa=True,
+        has_standalone_ipa=False,
+    )
+    ipa_root = _document(path, "ipa-key.xhtml")
+    ipa_text = "".join(ipa_root.itertext())
+    assert "Здесь только знаки, которые встречаются в этой книге." in ipa_text
+    assert "Курсивная подчёркнутая цифра" not in ipa_text
+    assert "Произношение:" not in ipa_text
+    assert verify_exported_epub(path, expected_spine=spine_hrefs(path)) == ()
+
+
 def row_tag(node) -> str:
     return node.tag.rpartition("}")[2]
 
@@ -288,6 +309,8 @@ def _export(
     feature_sections: frozenset[str] = frozenset({"before_you_read"}),
     has_translation: bool = False,
     has_notes: bool = False,
+    has_ipa: bool = True,
+    has_standalone_ipa: bool = True,
 ) -> Path:
     """Import a small book and export it with an explicit layout."""
     source = build_epub(
@@ -421,7 +444,14 @@ def _export(
         ipa_key=_IPA if ipa_key is None else ipa_key,
         who_is_who=book_who if who is None else who,
         features=LayoutFeatures(
-            has_translation, has_notes, frozenset(), False, False, False, feature_sections
+            has_translation,
+            has_notes,
+            frozenset(),
+            has_ipa,
+            False,
+            False,
+            feature_sections,
+            has_standalone_ipa=has_standalone_ipa,
         ),
     )
     target = tmp_path / f"{name}.epub"
@@ -490,14 +520,21 @@ def _index(hrefs: tuple[str, ...], suffix: str) -> int:
     return next(index for index, href in enumerate(hrefs) if href.endswith(suffix))
 
 
-def _toc(path: Path) -> list[str]:
+def _toc_nav(path: Path):
     nav = documents_of(path)["OEBPS/nav.xhtml"]
-    return [node.get("href", "") for node in elements(nav, "a")]
+    return next(
+        node
+        for node in elements(nav, "nav")
+        if "toc" in (node.get(_EPUB_TYPE) or "").split()
+    )
+
+
+def _toc(path: Path) -> list[str]:
+    return [node.get("href", "") for node in elements(_toc_nav(path), "a")]
 
 
 def _toc_titles(path: Path) -> str:
-    nav = documents_of(path)["OEBPS/nav.xhtml"]
-    return "".join("".join(node.itertext()) for node in elements(nav, "a"))
+    return "".join("".join(node.itertext()) for node in elements(_toc_nav(path), "a"))
 
 
 def _one_link(root, text: str):

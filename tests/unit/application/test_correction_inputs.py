@@ -3042,6 +3042,7 @@ def test_chunk_correction_blocks_uses_per_block_byte_budget_for_propose_and_revi
         DEFAULT_CORRECTION_MAX_REQUEST_BYTES,
         _chunk_correction_blocks,
     )
+    assert DEFAULT_CORRECTION_MAX_REQUEST_BYTES == 95_000
     from linguary.domain import ChapterAnalysis, TreatmentPlan
     from linguary.domain.content_plan import (
         ContentPlan,

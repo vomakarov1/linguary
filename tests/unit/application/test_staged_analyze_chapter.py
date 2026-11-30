@@ -109,7 +109,7 @@ async def test_second_pass_failure_preserves_first_pass_and_new_use_case_skips_i
 async def test_reader_settings_recompute_only_pedagogy(stored_book, level, help, notes):
     _, uow, _ = stored_book
     await scenario(uow, FakeLLMClient([narrative(), pedagogical()]))(COMMAND)
-    summary = 'Holmes opens the door.' if level == 'a2' else None
+    summary = 'Holmes opened the door.' if level == 'a2' else None
     client = FakeLLMClient([pedagogical(summary=summary)])
     result = await scenario(uow, client, context=builder(level, help=help, notes=notes))(COMMAND)
     assert [r.stage for r in client.requests] == [PEDAGOGICAL]
@@ -230,10 +230,10 @@ async def test_pedagogical_invalid_quotes_and_channels_preserve_narrative(stored
 
 async def test_a2_retries_reader_summary_without_repeating_narrative(stored_book):
     _, uow, _ = stored_book
-    summary = 'Holmes opens the door.'
+    summary = 'Holmes opened the door.'
     client = FakeLLMClient([
         narrative(),
-        pedagogical(summary='Holmes opens the door.\n\nХолмс открывает дверь.'),
+        pedagogical(summary='Holmes opened the door.\n\nХолмс открыл дверь.'),
         pedagogical(summary=summary),
     ])
     result = await scenario(uow, client, context=builder('a2'), attempts=2)(COMMAND)
@@ -244,7 +244,7 @@ async def test_a2_retries_reader_summary_without_repeating_narrative(stored_book
 
 async def test_a2_staged_rejects_two_paragraph_summary_even_with_old_template_text(stored_book):
     _, uow, _ = stored_book
-    legacy_summary = 'Holmes opens the door.\n\nХолмс открывает дверь.'
+    legacy_summary = 'Holmes opened the door.\n\nХолмс открыл дверь.'
     templates = dict(snapshot_prompt_templates(
         source_language='en', target_language='ru', reader_level='a2', profile='content-plan-v3',
     ))
@@ -258,11 +258,11 @@ async def test_a2_staged_rejects_two_paragraph_summary_even_with_old_template_te
     client = FakeLLMClient([
         narrative(),
         pedagogical(summary=legacy_summary),
-        pedagogical(summary='Holmes opens the door.'),
+        pedagogical(summary='Holmes opened the door.'),
     ])
     result = await scenario(uow, client, context=ctx_builder, attempts=2)(COMMAND)
     assert [r.stage for r in client.requests] == [NARRATIVE, PEDAGOGICAL, PEDAGOGICAL]
-    assert result.analysis.chapter_summary == 'Holmes opens the door.'
+    assert result.analysis.chapter_summary == 'Holmes opened the door.'
 
 
 async def test_notes_only_sections_require_empty_scenes(stored_book):
@@ -421,7 +421,7 @@ async def test_real_reanalyze_with_own_glossary_suggestion_reuses_narrative(tmp_
                 variants=(TermVariant('own-suggestion', 'ru', 'Холмс'),)))
         fresh = choose(BOOK_ID, action='reanalyze', expected_revision=1,
                        settings_revision=0, confirmed=True, reader_level=level, english_help=help)
-        summary = 'Holmes opens the door.' if level == 'a2' else None
+        summary = 'Holmes opened the door.' if level == 'a2' else None
         client = FakeLLMClient([pedagogical(summary=summary)])
         result = await scenario(app.unit_of_work, client, context=pinned_context(fresh))(COMMAND)
         assert [r.stage for r in client.requests] == [PEDAGOGICAL]
@@ -448,8 +448,8 @@ async def test_service_markers_are_rejected_before_pass_is_saved(stored_book, pa
         bad['chapter_summary'] = 'Holmes opens [b1].'
         replies = [FakeReply.of_payload(bad), narrative(), pedagogical()]
     else:
-        replies = [narrative(), pedagogical(summary='Holmes opens [b1].'),
-                   pedagogical(summary='Holmes opens the door.')]
+        replies = [narrative(), pedagogical(summary='Holmes opened [b1].'),
+                   pedagogical(summary='Holmes opened the door.')]
     client = FakeLLMClient(replies)
     await scenario(uow, client, context=builder('a2') if pass_kind == PEDAGOGICAL else builder(),
                    attempts=2)(COMMAND)
@@ -1168,8 +1168,8 @@ async def test_pedagogical_pass_receives_current_chapter_narrative_glossary_and_
     raw_2 = json.loads(narrative(('b1',)).content)
     raw_2['chapter_summary'] = 'Holmes waits on Baker Street and Watson arrives.'
 
-    summary_1 = 'Holmes waits on Baker Street.'
-    summary_2 = 'Holmes waits on Baker Street and Watson arrives.'
+    summary_1 = 'Holmes waited on Baker Street.'
+    summary_2 = 'Holmes waited on Baker Street and Watson arrived.'
     client = FakeLLMClient([
         FakeReply.of_payload(raw_1),
         FakeReply.of_payload(raw_2),
@@ -1354,7 +1354,7 @@ async def test_description_kept_for_person_and_place_only(stored_book):
     }
 
 
-A2_SUMMARY = 'A speaker asks for a small box.'
+A2_SUMMARY = 'A speaker asked for a small box.'
 _LONG_QUOTE = '“Please bring the small red wooden box from the front hall to the kitchen table before noon.”'
 _LONG_CRATE = '“Please carry the small red wooden crate from the front hall to the kitchen table before noon.”'
 
@@ -3708,11 +3708,11 @@ async def test_staged_a2_fragmented_chapter_keeps_full_summary_when_last_fragmen
         ))
 
     full_a2 = (
-        'Nick and Allie wake up in Everlost, meet Lief in the forest, '
-        'and walk to the Twin Towers where Mary lives.'
+        'Nick and Allie woke up in Everlost, met Lief in the forest, '
+        'and walked to the Twin Towers where Mary lived.'
     )
-    short_frag2 = 'They meet Lief in the forest.'
-    short_frag3 = 'Mary lives in the Twin Towers.'
+    short_frag2 = 'They met Lief in the forest.'
+    short_frag3 = 'Mary lived in the Twin Towers.'
 
     client = FakeLLMClient([
         nar_reply('Nick wakes up in Everlost.', 'Ник просыпается в Эверлосте.', ['Nick']),
@@ -4117,7 +4117,7 @@ async def test_staged_analysis_rejects_non_target_scene_summary_and_passes_prior
         on_topic_ped = pedagogical(
             ('b1',),
             treatment_plan=[dict(source_block_id='b1', treatment='TRANSLATE')],
-            summary='Holmes walks across a quiet bridge in London.',
+            summary='Holmes walked across a quiet bridge in London.',
         )
 
         client = FakeLLMClient([bad_lang_narrative, good_narrative, off_topic_ped, on_topic_ped])
@@ -4378,7 +4378,7 @@ def test_prior_chapter_topics_bounds_window_and_cap_and_handles_parallel_seed_mo
 
 
 async def test_narrative_and_pedagogical_use_separate_fragment_budgets(stored_book, monkeypatch):
-    """Narrative uses scaled _narrative_max_fragment_blocks() + block_overhead=450; pedagogical uses _pedagogical_max_fragment_blocks() + block_overhead=280."""
+    """Narrative scales by extract_scene_visual_facts (False: //400 cap 85 floor 35; True: //650 floor 20); pedagogical uses cap 65 floor 45."""
     _, uow, _ = stored_book
     blocks = tuple(_block(i, f'Sentence number {i} about Holmes.') for i in range(30))
     _store(uow, blocks)
@@ -4408,17 +4408,49 @@ async def test_narrative_and_pedagogical_use_separate_fragment_budgets(stored_bo
 
     monkeypatch.setattr(ctx, 'narrative_input_sha256', spy_sha)
 
-    client = AutoClient()
-    # max_output_tokens=13_000 -> max(20, 13_000 // 650) == 20 < max_fragment_blocks=50.
-    ac = scenario(uow, client, context=ctx, max_fragment_blocks=50, max_output_tokens=13_000)
-    assert ac._narrative_max_fragment_blocks() == 20
-    result = await ac(COMMAND)
-    assert result.analysis.is_complete
+    # 1. extract_scene_visual_facts=True keeps legacy cap: max(20, 13_000 // 650) == 20.
+    client_visual = AutoClient()
+    ac_visual = scenario(
+        uow,
+        client_visual,
+        context=ctx,
+        max_fragment_blocks=50,
+        max_output_tokens=13_000,
+        extract_scene_visual_facts=True,
+    )
+    assert ac_visual._narrative_max_fragment_blocks() == 20
+    result_visual = await ac_visual(COMMAND)
+    assert result_visual.analysis.is_complete
     assert sha_max_blocks == [20]
-    assert len(client.narrative_sizes) == 2
-    assert sum(client.narrative_sizes) == 30
-    assert all(size <= 20 for size in client.narrative_sizes)
-    assert client.pedagogical_sizes == [30]
+    assert len(client_visual.narrative_sizes) == 2
+    assert sum(client_visual.narrative_sizes) == 30
+    assert all(size <= 20 for size in client_visual.narrative_sizes)
+    assert client_visual.pedagogical_sizes == [30]
+
+    # 2. Default extract_scene_visual_facts=False uses larger cap: min(50, 85, max(35, 13_000 // 400)) == 35.
+    sha_max_blocks.clear()
+    with uow.transaction() as tx:
+        tx.analyses.delete_passes_for_book(BOOK_ID)
+    client_default = AutoClient()
+    ac_default = scenario(
+        uow,
+        client_default,
+        context=ctx,
+        max_fragment_blocks=50,
+        max_output_tokens=13_000,
+    )
+    assert ac_default._narrative_max_fragment_blocks() == 35
+    assert (
+        scenario(
+            uow, client_default, context=ctx, max_fragment_blocks=160, max_output_tokens=32_768
+        )._narrative_max_fragment_blocks()
+        == 81
+    )
+    result_default = await ac_default(COMMAND)
+    assert result_default.analysis.is_complete
+    assert sha_max_blocks == [35]
+    assert client_default.narrative_sizes == [30]
+    assert client_default.pedagogical_sizes == [30]
 
 
 async def test_staged_fragment_cache_recovers_split_for_any_fragment_with_stable_header_sha(stored_book):
@@ -4693,7 +4725,7 @@ async def test_staged_a2_normalization_passes_known_names_fresh_cached_and_assem
     # with known_names=('Hagrid', ...), A2 normalization demotes it to READ_AS_IS!
     ped_reply = pedagogical(
         ('b1',),
-        summary='Hagrid watches the boy.',
+        summary='Hagrid watched the boy.',
         treatment_plan=[dict(source_block_id='b1', treatment='TRANSLATE')],
     )
     ctx = builder('a2')
@@ -4786,7 +4818,7 @@ async def test_staged_a2_vocab_known_names_excludes_terms_fictional_concepts_and
     ]
     ped_reply = pedagogical(
         ('b1', 'b2', 'b3'),
-        summary='Allie is here.',
+        summary='Allie was here.',
         treatment_plan=[
             dict(source_block_id='b1', treatment='READ_AS_IS'),
             dict(source_block_id='b2', treatment='READ_AS_IS'),
@@ -4828,7 +4860,7 @@ async def test_staged_a2_vocab_known_names_excludes_terms_fictional_concepts_and
                 model='fake',
                 payload=ChapterAnalysisResponse(
                     translation_instructions='Keep tone.',
-                    chapter_summary='Hagrid is here.',
+                    chapter_summary='Hagrid was here.',
                     glossary_candidates=(
                         GlossaryCandidateResponse(
                             source_text='skinjacker',
@@ -5045,7 +5077,7 @@ async def test_staged_fragment_cache_preserves_v6_name_policy_and_enforces_fresh
 
 
 async def test_pedagogical_max_fragment_blocks_budget_and_balanced_split(stored_book, monkeypatch):
-    """Pedagogical caps max_blocks at <= 50 (floor 40) with block_overhead=280."""
+    """Pedagogical caps max_blocks at <= 65 (floor 45) with block_overhead=240 and max_weight=32_000."""
     _, uow, _ = stored_book
     blocks_121 = tuple(
         _block(
@@ -5081,20 +5113,20 @@ async def test_pedagogical_max_fragment_blocks_budget_and_balanced_split(stored_
 
     client = AutoClient()
     ac_default = scenario(uow, client, context=ctx, max_fragment_blocks=160, max_output_tokens=32_768)
-    assert ac_default._pedagogical_max_fragment_blocks() == 50
-    assert scenario(uow, client, context=ctx, max_fragment_blocks=160, max_output_tokens=10_000)._pedagogical_max_fragment_blocks() == 40
+    assert ac_default._pedagogical_max_fragment_blocks() == 65
+    assert scenario(uow, client, context=ctx, max_fragment_blocks=160, max_output_tokens=10_000)._pedagogical_max_fragment_blocks() == 45
     assert scenario(uow, client, context=ctx, max_fragment_blocks=30, max_output_tokens=32_768)._pedagogical_max_fragment_blocks() == 30
 
     result = await ac_default(COMMAND)
     assert result.analysis.is_complete
-    assert ped_sha_max_blocks == [50]
-    assert client.pedagogical_sizes == [40, 41, 40]
+    assert ped_sha_max_blocks == [65]
+    assert client.pedagogical_sizes == [61, 60]
 
-    # 50 medium blocks (~300 chars each): 50 * (300 + 280) = 29_000 > 26_000 triggers weight split under overhead=280.
+    # 50 longer blocks (~470 chars each): 50 * (470 + 240) = 35_500 > 32_000 triggers weight split under overhead=240.
     blocks_50_long = tuple(
         _block(
             i,
-            f'Block {i + 1}: ' + ('The winding stone corridor echoed softly in the dim candlelight. ' * 4),
+            f'Block {i + 1}: ' + ('The winding stone corridor echoed softly in the dim candlelight. ' * 7),
         )
         for i in range(50)
     )
@@ -5403,7 +5435,7 @@ async def test_a2_vocab_known_names_allie_alias_from_note_and_context_facts(stor
     nar_raw['scenes'][0]['participants'] = ['Alexandra']
     ped_reply = pedagogical(
         ('b1',),
-        summary='Alexandra is here.',
+        summary='Alexandra was here.',
         treatment_plan=[dict(source_block_id='b1', treatment='READ_AS_IS')],
     )
     result = await scenario(
@@ -6635,6 +6667,253 @@ async def test_wp4_pipeline_cache_hit_advances_pipeline_and_orphaned_scope_no_ke
         )
         wave = sequence._section_ids_for_wave(BOOK_ID, finished_task_id=task1.id)
         assert isinstance(wave, list)
+    finally:
+        engine.dispose()
+
+
+async def test_stage3_empty_visual_facts_omitted_from_last_scene(stored_book):
+    """When extract_scene_visual_facts=False and scene has empty visual_facts/visual_assumptions, last_scene omits those keys."""
+    _, uow, _ = stored_book
+    blocks = tuple(_block(i, f'Sentence {i} in the hall.') for i in range(4))
+    _store(uow, blocks)
+
+    client = FakeLLMClient([
+        narrative(('b1', 'b2')),
+        narrative(('b1', 'b2')),
+        pedagogical(('b1', 'b2')),
+        pedagogical(('b1', 'b2')),
+    ])
+    ac = scenario(uow, client, max_fragment_blocks=2, extract_scene_visual_facts=False)
+    result = await ac(COMMAND)
+    assert result.analysis.is_complete
+    second_nar_req = client.requests[1]
+    assert 'Последняя сцена: ' in second_nar_req.input_text
+    assert '"visual_facts"' not in second_nar_req.input_text
+    assert '"visual_assumptions"' not in second_nar_req.input_text
+
+
+async def test_stage3_pedagogical_total_story_words_book_progress_and_prior_glossed_lemmas(tmp_path):
+    """Stage 3: pedagogical gets total_story_words, book_progress reaches _elementary_reply_mode, and prior_glossed_lemmas covers all earlier story chapters."""
+    from linguary.application.use_cases.analyze_chapter import _prior_glossed_lemmas
+    from linguary.domain import BeforeYouReadEntry, ChapterAnalysis, TreatmentPlan
+    from linguary.domain.content_plan import ContentPlan, Difficulty, RequiredPoint, SourceAnchor
+
+    engine = create_database_engine(tmp_path / 'stage3_progress.db')
+    Base.metadata.create_all(engine)
+    uow = SqlAlchemyUnitOfWork.for_engine(engine)
+    try:
+        # 10,000 words in ch1 + 10,000 words in ch3 => ch2 starts at ~50% progress (>= 0.35)!
+        ch1 = make_analysis_section(
+            section_id='section-1',
+            title='Chapter 1',
+            order=0,
+            texts=(' '.join(['story'] * 10_000),),
+        )
+        # 9-word pure-A1 reply: demotes to READ_AS_IS when book_progress >= 0.35!
+        nine_word_reply = '“I want to go home right now,” he said.'
+        ch2 = make_analysis_section(
+            section_id='section-2',
+            title='Chapter 2',
+            order=1,
+            texts=(
+                nine_word_reply,
+                'Harry walked down the quiet corridor toward the door.',
+            ),
+        )
+        ch3 = make_analysis_section(
+            section_id='section-3',
+            title='Chapter 3',
+            order=2,
+            texts=(' '.join(['later'] * 10_000),),
+        )
+        document = make_analysis_document((ch1, ch2, ch3))
+        ch1_block = ch1.ordered_blocks[0]
+        ch1_analysis = ChapterAnalysis.create(
+            id='an-ch1',
+            section_id=ch1.id,
+            treatment_plan=TreatmentPlan.of_treatments(ch1.id, ((ch1_block.id, BlockTreatment.TRANSLATE),)),
+            translation_instructions='Keep tone.',
+            chapter_summary='Harry arrived at school.',
+            expected_block_ids=[ch1_block.id],
+            before_you_read=(BeforeYouReadEntry(expression='cauldrons', explanation='котлы'),),
+            content_plan=ContentPlan(
+                version=3,
+                profile='content-plan-v3',
+                difficulties=(
+                    Difficulty(
+                        id='d-v1',
+                        anchors=(SourceAnchor(ch1_block.id, 0, 8, 'muttered'),),
+                        owner_block_id=ch1_block.id,
+                        kind='vocabulary',
+                        priority='useful',
+                        help_kind='lexical_hint',
+                        required_points=(RequiredPoint('p1', 'бормотал'),),
+                    ),
+                ),
+            ),
+        )
+        with uow.transaction() as tx:
+            tx.books.add(make_book_record())
+            tx.documents.save(document)
+            tx.analyses.save(BOOK_ID, ch1_analysis)
+
+        # Unit test _prior_glossed_lemmas for sequential vs parallel_batch=True, seed_active=False.
+        assert set(
+            _prior_glossed_lemmas(
+                document, ch2, (ch1_analysis,), parallel_batch=False, seed_active=False
+            )
+        ) == {'cauldron', 'mutter'}
+        assert (
+            _prior_glossed_lemmas(
+                document, ch2, (ch1_analysis,), parallel_batch=True, seed_active=False
+            )
+            == ()
+        )
+
+        client = FakeLLMClient([
+            narrative(('b1', 'b2')),
+            pedagogical(
+                ('b1', 'b2'),
+                treatment_plan=[
+                    {'source_block_id': 'b1', 'treatment': 'TRANSLATE'},
+                    {'source_block_id': 'b2', 'treatment': 'TRANSLATE'},
+                ],
+                summary='Harry arrived at school and stayed there.',
+            ),
+        ])
+        ac = scenario(uow, client, context=builder('a2'))
+        result = await ac(AnalyzeChapterCommand(BOOK_ID, 'section-2'))
+        assert result.analysis.is_complete
+
+        ped_req = next(r for r in client.requests if r.stage is PEDAGOGICAL)
+        assert '74–80%' in ped_req.input_text
+        assert '1–10 слов' in ped_req.input_text
+        assert 'Уже разобранная лексика прошлых глав' in ped_req.input_text
+        assert 'cauldron' in ped_req.input_text and 'mutter' in ped_req.input_text
+        # book_progress=0.50 reached _elementary_reply_mode and demoted the 9-word A1 reply to READ_AS_IS!
+        assert result.analysis.treatment_plan.treatment_for(ch2.ordered_blocks[0].id) is BlockTreatment.READ_AS_IS
+    finally:
+        engine.dispose()
+
+
+async def test_stage3_validate_a2_summary_receives_known_names_at_all_three_call_sites(tmp_path, monkeypatch):
+    """Stage 3: known_names is forwarded to validate_a2_summary in _assemble_staged, fragment pedagogical pass, and monolithic _request_analysis."""
+    from linguary.application.use_cases import analyze_chapter as ac_mod
+
+    seen_calls: list[tuple[str, ...]] = []
+    real_validate = ac_mod.validate_a2_summary
+
+    def spy_validate(*args, **kwargs):
+        seen_calls.append(tuple(kwargs.get('known_names', ())))
+        return real_validate(*args, **kwargs)
+
+    monkeypatch.setattr(ac_mod, 'validate_a2_summary', spy_validate)
+
+    engine = create_database_engine(tmp_path / 'stage3_known_names.db')
+    Base.metadata.create_all(engine)
+    uow = SqlAlchemyUnitOfWork.for_engine(engine)
+    try:
+        section = make_analysis_section(
+            section_id='section-1',
+            title='Chapter 1',
+            order=0,
+            texts=(
+                'Hagrid walked into the old hall.',
+                'Dumbledore opened the heavy door.',
+            ),
+        )
+        document = make_analysis_document((section,))
+        with uow.transaction() as tx:
+            tx.books.add(make_book_record())
+            tx.documents.save(document)
+
+        # 1 & 2: Staged path triggers BOTH fragment pedagogical pass validate_a2_summary AND _assemble_staged validate_a2_summary.
+        nar_reply = FakeReply.of_payload(dict(
+            translation_instructions='Сохранять голос автора.',
+            chapter_summary='Hagrid and Dumbledore met in the hall.',
+            glossary_candidates=[
+                dict(
+                    source_text='Dumbledore',
+                    type='person',
+                    suggested_translation='Дамблдор',
+                    confidence=0.95,
+                    model_flagged_review=False,
+                    note='мужской род',
+                    description='Директор школы.',
+                ),
+            ],
+            context_facts=[],
+            scenes=[dict(
+                start_block_id='b1',
+                end_block_id='b2',
+                summary='Встреча в зале.',
+                location='Hall',
+                participants=['Hagrid', 'Dumbledore'],
+                visual_facts=[],
+                visual_assumptions=[],
+            )],
+        ))
+        ped_reply = pedagogical(
+            ('b1', 'b2'),
+            summary='Hagrid and Dumbledore met in the old hall.',
+        )
+        ac_staged = scenario(uow, FakeLLMClient([nar_reply, ped_reply]), context=builder('a2'))
+        res_staged = await ac_staged(COMMAND)
+        assert res_staged.analysis.is_complete
+        assert len(seen_calls) == 2
+        assert all('Dumbledore' in names and 'Hagrid' in names for names in seen_calls)
+
+        # 3: Monolithic path (_request_analysis) forwards response_known_names to validate_a2_summary.
+        seen_calls.clear()
+        mono_reply = FakeReply.of_payload(
+            dict(
+                translation_instructions='Сохранять голос автора.',
+                chapter_summary='Hagrid and Dumbledore met in the old hall.',
+                glossary_candidates=[
+                    dict(
+                        source_text='Dumbledore',
+                        type='person',
+                        suggested_translation='Дамблдор',
+                        confidence=0.95,
+                        model_flagged_review=False,
+                        note='мужской род',
+                        description='Директор школы.',
+                    ),
+                    dict(
+                        source_text='Hagrid',
+                        type='person',
+                        suggested_translation='Хагрид',
+                        confidence=0.95,
+                        model_flagged_review=False,
+                        note='мужской род',
+                        description='Лесничий школы.',
+                    ),
+                ],
+                treatment_plan=[
+                    dict(source_block_id='b1', treatment='READ_AS_IS'),
+                    dict(source_block_id='b2', treatment='READ_AS_IS'),
+                ],
+                before_you_read=[],
+                content_plan=dict(
+                    difficulties=[],
+                    before_you_read_evidence=[],
+                    context_facts=[],
+                ),
+            )
+        )
+        ac_mono = AnalyzeChapter(
+            unit_of_work=uow,
+            llm_client=FakeLLMClient([mono_reply]),
+            language_detector=FakeLanguageDetector(),
+            retry_policy=RetryPolicy(max_attempts=1),
+            glossary_confidence_threshold=0.8,
+            context_builder=builder('a2'),
+            staged_analysis=False,
+        )
+        res_mono = await ac_mono(COMMAND)
+        assert res_mono.analysis.is_complete
+        assert len(seen_calls) == 1
+        assert 'Dumbledore' in seen_calls[0] and 'Hagrid' in seen_calls[0]
     finally:
         engine.dispose()
 

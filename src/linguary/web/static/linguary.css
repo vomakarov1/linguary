@@ -531,12 +531,22 @@ pre code {
   margin-bottom: 1.4em;
 }
 
+.lg-unit.lg-end.lg-unit-compact {
+  margin-bottom: 0.3em;
+}
+
 .lg-poem {
   margin-left: 1.2em;
 }
 
 .lg-unit.lg-end.lg-poem {
   margin-bottom: 0.45em;
+}
+
+.lg-src {
+  hyphens: auto;
+  -webkit-hyphens: auto;
+  -epub-hyphens: auto;
 }
 
 .lg-cont > .lg-src {
@@ -550,8 +560,18 @@ pre code {
   font-size: 0.88em;
   color: inherit;
   hyphens: auto;
+  -webkit-hyphens: auto;
+  -epub-hyphens: auto;
   page-break-before: avoid;
   break-before: avoid;
+}
+
+.lg-tr.lg-heading-tr {
+  margin: 0.25em 0 0;
+  padding-left: 0;
+  border-left: none;
+  font-style: italic;
+  font-size: 0.92em;
 }
 
 .lg-notes {
@@ -560,6 +580,9 @@ pre code {
   padding-left: 1.7em;
   font-size: 0.85em;
   color: inherit;
+  hyphens: auto;
+  -webkit-hyphens: auto;
+  -epub-hyphens: auto;
   page-break-before: avoid;
   break-before: avoid;
 }
@@ -577,8 +600,29 @@ pre code {
   text-indent: 0;
 }
 
+.lg-notes > li.lg-ipa-group {
+  margin-top: 0.25em;
+}
+
+.lg-ipa-item {
+  display: inline;
+}
+
 .center {
   text-align: center;
+  text-indent: 0;
+}
+
+.center .lg-tr,
+.center .lg-notes {
+  text-align: left;
+}
+
+.lg-frontmatter-centered {
+  text-align: center;
+}
+
+.lg-frontmatter-centered .lg-src {
   text-indent: 0;
 }
 
@@ -593,9 +637,12 @@ p.pagebreak {
   line-height: 0;
 }
 
-a.lg-ref {
+a.lg-ref,
+a.lg-ref:link,
+a.lg-ref:visited {
   text-decoration: none;
   color: inherit;
+  -webkit-text-fill-color: currentColor;
 }
 
 a.lg-ref + a.lg-ref {
@@ -603,15 +650,22 @@ a.lg-ref + a.lg-ref {
 }
 
 a.lg-ref-ipa {
-  opacity: 0.72;
   font-style: italic;
 }
 
 a.lg-ref sup,
 .lg-num {
   font-size: 0.7em;
+  font-style: normal;
   vertical-align: super;
   line-height: 0;
+}
+
+a.lg-ref-ipa sup,
+.lg-ipa-group .lg-num {
+  font-style: italic;
+  border-bottom: 0.12em solid currentColor;
+  padding-bottom: 0.06em;
 }
 
 sup.lg-ref-sep {
@@ -631,6 +685,13 @@ sup.lg-ref-sep {
   font-weight: bold;
 }
 
+.lg-ipa {
+  font-family: "Charis SIL", "Doulos SIL", "Gentium Plus", "DejaVu Sans", "Liberation Sans", "Noto Sans", "Segoe UI", "Arial Unicode MS", sans-serif;
+  hyphens: none;
+  -webkit-hyphens: none;
+  -epub-hyphens: none;
+}
+
 .lg-ipa-form {
   font-style: italic;
 }
@@ -639,11 +700,25 @@ sup.lg-ref-sep {
   font-style: italic;
 }
 
+.lg-url {
+  word-break: break-all;
+  overflow-wrap: anywhere;
+  font-family: monospace;
+  font-size: 0.9em;
+}
+
+.lg-license {
+  margin-top: 0.8em;
+  font-size: 0.92em;
+}
+
 .lg-sec {
   margin: 0.4em 0 1.6em;
   font-size: 0.9em;
   color: inherit;
   hyphens: auto;
+  -webkit-hyphens: auto;
+  -epub-hyphens: auto;
 }
 
 .lg-sec h3 {

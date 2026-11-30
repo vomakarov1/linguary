@@ -22,7 +22,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from linguary.domain.book_conditions import thaw
@@ -449,6 +449,7 @@ class ApproveGlossary:
 
 
 _CORRECTION_ROUTE_KEYS = frozenset({"provider", "base_url", "proxy", "route_id"})
+_SUPPORTED_CORRECTION_MODES = frozenset({"full", "flagged_only", "off"})
 
 
 class StartProcessing:
@@ -461,6 +462,7 @@ class StartProcessing:
         glossary_confidence_threshold: float,
         llm_settings_snapshot: LLMSettingsSnapshot,
         correction_snapshot: CorrectionSnapshot | CorrectionSnapshotV2 | None = None,
+        correction_mode: Literal["full", "flagged_only", "off"] = "full",
         glossary_review_min_mentions: int = 5,
         glossary_review_min_chapters: int = 3,
         id_factory: IdFactory | None = None,
@@ -474,11 +476,18 @@ class StartProcessing:
         self._glossary_review_min_mentions = glossary_review_min_mentions
         self._glossary_review_min_chapters = glossary_review_min_chapters
         self._llm_settings_snapshot = llm_settings_snapshot
-        if book_conditions is not None and correction_snapshot is None:
+        normalized_mode = correction_mode.strip().lower() if isinstance(correction_mode, str) else ""
+        if normalized_mode not in _SUPPORTED_CORRECTION_MODES:
+            raise ValueError(f"неподдерживаемый режим коррекции: {correction_mode!r}")
+        self._correction_mode = normalized_mode
+        if self._correction_mode != "off" and book_conditions is not None and correction_snapshot is None:
             from linguary.application.book_conditions import ConditionsError
             raise ConditionsError('correction_policy_unavailable')
-        self._correction_snapshot = (None if correction_snapshot is None else
-            parse_correction_snapshot(correction_snapshot.to_payload()))
+        self._correction_snapshot = (
+            None
+            if self._correction_mode == "off" or correction_snapshot is None
+            else parse_correction_snapshot(correction_snapshot.to_payload())
+        )
         self._id_factory = id_factory or _new_id
 
     def __call__(self, command: StartProcessingCommand) -> ProcessingRun:
@@ -532,8 +541,9 @@ class StartProcessing:
                     'glossary_snapshot': glossary,
                     'glossary_sha256': payload_digest(glossary),
                     'note_numbering': 'story-v1',
+                    'correction_mode': self._correction_mode,
                 }
-                if self._correction_snapshot is not None:
+                if self._correction_mode != "off" and self._correction_snapshot is not None:
                     corr_payload = self._correction_snapshot.to_payload()
                     pinned_route = conditions.payload.get('route')
                     if (

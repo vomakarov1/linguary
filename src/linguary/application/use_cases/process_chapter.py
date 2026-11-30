@@ -40,6 +40,7 @@ from linguary.application.block_processing import (
     complete_processing,
     note_chapter_number,
     note_id_factory,
+    prior_glossed_lemmas_from_analyses,
     run_note_numbering,
     total_usage,
 )
@@ -53,6 +54,7 @@ from linguary.application.translation_compatibility import ensure_legacy_operati
 from linguary.application.translation_policy import LEGACY_TRANSLATION_POLICY
 from linguary.application.task_runner import TaskQueue
 from linguary.application.translation_units import (
+    DEFAULT_MAX_UNIT_BLOCKS,
     DEFAULT_MAX_UNIT_SOURCE_CHARS,
     plan_translation_units,
 )
@@ -141,6 +143,7 @@ class _ChapterWork:
     source_texts: Mapping[str, str] = field(default_factory=dict)
     pronunciation_help_enabled: bool = False
     note_numbering: str = "reading-order"
+    prior_glossed_lemmas: frozenset[str] = field(default_factory=frozenset)
 
     @property
     def target_language(self) -> str:
@@ -168,6 +171,7 @@ class ProcessChapter:
         retry_policy: RetryPolicy,
         validator: TranslationResultValidator,
         max_unit_source_chars: int = DEFAULT_MAX_UNIT_SOURCE_CHARS,
+        max_unit_blocks: int = DEFAULT_MAX_UNIT_BLOCKS,
         max_concurrent_units: int = 1,
         context_builder: ContextBuilder | None = None,
         pronunciation_source: PronunciationSource | None = None,
@@ -188,7 +192,16 @@ class ProcessChapter:
             pronunciation_help_enabled=pronunciation_help_enabled,
             pronunciation_variant=pronunciation_variant,
         )
+        if (
+            isinstance(max_unit_blocks, bool)
+            or not isinstance(max_unit_blocks, int)
+            or max_unit_blocks < 1
+        ):
+            raise ValueError(
+                f"max_unit_blocks must be an integer >= 1, got {max_unit_blocks!r}"
+            )
         self._max_unit_source_chars = max_unit_source_chars
+        self._max_unit_blocks = max_unit_blocks
         self._max_concurrent_units = max(1, max_concurrent_units)
         self._context_builder = context_builder or ContextBuilder()
         self._id_factory = id_factory or _new_id
@@ -230,6 +243,7 @@ class ProcessChapter:
                 work.analysis.treatment_plan,
                 id_factory=self._id_factory,
                 max_source_chars=self._max_unit_source_chars,
+                max_blocks=self._max_unit_blocks,
                 scenes=work.analysis.scenes,
             )
             refs = None
@@ -401,6 +415,7 @@ class ProcessChapter:
             book_candidates=work.book_candidates,
             recovery_child=recovery_child,
             policy_version=root.policy_version,
+            previously_glossed_lemmas=getattr(work, "prior_glossed_lemmas", ()),
         )
         context = replace(
             context,
@@ -629,6 +644,9 @@ class ProcessChapter:
                 for block in section.blocks
             }
             note_numbering = run_note_numbering(tx, run.id)
+            prior_glossed_lemmas = prior_glossed_lemmas_from_analyses(
+                document, section, all_analyses
+            )
         section_block_ids = {block.id for block in section.ordered_blocks}
         return _ChapterWork(
             document=document,
@@ -651,8 +669,8 @@ class ProcessChapter:
             source_texts=source_texts,
             pronunciation_help_enabled=pronunciation_help_enabled,
             note_numbering=note_numbering,
+            prior_glossed_lemmas=prior_glossed_lemmas,
         )
-
 
 
 class ChapterProcessingSequence:

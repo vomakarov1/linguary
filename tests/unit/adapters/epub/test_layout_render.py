@@ -262,7 +262,10 @@ def test_no_fragment_frames_or_part_labels() -> None:
         ("lg-cont", "lg-end", "lg-unit"),
     ]
     assert _classes(units[0]) == {"lg-unit"}
-    assert "".join(_plain(_source(unit)) for unit in units) == text
+    assert [_plain(_source(unit)) for unit in units] == [
+        "First half of the sentence.",
+        "Second half of the sentence.",
+    ]
     serialized = etree.tostring(root, encoding=str)
     assert "linguary-paragraph-fragment" not in serialized
     assert "linguary-fragment-label" not in serialized
@@ -997,7 +1000,7 @@ def test_unnumbered_note_gets_lg_note_plain_class_and_css_rules() -> None:
 
 
 def test_long_unit_class_by_volume_and_sentence_count_and_css_rules() -> None:
-    """WP7: translated units > 450 chars (src+tr+notes) or >= 4 sentences get .lg-unit-long."""
+    """WP7/WP1.2: translated units with visual volume > 450 get .lg-unit-long; short 4-sentence units do not."""
     short_block = _block("One sentence here.", block_id="b-short", order=0)
     untranslated_long = _block(
         "One. Two. Three. Four. " + "Long enough text. " * 30,
@@ -1044,7 +1047,7 @@ def test_long_unit_class_by_volume_and_sentence_count_and_css_rules() -> None:
                     _unit(
                         notes_push_block,
                         translation="Т" * 140,
-                        notes=(_note(1, ("З" * 180,), marker_end=10),),  # 140 + 140 + 180 = 460 > 450
+                        notes=(_note(1, ("З" * 180,), marker_end=10),),  # 140 + 140 + 180 + 40 = 500 > 450
                     ),
                 ),
                 four_sent_block.id: (_unit(four_sent_block, translation="Четыре предложения."),),
@@ -1058,7 +1061,7 @@ def test_long_unit_class_by_volume_and_sentence_count_and_css_rules() -> None:
     assert "lg-unit-long" not in _classes(units[1])
     assert "lg-unit-long" in _classes(units[2])
     assert "lg-unit-long" in _classes(units[3])
-    assert "lg-unit-long" in _classes(units[4])
+    assert "lg-unit-long" not in _classes(units[4])
     assert "lg-unit-long" not in _classes(units[5])
 
     web = (
@@ -1180,9 +1183,13 @@ def test_ipa_form_standalone_ipa_class_label_and_css_rules() -> None:
     assert "to yawn (yawned /jɔːnd/) (UK) — зевать" in "".join(items[0].itertext())
     ipa_forms = [el for el in _elements(items[0], "span") if "lg-ipa-form" in _classes(el)]
     assert len(ipa_forms) == 1 and ipa_forms[0].text == "yawned"
+    assert {"lg-note-plain", "lg-ipa-group"} <= _classes(items[1])
     kinds = [el for el in _elements(items[1], "span") if "lg-kind" in _classes(el)]
-    assert [k.text for k in kinds] == ["Произношение."]
-    assert "Произношение. colonel /ˈkɜːnəl/ (UK)" in "".join(items[1].itertext())
+    assert [k.text for k in kinds] == ["Произношение:"]
+    ipa_items = [el for el in _elements(items[1], "span") if "lg-ipa-item" in _classes(el)]
+    assert len(ipa_items) == 1
+    assert refs[1].get("href") == f"#{ipa_items[0].get('id')}"
+    assert "Произношение: 2 colonel /ˈkɜːnəl/ (UK)" in "".join(items[1].itertext())
 
     web = (
         Path(__file__).resolve().parents[4] / "src" / "linguary" / "web" / "static" / "linguary.css"
@@ -1192,4 +1199,625 @@ def test_ipa_form_standalone_ipa_class_label_and_css_rules() -> None:
         assert "a.lg-ref-ipa" in sheet
         assert "sup.lg-ref-sep" in sheet
         assert ".lg-ipa-form" in sheet
+
+
+def test_standalone_ipa_grouped_and_ordered_before_speaker() -> None:
+    """Multiple standalone IPA collapse into one li.lg-ipa-group before origin='speaker'."""
+    text = "The colonel queued for a draught."
+    block = _block(text)
+    section = DocumentSection(
+        id="sec-1",
+        document_id="book-1",
+        title="Chapter One",
+        order=0,
+        source_resource_path="chapter.xhtml",
+        blocks=(block,),
+    )
+    notes = (
+        NumberedNote(
+            1,
+            LayoutNote(
+                labels=("Произношение.",),
+                term="colonel",
+                ipa="/ˈkɜːnəl/",
+                variant="uk",
+                body=(),
+                marker_end=text.index("colonel") + len("colonel"),
+                origin="pronunciation",
+                difficulty_kinds=(),
+                is_standalone_ipa=True,
+            ),
+        ),
+        NumberedNote(
+            2,
+            LayoutNote(
+                labels=("Произношение.",),
+                term="queued",
+                ipa="/kjuːd/",
+                variant="uk",
+                body=(),
+                marker_end=text.index("queued") + len("queued"),
+                origin="pronunciation",
+                difficulty_kinds=(),
+                is_standalone_ipa=True,
+            ),
+        ),
+        NumberedNote(
+            3,
+            LayoutNote(
+                labels=("Произношение.",),
+                term="draught",
+                ipa="/drɑːft/",
+                variant="uk",
+                body=(),
+                marker_end=text.index("draught") + len("draught"),
+                origin="pronunciation",
+                difficulty_kinds=(),
+                is_standalone_ipa=True,
+            ),
+        ),
+        NumberedNote(
+            None,
+            LayoutNote(
+                labels=(),
+                term=None,
+                ipa=None,
+                variant=None,
+                body=("Говорит Хагрид.",),
+                marker_end=None,
+                origin="speaker",
+                difficulty_kinds=(),
+            ),
+        ),
+    )
+    features = LayoutFeatures(
+        has_translation=False,
+        has_notes=True,
+        labels=frozenset(),
+        has_ipa=True,
+        has_poems=False,
+        has_speakers=True,
+        sections=frozenset(),
+        ipa_variants=frozenset({"uk"}),
+        has_standalone_ipa=True,
+    )
+    layout = BookLayout(
+        chapters={
+            section.id: ChapterLayout(
+                section_id=section.id,
+                number=1,
+                units={block.id: (_unit(block, notes=notes),)},
+                who_is_who=(),
+                review=(),
+            )
+        },
+        legend=(),
+        ipa_key=(),
+        who_is_who=(),
+        features=features,
+    )
+    root = _chapter(block, layout=layout)
+    unit = _units(root)[0]
+    refs = [node for node in _elements(_source(unit), "a") if "lg-ref" in _classes(node)]
+    assert [_elements(ref, "sup")[0].text for ref in refs] == ["1", "2", "3"]
+    assert all("lg-ref-ipa" in _classes(ref) for ref in refs)
+
+    items = _elements(unit, "li")
+    assert len(items) == 2
+    assert {"lg-note-plain", "lg-ipa-group"} <= _classes(items[0])
+    assert "lg-note-plain" in _classes(items[1])
+    assert "lg-ipa-group" not in _classes(items[1])
+    assert "Говорит Хагрид." in "".join(items[1].itertext())
+
+    kinds = [el for el in _elements(items[0], "span") if "lg-kind" in _classes(el)]
+    assert [k.text for k in kinds] == ["Произношение:"]
+    ipa_items = [el for el in _elements(items[0], "span") if "lg-ipa-item" in _classes(el)]
+    assert len(ipa_items) == 3
+    assert [ref.get("href") for ref in refs] == [f"#{el.get('id')}" for el in ipa_items]
+    group_text = "".join(items[0].itertext())
+    assert group_text == "Произношение: 1 colonel /ˈkɜːnəl/; 2 queued /kjuːd/; 3 draught /drɑːft/"
+    assert "(UK)" not in group_text
+
+
+def test_mixed_unit_monotonic_numbers_and_group_order() -> None:
+    """Interleaved regular(1), standalone_ipa(2), regular(3), speaker keeps 1,2,3 in .lg-src and groups notes."""
+    text = "He blurted colonel stuff."
+    block = _block(text)
+    section = DocumentSection(
+        id="sec-1",
+        document_id="book-1",
+        title="Chapter One",
+        order=0,
+        source_resource_path="chapter.xhtml",
+        blocks=(block,),
+    )
+    notes = (
+        NumberedNote(
+            1,
+            LayoutNote(
+                labels=(),
+                term="blurted",
+                ipa=None,
+                variant=None,
+                body=("выпалил",),
+                marker_end=text.index("blurted") + len("blurted"),
+                origin="glossary_hint",
+                difficulty_kinds=(),
+            ),
+        ),
+        NumberedNote(
+            2,
+            LayoutNote(
+                labels=("Произношение.",),
+                term="colonel",
+                ipa="/ˈkɜːnəl/",
+                variant="uk",
+                body=(),
+                marker_end=text.index("colonel") + len("colonel"),
+                origin="pronunciation",
+                difficulty_kinds=(),
+                is_standalone_ipa=True,
+            ),
+        ),
+        NumberedNote(
+            3,
+            LayoutNote(
+                labels=(),
+                term="stuff",
+                ipa=None,
+                variant=None,
+                body=("вещи",),
+                marker_end=text.index("stuff") + len("stuff"),
+                origin="glossary_hint",
+                difficulty_kinds=(),
+            ),
+        ),
+        NumberedNote(
+            None,
+            LayoutNote(
+                labels=(),
+                term=None,
+                ipa=None,
+                variant=None,
+                body=("Говорят близнецы.",),
+                marker_end=None,
+                origin="speaker",
+                difficulty_kinds=(),
+            ),
+        ),
+    )
+    root = _chapter(block, layout=_layout(section, {block.id: (_unit(block, notes=notes),)}))
+    unit = _units(root)[0]
+    refs = [node for node in _elements(_source(unit), "a") if "lg-ref" in _classes(node)]
+    assert [_elements(ref, "sup")[0].text for ref in refs] == ["1", "2", "3"]
+    assert "lg-ref-ipa" not in _classes(refs[0])
+    assert "lg-ref-ipa" in _classes(refs[1])
+    assert "lg-ref-ipa" not in _classes(refs[2])
+
+    items = _elements(unit, "li")
+    assert len(items) == 4
+    assert "blurted" in "".join(items[0].itertext())
+    assert "stuff" in "".join(items[1].itertext())
+    assert "lg-ipa-group" in _classes(items[2])
+    assert "2 colonel /ˈkɜːnəl/" in "".join(items[2].itertext())
+    assert "Говорят близнецы." in "".join(items[3].itertext())
+    assert refs[0].get("href") == f"#{items[0].get('id')}"
+    assert refs[2].get("href") == f"#{items[1].get('id')}"
+    ipa_span = next(el for el in _elements(items[2], "span") if "lg-ipa-item" in _classes(el))
+    assert refs[1].get("href") == f"#{ipa_span.get('id')}"
+
+
+def test_show_ipa_variant_propagates_to_unit_and_both_verse_stanza_branches() -> None:
+    """show_ipa_variant=False hides (UK) in render_unit, 1-line render_verse_stanza, and multi-line chunks."""
+    from linguary.adapters.epub.layout_render import render_unit, render_verse_stanza
+    from linguary.adapters.epub.writer import _SectionState
+
+    line1 = _block("Colonel stood by the gate,", block_id="l1", block_type=BlockType.POEM, order=0)
+    line2 = _block("Queueing long and staying late.", block_id="l2", block_type=BlockType.POEM, order=1)
+    section = DocumentSection(
+        id="sec-1",
+        document_id="book-1",
+        title="Chapter One",
+        order=0,
+        source_resource_path="chapter.xhtml",
+        blocks=(line1, line2),
+    )
+    u1 = _unit(
+        line1,
+        translation="Полковник стоял у ворот,",
+        lines=True,
+        notes=(
+            NumberedNote(
+                1,
+                LayoutNote(
+                    labels=(),
+                    term="colonel",
+                    ipa="/ˈkɜːnəl/",
+                    variant="uk",
+                    body=("полковник",),
+                    marker_end=len("Colonel"),
+                    origin="glossary_hint",
+                    difficulty_kinds=(),
+                ),
+            ),
+        ),
+    )
+    u2 = _unit(
+        line2,
+        translation="В очереди стоял долго.",
+        lines=True,
+        notes=(
+            NumberedNote(
+                1,
+                LayoutNote(
+                    labels=("Произношение.",),
+                    term="Queueing",
+                    ipa="/ˈkjuːɪŋ/",
+                    variant="uk",
+                    body=(),
+                    marker_end=len("Queueing"),
+                    origin="pronunciation",
+                    difficulty_kinds=(),
+                    is_standalone_ipa=True,
+                ),
+            ),
+        ),
+    )
+
+    # 1. render_unit with show_ipa_variant=False vs True
+    host_hide = etree.Element(f"{{{_XHTML}}}div")
+    render_unit(
+        host_hide,
+        line1,
+        u1,
+        state=_SectionState(section=section, href="chapter.xhtml", number=1),
+        source_language="en",
+        target_language="ru",
+        show_ipa_variant=False,
+    )
+    assert "(UK)" not in "".join(host_hide.itertext())
+
+    host_show = etree.Element(f"{{{_XHTML}}}div")
+    render_unit(
+        host_show,
+        line1,
+        u1,
+        state=_SectionState(section=section, href="chapter.xhtml", number=1),
+        source_language="en",
+        target_language="ru",
+        show_ipa_variant=True,
+    )
+    assert "(UK)" in "".join(host_show.itertext())
+
+    # 2. render_verse_stanza len(stanza) == 1
+    host_single = etree.Element(f"{{{_XHTML}}}div")
+    render_verse_stanza(
+        host_single,
+        [(line1, u1)],
+        state=_SectionState(section=section, href="chapter.xhtml", number=1),
+        source_language="en",
+        target_language="ru",
+        show_ipa_variant=False,
+    )
+    assert "(UK)" not in "".join(host_single.itertext())
+
+    # 3. render_verse_stanza multi-line
+    host_multi = etree.Element(f"{{{_XHTML}}}div")
+    render_verse_stanza(
+        host_multi,
+        [(line1, u1), (line2, u2)],
+        state=_SectionState(section=section, href="chapter.xhtml", number=1),
+        source_language="en",
+        target_language="ru",
+        show_ipa_variant=False,
+    )
+    multi_text = "".join(host_multi.itertext())
+    assert "(UK)" not in multi_text
+    assert "/ˈkɜːnəl/" in multi_text
+    assert "/ˈkjuːɪŋ/" in multi_text
+
+
+def test_language_note_with_merged_ipa_renders_form_and_pronunciation() -> None:
+    """LanguageNote with term=None and merged ipa/ipa_form renders `ipa_form /ipa/ — body`."""
+    text = "He went to a comprehensive school."
+    block = _block(text)
+    section = DocumentSection(
+        id="sec-1",
+        document_id="book-1",
+        title="Chapter One",
+        order=0,
+        source_resource_path="chapter.xhtml",
+        blocks=(block,),
+    )
+    note_with_form = NumberedNote(
+        1,
+        LayoutNote(
+            labels=(),
+            term=None,
+            ipa="/ˌkɒmprɪˈhɛnsɪv/",
+            variant="uk",
+            body=("общеобразовательная школа в Британии.",),
+            marker_end=text.index("comprehensive") + len("comprehensive"),
+            origin="language_note",
+            difficulty_kinds=(),
+            ipa_form="comprehensive",
+        ),
+    )
+    note_without_form = NumberedNote(
+        2,
+        LayoutNote(
+            labels=(),
+            term=None,
+            ipa="/skuːl/",
+            variant="uk",
+            body=("школа.",),
+            marker_end=text.index("school") + len("school"),
+            origin="language_note",
+            difficulty_kinds=(),
+            ipa_form=None,
+        ),
+    )
+    features = LayoutFeatures(
+        has_translation=False,
+        has_notes=True,
+        labels=frozenset(),
+        has_ipa=True,
+        has_poems=False,
+        has_speakers=False,
+        sections=frozenset(),
+        ipa_variants=frozenset({"uk"}),
+    )
+    layout = BookLayout(
+        chapters={
+            section.id: ChapterLayout(
+                section_id=section.id,
+                number=1,
+                units={block.id: (_unit(block, notes=(note_with_form, note_without_form)),)},
+                who_is_who=(),
+                review=(),
+            )
+        },
+        legend=(),
+        ipa_key=(),
+        who_is_who=(),
+        features=features,
+    )
+    root = _chapter(block, layout=layout)
+    items = _elements(_units(root)[0], "li")
+    assert len(items) == 2
+    assert (
+        "".join(items[0].itertext())
+        == "1 comprehensive /ˌkɒmprɪˈhɛnsɪv/ — общеобразовательная школа в Британии."
+    )
+    assert "".join(items[1].itertext()) == "2 /skuːl/ — школа."
+
+
+def test_heading_translation_gets_lg_heading_tr_class() -> None:
+    """Translated headings get `lg-tr lg-heading-tr`."""
+    heading = _block(
+        "The Vanishing Glass",
+        block_id="h-1",
+        block_type=BlockType.HEADING,
+        attributes={"tag": "h2"},
+    )
+    section = DocumentSection(
+        id="sec-1",
+        document_id="book-1",
+        title="Chapter Two",
+        order=0,
+        source_resource_path="chapter.xhtml",
+        blocks=(heading,),
+    )
+    root = _chapter(
+        heading,
+        layout=_layout(section, {heading.id: (_unit(heading, translation="Исчезнувшее стекло"),)}),
+    )
+    tr = next(node for node in _elements(_units(root)[0], "p") if "lg-tr" in _classes(node))
+    assert _classes(tr) == {"lg-tr", "lg-heading-tr"}
+
+
+def test_trim_source_spaces_and_clamp_markers_at_boundaries() -> None:
+    """Trailing space before .lg-cont and leading space on .lg-cont are trimmed while clamping markers."""
+    text = "First part. Second part."
+    cut = text.index("Second")  # slice 0 ends with trailing space "First part. "
+    block = _block(text)
+    section = DocumentSection(
+        id="sec-1",
+        document_id="book-1",
+        title="Chapter One",
+        order=0,
+        source_resource_path="chapter.xhtml",
+        blocks=(block,),
+    )
+    u0 = _unit(
+        block,
+        start=0,
+        end=cut,
+        translation="Первая часть.",
+        ends_paragraph=False,
+        notes=(_note(1, ("конец первой",), marker_end=cut),),  # marker on trailing space
+    )
+    u1 = _unit(
+        block,
+        start=cut - 1,  # starts with leading space " Second part."
+        end=len(text),
+        translation="Вторая часть.",
+        continues=True,
+        ends_paragraph=True,
+        notes=(_note(1, ("начало второй",), marker_end=cut),),  # marker on trimmed leading space
+    )
+    root = _chapter(block, layout=_layout(section, {block.id: (u0, u1)}))
+    units = _units(root)
+    assert _plain(_source(units[0])) == "First part."
+    assert _plain(_source(units[1])) == "Second part."
+    refs0 = [n for n in _elements(_source(units[0]), "a") if "lg-ref" in _classes(n)]
+    refs1 = [n for n in _elements(_source(units[1]), "a") if "lg-ref" in _classes(n)]
+    assert len(refs0) == 1
+    assert _text_before(_source(units[0]), refs0[0]) == "First part."
+    assert len(refs1) == 1
+    assert _text_before(_source(units[1]), refs1[0]) == ""
+
+
+def test_stylesheet_e_ink_rules_order_and_cleanups() -> None:
+    """EPUB _STYLESHEET satisfies all e-ink rules, ordering invariants, and removes opacity/.lg-method."""
+    assert ".lg-method" not in _STYLESHEET
+    assert "img {" in _STYLESHEET or re.search(r"(?:^|\n)img\s*\{", _STYLESHEET)
+    img_match = re.search(r"(?:^|\n)img\s*\{([^}]+)\}", _STYLESHEET)
+    assert img_match is not None
+    assert "max-width: 100%;" in img_match.group(1)
+    assert "height: auto;" in img_match.group(1)
+
+    ipa_match = re.search(r"(?:^|\n)\.lg-ipa\s*\{([^}]+)\}", _STYLESHEET)
+    assert ipa_match is not None
+    assert "Charis SIL" in ipa_match.group(1)
+    assert "hyphens: none;" in ipa_match.group(1)
+
+    # -webkit-hyphens and -epub-hyphens inside the main .lg-tr block
+    tr_match = re.search(r"(?:^|\n)\.lg-tr\s*\{([^}]+)\}", _STYLESHEET)
+    assert tr_match is not None
+    assert "-webkit-hyphens: auto;" in tr_match.group(1)
+    assert "-epub-hyphens: auto;" in tr_match.group(1)
+
+    # .lg-tr.lg-heading-tr and .center .lg-tr, .center .lg-notes strictly AFTER .lg-tr { ... }
+    heading_tr_match = re.search(r"\.lg-tr\.lg-heading-tr\s*\{([^}]+)\}", _STYLESHEET)
+    center_tr_match = re.search(r"\.center\s+\.lg-tr,\s*\.center\s+\.lg-notes\s*\{([^}]+)\}", _STYLESHEET)
+    assert heading_tr_match is not None and heading_tr_match.start() > tr_match.end()
+    assert center_tr_match is not None and center_tr_match.start() > tr_match.end()
+    assert "text-align: left;" in center_tr_match.group(1)
+
+    # Compact editorial .linguary-previously
+    prev_match = re.search(r"(?:^|\n)\.linguary-previously\s*\{([^}]+)\}", _STYLESHEET)
+    assert prev_match is not None
+    prev_body = prev_match.group(1)
+    assert "font-size: 0.86em;" in prev_body
+    assert "border-top: 0.06em solid;" in prev_body
+    assert "border-bottom: 0.06em solid;" in prev_body
+    assert "border-left: none;" in prev_body
+    assert "color: inherit;" in prev_body
+
+    # .lg-notes > li.lg-ipa-group margin-top
+    ipa_group_match = re.search(r"\.lg-notes\s*>\s*li\.lg-ipa-group\s*\{([^}]+)\}", _STYLESHEET)
+    assert ipa_group_match is not None
+    assert "margin-top: 0.25em;" in ipa_group_match.group(1)
+
+    # a.lg-ref sup, .lg-num sets font-style: normal strictly before a.lg-ref-ipa sup
+    ref_sup_match = re.search(
+        r"a\.lg-ref\s+sup,\s*\.lg-num\s*\{([^}]+)\}", _STYLESHEET
+    )
+    assert ref_sup_match is not None
+    assert "font-style: normal;" in ref_sup_match.group(1)
+
+    # a.lg-ref-ipa without opacity, crisp solid underline on sup and .lg-ipa-group .lg-num
+    ref_ipa_match = re.search(r"(?:^|\n)a\.lg-ref-ipa\s*\{([^}]+)\}", _STYLESHEET)
+    assert ref_ipa_match is not None
+    assert "opacity" not in ref_ipa_match.group(1).lower()
+    ipa_sup_match = re.search(
+        r"a\.lg-ref-ipa\s+sup,\s*\.lg-ipa-group\s+\.lg-num\s*\{([^}]+)\}", _STYLESHEET
+    )
+    assert ipa_sup_match is not None
+    assert ref_sup_match.end() < ipa_sup_match.start()
+    assert "font-style: italic;" in ipa_sup_match.group(1)
+    assert "border-bottom: 0.12em solid currentColor;" in ipa_sup_match.group(1)
+    assert "padding-bottom: 0.06em;" in ipa_sup_match.group(1)
+
+    assert "a.lg-ref:link" in _STYLESHEET
+    assert ".lg-unit.lg-end.lg-unit-compact" in _STYLESHEET
+    assert ".lg-frontmatter-centered" in _STYLESHEET
+    assert ".lg-url" in _STYLESHEET
+    assert ".lg-license" in _STYLESHEET
+
+
+def test_update_quote_state_preserves_open_quote_across_british_word_final_apostrophe() -> None:
+    """Word-final British apostrophes (`Dursleys’ `, `rabbitin’ `) do not close an open single quote."""
+    from linguary.adapters.epub.layout_render import _update_quote_state
+
+    state = {
+        "double_curly": 0,
+        "single_curly": 0,
+        "guillemet": 0,
+        "double_straight": 0,
+        "single_straight": 0,
+    }
+    _update_quote_state("‘He visited the Dursleys’ house,", state)
+    assert state["single_curly"] == 1
+    _update_quote_state("And kept rabbitin’ on all night.’", state)
+    assert state["single_curly"] == 0
+
+
+def test_render_unit_trims_newlines_only_for_prose_and_split_leading_headings_skips_empty_other() -> None:
+    """`render_unit` trims `\\r\\n` on prose (`not unit.lines`), preserves `\\n` on poems; `_split_leading_headings` skips empty non-opaque OTHER."""
+    from linguary.adapters.epub.writer import _split_leading_headings
+    from linguary.domain import SupportStatus
+
+    prose = _block("First part.\r\n\nSecond part.\r\n", block_id="b-prose")
+    cut = prose.text.index("Second")
+    u0 = _unit(prose, start=0, end=cut, ends_paragraph=False, lines=False)
+    u1 = _unit(prose, start=cut - 2, end=len(prose.text), continues=True, ends_paragraph=True, lines=False)
+    section = DocumentSection(
+        id="sec-1",
+        document_id="book-1",
+        title="Chapter One",
+        order=0,
+        source_resource_path="chapter.xhtml",
+        blocks=(prose,),
+    )
+    root = _chapter(prose, layout=_layout(section, {prose.id: (u0, u1)}))
+    rendered_units = _units(root)
+    assert _plain(_source(rendered_units[0])) == "First part."
+    assert _plain(_source(rendered_units[1])) == "Second part."
+
+    # Poem unit (`lines=True`) keeps `\n` inside/around boundaries when not `" \t"`.
+    poem = _block("Line one\n", block_id="b-poem", block_type=BlockType.POEM)
+    poem_sec = DocumentSection(
+        id="sec-1",
+        document_id="book-1",
+        title="Poem",
+        order=0,
+        source_resource_path="poem.xhtml",
+        blocks=(poem,),
+    )
+    poem_root = _chapter(
+        poem,
+        layout=_layout(poem_sec, {poem.id: (_unit(poem, lines=True),)}),
+    )
+    assert _elements(_source(_units(poem_root)[0]), "br") != []
+
+    # `_split_leading_headings`: empty non-opaque OTHER before heading is kept in leading prefix;
+    # PRESERVE_OPAQUE OTHER or non-empty OTHER stops scanning.
+    empty_anchor = DocumentBlock(
+        id="other-anchor",
+        section_id="sec-1",
+        type=BlockType.OTHER,
+        order=0,
+        text="",
+        source_reference=SourceReference("ch1.xhtml", "/body/span[1]"),
+        support_status=SupportStatus.SUPPORTED,
+    )
+    heading = _block("Chapter One", block_id="h1", block_type=BlockType.HEADING, order=1)
+    trailing_empty = DocumentBlock(
+        id="other-trail",
+        section_id="sec-1",
+        type=BlockType.OTHER,
+        order=2,
+        text="   ",
+        source_reference=SourceReference("ch1.xhtml", "/body/span[2]"),
+        support_status=SupportStatus.SUPPORTED,
+    )
+    para = _block("Body text.", block_id="p1", order=3)
+    leading, body = _split_leading_headings((empty_anchor, heading, trailing_empty, para))
+    assert leading == (empty_anchor, heading)
+    assert body == (trailing_empty, para)
+
+    opaque_other = DocumentBlock(
+        id="other-hr",
+        section_id="sec-1",
+        type=BlockType.OTHER,
+        order=0,
+        text="",
+        source_reference=SourceReference("ch1.xhtml", "/body/hr[1]"),
+        support_status=SupportStatus.PRESERVE_OPAQUE,
+    )
+    assert _split_leading_headings((opaque_other, heading, para)) == ((), (opaque_other, heading, para))
+
+
 

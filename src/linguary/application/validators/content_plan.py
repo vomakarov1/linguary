@@ -12,6 +12,7 @@ from linguary.domain import (
     without_footnote_markers,
 )
 from linguary.domain.content_plan import ContentEvidence, HelpEvidence, artifact_key
+from linguary.domain.inline_markup import strip_inline_italics
 from linguary.domain.llm_log import Violation
 
 
@@ -233,8 +234,8 @@ def _translated_excerpt_matches_normalized(
 def _translated_excerpt_matches(target_text: str, translated_excerpt: str) -> bool:
     from linguary.application.analysis_merge import _lenient_quote_pattern
 
-    norm_target = target_text.translate(_EXCERPT_QUOTE_NORM)
-    norm_excerpt = translated_excerpt.translate(_EXCERPT_QUOTE_NORM)
+    norm_target = strip_inline_italics(target_text).translate(_EXCERPT_QUOTE_NORM)
+    norm_excerpt = strip_inline_italics(translated_excerpt).translate(_EXCERPT_QUOTE_NORM)
     if _translated_excerpt_matches_normalized(norm_target, norm_excerpt, _lenient_quote_pattern):
         return True
     yo_target = norm_target.replace('ё', 'е').replace('Ё', 'Е')
@@ -858,15 +859,16 @@ def resolve_fragment_assistances(plan, payload, results, source_texts, *, owner_
                 f'помощь к фрагменту дублирует материалы того же вхождения ({difficulty.id}, {difficulty.owner_block_id})',
                 block_ids=(difficulty.owner_block_id,),
             )
+        clean_text = strip_inline_italics(item.text) if item.text is not None else None
         if item.kind == 'russian_explanation':
             for entry in glossary_entries:
-                if _matches_full_anchor(entry.source_text, anchor_quotes) and entry.translation.casefold() not in item.text.casefold():
+                if _matches_full_anchor(entry.source_text, anchor_quotes) and entry.translation.casefold() not in (clean_text or '').casefold():
                     raise _validation_error(
                         f'русская помощь не сохраняет принятое решение глоссария ({difficulty.id}, {difficulty.owner_block_id})',
                         block_ids=(difficulty.owner_block_id,),
                     )
         try:
-            found[item.difficulty_id] = FragmentAssistance(item.difficulty_id, item.point_ids, item.kind, item.text, difficulty.anchors)
+            found[item.difficulty_id] = FragmentAssistance(item.difficulty_id, item.point_ids, item.kind, clean_text, difficulty.anchors)
         except DomainError as error:
             raise _validation_error(
                 f'{error} ({difficulty.id}, {difficulty.owner_block_id})',

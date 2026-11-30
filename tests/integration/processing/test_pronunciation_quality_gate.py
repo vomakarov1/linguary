@@ -185,7 +185,7 @@ async def test_pronunciation_repeat_and_export_regression(tmp_path, monkeypatch)
             assert len(notes) == 1 and len(references) == 1
             assert [node.text for _, node in notes] == ['/zɔːp/']
             assert all(node.get('href', '').startswith('#') for _, node in references)
-            assert all('UK' in (node.tail or '') for _, node in notes)
+            assert all('UK' not in (node.tail or '') for _, node in notes)
             epub_type = '{http://www.idpf.org/2007/ops}type'
             assert not any(
                 link.get(epub_type) == 'backlink'

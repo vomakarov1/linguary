@@ -273,26 +273,28 @@ def test_first_chapter_has_no_previously_section(source: Path, tmp_path: Path) -
 
     assert "linguary-previously" not in [class_ for _, class_ in outline(chapter)]
     assert not any(
-        element.get("class") == "linguary-previously" for element in elements(chapter, "section")
+        element.get("class") == "linguary-previously" for element in elements(chapter, "aside")
     )
 
 
 def test_second_chapter_opens_with_the_summary_of_the_first(
     source: Path, tmp_path: Path
 ) -> None:
-    """Chapter starts with a section built from the previous chapter summary (PRD § 19.2)."""
+    """Chapter puts leading headings before lg-front containing aside.linguary-previously (PRD § 19.2)."""
     path, _ = export_with_results(source, tmp_path)
     chapter = documents_of(path)["OEBPS/chapter2.xhtml"]
     previously = next(
         element
-        for element in elements(chapter, "section")
+        for element in elements(chapter, "aside")
         if element.get("class") == "linguary-previously"
     )
 
-    assert outline(chapter)[0] == ("section", "lg-front")
+    assert outline(chapter)[0] == ("div", "lg-unit lg-end")
+    assert outline(chapter)[1] == ("section", "lg-front")
     front = next(
         element for element in elements(chapter, "section") if element.get("class") == "lg-front"
     )
+    assert front[0].tag.rpartition("}")[2] == "aside"
     assert front[0].get("class") == "linguary-previously"
     assert next(iter(elements(previously, "h2"))).text == "Previously in Chapter One"
     assert next(iter(elements(previously, "p"))).text == _SUMMARY
@@ -308,7 +310,7 @@ def test_previously_styles_russian_parallel_summary_paragraph(
     chapter = documents_of(path)["OEBPS/chapter2.xhtml"]
     previously = next(
         element
-        for element in elements(chapter, "section")
+        for element in elements(chapter, "aside")
         if element.get("class") == "linguary-previously"
     )
     paragraphs = tuple(elements(previously, "p"))
@@ -760,8 +762,8 @@ def test_front_matter_and_first_story_chapter_rules(tmp_path: Path) -> None:
     # 3. Verify second story chapter (Chapter 2) — contains previously from Chapter 1
     ch2_doc = chapters["OEBPS/chapter2.xhtml"]
     ch2_text = "".join(ch2_doc.itertext())
-    ch2_classes = [el.get("class") for el in elements(ch2_doc, "section") if el.get("class")]
-    assert "linguary-previously" in ch2_classes
+    ch2_aside_classes = [el.get("class") for el in elements(ch2_doc, "aside") if el.get("class")]
+    assert "linguary-previously" in ch2_aside_classes
     assert "Previously in Chapter One" in ch2_text
     assert "Alice follows the White Rabbit" in ch2_text
 
@@ -1031,7 +1033,7 @@ def pronunciation_nodes(path, tag, css_class):
 
 
 def test_pronunciation_epub_primary_and_repeat_links(tmp_path):
-    """Standalone IPA deduplicates book-wide by lemma and carries `lg-ref-ipa` + `Произношение.`."""
+    """Standalone IPA deduplicates book-wide by lemma and carries `lg-ref-ipa` + grouped `Произношение:`."""
     run, _, _ = pronunciation_export(tmp_path)
     notes = pronunciation_nodes(run.path, 'span', 'lg-ipa')
     references = pronunciation_nodes(run.path, 'a', 'lg-ref')
@@ -1039,7 +1041,7 @@ def test_pronunciation_epub_primary_and_repeat_links(tmp_path):
     assert [node.text for _, node in notes] == ['/zɔːp/']
     assert 'lg-ref-ipa' in (references[0][1].get('class') or '').split()
     kinds = pronunciation_nodes(run.path, 'span', 'lg-kind')
-    assert [node.text for _, node in kinds] == ['Произношение.']
+    assert [node.text for _, node in kinds] == ['Произношение:']
     assert all(node.get('href', '').startswith('#') for _, node in references)
     assert all(node.get('{http://www.idpf.org/2007/ops}type') != 'footnote' for _, node in references)
 
@@ -1054,7 +1056,8 @@ def test_pronunciation_epub_matches_web_projection(tmp_path):
     assert len(notes) == len(references) == 1
     primary = next(item for item in projected if item.is_primary)
     assert [node.text for _, node in notes] == [primary.ipa]
-    assert primary.variant.upper() in (notes[0][1].tail or '')
+    # Single-variant UK book hides redundant `(UK)` tag on every note.
+    assert primary.variant.upper() not in (notes[0][1].tail or '')
     assert all('private' not in ''.join(root.itertext()) for root in documents_of(run.path).values())
 
 
@@ -1102,7 +1105,7 @@ def test_pronunciation_epub_guide_and_offline_reading(tmp_path, monkeypatch):
     text = ''.join(''.join(root.itertext()) for root in documents_of(run.path).values())
     assert 'IPA — международная фонетическая транскрипция' not in text
     assert 'основное' not in text and 'вторичное' not in text and 'долгот' not in text
-    assert all('UK' in (node.tail or '') for _, node in notes)
+    assert all('UK' not in (node.tail or '') for _, node in notes)
     assert all(not a.get('href', '').startswith(('http:', 'https:'))
                for root in documents_of(run.path).values() for a in elements(root, 'a'))
 

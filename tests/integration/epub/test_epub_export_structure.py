@@ -133,19 +133,27 @@ def test_internal_links_and_footnotes_resolve_after_export(tmp_path: Path) -> No
 
 
 def test_metadata_of_the_book_is_preserved(tmp_path: Path) -> None:
-    """Title, author, and language of the book are carried over into the final file."""
+    """Title, author, and languages of the book are carried over into the final file."""
     run = run_export(FIXTURE_DIRECTORY / "great_gatsby.epub", tmp_path=tmp_path)
+    pkg = package_of(run.path)
     metadata = {
         element.tag.rpartition("}")[2]: element.text
-        for element in package_of(run.path).iter()
-        if element.tag.rpartition("}")[2]
-        in ("title", "creator", "language", "identifier")
+        for element in pkg.iter()
+        if element.tag.rpartition("}")[2] in ("title", "creator", "identifier")
     }
+    languages = [
+        element.text
+        for element in pkg.iter()
+        if element.tag.rpartition("}")[2] == "language"
+    ]
     source = run.imported.document.metadata
 
     assert metadata["title"] == source.title
     assert metadata["creator"] == source.authors[0]
-    assert metadata["language"] == run.imported.document.source_language
+    assert languages == [
+        run.imported.document.source_language,
+        run.imported.document.target_language,
+    ]
     assert metadata["identifier"] == source.identifier
 
 

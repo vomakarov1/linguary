@@ -63,7 +63,11 @@ def effective_output_token_budget_for(
     )
 
 
-def narrative_max_fragment_blocks_for(llm_parameters: Mapping[str, Any]) -> int:
+def narrative_max_fragment_blocks_for(
+    llm_parameters: Mapping[str, Any],
+    *,
+    extract_scene_visual_facts: bool = False,
+) -> int:
     """Pure equivalent of `AnalyzeChapter._narrative_max_fragment_blocks()` from saved conditions."""
     raw_max_fragment = llm_parameters.get("max_fragment_blocks")
     raw_max_output = llm_parameters.get("max_output_tokens")
@@ -100,6 +104,8 @@ def narrative_max_fragment_blocks_for(llm_parameters: Mapping[str, Any]) -> int:
         reasoning_effort=effort,
         reasoning_max_tokens=reasoning_max,
     )
+    if not extract_scene_visual_facts:
+        return min(effective_max_fragment_blocks, 85, max(35, output_budget_32k // 400))
     return min(effective_max_fragment_blocks, max(20, output_budget_32k // 650))
 
 

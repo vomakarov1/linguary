@@ -452,3 +452,49 @@ def test_scene_boundary_closes_group_at_40_percent_of_max_blocks() -> None:
         scenes=(Scene("scene-1", 0, blocks[0].id, blocks[6].id, "Dialogue"),),
     )
     assert tuple(len(unit.items) for unit in at_threshold) == (7, 5)
+
+
+def test_custom_max_blocks_36_groups_short_blocks_and_scales_scene_boundary_threshold() -> None:
+    """Explicit max_blocks=36 fits 36 short blocks and closes scene boundaries starting at 15 blocks."""
+    thirty_six = make_blocks(36, text="a" * 49 + ".")
+    single = plan_translation_units(
+        thirty_six,
+        make_plan(thirty_six),
+        id_factory=sequential_ids(),
+        max_source_chars=DEFAULT_MAX_UNIT_SOURCE_CHARS,
+        max_blocks=36,
+    )
+    assert tuple(len(unit.items) for unit in single) == (36,)
+
+    forty = make_blocks(40, text="a" * 49 + ".")
+    balanced = plan_translation_units(
+        forty,
+        make_plan(forty),
+        id_factory=sequential_ids(),
+        max_source_chars=DEFAULT_MAX_UNIT_SOURCE_CHARS,
+        max_blocks=36,
+    )
+    assert tuple(len(unit.items) for unit in balanced) == (20, 20)
+
+    twenty = make_blocks(20, text="a" * 49 + ".")
+    # 14 blocks < 40% of 36 (14 * 5 = 70 < 72), so scene boundary does not close early.
+    below_threshold = plan_translation_units(
+        twenty,
+        make_plan(twenty),
+        id_factory=sequential_ids(),
+        max_source_chars=DEFAULT_MAX_UNIT_SOURCE_CHARS,
+        max_blocks=36,
+        scenes=(Scene("scene-1", 0, twenty[0].id, twenty[13].id, "Dialogue"),),
+    )
+    assert tuple(len(unit.items) for unit in below_threshold) == (20,)
+
+    # 15 blocks >= 40% of 36 (15 * 5 = 75 >= 72), so group closes at scene boundary.
+    at_threshold = plan_translation_units(
+        twenty,
+        make_plan(twenty),
+        id_factory=sequential_ids(),
+        max_source_chars=DEFAULT_MAX_UNIT_SOURCE_CHARS,
+        max_blocks=36,
+        scenes=(Scene("scene-1", 0, twenty[0].id, twenty[14].id, "Dialogue"),),
+    )
+    assert tuple(len(unit.items) for unit in at_threshold) == (15, 5)

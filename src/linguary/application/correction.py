@@ -10,6 +10,7 @@ import re
 from typing import Any
 from uuid import uuid4
 
+from linguary.application.a2_core_vocab import non_core_a2_words
 from linguary.application.block_processing import note_numbering_from_binding
 from linguary.application.context_builder import (
     _extract_word_stems,
@@ -18,14 +19,21 @@ from linguary.application.context_builder import (
 )
 from linguary.application.correction_dto import CorrectionSnapshot, CorrectionSnapshotV2, parse_correction_snapshot
 from linguary.application.llm_dto import SegmentTranslationResponse
+from linguary.application.verse import detect_verse_stanza_runs
 from linguary.domain import (
-    BlockProcessingResult, BlockTreatment, BookStatus, CanonicalDocument, ChapterAnalysis,
+    BlockProcessingResult, BlockTreatment, BlockType, BookStatus, CanonicalDocument, ChapterAnalysis,
     ConceptType, DocumentBlock, DocumentSection, DomainError, ProcessingRun, ProcessingTask,
     TaskStatus, TaskType, glossary_key,
 )
 from linguary.domain.book_conditions import BookConditions, WorkStateError, thaw
 from linguary.domain.content_plan import canonical_sha
-from linguary.domain.correction import CorrectionCheck, correction_policy, correction_task_identity, is_candidate_correction_policy
+from linguary.domain.correction import (
+    DEFAULT_CORRECTION_MAX_REQUEST_BYTES as DEFAULT_CORRECTION_MAX_REQUEST_BYTES,
+    CorrectionCheck,
+    correction_policy,
+    correction_task_identity,
+    is_candidate_correction_policy,
+)
 
 _SCOPED_RECONCILE_SECTION_ID: ContextVar[str | None] = ContextVar('_SCOPED_RECONCILE_SECTION_ID', default=None)
 
@@ -226,6 +234,8 @@ class CorrectionInputs:
     bindings: dict[str, dict | None]
     input_generations: dict[str, int] = field(default_factory=dict)
     note_numbering: str | None = None
+    correction_mode: str = "full"
+    retried_block_ids: frozenset[str] = field(default_factory=frozenset)
     _precomputed: dict | None = field(default=None, kw_only=True, repr=False, compare=False)
     _context: dict = field(init=False, repr=False, compare=False)
     _context_sha256: str = field(init=False, repr=False, compare=False)
@@ -233,6 +243,10 @@ class CorrectionInputs:
     _checksums: dict[str, str] = field(init=False, repr=False, compare=False)
     _block_aliases: dict[str, str] = field(init=False, repr=False, compare=False)
     _alias_to_block_id: dict[str, str] = field(init=False, repr=False, compare=False)
+    _verse_block_ids: frozenset[str] | None = field(default=None, init=False, repr=False, compare=False)
+    _flagged_difficulty_block_ids: frozenset[str] | None = field(default=None, init=False, repr=False, compare=False)
+    _noted_non_person_glossary: tuple[Any, ...] | None = field(default=None, init=False, repr=False, compare=False)
+    _glossary_known_names: tuple[str, ...] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         precomputed = self._precomputed
@@ -337,6 +351,8 @@ class CorrectionInputs:
             bindings=new_bindings,
             input_generations=new_generations,
             note_numbering=self.note_numbering,
+            correction_mode=self.correction_mode,
+            retried_block_ids=self.retried_block_ids,
             _precomputed=dict(
                 context=self._context,
                 context_sha256=self._context_sha256,
@@ -399,6 +415,40 @@ class CorrectionInputs:
             return False
 
 
+def _correction_mode_from_binding(binding: Mapping[str, Any] | None) -> str:
+    if not isinstance(binding, Mapping):
+        return "full"
+    payload = binding.get("payload_json")
+    if not isinstance(payload, Mapping):
+        return "full"
+    mode = payload.get("correction_mode")
+    return str(mode).strip().lower() if isinstance(mode, str) and mode.strip() else "full"
+
+
+def _load_retried_block_ids(
+    tx,
+    run_id: str,
+    *,
+    correction_mode: str,
+    section_id: str | None = None,
+    book_id: str | None = None,
+) -> frozenset[str]:
+    if correction_mode != "flagged_only":
+        return frozenset()
+    work = getattr(tx, "work", None)
+    loader = getattr(work, "list_retried_block_ids", None)
+    if not callable(loader):
+        return frozenset()
+    try:
+        loaded = loader(run_id, section_id=section_id, book_id=book_id)
+    except TypeError:
+        try:
+            loaded = loader(run_id, section_id=section_id)
+        except TypeError:
+            loaded = loader(run_id)
+    return frozenset(loaded)
+
+
 def _section_correction_inputs(
     tx,
     *,
@@ -412,6 +462,8 @@ def _section_correction_inputs(
     generations=None,
     run_results=None,
     note_numbering=None,
+    correction_mode: str = "full",
+    retried_block_ids: frozenset[str] = frozenset(),
 ):
     blocks = textual_blocks(section)
     block_ids = {b.id for b in blocks}
@@ -460,6 +512,8 @@ def _section_correction_inputs(
         bindings,
         {b.id: generations.get(b.id, 0) for b in blocks},
         note_numbering=note_numbering,
+        correction_mode=correction_mode,
+        retried_block_ids=frozenset(retried_block_ids),
     )
 
 
@@ -523,6 +577,14 @@ def _load_book_correction_inputs_state(
         list_for_section = getattr(tx.results, 'list_for_section', None)
         if not callable(list_for_section):
             run_results = {r.block_id: r for r in tx.results.list_for_run(run.id)}
+    correction_mode = _correction_mode_from_binding(binding)
+    retried_block_ids = _load_retried_block_ids(
+        tx,
+        run.id,
+        correction_mode=correction_mode,
+        section_id=section_id,
+        book_id=book_id,
+    )
     return dict(
         run=run,
         conditions=conditions,
@@ -532,6 +594,8 @@ def _load_book_correction_inputs_state(
         generations=generations,
         run_results=run_results,
         note_numbering=note_numbering_from_binding(binding),
+        correction_mode=correction_mode,
+        retried_block_ids=retried_block_ids,
     )
 
 
@@ -544,6 +608,9 @@ def correction_inputs(tx, book_id, section_id):
     get_binding = getattr(work_repo, 'get_binding', None)
     binding = None if not callable(get_binding) else get_binding('run', run.id)
     if binding is None:
+        return None
+    correction_mode = _correction_mode_from_binding(binding)
+    if correction_mode == "off":
         return None
     policy = correction_policy(binding['payload_json'])
     if policy is None:
@@ -559,6 +626,13 @@ def correction_inputs(tx, book_id, section_id):
     section = next((s for s in document.ordered_sections if s.id == section_id), None)
     if section is None:
         raise WorkStateError('глава исправления отсутствует')
+    retried_block_ids = _load_retried_block_ids(
+        tx,
+        run.id,
+        correction_mode=correction_mode,
+        section_id=section_id,
+        book_id=book_id,
+    )
     return _section_correction_inputs(
         tx,
         document=document,
@@ -567,6 +641,8 @@ def correction_inputs(tx, book_id, section_id):
         conditions=conditions,
         snapshot=snapshot,
         note_numbering=note_numbering_from_binding(binding),
+        correction_mode=correction_mode,
+        retried_block_ids=retried_block_ids,
     )
 
 
@@ -615,6 +691,160 @@ def _is_pure_read_as_is(block: DocumentBlock, inputs: CorrectionInputs) -> bool:
     return True
 
 
+_FLAGGED_DIFFICULTY_KINDS = frozenset({
+    "speech_style",
+    "wordplay",
+    "parody",
+    "cultural_reference",
+    "false_friend",
+    "idiom",
+})
+
+
+def _verse_block_ids_for(inputs: CorrectionInputs) -> frozenset[str]:
+    cached = getattr(inputs, "_verse_block_ids", None)
+    if cached is not None:
+        return cached
+    computed = frozenset(
+        b.id
+        for stanza in detect_verse_stanza_runs(getattr(inputs, "blocks", ()))
+        for b in stanza
+    )
+    with suppress(AttributeError, TypeError):
+        object.__setattr__(inputs, "_verse_block_ids", computed)
+    return computed
+
+
+def _flagged_difficulty_block_ids_for(inputs: CorrectionInputs) -> frozenset[str]:
+    cached = getattr(inputs, "_flagged_difficulty_block_ids", None)
+    if cached is not None:
+        return cached
+    flagged: set[str] = set()
+    analysis = getattr(inputs, "analysis", None)
+    plan = getattr(analysis, "content_plan", None) if analysis is not None else None
+    if plan is not None:
+        for difficulty in getattr(plan, "difficulties", ()) or ():
+            if (
+                getattr(difficulty, "priority", None) == "critical"
+                or getattr(difficulty, "kind", None) in _FLAGGED_DIFFICULTY_KINDS
+            ):
+                owner = getattr(difficulty, "owner_block_id", None)
+                if isinstance(owner, str) and owner:
+                    flagged.add(owner)
+                for anchor in getattr(difficulty, "anchors", ()) or ():
+                    bid = getattr(anchor, "block_id", None)
+                    if isinstance(bid, str) and bid:
+                        flagged.add(bid)
+    computed = frozenset(flagged)
+    with suppress(AttributeError, TypeError):
+        object.__setattr__(inputs, "_flagged_difficulty_block_ids", computed)
+    return computed
+
+
+def _noted_non_person_glossary_for(inputs: CorrectionInputs) -> tuple[Any, ...]:
+    cached = getattr(inputs, "_noted_non_person_glossary", None)
+    if cached is not None:
+        return cached
+    glossary = getattr(getattr(inputs, "run", None), "glossary_snapshot", None)
+    mandatory = getattr(glossary, "mandatory_entries", ()) if glossary is not None else ()
+    entries = tuple(
+        entry
+        for entry in mandatory
+        if _is_approved_or_locked(entry)
+        and getattr(getattr(entry, "type", None), "value", getattr(entry, "type", None))
+        != ConceptType.PERSON.value
+        and isinstance(getattr(entry, "note", None), str)
+        and bool(entry.note.strip())
+    )
+    with suppress(AttributeError, TypeError):
+        object.__setattr__(inputs, "_noted_non_person_glossary", entries)
+    return entries
+
+
+def _glossary_known_names_for(inputs: CorrectionInputs) -> tuple[str, ...]:
+    cached = getattr(inputs, "_glossary_known_names", None)
+    if cached is not None:
+        return cached
+    glossary = getattr(getattr(inputs, "run", None), "glossary_snapshot", None)
+    raw_entries = getattr(glossary, "entries", ()) if glossary is not None else ()
+    names: list[str] = []
+    name_types = {ConceptType.PERSON.value, ConceptType.PLACE.value, ConceptType.ORGANIZATION.value}
+    for entry in raw_entries:
+        etype = getattr(getattr(entry, "type", None), "value", getattr(entry, "type", None))
+        if etype in name_types:
+            names.extend(_entry_candidate_terms(entry))
+    computed = tuple(names)
+    with suppress(AttributeError, TypeError):
+        object.__setattr__(inputs, "_glossary_known_names", computed)
+    return computed
+
+
+def is_flagged_for_correction(block: DocumentBlock, inputs: CorrectionInputs) -> bool:
+    """Deterministic risk predicate selecting blocks for `correction_mode == 'flagged_only'`."""
+    result = inputs.results.get(block.id)
+
+    # 1. Validator warnings (glossary_missing, repetition, lost italics, glued punctuation, etc.)
+    if result is not None and bool(getattr(result, "warnings", ())):
+        return True
+
+    # 2. Translation retries or recovery splits in this run
+    if block.id in getattr(inputs, "retried_block_ids", ()):
+        return True
+
+    # 3. Explicit poem blocks or detected verse stanzas
+    if getattr(block, "type", None) is BlockType.POEM or block.id in _verse_block_ids_for(inputs):
+        return True
+
+    # 4. Risky content_plan difficulties (critical priority or stylistic/linguistic kinds)
+    if block.id in _flagged_difficulty_block_ids_for(inputs):
+        return True
+
+    # 5. Partial structural coverage, fragment assistances, or complex A2 GLOSSARY_ONLY block
+    if result is not None:
+        evidence = getattr(result, "content_evidence", None)
+        if getattr(evidence, "structural_coverage", None) == "partial":
+            return True
+        if bool(getattr(result, "fragment_assistances", ())):
+            return True
+        if result.treatment is BlockTreatment.GLOSSARY_ONLY:
+            raw_source_lang = getattr(getattr(inputs, "document", None), "source_language", "")
+            source_lang = raw_source_lang.strip().lower() if isinstance(raw_source_lang, str) else ""
+            conditions = getattr(inputs, "conditions", None)
+            payload = getattr(conditions, "payload", None)
+            raw_level = (
+                payload.get("reader_level")
+                if isinstance(payload, Mapping)
+                else getattr(conditions, "reader_level", None)
+            )
+            reader_level = str(raw_level).strip().lower() if isinstance(raw_level, str) else ""
+            if source_lang == "en" and reader_level == "a2":
+                non_core = non_core_a2_words(
+                    block.text,
+                    known_names=_glossary_known_names_for(inputs),
+                )
+                if len(non_core) >= 3:
+                    return True
+
+    # 6. Mandatory non-PERSON glossary entries with non-empty translator note
+    noted_entries = _noted_non_person_glossary_for(inputs)
+    if noted_entries:
+        block_stems = _extract_word_stems(block.text)
+        block_norm = glossary_key(block.text)
+        if any(
+            matches_glossary_entry_in_text(
+                entry,
+                block.text,
+                block_stems,
+                normalized_text=block_norm,
+                allow_head_noun_alias=True,
+            )
+            for entry in noted_entries
+        ):
+            return True
+
+    return False
+
+
 def unchecked_blocks(tx, inputs):
     current = inputs.checksums
     checked = {}
@@ -647,9 +877,12 @@ def unchecked_blocks(tx, inputs):
                 else:
                     continue
             checked[check.block_id] = check.input_sha256
+    flagged_only = getattr(inputs, "correction_mode", "full") == "flagged_only"
     return tuple(
         b.id for b in inputs.blocks
-        if checked.get(b.id) != current[b.id] and not _is_pure_read_as_is(b, inputs)
+        if checked.get(b.id) != current[b.id]
+        and not _is_pure_read_as_is(b, inputs)
+        and (not flagged_only or is_flagged_for_correction(b, inputs))
     )
 
 
@@ -815,6 +1048,8 @@ def correction_coverage_complete(
         run = tx.runs.active_for_book(book_id)
     get_binding = getattr(tx.work, 'get_binding', None)
     binding = None if run is None or not callable(get_binding) else get_binding('run', run.id)
+    if _correction_mode_from_binding(binding) == "off":
+        return True
     policy = correction_policy({} if binding is None else binding['payload_json'])
     if policy is None:
         return True
@@ -905,6 +1140,8 @@ def reconcile_corrections(tx, book_id, *, section_id: str | None = None):
     )
     run = tx.runs.active_for_book(book_id)
     binding = None if run is None else tx.work.get_binding('run', run.id)
+    if _correction_mode_from_binding(binding) == "off":
+        return ()
     policy = correction_policy({} if binding is None else binding['payload_json'])
     if policy is None:
         return ()

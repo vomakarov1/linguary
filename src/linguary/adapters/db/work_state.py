@@ -30,6 +30,7 @@ _SPLITTABLE_FAILURE_RULES = frozenset(
         "response_domain",
         "domain_validation",
         "treatment_mismatch",
+        "invalid_inline_markup",
         "content_violation",
         "paragraph_count_mismatch",
         "extra_paragraphs",
@@ -2194,3 +2195,73 @@ class SqlAlchemyWorkRepository:
         row.outcome_json = {**row.outcome_json, 'decision': 'stale',
                             **({'call_id': call_id} if call_id is not None else {})}
         self._session.flush()
+
+    def list_retried_block_ids(
+        self,
+        run_id: str,
+        section_id: str | None = None,
+        *,
+        book_id: str | None = None,
+    ) -> frozenset[str]:
+        """Return block IDs from active translation recovery roots that required retries or scope splits."""
+        stmt = (
+            select(LLMAttemptRow)
+            .join(RecoveryRootRow, RecoveryRootRow.id == LLMAttemptRow.root_id)
+            .where(
+                LLMAttemptRow.run_id == run_id,
+                LLMAttemptRow.root_id.is_not(None),
+                LLMAttemptRow.state != 'cancelled',
+                RecoveryRootRow.superseded_by.is_(None),
+            )
+        )
+        if book_id is not None:
+            stmt = stmt.where(LLMAttemptRow.book_id == book_id)
+        rows = self._session.scalars(stmt).all()
+        root_ids: set[str] = set()
+        attempts_by_scope: dict[tuple[str, str | None], list[LLMAttemptRow]] = {}
+        for row in rows:
+            ctx = row.context_json if isinstance(row.context_json, Mapping) else {}
+            if ctx.get('stage') != 'translation_unit':
+                continue
+            if row.root_id is None:
+                continue
+            root_ids.add(row.root_id)
+            attempts_by_scope.setdefault((row.root_id, row.scope_id), []).append(row)
+
+        block_ids: set[str] = set()
+        failure_states = {'failed', 'rejected', 'unknown'}
+        for scope_rows in attempts_by_scope.values():
+            if len(scope_rows) > 1 or any(r.state in failure_states for r in scope_rows):
+                for r in scope_rows:
+                    ctx = r.context_json if isinstance(r.context_json, Mapping) else {}
+                    ordered = ctx.get('ordered_block_ids') or ()
+                    if isinstance(ordered, (list, tuple)):
+                        block_ids.update(bid for bid in ordered if isinstance(bid, str))
+        if root_ids:
+            root_id_list = sorted(root_ids)
+            for offset in range(0, len(root_id_list), 500):
+                chunk = root_id_list[offset : offset + 500]
+                scope_payloads = self._session.scalars(
+                    select(RecoveryScopeRow.ordered_blocks_json).where(
+                        RecoveryScopeRow.root_id.in_(chunk),
+                        RecoveryScopeRow.parent_id.is_not(None),
+                    )
+                ).all()
+                for raw in scope_payloads:
+                    blocks = raw.get('blocks', ()) if isinstance(raw, Mapping) else raw
+                    if isinstance(blocks, (list, tuple)):
+                        block_ids.update(bid for bid in blocks if isinstance(bid, str))
+        if section_id is not None and block_ids:
+            filtered: set[str] = set()
+            block_id_list = sorted(block_ids)
+            for offset in range(0, len(block_id_list), 500):
+                chunk = block_id_list[offset : offset + 500]
+                matched = self._session.scalars(
+                    select(DocumentBlockRow.id).where(
+                        DocumentBlockRow.section_id == section_id,
+                        DocumentBlockRow.id.in_(chunk),
+                    )
+                ).all()
+                filtered.update(matched)
+            return frozenset(filtered)
+        return frozenset(block_ids)

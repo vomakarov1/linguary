@@ -50,7 +50,7 @@
     {% set markers = namespace(items=[]) %}
     {% for item in prepared.items %}
       {% set marker_end = item.note.marker_end %}
-      {% if item.note.number is not none and marker_end is not none and unit.start < marker_end and marker_end <= unit.end %}
+      {% if item.note.number is not none and marker_end is not none and unit.start <= marker_end and marker_end <= unit.end %}
         {% set markers.items = markers.items + [{'offset': marker_end - unit.start, 'number': item.note.number, 'id': item.id, 'is_standalone_ipa': item.note.is_standalone_ipa}] %}
       {% endif %}
     {% endfor %}
@@ -64,13 +64,31 @@
         {%- endfor -%}
         {{ broken(unit.original[cursor.at:], unit.lines) }}</p>
       {% if unit.translation and unit.translation.strip() %}
-        <p class="lg-tr">{{ broken(unit.translation, unit.lines) }}</p>
+        <p class="lg-tr{% if block.block_type == 'heading' %} lg-heading-tr{% endif %}">{{ unit.translation|render_translation_italics(unit.lines) }}</p>
       {% endif %}
       {% if prepared.items %}
+        {% set show_variant = block.show_ipa_variant if block.show_ipa_variant is defined else true %}
+        {% set groups = namespace(regular=[], standalone_ipa=[], speakers=[]) %}
+        {% for item in prepared.items %}
+          {% if item.note.is_standalone_ipa %}
+            {% set groups.standalone_ipa = groups.standalone_ipa + [item] %}
+          {% elif item.note.origin == 'speaker' %}
+            {% set groups.speakers = groups.speakers + [item] %}
+          {% else %}
+            {% set groups.regular = groups.regular + [item] %}
+          {% endif %}
+        {% endfor %}
         <ol class="lg-notes">
-          {% for item in prepared.items %}
+          {% for item in groups.regular %}
+            {% set variant_tag = show_variant and item.note.variant %}
             {% set has_ipa_form = item.note.term and item.note.ipa and item.note.ipa_form and item.note.ipa_form.strip().casefold() != item.note.term.strip().casefold() %}
-            <li id="{{ item.id }}"{% if item.note.number is none %} class="lg-note-plain"{% endif %}>{% if item.note.number is not none %}<span class="lg-num">{{ item.note.number }}</span> {% endif %}{% for label in item.note.labels %}<span class="lg-kind">{{ label }}</span> {% endfor %}{% if has_ipa_form %}<span class="lg-term">{{ item.note.term }}</span> (<span class="lg-ipa-form">{{ item.note.ipa_form }}</span> <span class="lg-ipa">{{ slashed(item.note.ipa) }}</span>){% if item.note.variant %} ({{ item.note.variant|upper }}){% endif %}{% if item.body %} — {% endif %}{% else %}{% if item.note.term %}<span class="lg-term">{{ item.note.term }}</span>{% if item.note.ipa %} {% elif item.body %} — {% else %} {% endif %}{% endif %}{% if item.note.ipa %}<span class="lg-ipa">{{ slashed(item.note.ipa) }}</span>{% if item.note.term and item.body %}{% if item.note.variant %} ({{ item.note.variant|upper }}) — {% else %} — {% endif %}{% elif item.note.variant %} ({{ item.note.variant|upper }}){% else %} {% endif %}{% endif %}{% endif %}{% for piece in item.body %}{% if not loop.first %} — {% endif %}<p>{{ broken(piece, unit.lines) }}</p>{% endfor %}</li>
+            <li id="{{ item.id }}"{% if item.note.number is none %} class="lg-note-plain"{% endif %}>{% if item.note.number is not none %}<span class="lg-num">{{ item.note.number }}</span> {% endif %}{% for label in item.note.labels %}<span class="lg-kind">{{ label }}</span> {% endfor %}{% if has_ipa_form %}<span class="lg-term">{{ item.note.term }}</span> (<span class="lg-ipa-form">{{ item.note.ipa_form }}</span> <span class="lg-ipa">{{ slashed(item.note.ipa) }}</span>){% if variant_tag %} ({{ item.note.variant|upper }}){% endif %}{% if item.body %} — {% endif %}{% elif item.note.term %}<span class="lg-term">{{ item.note.term }}</span>{% if item.note.ipa %} <span class="lg-ipa">{{ slashed(item.note.ipa) }}</span>{% if variant_tag %} ({{ item.note.variant|upper }}){% endif %}{% endif %}{% if item.body %} — {% endif %}{% elif item.note.ipa %}{% if item.note.ipa_form %}<span class="lg-ipa-form">{{ item.note.ipa_form }}</span> {% endif %}<span class="lg-ipa">{{ slashed(item.note.ipa) }}</span>{% if variant_tag %} ({{ item.note.variant|upper }}){% endif %}{% if item.body %} — {% endif %}{% endif %}{% for piece in item.body %}{% if not loop.first %} — {% endif %}<p>{{ broken(piece, unit.lines) }}</p>{% endfor %}</li>
+          {% endfor %}
+          {% if groups.standalone_ipa %}
+            <li class="lg-note-plain lg-ipa-group"><span class="lg-kind">Произношение:</span> {% for item in groups.standalone_ipa %}{% set variant_tag = show_variant and item.note.variant %}<span class="lg-ipa-item" id="{{ item.id }}">{% if item.note.number is not none %}<span class="lg-num">{{ item.note.number }}</span> {% endif %}{% if item.note.term %}<span class="lg-term">{{ item.note.term }}</span> {% endif %}{% if item.note.ipa %}<span class="lg-ipa">{{ slashed(item.note.ipa) }}</span>{% endif %}{% if variant_tag %} ({{ item.note.variant|upper }}){% endif %}</span>{% if not loop.last %}; {% endif %}{% endfor %}</li>
+          {% endif %}
+          {% for item in groups.speakers %}
+            <li id="{{ item.id }}" class="lg-note-plain">{% for piece in item.body %}{% if not loop.first %} — {% endif %}<p>{{ broken(piece, unit.lines) }}</p>{% endfor %}</li>
           {% endfor %}
         </ol>
       {% endif %}

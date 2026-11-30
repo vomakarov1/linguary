@@ -909,7 +909,7 @@ def test_mixed_block_shows_translation_only_under_translated_unit(
     assert body["translated_text"] == joined
     assert [(unit["start"], unit["end"], unit["original"], unit["translation"]) for unit in body["units"]] == [
         (0, 12, "Plain words.", None),
-        (12, len(text), " Clear words.", joined),
+        (13, len(text), "Clear words.", joined),
     ]
     assert body["units"][0]["translation"] is None
     assert [unit["continues"] for unit in body["units"]] == [False, True]
@@ -968,7 +968,7 @@ def test_result_groups_only_adjacent_parts_and_keeps_exact_occurrences(client, a
         article = page.xpath('//article[@data-result-block]')[index]
         source = article.xpath('.//p[@class="lg-src"]')[0]
         notes = article.xpath('.//ol[@class="lg-notes"]')[0]
-        assert _plain_source(source) == texts[index]
+        assert _plain_source(source) == texts[index].rstrip(" \t\r\n")
         assert f"Help {index}" in notes.text_content()
         assert list(source.getparent()).index(source) < list(notes.getparent()).index(notes)
     for block_id, block in zip(ids[:2], blocks[:2], strict=True):
@@ -998,7 +998,7 @@ def test_unresolved_kind_stays_in_json_and_the_page_omits_the_placeholder(client
     assert 'data-kind="unresolved"' not in page
     assert "Трудность пока не объяснена" not in page
     assert "Help 1" not in second.text_content()
-    assert _plain_source(second.xpath('.//p[@class="lg-src"]')[0]) == scenario.section().ordered_blocks[1].text
+    assert _plain_source(second.xpath('.//p[@class="lg-src"]')[0]) == scenario.section().ordered_blocks[1].text.rstrip(" \t\r\n")
 
 
 @pytest.mark.parametrize("failed", [False, True], ids=["updated", "failed"])
@@ -1011,7 +1011,7 @@ def test_group_polling_preserves_siblings_during_member_regeneration(client, app
     pending = client.post(f"/books/{scenario.book_id}/blocks/{ids[1]}/regenerate", headers=headers)
     assert pending.status_code == 200, pending.text
     pending_tree = html.fromstring(pending.text)
-    assert _plain_source(pending_tree.xpath('.//p[@class="lg-src"]')[0]) == own_text
+    assert _plain_source(pending_tree.xpath('.//p[@class="lg-src"]')[0]) == own_text.rstrip(" \t\r\n")
     assert original not in pending_tree.text_content()
     assert f'id="block-{ids[0]}"' not in pending.text
     assert 'class="fragment-assistance"' not in pending.text
@@ -1032,7 +1032,7 @@ def test_group_polling_preserves_siblings_during_member_regeneration(client, app
         response = client.get(f"/books/{scenario.book_id}/blocks/{block_id}", headers=headers)
         rendered = html.fromstring(response.text)
         assert response.status_code == 200
-        assert _plain_source(rendered.xpath('.//p[@class="lg-src"]')[0]) == block_text
+        assert _plain_source(rendered.xpath('.//p[@class="lg-src"]')[0]) == block_text.rstrip(" \t\r\n")
         assert original not in rendered.text_content()
         assert 'data-active-task="true"' not in response.text
         assert 'class="fragment-assistance"' not in response.text
@@ -1308,16 +1308,18 @@ def test_result_groups_fragment_matches_full_book_snapshot(client, application, 
 def test_pronunciation_groups_refresh_leaves_the_later_blocks_own_ipa_note(client, application):
     scenario = _pronunciation_results(application)
     before = _groups_tree(client, scenario)
-    old_id = before.xpath('.//span[@class="lg-ipa"]/ancestor::li[1]')[0].get('id')
+    old_item = before.xpath('.//span[@class="lg-ipa"]/ancestor::span[contains(@class, "lg-ipa-item")][1]')[0]
+    old_id = old_item.get('id')
+    assert old_id is not None
     with application.unit_of_work.transaction() as tx:
         results = tx.results.list_for_run(scenario.run_id)
         tx.results.replace_results(scenario.run_id, [
             replace(result, pronunciation_assistances=()) if result.block_id == scenario.block_ids()[0]
             else result for result in results])
     after = _groups_tree(client, scenario)
-    note, = after.xpath('.//span[@class="lg-ipa"]/ancestor::li[1]')
-    assert note.get('id') != old_id
-    assert note.xpath('ancestor::article')[0].get('id') == f'block-{scenario.block_ids(1)[0]}'
+    item, = after.xpath('.//span[@class="lg-ipa"]/ancestor::span[contains(@class, "lg-ipa-item")][1]')
+    assert item.get('id') is not None and item.get('id') != old_id
+    assert item.xpath('ancestor::article')[0].get('id') == f'block-{scenario.block_ids(1)[0]}'
     assert not after.xpath('.//a[@class="pronunciation-repeat"]')
 
 
@@ -1372,7 +1374,7 @@ def test_result_groups_fragment_keeps_group_members_and_tasks(client, applicatio
     tree = _groups_tree(client, scenario)
     assert len(tree.xpath('.//*[@data-result-block]')) == 4
     assert len(tree.xpath('.//*[@data-active-task="true"]')) == 2
-    assert _plain_source(tree.xpath('.//p[@class="lg-src"]')[0]) == scenario.section().ordered_blocks[0].text
+    assert _plain_source(tree.xpath('.//p[@class="lg-src"]')[0]) == scenario.section().ordered_blocks[0].text.rstrip(" \t")
     assert original not in tree.text_content()
     assert tree.xpath('//form[@data-regenerate-form]/@action') == [
         f'/books/{scenario.book_id}/blocks/{identifier}/regenerate' for identifier in ids]
@@ -2577,6 +2579,230 @@ def test_result_endpoint_renders_joint_speaker_string_and_plural_note(
     chorus_unit = blocks[chorus_block.id]["units"][0]
     assert chorus_unit["speaker"] == "Гарри Поттер и Рон"
     assert chorus_unit["notes"][0]["body"] == ["Говорят Гарри Поттер и Рон"]
+
+
+def test_result_dto_origin_excluded_show_ipa_variant_on_block_and_unit_trimming(
+    client: TestClient, application: Application
+) -> None:
+    """`ResultNoteResponse.origin` is excluded from JSON; `show_ipa_variant` lives on block, not unit."""
+    from linguary.application.layout.notes import LayoutNote
+    from linguary.application.layout.units import LayoutUnit, NumberedNote
+    from linguary.web.schemas import ResultNoteResponse, ResultUnitResponse
+
+    speaker_note = NumberedNote(
+        None,
+        LayoutNote(
+            labels=(),
+            term=None,
+            ipa=None,
+            variant=None,
+            body=("Говорит Алиса",),
+            marker_end=None,
+            origin="speaker",
+            difficulty_kinds=(),
+        ),
+    )
+    note_dto = ResultNoteResponse.of_note(speaker_note)
+    assert note_dto.origin == "speaker"
+    assert "origin" not in note_dto.model_dump()
+
+    text = "First part. \t Second part.  "
+    first_unit = LayoutUnit(
+        block_id="b1",
+        start=0,
+        end=14,
+        translation=None,
+        speaker=None,
+        notes=(
+            NumberedNote(
+                1,
+                LayoutNote(
+                    labels=(),
+                    term="part",
+                    ipa=None,
+                    variant=None,
+                    body=("часть",),
+                    marker_end=13,
+                    origin="glossary_hint",
+                    difficulty_kinds=(),
+                ),
+            ),
+        ),
+        continues=False,
+        ends_paragraph=False,
+        lines=False,
+    )
+    first_dto = ResultUnitResponse.of_unit(first_unit, text)
+    assert first_dto.original == "First part."
+    assert first_dto.start == 0
+    assert first_dto.end == 11
+    assert first_dto.notes[0].marker_end == 11
+
+    second_unit = LayoutUnit(
+        block_id="b1",
+        start=11,
+        end=len(text),
+        translation=None,
+        speaker=None,
+        notes=(
+            NumberedNote(
+                1,
+                LayoutNote(
+                    labels=(),
+                    term="second",
+                    ipa=None,
+                    variant=None,
+                    body=("второй",),
+                    marker_end=12,
+                    origin="glossary_hint",
+                    difficulty_kinds=(),
+                ),
+            ),
+        ),
+        continues=True,
+        ends_paragraph=True,
+        lines=False,
+    )
+    second_dto = ResultUnitResponse.of_unit(second_unit, text)
+    assert second_dto.original == "Second part."
+    assert second_dto.start == 14
+    assert second_dto.end == 26
+    assert second_dto.notes[0].marker_end == 14
+
+    # Single-variant book sets `show_ipa_variant=False` on ResultBlockResponse (not on unit),
+    # both on `/result` and on `/blocks/{block_id}`.
+    scenario = _pronunciation_results(application)
+    result_payload = client.get(f"/books/{scenario.book_id}/result").json()
+    first_block = result_payload["chapters"][0]["blocks"][0]
+    assert first_block["show_ipa_variant"] is False
+    assert "show_ipa_variant" not in first_block["units"][0]
+    assert "origin" not in first_block["units"][0]["notes"][0]
+
+    polled = client.get(f"/books/{scenario.book_id}/blocks/{first_block['block_id']}").json()
+    assert polled["show_ipa_variant"] is False
+    assert "show_ipa_variant" not in polled["units"][0]
+    assert "origin" not in polled["units"][0]["notes"][0]
+
+    # `ResultUnitResponse.of_unit` trims `\r\n` for prose (`lines=False`) and keeps `\n` for poems (`lines=True`).
+    nl_text = "Line one.\r\n\nLine two.\r\n"
+    prose_u = LayoutUnit("b-nl", 10, len(nl_text), None, None, (), True, True, False)
+    prose_dto = ResultUnitResponse.of_unit(prose_u, nl_text)
+    assert prose_dto.original == "Line two."
+    poem_u = LayoutUnit("b-nl", 0, len("Line one.\n"), None, None, (), False, True, True)
+    poem_dto = ResultUnitResponse.of_unit(poem_u, "Line one.\n")
+    assert poem_dto.original == "Line one.\n"
+
+
+def test_http_result_and_block_endpoints_render_inline_italics_safely(
+    client: TestClient, application: Application
+) -> None:
+    """End-to-end HTTP `GET /books/{id}/result` and `GET /books/{id}/blocks/{bid}` render valid `<i>…</i>` and escape foreign HTML."""
+    scenario = store_book(
+        application,
+        status=BookStatus.COMPLETED,
+        chapters=(("Never say that.", "Unsafe markup check."),),
+        treatments={0: (BlockTreatment.TRANSLATE, BlockTreatment.TRANSLATE)},
+    )
+    valid_id, unsafe_id = scenario.block_ids()
+    start_run(
+        application,
+        scenario,
+        results=(
+            BlockProcessingResult(
+                valid_id,
+                BlockTreatment.TRANSLATE,
+                translated_text="<i>Никогда</i> не говори <i>так</i> & x < y.",
+            ),
+            BlockProcessingResult(
+                unsafe_id,
+                BlockTreatment.TRANSLATE,
+                translated_text="<i>Опасно</i> и <script>alert(1)</script>.",
+            ),
+        ),
+    )
+
+    # 1. Full HTML result page
+    result_html = client.get(
+        f"/books/{scenario.book_id}/result",
+        headers={"accept": "text/html"},
+    )
+    assert result_html.status_code == 200
+    assert "<i>Никогда</i> не говори <i>так</i> &amp; x &lt; y." in result_html.text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in result_html.text
+    assert "<script>alert(1)</script>" not in result_html.text
+    result_tree = html.fromstring(result_html.text)
+    valid_tr = result_tree.xpath(f'//article[@id="block-{valid_id}"]//p[contains(@class, "lg-tr")]')[0]
+    assert [el.text for el in valid_tr.xpath("./i")] == ["Никогда", "так"]
+    unsafe_tr = result_tree.xpath(f'//article[@id="block-{unsafe_id}"]//p[contains(@class, "lg-tr")]')[0]
+    assert unsafe_tr.xpath(".//script | .//i") == []
+
+    # 2. Single-block HTML fragment endpoint `GET /books/{id}/blocks/{bid}`
+    block_headers = {"accept": "text/html", "x-linguary-fragment": "result-block"}
+    valid_frag = client.get(f"/books/{scenario.book_id}/blocks/{valid_id}", headers=block_headers)
+    assert valid_frag.status_code == 200
+    assert "<i>Никогда</i> не говори <i>так</i> &amp; x &lt; y." in valid_frag.text
+    valid_frag_tree = html.fromstring(valid_frag.text)
+    assert [el.text for el in valid_frag_tree.xpath('.//p[contains(@class, "lg-tr")]/i')] == [
+        "Никогда",
+        "так",
+    ]
+
+    unsafe_frag = client.get(f"/books/{scenario.book_id}/blocks/{unsafe_id}", headers=block_headers)
+    assert unsafe_frag.status_code == 200
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in unsafe_frag.text
+    assert "<script>alert(1)</script>" not in unsafe_frag.text
+    unsafe_frag_tree = html.fromstring(unsafe_frag.text)
+    assert unsafe_frag_tree.xpath('.//p[contains(@class, "lg-tr")]//script') == []
+    assert unsafe_frag_tree.xpath('.//p[contains(@class, "lg-tr")]//i') == []
+
+
+@pytest.mark.parametrize("mode", ["off", "flagged_only"])
+def test_web_ui_exposes_correction_mode_on_detail_and_result_endpoints(
+    client: TestClient, application: Application, mode: str
+) -> None:
+    """Books processed with `correction_mode` (`off` / `flagged_only`) expose `correction_mode` on JSON and render Web UI cleanly."""
+    scenario = store_book(
+        application,
+        book_id=f"book-corr-mode-{mode}",
+        status=BookStatus.READY_TO_EXPORT,
+        treatments={0: (BlockTreatment.TRANSLATE, BlockTreatment.TRANSLATE)},
+    )
+    conditions = pin_conditions(application, scenario.book_id)
+    start_run(
+        application,
+        scenario,
+        results=tuple(translated_result(bid) for bid in scenario.block_ids()),
+    )
+    with application.unit_of_work.transaction() as uow:
+        uow.work.bind(
+            "run",
+            scenario.run_id,
+            book_id=scenario.book_id,
+            conditions_id=conditions.id,
+            payload={
+                "schema_version": 1,
+                "note_numbering": "story-v1",
+                "correction_mode": mode,
+            },
+        )
+
+    detail_json = client.get(f"/books/{scenario.book_id}")
+    assert detail_json.status_code == 200
+    assert detail_json.json()["correction_mode"] == mode
+
+    result_json = client.get(f"/books/{scenario.book_id}/result")
+    assert result_json.status_code == 200
+    assert result_json.json()["correction_mode"] == mode
+
+    detail_html = client.get(f"/books/{scenario.book_id}", headers={"accept": "text/html"})
+    assert detail_html.status_code == 200
+
+    result_html = client.get(
+        f"/books/{scenario.book_id}/result",
+        headers={"accept": "text/html"},
+    )
+    assert result_html.status_code == 200
+
 
 
 

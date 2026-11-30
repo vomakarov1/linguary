@@ -1353,3 +1353,87 @@ async def test_snapshot_works_without_provider_api_key(tmp_path: Path) -> None:
         snap = source.snapshot(tx, "book-1")
         assert snap.compatible is True
         assert snap.ready is True
+
+
+async def test_stage3_narrative_max_fragment_blocks_and_legacy_vs_new_book_conditions(
+    tmp_path: Path,
+) -> None:
+    """Stage 3: narrative_max_fragment_blocks_for defaults to extract_scene_visual_facts=False; IllustrationSource handles both legacy (missing key -> True) and new (False) BookConditions."""
+    # 1. Pure budget formula checks.
+    assert narrative_max_fragment_blocks_for({}) == 81
+    assert narrative_max_fragment_blocks_for({}, extract_scene_visual_facts=False) == 81
+    assert narrative_max_fragment_blocks_for({}, extract_scene_visual_facts=True) == 50
+    assert narrative_max_fragment_blocks_for({"max_output_tokens": 10_000}) == 35
+    assert narrative_max_fragment_blocks_for({"max_output_tokens": 10_000}, extract_scene_visual_facts=True) == 20
+    assert narrative_max_fragment_blocks_for({"max_output_tokens": 100_000}) == 85
+
+    # 2. New BookConditions with explicit extract_scene_visual_facts=False -> snapshot ready=True (0 NARRATIVE_MISSING).
+    new_dir = tmp_path / "new"
+    new_dir.mkdir(exist_ok=True)
+    uow_new = _make_uow(new_dir)
+    _, doc_new, cond_new, _ = _seed_book_and_conditions(
+        uow_new,
+        new_dir,
+        book_id="book-new",
+        doc=_make_doc("book-new", sections=(_make_doc("book-new").ordered_sections[0],)),
+    )
+    assert cond_new.payload["checks"]["extract_scene_visual_facts"] is False
+    llm_new = _StagedFakeLLM(
+        [_narrative_reply(doc_new.ordered_sections[0].ordered_blocks[0]), _pedagogical_reply()]
+    )
+    analyzer_new = _build_analyzer(uow_new, llm_new, cond_new)
+    await analyzer_new(AnalyzeChapterCommand("book-new", "sec-1"))
+    with uow_new.read_transaction() as tx:
+        snap_new = _make_source().snapshot(tx, "book-new")
+        assert snap_new.compatible is True
+        assert snap_new.ready is True
+        assert snap_new.reason_code is None
+
+    # 3. Legacy BookConditions without 'extract_scene_visual_facts' key -> legacy fallback True -> snapshot ready=True!
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir(exist_ok=True)
+    uow_legacy = _make_uow(legacy_dir)
+    _, doc_legacy, cond_legacy, _ = _seed_book_and_conditions(
+        uow_legacy,
+        legacy_dir,
+        book_id="book-legacy",
+        doc=_make_doc("book-legacy", sections=(_make_doc("book-legacy").ordered_sections[0],)),
+    )
+    legacy_payload = dict(cond_legacy.payload)
+    legacy_checks = dict(legacy_payload["checks"])
+    legacy_checks.pop("extract_scene_visual_facts", None)
+    legacy_payload["checks"] = legacy_checks
+    legacy_cond = BookConditions(
+        id=str(uuid4()),
+        book_id="book-legacy",
+        revision=cond_legacy.revision + 1,
+        payload=legacy_payload,
+        created_at=datetime.now(UTC),
+    )
+    with uow_legacy.transaction() as tx:
+        tx.work.add_conditions(legacy_cond)
+    llm_legacy = _StagedFakeLLM(
+        [_narrative_reply(doc_legacy.ordered_sections[0].ordered_blocks[0]), _pedagogical_reply()]
+    )
+    analyzer_legacy = AnalyzeChapter(
+        unit_of_work=uow_legacy,
+        llm_client=llm_legacy,
+        language_detector=Py3LangidDetector(),
+        retry_policy=RetryPolicy(max_attempts=1),
+        glossary_confidence_threshold=0.75,
+        context_builder=ContextBuilder(
+            content_plan_profile="content-plan-v3",
+            prompt_templates=legacy_cond.payload["prompt_templates"],
+            reader_level="b1",
+            extract_scene_visual_facts=True,
+        ),
+        conditions_id=legacy_cond.id,
+        staged_analysis=True,
+        extract_scene_visual_facts=True,
+    )
+    await analyzer_legacy(AnalyzeChapterCommand("book-legacy", "sec-1"))
+    with uow_legacy.read_transaction() as tx:
+        snap_legacy = _make_source().snapshot(tx, "book-legacy")
+        assert snap_legacy.compatible is True
+        assert snap_legacy.ready is True
+        assert snap_legacy.reason_code is None

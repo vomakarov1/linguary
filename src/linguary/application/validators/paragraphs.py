@@ -16,6 +16,7 @@ from linguary.application.validators.treatment import (
     planned_segment_modes,
 )
 from linguary.domain import BlockTreatment, BlockType, TranslationUnit, TranslationUnitItem
+from linguary.domain.inline_markup import strip_inline_italics
 from linguary.domain.llm_log import Violation
 
 _SPEECH_MARKERS = ('"', '“', '”', '«', '»', "'", '‘', '’', '—', '–')
@@ -111,6 +112,7 @@ def _check_paragraphs(
     *,
     strict_line_preservation: bool = False,
 ) -> str | None:
+    translated_text = strip_inline_italics(translated_text)
     source_lines = [line.strip() for line in source_text.splitlines() if line.strip()]
     translated_lines = [line.strip() for line in translated_text.splitlines() if line.strip()]
     source_count = len(source_lines)
@@ -176,6 +178,7 @@ def _poem_line_violation(
     strict_line_preservation: bool = False,
 ) -> str | None:
     """A poem must keep every line, including blank lines between stanzas."""
+    translated_text = strip_inline_italics(translated_text)
     source_lines = source_text.split("\n")
     translated_lines = translated_text.split("\n")
     source_count = len(source_lines)
@@ -317,7 +320,7 @@ def paragraph_violation(
 
 
 def _paragraph_count(text: str) -> int:
-    return sum(bool(line.strip()) for line in text.splitlines())
+    return sum(bool(line.strip()) for line in strip_inline_italics(text).splitlines())
 
 
 __all__ = ["paragraph_violation"]

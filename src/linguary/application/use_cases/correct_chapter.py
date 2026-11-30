@@ -7,7 +7,9 @@ import copy
 from dataclasses import asdict, dataclass, replace
 import difflib
 from hashlib import sha256
+import inspect
 import json
+import logging
 import re
 from types import SimpleNamespace
 from typing import Any, cast
@@ -72,11 +74,27 @@ from linguary.domain.book_conditions import WorkStateError, thaw
 from linguary.domain.content_plan import ContentEvidence, canonical_sha
 from linguary.domain.correction import (
     CORRECTION_POLICY_VERSION_V3,
+    DEFAULT_CORRECTION_MAX_REQUEST_BYTES,
     CorrectionCandidate,
     CorrectionCheck,
     correction_task_identity,
 )
+from linguary.domain.inline_markup import strip_inline_italics
 from linguary.domain.llm_log import CallContext
+
+logger = logging.getLogger(__name__)
+
+
+def _accepts_keyword(method: Any, name: str) -> bool:
+    try:
+        parameters = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in parameters:
+        return True
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -316,7 +334,6 @@ def _request_input_json(
     )
 
 
-DEFAULT_CORRECTION_MAX_REQUEST_BYTES = 72_000
 _CORRECTION_FIXED_OVERHEAD_BYTES = 22_000  # instructions + JSON schema + filtered glossary + compact scenes
 
 
@@ -1427,11 +1444,23 @@ def _with_batch_expectation(error: Exception, batch_expectation: ResultExpectati
 
 
 class CorrectChapter:
-    def __init__(self, *, unit_of_work, llm_client, snapshot, validator: TranslationResultValidator,
-                 retry_policy=None, sleep=None):
+    def __init__(
+        self,
+        *,
+        unit_of_work,
+        llm_client,
+        snapshot,
+        validator: TranslationResultValidator,
+        retry_policy=None,
+        sleep=None,
+        max_concurrent_chunks: int = 1,
+        max_request_bytes: int = DEFAULT_CORRECTION_MAX_REQUEST_BYTES,
+    ):
         self.uow, self.client, self.snapshot, self.validator = unit_of_work, llm_client, snapshot, validator
         self.retry = retry_policy or RetryPolicy(max_attempts=snapshot.parameters['max_attempts'])
         self.sleep = sleep or asyncio.sleep
+        self._max_concurrent_chunks = max(1, int(max_concurrent_chunks))
+        self._max_request_bytes = max_request_bytes
 
     def _load(self, tx, command, *, expected_task_attempt=None):
         inputs = correction_inputs(tx, command.book_id, command.section_id)
@@ -1763,41 +1792,57 @@ class CorrectChapter:
                 blocks=(BlockResultResponse(block.block_id, previous.treatment,
                     response_text, block.glossary_hints, response_segments),),
                 language_notes=block.language_notes)
-            validated, = self.validator.validate(
-                payload,
-                unit=unit,
-                target_language=inputs.document.target_language,
-                note_id_factory=notes,
-                expectation=effective_expectation,
-                mandatory_glossary=mandatory_glossary,
-                covering_glossary=covering_glossary,
-                validation_policy=validation_policy,
-                protected_quotes=section_quote_fragments,
-                excluded_service_texts={block.block_id: unchanged_reader_texts(previous)},
-            )
+            validate_kwargs: dict[str, Any] = {
+                "unit": unit,
+                "target_language": inputs.document.target_language,
+                "note_id_factory": notes,
+                "expectation": effective_expectation,
+                "mandatory_glossary": mandatory_glossary,
+                "covering_glossary": covering_glossary,
+                "validation_policy": validation_policy,
+                "protected_quotes": section_quote_fragments,
+                "excluded_service_texts": {block.block_id: unchanged_reader_texts(previous)},
+            }
+            if _accepts_keyword(self.validator.validate, "english_help"):
+                validate_kwargs["english_help"] = english_help
+            validated, = self.validator.validate(payload, **validate_kwargs)
             # Preserve identifiers of notes surviving a correction at the same source anchor.
             used = set()
             restored_notes = []
             for raw, note in zip(block.language_notes, validated.language_notes, strict=True):
+                raw_original_excerpt = strip_inline_italics(raw.original_excerpt)
+                raw_translated_excerpt = (
+                    strip_inline_italics(raw.translated_excerpt)
+                    if raw.translated_excerpt is not None
+                    else None
+                )
                 old = next(
                     (
                         n
                         for n in previous.language_notes
-                        if n.original_excerpt == raw.original_excerpt and n.id not in used
+                        if strip_inline_italics(n.original_excerpt) == raw_original_excerpt
+                        and n.id not in used
                     ),
                     None,
                 ) or next(
                     (
                         n
                         for n in previous.language_notes
-                        if _same_quote(n.original_excerpt, raw.original_excerpt) and n.id not in used
+                        if _same_quote(strip_inline_italics(n.original_excerpt), raw_original_excerpt)
+                        and n.id not in used
                     ),
                     None,
                 )
                 if old is not None:
                     used.add(old.id)
-                restored_notes.append(replace(note, id=note.id if old is None else old.id,
-                    original_excerpt=raw.original_excerpt, translated_excerpt=raw.translated_excerpt))
+                restored_notes.append(
+                    replace(
+                        note,
+                        id=note.id if old is None else old.id,
+                        original_excerpt=raw_original_excerpt,
+                        translated_excerpt=raw_translated_excerpt,
+                    )
+                )
             slots = validated.segment_translations
             candidate = replace(previous, translated_text=validated.translated_text,
                 segment_translations=slots,
@@ -1806,8 +1851,10 @@ class CorrectChapter:
                     if slots or validated.segment_treatments
                     else previous.segment_treatments
                 ),
-                glossary_hints=tuple(replace(h, original=raw.original)
-                    for h, raw in zip(validated.glossary_hints, block.glossary_hints, strict=True)),
+                glossary_hints=tuple(
+                    replace(h, original=strip_inline_italics(raw.original))
+                    for h, raw in zip(validated.glossary_hints, block.glossary_hints, strict=True)
+                ),
                 language_notes=tuple(restored_notes),
                 warnings=validated.warnings)
             if slots:
@@ -2022,6 +2069,132 @@ def apply_correction_candidate(tx, inputs, candidate, result, *, resolution):
     }
 
 
+def _review_ordered_block_ids(inputs: Any) -> list[str]:
+    section = getattr(inputs, 'section', None)
+    ordered_blocks = (
+        section.ordered_blocks
+        if section is not None and hasattr(section, 'ordered_blocks')
+        else getattr(inputs, 'blocks', ())
+    )
+    return [b.id for b in ordered_blocks if hasattr(b, 'id')]
+
+
+def _review_chunk_watched_blocks(
+    chunk: Sequence[str],
+    *,
+    inputs: Any,
+    candidates_by_block: Mapping[str, Any],
+    group_unchanged: Mapping[str, Sequence[str]],
+    ordered_ids: Sequence[str] | None = None,
+    block_order: Mapping[str, int] | None = None,
+    alias_to_block_id: Mapping[str, str] | None = None,
+) -> frozenset[str]:
+    if ordered_ids is None:
+        ordered_ids = _review_ordered_block_ids(inputs)
+    if block_order is None:
+        block_order = {bid: idx for idx, bid in enumerate(ordered_ids)}
+    if alias_to_block_id is None:
+        aliases = getattr(inputs, 'block_aliases', {}) or {}
+        alias_to_block_id = getattr(inputs, 'alias_to_block_id', None) or {
+            alias: bid for bid, alias in aliases.items()
+        }
+    watched: set[str] = set(chunk)
+    for bid in chunk:
+        idx = block_order.get(bid)
+        if idx is not None:
+            for n_idx in range(max(0, idx - 2), min(len(ordered_ids), idx + 3)):
+                watched.add(ordered_ids[n_idx])
+    chunk_candidates = [
+        candidates_by_block[bid]
+        for bid in chunk
+        if bid in candidates_by_block
+    ]
+    watched.update(_referenced_block_ids(chunk_candidates, alias_to_block_id))
+    for cand in chunk_candidates:
+        gid = getattr(cand, 'group_id', None)
+        if gid:
+            watched.update(group_unchanged.get(gid, ()))
+    return frozenset(watched)
+
+
+def _partition_disjoint_review_waves(
+    chunks: Sequence[tuple[str, ...]],
+    *,
+    inputs: Any,
+    candidates_by_block: Mapping[str, Any],
+    group_unchanged: Mapping[str, Sequence[str]],
+) -> tuple[tuple[tuple[str, ...], ...], ...]:
+    """Partition review chunks into waves where no chunk modifies another chunk's watched blocks."""
+    if not chunks:
+        return ()
+    ordered_ids = _review_ordered_block_ids(inputs)
+    block_order = {bid: idx for idx, bid in enumerate(ordered_ids)}
+    aliases = getattr(inputs, 'block_aliases', {}) or {}
+    alias_to_block_id = getattr(inputs, 'alias_to_block_id', None) or {
+        alias: bid for bid, alias in aliases.items()
+    }
+    chunk_meta = [
+        (
+            tuple(chunk),
+            frozenset(chunk),
+            _review_chunk_watched_blocks(
+                chunk,
+                inputs=inputs,
+                candidates_by_block=candidates_by_block,
+                group_unchanged=group_unchanged,
+                ordered_ids=ordered_ids,
+                block_order=block_order,
+                alias_to_block_id=alias_to_block_id,
+            ),
+        )
+        for chunk in chunks
+    ]
+    waves: list[list[tuple[str, ...]]] = []
+    wave_cands: list[set[str]] = []
+    wave_watched: list[set[str]] = []
+    for chunk, cands, watched in chunk_meta:
+        placed = False
+        for idx in range(len(waves)):
+            if cands.isdisjoint(wave_watched[idx]) and watched.isdisjoint(wave_cands[idx]):
+                waves[idx].append(chunk)
+                wave_cands[idx].update(cands)
+                wave_watched[idx].update(watched)
+                placed = True
+                break
+        if not placed:
+            waves.append([chunk])
+            wave_cands.append(set(cands))
+            wave_watched.append(set(watched))
+    return tuple(tuple(wave) for wave in waves)
+
+
+def _manifest_matches_watched(
+    current: Any,
+    expected: Mapping[str, Any],
+    watched_block_ids: frozenset[str],
+) -> bool:
+    current_manifest = current.manifest
+    current_checksums = current_manifest.get('checksums', {})
+    expected_checksums = expected.get('checksums', {})
+    if set(current_checksums) != set(expected_checksums):
+        return False
+    current_bindings = current_manifest.get('bindings', {})
+    expected_bindings = expected.get('bindings', {})
+    has_generations = 'input_generations' in expected or 'input_generations' in current_manifest
+    current_generations = current_manifest.get('input_generations', {})
+    expected_generations = expected.get('input_generations', {})
+    for bid in watched_block_ids:
+        if bid not in expected_checksums and bid not in current_checksums:
+            continue
+        if current_checksums.get(bid) != expected_checksums.get(bid):
+            return False
+        if current_bindings.get(bid) != expected_bindings.get(bid):
+            return False
+        if has_generations and current_generations.get(bid) != expected_generations.get(bid):
+            return False
+    return True
+
+
 class CorrectChapterV2(CorrectChapter):
     """Persist proposals before reviewing them; uncertain text never replaces the current text."""
 
@@ -2032,6 +2205,15 @@ class CorrectChapterV2(CorrectChapter):
                 inputs, _, _ = self._load(tx, command)
                 pending = current_correction_candidates(tx, inputs, states={'awaiting_review'})
                 missing = model_correction_blocks(tx, inputs)
+                group_unchanged: dict[str, tuple[str, ...]] = {}
+                get_binding = getattr(getattr(tx, 'work', None), 'get_binding', None)
+                if callable(get_binding):
+                    for cand in pending:
+                        gid = cand.group_id
+                        if gid and gid not in group_unchanged:
+                            binding = get_binding('correction_group', gid)
+                            payload_json = binding['payload_json'] if isinstance(binding, Mapping) else {}
+                            group_unchanged[gid] = tuple(payload_json.get('unchanged_block_ids', ()))
             max_chars = getattr(self.snapshot, 'parameters', {}).get('max_unit_source_chars')
             if pending:
                 block_order = {
@@ -2049,24 +2231,146 @@ class CorrectChapterV2(CorrectChapter):
                     if cand.block_id not in by_block:
                         by_block[cand.block_id] = cand.candidate_id
                         candidates_by_block[cand.block_id] = cand
-                for chunk in _chunk_correction_blocks(
+                chunks = _chunk_correction_blocks(
                     tuple(by_block),
                     inputs,
                     max_chars,
-                    max_request_bytes=DEFAULT_CORRECTION_MAX_REQUEST_BYTES,
+                    max_request_bytes=self._max_request_bytes,
                     candidates_by_block=candidates_by_block,
-                ):
-                    checked += await self._review_group(
-                        command, tuple(by_block[b] for b in chunk)
+                )
+                if len(chunks) > 1 and self._max_concurrent_chunks > 1:
+                    ordered_ids = _review_ordered_block_ids(inputs)
+                    rev_block_order = {bid: idx for idx, bid in enumerate(ordered_ids)}
+                    aliases = getattr(inputs, 'block_aliases', {}) or {}
+                    alias_to_block_id = getattr(inputs, 'alias_to_block_id', None) or {
+                        alias: bid for bid, alias in aliases.items()
+                    }
+                    waves = _partition_disjoint_review_waves(
+                        chunks,
+                        inputs=inputs,
+                        candidates_by_block=candidates_by_block,
+                        group_unchanged=group_unchanged,
                     )
+                    for wave in waves:
+                        if len(wave) == 1:
+                            chunk = wave[0]
+                            checked += await self._review_group(
+                                command, tuple(by_block[b] for b in chunk)
+                            )
+                            continue
+                        sem = asyncio.Semaphore(self._max_concurrent_chunks)
+
+                        async def _run_review(
+                            chunk: tuple[str, ...],
+                            watched: frozenset[str],
+                            *,
+                            semaphore: asyncio.Semaphore = sem,
+                            block_to_cand: Mapping[str, str] = by_block,
+                        ) -> tuple[int, Exception | None]:
+                            try:
+                                async with semaphore:
+                                    return (
+                                        await self._review_group(
+                                            command,
+                                            tuple(block_to_cand[b] for b in chunk),
+                                            watched_block_ids=watched,
+                                        ),
+                                        None,
+                                    )
+                            except Exception as error:
+                                return 0, error
+
+                        tasks = [
+                            asyncio.create_task(
+                                _run_review(
+                                    chunk,
+                                    _review_chunk_watched_blocks(
+                                        chunk,
+                                        inputs=inputs,
+                                        candidates_by_block=candidates_by_block,
+                                        group_unchanged=group_unchanged,
+                                        ordered_ids=ordered_ids,
+                                        block_order=rev_block_order,
+                                        alias_to_block_id=alias_to_block_id,
+                                    ),
+                                )
+                            )
+                            for chunk in wave
+                        ]
+                        try:
+                            outcomes = await asyncio.gather(*tasks)
+                        except BaseException:
+                            for task in tasks:
+                                if not task.done():
+                                    task.cancel()
+                            await asyncio.gather(*tasks, return_exceptions=True)
+                            raise
+                        failures = [err for _, err in outcomes if err is not None]
+                        if failures:
+                            if len(failures) > 1:
+                                for idx, err in enumerate(failures, start=1):
+                                    logger.warning(
+                                        "Parallel correction review wave chunk failure %d/%d (book=%s, section=%s): %r",
+                                        idx,
+                                        len(failures),
+                                        command.book_id,
+                                        command.section_id,
+                                        err,
+                                    )
+                            raise failures[0]
+                        checked += sum(count for count, _ in outcomes)
+                else:
+                    for chunk in chunks:
+                        checked += await self._review_group(
+                            command, tuple(by_block[b] for b in chunk)
+                        )
             elif missing:
-                for chunk in _chunk_correction_blocks(
+                chunks = _chunk_correction_blocks(
                     missing,
                     inputs,
                     max_chars,
-                    max_request_bytes=DEFAULT_CORRECTION_MAX_REQUEST_BYTES,
-                ):
-                    checked += await self._propose_group(command, chunk)
+                    max_request_bytes=self._max_request_bytes,
+                )
+                if len(chunks) > 1 and self._max_concurrent_chunks > 1:
+                    sem = asyncio.Semaphore(self._max_concurrent_chunks)
+
+                    async def _run_propose(
+                        chunk: tuple[str, ...],
+                        *,
+                        semaphore: asyncio.Semaphore = sem,
+                    ) -> tuple[int, Exception | None]:
+                        try:
+                            async with semaphore:
+                                return await self._propose_group(command, chunk), None
+                        except Exception as error:
+                            return 0, error
+
+                    tasks = [asyncio.create_task(_run_propose(chunk)) for chunk in chunks]
+                    try:
+                        outcomes = await asyncio.gather(*tasks)
+                    except BaseException:
+                        for task in tasks:
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                        raise
+                    failures = [err for _, err in outcomes if err is not None]
+                    if failures:
+                        if len(failures) > 1:
+                            for idx, err in enumerate(failures, start=1):
+                                logger.warning(
+                                    "Parallel correction propose wave chunk failure %d/%d (book=%s, section=%s): %r",
+                                    idx,
+                                    len(failures),
+                                    command.book_id,
+                                    command.section_id,
+                                    err,
+                                )
+                        raise failures[0]
+                    checked += sum(count for count, _ in outcomes)
+                else:
+                    for chunk in chunks:
+                        checked += await self._propose_group(command, chunk)
             else:
                 return CorrectChapterResult(command.section_id, inputs.run.id, checked)
 
@@ -2084,17 +2388,49 @@ class CorrectChapterV2(CorrectChapter):
                 input_generation=payload['input_generation'], candidate_refs=[list(r) for r in refs]))
         return request, context
 
-    def _owned_response(self, tx, command, task, expected, context, *, kind):
+    def _owned_response(
+        self,
+        tx,
+        command,
+        task,
+        expected,
+        context,
+        *,
+        kind,
+        watched_block_ids: frozenset[str] | None = None,
+        expected_context_sha256: str | None = None,
+    ):
         current, owned, _ = self._load(tx, command, expected_task_attempt=task.attempts)
         attempt = tx.work.get_attempt(context.attempt_id)
         receipt = tx.work.get_binding(kind, context.attempt_id)
-        if (current.manifest != expected or receipt is None or receipt['payload_json']['manifest'] != expected
-                or attempt is None or attempt.state != 'validated' or attempt.task_id != owned.id
-                or attempt.run_id != current.run.id or attempt.conditions_id != current.conditions.id
-                or attempt.context.get('task_attempt') != owned.attempts
-                or attempt.context.get('operation_id') != owned.operation_id
-                or tuple(attempt.context.get('ordered_block_ids', ())) != context.ordered_block_ids
-                or any(attempt.context.get(k) != v for k, v in context.to_dict().items() if k != 'ordered_block_ids')):
+        if watched_block_ids is None:
+            manifest_ok = current.manifest == expected
+        else:
+            manifest_ok = (
+                (
+                    expected_context_sha256 is None
+                    or getattr(current, 'context_sha256', None) == expected_context_sha256
+                )
+                and _manifest_matches_watched(current, expected, watched_block_ids)
+            )
+        if (
+            not manifest_ok
+            or receipt is None
+            or receipt['payload_json']['manifest'] != expected
+            or attempt is None
+            or attempt.state != 'validated'
+            or attempt.task_id != owned.id
+            or attempt.run_id != current.run.id
+            or attempt.conditions_id != current.conditions.id
+            or attempt.context.get('task_attempt') != owned.attempts
+            or attempt.context.get('operation_id') != owned.operation_id
+            or tuple(attempt.context.get('ordered_block_ids', ())) != context.ordered_block_ids
+            or any(
+                attempt.context.get(k) != v
+                for k, v in context.to_dict().items()
+                if k != 'ordered_block_ids'
+            )
+        ):
             raise RecoveryError('interrupted')
         return current, attempt
 
@@ -2381,7 +2717,13 @@ class CorrectChapterV2(CorrectChapter):
             run_id=inputs.run.id,
         )
 
-    async def _review_group(self, command, candidate_ids):
+    async def _review_group(
+        self,
+        command,
+        candidate_ids,
+        *,
+        watched_block_ids: frozenset[str] | None = None,
+    ):
         repair_turns = ()
         repair_instructions = ()
         for ordinal in range(1, self.retry.max_attempts + 1):
@@ -2398,7 +2740,7 @@ class CorrectChapterV2(CorrectChapter):
                     tuple(by_block),
                     inputs,
                     max_chars,
-                    max_request_bytes=DEFAULT_CORRECTION_MAX_REQUEST_BYTES,
+                    max_request_bytes=self._max_request_bytes,
                     candidates_by_block={c.block_id: c for c in candidates},
                 )
                 if len(chunks) <= 1:
@@ -2414,10 +2756,15 @@ class CorrectChapterV2(CorrectChapter):
                         base_request, ordinal,
                         kind='correction_review_request', refs=refs)
                     expected = inputs.manifest
+                    expected_context_sha256 = getattr(inputs, 'context_sha256', None)
             if len(chunks) > 1:
                 total = 0
                 for chunk in chunks:
-                    total += await self._review_group(command, tuple(by_block[b] for b in chunk))
+                    total += await self._review_group(
+                        command,
+                        tuple(by_block[b] for b in chunk),
+                        watched_block_ids=watched_block_ids,
+                    )
                 return total
             try:
                 response = await self.client.generate(request)
@@ -2438,8 +2785,16 @@ class CorrectChapterV2(CorrectChapter):
                     response = replace(response, payload=resolved_payload)
                 response.payload.validate_coverage(refs)
                 with self.uow.transaction() as tx:
-                    current, attempt = self._owned_response(tx, command, task, expected, context,
-                                                           kind='correction_review_request')
+                    current, attempt = self._owned_response(
+                        tx,
+                        command,
+                        task,
+                        expected,
+                        context,
+                        kind='correction_review_request',
+                        watched_block_ids=watched_block_ids,
+                        expected_context_sha256=expected_context_sha256,
+                    )
                     receipt = tx.work.get_binding('correction_review_request', attempt.id)
                     if tuple(tuple(r) for r in receipt['payload_json']['candidate_refs']) != refs:
                         raise RecoveryError('interrupted')
@@ -2529,14 +2884,36 @@ class CorrectChapterV2(CorrectChapter):
                 if len(candidate_ids) == 1:
                     raise LLMContextCapacityError('кандидат с контекстом проверки не помещается') from None
                 middle = len(candidate_ids) // 2
-                return await self._review_group(command, candidate_ids[:middle]) + await self._review_group(command, candidate_ids[middle:])
+                return (
+                    await self._review_group(
+                        command,
+                        candidate_ids[:middle],
+                        watched_block_ids=watched_block_ids,
+                    )
+                    + await self._review_group(
+                        command,
+                        candidate_ids[middle:],
+                        watched_block_ids=watched_block_ids,
+                    )
+                )
             except Exception as error:
                 self._reject(response, context, error)
                 if isinstance(error, RecoveryError):
                     raise
                 if isinstance(error, LLMResponseFormatError) and error.truncated and len(candidate_ids) > 1:
                     middle = len(candidate_ids) // 2
-                    return await self._review_group(command, candidate_ids[:middle]) + await self._review_group(command, candidate_ids[middle:])
+                    return (
+                        await self._review_group(
+                            command,
+                            candidate_ids[:middle],
+                            watched_block_ids=watched_block_ids,
+                        )
+                        + await self._review_group(
+                            command,
+                            candidate_ids[middle:],
+                            watched_block_ids=watched_block_ids,
+                        )
+                    )
                 candidate_aliases = {
                     cid: f'c{idx}' for idx, cid in enumerate(candidate_ids, start=1)
                 }
@@ -2595,9 +2972,22 @@ class CorrectionSequence:
             with self.uow.transaction() as tx:
                 conditions = tx.work.get_conditions(runtime.conditions_id)
             handler = CorrectChapterV2 if isinstance(runtime.snapshot, CorrectionSnapshotV2) else CorrectChapter
-            await handler(unit_of_work=self.uow, llm_client=runtime.llm_client,
-                snapshot=runtime.snapshot, validator=self.validator_factory(runtime.settings, conditions))(
-                    CorrectChapterCommand(task.book_id, task.scope_id, task.id))
+            worker_settings = getattr(runtime.settings, 'worker', None)
+            concurrency = max(1, int(getattr(worker_settings, 'concurrency', 1)))
+            llm_settings = getattr(runtime.settings, 'llm', None)
+            max_request_bytes = getattr(
+                llm_settings,
+                'max_correction_request_bytes',
+                DEFAULT_CORRECTION_MAX_REQUEST_BYTES,
+            )
+            await handler(
+                unit_of_work=self.uow,
+                llm_client=runtime.llm_client,
+                snapshot=runtime.snapshot,
+                validator=self.validator_factory(runtime.settings, conditions),
+                max_concurrent_chunks=concurrency,
+                max_request_bytes=max_request_bytes,
+            )(CorrectChapterCommand(task.book_id, task.scope_id, task.id))
         complete_processing(self.uow, book_id=task.book_id, finished_task_id=task.id,
             task_types={TaskType.PROCESS_TRANSLATION_UNIT, TaskType.REGENERATE_BLOCK,
                         TaskType.CHAPTER_CORRECTION})

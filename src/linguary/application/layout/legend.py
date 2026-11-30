@@ -28,11 +28,12 @@ _NOTES = (
     "Не пытайтесь заучивать все подсказки подряд: достаточно понять смысл и читать дальше."
 )
 _IPA_PREFIX = "Транскрипция дана в косых чертах."
-_IPA_UK_ONLY = "UK — британское произношение."
-_IPA_US_ONLY = "US — американское произношение."
+_IPA_UK_ONLY = "Все транскрипции даны в британском варианте (UK)."
+_IPA_US_ONLY = "Все транскрипции даны в американском варианте (US)."
 _IPA_BOTH = "UK и US — британское и американское произношение."
 _IPA_STANDALONE = (
-    "Отдельные сноски с пометкой «Произношение.» подсказывают только чтение слова — без перевода."
+    "Курсивная подчёркнутая цифра после слова — подсказка только произношения (без перевода); "
+    "такие слова собраны в строке «Произношение:» под абзацем."
 )
 _IPA_KEY_TAIL = "Ключ к знакам — на следующей странице."
 _IPA = f"{_IPA_PREFIX} {_IPA_BOTH} {_IPA_KEY_TAIL}"
@@ -71,6 +72,16 @@ class LayoutFeatures:
     fades_translation: bool = True
     ipa_variants: frozenset[str] = frozenset()
     has_standalone_ipa: bool = False
+
+    @property
+    def show_ipa_variant(self) -> bool:
+        """Show `(UK)`/`(US)` tag unless the whole book uses only UK or only US."""
+        variants = {
+            item.strip().lower()
+            for item in self.ipa_variants
+            if item and item.strip()
+        }
+        return variants not in ({"uk"}, {"us"})
 
 
 def legend_lines(features: LayoutFeatures) -> tuple[str, ...]:
