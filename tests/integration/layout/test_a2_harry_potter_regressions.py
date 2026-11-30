@@ -3689,7 +3689,7 @@ def test_a2_ch1_ch7_reading_quality_fixes_end_to_end(tmp_path: Path) -> None:
                     }
                 ],
                 "before_you_read_evidence": [],
-                "reader_chapter_summary": "Harry looks at a sign.",
+                "reader_chapter_summary": "Harry looked at a sign.",
             }
         )
         ped_frag2 = FakeReply.of_payload(
@@ -3698,7 +3698,7 @@ def test_a2_ch1_ch7_reading_quality_fixes_end_to_end(tmp_path: Path) -> None:
                 "before_you_read": [],
                 "difficulties": [],
                 "before_you_read_evidence": [],
-                "reader_chapter_summary": "Aunt Petunia mutters quietly.",
+                "reader_chapter_summary": "Aunt Petunia muttered quietly.",
             }
         )
         fake_llm = FakeLLMClient.replying((narr_reply_1, narr_reply_2, ped_frag1, ped_frag2))

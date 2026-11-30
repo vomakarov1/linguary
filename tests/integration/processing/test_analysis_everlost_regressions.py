@@ -642,13 +642,13 @@ async def test_everlost_a2_summary_and_validation_retry_end_to_end(
         "dangerous deadspots, and walk toward the Twin Towers where Mary Hightower lives."
     )
     full_a2_summary = (
-        "Nick and Allie wake up in Everlost, meet Lief in the misty forest, avoid "
-        "deadspots, and walk to the Twin Towers where Mary Hightower lives."
+        "Nick and Allie woke up in Everlost, met Lief in the misty forest, avoided "
+        "deadspots, and walked to the Twin Towers where Mary Hightower lived."
     )
     short_tail_summaries = (
-        "Allie and Nick follow Lief along the narrow stone path.",
-        "They pass dark trees and read a warning about deadspots.",
-        "Nick and Allie walk slowly toward the tall Twin Towers.",
+        "Allie and Nick followed Lief along the narrow stone path.",
+        "They passed dark trees and read a warning about deadspots.",
+        "Nick and Allie walked slowly toward the tall Twin Towers.",
     )
 
     # Fragment 0 narrative attempt 1 triggers aggregated validation in one pass:
@@ -1507,8 +1507,8 @@ async def test_everlost_part_divider_cross_chapter_glossary_segments_and_a2_vali
     )
 
     ch1_a2_summary = (
-        "Alexandra wakes up near a broken car in the silver mist. "
-        "She meets a boy on the street and asks him to call her Allie."
+        "Alexandra woke up near a broken car in the silver mist. "
+        "She met a boy on the street and asked him to call her Allie."
     )
     ch1_ped_attempt1 = FakeReply.of_payload(
         _pedagogical_payload(
@@ -1615,8 +1615,8 @@ async def test_everlost_part_divider_cross_chapter_glossary_segments_and_a2_vali
     )
 
     ch2_a2_summary = (
-        "Allie walks in the cold forest and meets a boy in green. "
-        "His name is Lief, like a green leaf, and his question makes Allie pale."
+        "Allie walked in the cold forest and met a boy in green. "
+        "His name was Lief, like a green leaf, and his question made Allie pale."
     )
     ch2_ped_attempt1 = FakeReply.of_payload(
         _pedagogical_payload(
@@ -1690,8 +1690,8 @@ async def test_everlost_part_divider_cross_chapter_glossary_segments_and_a2_vali
         )
     )
     ch3_a2_summary = (
-        "Allie follows the boy down the misty trail to a sunken streetlamp. "
-        "The boy says he will not go back into the dark woods."
+        "Allie followed the boy down the misty trail to a sunken streetlamp. "
+        "The boy said he would not go back into the dark woods."
     )
     ch3_ped_attempt1 = FakeReply.of_payload(
         _pedagogical_payload(
@@ -2091,10 +2091,10 @@ async def test_everlost_ch2_spoiler_monotonic_and_fragment_cache_retry_breaks_de
         )
     )
     ped_frag0 = FakeReply.of_payload(
-        _pedagogical_payload(block_count=1, summary="The younger boy looks at the road.")
+        _pedagogical_payload(block_count=1, summary="The younger boy looked at the road.")
     )
     ped_frag1 = FakeReply.of_payload(
-        _pedagogical_payload(block_count=1, summary="The younger boy is called Chocolate Boy.")
+        _pedagogical_payload(block_count=1, summary="The younger boy was called Chocolate Boy.")
     )
 
     client = StagedFakeLLMClient([

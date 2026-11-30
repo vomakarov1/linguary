@@ -553,8 +553,8 @@ async def test_a2_analysis_retries_when_summary_contains_russian_translation_par
     unit_of_work = two_block_book()
     client = FakeLLMClient.replying(
         (
-            analysis_reply(chapter_summary="The story continues.\n\nИстория продолжается."),
-            analysis_reply(chapter_summary="The story continues."),
+            analysis_reply(chapter_summary="The story continued.\n\nИстория продолжалась."),
+            analysis_reply(chapter_summary="The story continued."),
         )
     )
     scenario, _ = make_analyze_chapter(unit_of_work, client, reader_level="a2")
@@ -563,7 +563,7 @@ async def test_a2_analysis_retries_when_summary_contains_russian_translation_par
 
     assert result.attempts == 2
     assert client.call_count == 2
-    assert result.analysis.chapter_summary == "The story continues."
+    assert result.analysis.chapter_summary == "The story continued."
 
 
 async def test_a2_analysis_retries_when_summary_is_in_another_latin_language() -> None:
@@ -571,7 +571,7 @@ async def test_a2_analysis_retries_when_summary_is_in_another_latin_language() -
     client = FakeLLMClient.replying(
         (
             analysis_reply(chapter_summary="La historia continúa."),
-            analysis_reply(chapter_summary="The story continues."),
+            analysis_reply(chapter_summary="The story continued."),
         )
     )
     scenario, _ = make_analyze_chapter(unit_of_work, client, reader_level="a2")
@@ -580,16 +580,16 @@ async def test_a2_analysis_retries_when_summary_is_in_another_latin_language() -
 
     assert result.attempts == 2
     assert client.call_count == 2
-    assert result.analysis.chapter_summary == "The story continues."
+    assert result.analysis.chapter_summary == "The story continued."
 
 
 async def test_a2_analysis_rejects_two_paragraph_summary_even_with_old_prompt_text() -> None:
     unit_of_work = two_block_book()
-    legacy_summary = "The story continues.\n\nИстория продолжается."
+    legacy_summary = "The story continued.\n\nИстория продолжалась."
     client = FakeLLMClient.replying(
         (
             analysis_reply(chapter_summary=legacy_summary),
-            analysis_reply(chapter_summary="The story continues."),
+            analysis_reply(chapter_summary="The story continued."),
         )
     )
     scenario, _ = make_analyze_chapter(unit_of_work, client, reader_level="a2")
@@ -598,7 +598,7 @@ async def test_a2_analysis_rejects_two_paragraph_summary_even_with_old_prompt_te
     result = await scenario(command())
 
     assert result.attempts == 2
-    assert result.analysis.chapter_summary == "The story continues."
+    assert result.analysis.chapter_summary == "The story continued."
 
 
 async def test_unknown_block_in_plan_is_rejected() -> None:
@@ -1748,7 +1748,7 @@ def _staged_narrative_reply(
 def _staged_pedagogical_reply(
     aliases: tuple[str, ...] = ("b1",),
     *,
-    summary: str = "Harry walks down the hall.",
+    summary: str = "Harry walked down the hall.",
     treatment: str = "TRANSLATE",
     before_you_read: list[dict[str, object]] | None = None,
     difficulties: list[dict[str, object]] | None = None,
@@ -2204,7 +2204,7 @@ async def test_assemble_staged_passes_resolved_blocks_and_mandatory_facts_for_pr
             before_you_read=(),
             difficulties=(),
             before_you_read_evidence=(),
-            reader_chapter_summary="Harry speaks to Hermione.",
+            reader_chapter_summary="Harry spoke to Hermione.",
         )
         scene = Scene(
             id="s1",

@@ -108,8 +108,8 @@ def test_a2_summary_requires_single_source_language_paragraph(summary):
 
 def test_a2_summary_accepts_single_source_language_paragraph():
     validate_a2_summary(
-        'The story continues.',
-        source_texts=('The story continues.',),
+        'The story continued.',
+        source_texts=('The story continued.',),
         source_language='en',
         language_detector=LANGUAGE_DETECTOR,
     )
@@ -155,13 +155,13 @@ def test_translation_preserves_exact_source_quote_with_service_like_text():
 
 def _a2_summary(sentence_count: int) -> str:
     return " ".join(
-        f"Sentence number {index} continues the chapter." for index in range(1, sentence_count + 1)
+        f"Sentence number {index} continued the chapter." for index in range(1, sentence_count + 1)
     )
 
 
 def _summary_with_titles(sentence_count: int) -> str:
     sentences = [
-        f"Sentence number {index} continues the chapter."
+        f"Sentence number {index} continued the chapter."
         for index in range(1, sentence_count)
     ]
     sentences.append("Mr. and Mrs. Dursley woke up at number four, where J. K. left a note.")
@@ -420,24 +420,24 @@ def test_validate_a2_summary_allows_present_perfect_and_checks_factual_anchor():
         "They will stay in the quiet forest for months.",
         "She would live in the village for years.",
         "He did not work at the shop for many years.",
-        "He has to live in the village for months.",
-        "Nick waits at the gate for a long time.",
-        "They wait near the river for years.",
-        "Nick and Allie live in the forest. They waited there for many years.",
-        "He knows that they lived there for many years.",
-        "He knows that she visited the city for many years.",
-        "He knows that Mary visited the city for many years.",
-        "He knows that Nick and Allie went to the forest for many years.",
-        "He knows that the old man walked there for many years.",
-        "She knows that Allie was in Everlost for many years.",
+        "He had to live in the village for months.",
+        "Nick waited at the gate for a long time.",
+        "They waited near the river for years.",
+        "Nick and Allie lived in the forest. They waited there for many years.",
+        "He knew that they lived there for many years.",
+        "He knew that she visited the city for many years.",
+        "He knew that Mary visited the city for many years.",
+        "He knew that Nick and Allie went to the forest for many years.",
+        "He knew that the old man walked there for many years.",
+        "She knew that Allie was in Everlost for many years.",
         "Won't you stay here for many years?",
         "Didn't you live here for many years?",
-        "Don't you live here for many years?",
+        "Could you live here for many years?",
         "Wouldn't she stay here for many years?",
         "Can't we stay here for months?",
         "Couldn't Nick work here for years?",
         "Shouldn't they stay here for many years?",
-        "He works at the shop and waits for a long time.",
+        "He worked at the shop and waited for a long time.",
         "They lived their lives in peace for many years.",
         "He was at work for a long time.",
         "She looked for work for many years.",
@@ -458,7 +458,7 @@ def test_validate_a2_summary_allows_present_perfect_and_checks_factual_anchor():
 
     # On-topic summary with shared significant stems passes.
     validate_a2_summary(
-        "Nick and Allie walk through the dark forest and reach the tall towers together.",
+        "Nick and Allie walked through the dark forest and reached the tall towers together.",
         source_texts=("The story continues.",),
         source_language="en",
         language_detector=LANGUAGE_DETECTOR,
@@ -467,7 +467,7 @@ def test_validate_a2_summary_allows_present_perfect_and_checks_factual_anchor():
 
     # Off-topic summary with >= 4 stems in both summaries and zero shared stems is rejected.
     off_topic = (
-        "Captain Morgan sails across the stormy ocean looking for golden treasure on an empty island."
+        "Captain Morgan sailed across the stormy ocean looking for golden treasure on an empty island."
     )
     with pytest.raises(ReaderTextError, match='a2_summary_off_topic') as exc_info:
         validate_a2_summary(
@@ -522,7 +522,7 @@ def test_validate_a2_summary_rejects_semicolon():
 
     # Two separate simple sentences without a semicolon pass.
     validate_a2_summary(
-        "Nick wakes up in Everlost. Allie stands next to him.",
+        "Nick woke up in Everlost. Allie stood next to him.",
         source_texts=("Nick woke up in the woods.",),
         source_language="en",
         language_detector=LANGUAGE_DETECTOR,
@@ -530,7 +530,7 @@ def test_validate_a2_summary_rejects_semicolon():
 
     # Passive-like phrasing is not rejected by regex in validate_a2_summary.
     validate_a2_summary(
-        "Nick and Allie are lost in the dark woods. They look for a road.",
+        "Nick and Allie were lost in the dark woods. They looked for a road.",
         source_texts=("Nick woke up in the woods.",),
         source_language="en",
         language_detector=LANGUAGE_DETECTOR,
@@ -565,10 +565,10 @@ def test_validate_a2_summary_rejects_disallowed_heading_prefix():
 
     # Clean A2 summaries without heading prefixes pass.
     for good_summary in (
-        "Nick wakes up in Everlost and meets Allie.",
+        "Nick woke up in Everlost and met Allie.",
         "Previously, Allie and Nick lived in the real world.",
         "Previously in the dark forest, Nick lost his silver coin.",
-        "The summary on the old sign helps Nick find the road.",
+        "The summary on the old sign helped Nick find the road.",
     ):
         validate_a2_summary(
             good_summary,

@@ -109,7 +109,7 @@ async def test_second_pass_failure_preserves_first_pass_and_new_use_case_skips_i
 async def test_reader_settings_recompute_only_pedagogy(stored_book, level, help, notes):
     _, uow, _ = stored_book
     await scenario(uow, FakeLLMClient([narrative(), pedagogical()]))(COMMAND)
-    summary = 'Holmes opens the door.' if level == 'a2' else None
+    summary = 'Holmes opened the door.' if level == 'a2' else None
     client = FakeLLMClient([pedagogical(summary=summary)])
     result = await scenario(uow, client, context=builder(level, help=help, notes=notes))(COMMAND)
     assert [r.stage for r in client.requests] == [PEDAGOGICAL]
@@ -230,10 +230,10 @@ async def test_pedagogical_invalid_quotes_and_channels_preserve_narrative(stored
 
 async def test_a2_retries_reader_summary_without_repeating_narrative(stored_book):
     _, uow, _ = stored_book
-    summary = 'Holmes opens the door.'
+    summary = 'Holmes opened the door.'
     client = FakeLLMClient([
         narrative(),
-        pedagogical(summary='Holmes opens the door.\n\nХолмс открывает дверь.'),
+        pedagogical(summary='Holmes opened the door.\n\nХолмс открыл дверь.'),
         pedagogical(summary=summary),
     ])
     result = await scenario(uow, client, context=builder('a2'), attempts=2)(COMMAND)
@@ -244,7 +244,7 @@ async def test_a2_retries_reader_summary_without_repeating_narrative(stored_book
 
 async def test_a2_staged_rejects_two_paragraph_summary_even_with_old_template_text(stored_book):
     _, uow, _ = stored_book
-    legacy_summary = 'Holmes opens the door.\n\nХолмс открывает дверь.'
+    legacy_summary = 'Holmes opened the door.\n\nХолмс открыл дверь.'
     templates = dict(snapshot_prompt_templates(
         source_language='en', target_language='ru', reader_level='a2', profile='content-plan-v3',
     ))
@@ -258,11 +258,11 @@ async def test_a2_staged_rejects_two_paragraph_summary_even_with_old_template_te
     client = FakeLLMClient([
         narrative(),
         pedagogical(summary=legacy_summary),
-        pedagogical(summary='Holmes opens the door.'),
+        pedagogical(summary='Holmes opened the door.'),
     ])
     result = await scenario(uow, client, context=ctx_builder, attempts=2)(COMMAND)
     assert [r.stage for r in client.requests] == [NARRATIVE, PEDAGOGICAL, PEDAGOGICAL]
-    assert result.analysis.chapter_summary == 'Holmes opens the door.'
+    assert result.analysis.chapter_summary == 'Holmes opened the door.'
 
 
 async def test_notes_only_sections_require_empty_scenes(stored_book):
@@ -421,7 +421,7 @@ async def test_real_reanalyze_with_own_glossary_suggestion_reuses_narrative(tmp_
                 variants=(TermVariant('own-suggestion', 'ru', 'Холмс'),)))
         fresh = choose(BOOK_ID, action='reanalyze', expected_revision=1,
                        settings_revision=0, confirmed=True, reader_level=level, english_help=help)
-        summary = 'Holmes opens the door.' if level == 'a2' else None
+        summary = 'Holmes opened the door.' if level == 'a2' else None
         client = FakeLLMClient([pedagogical(summary=summary)])
         result = await scenario(app.unit_of_work, client, context=pinned_context(fresh))(COMMAND)
         assert [r.stage for r in client.requests] == [PEDAGOGICAL]
@@ -448,8 +448,8 @@ async def test_service_markers_are_rejected_before_pass_is_saved(stored_book, pa
         bad['chapter_summary'] = 'Holmes opens [b1].'
         replies = [FakeReply.of_payload(bad), narrative(), pedagogical()]
     else:
-        replies = [narrative(), pedagogical(summary='Holmes opens [b1].'),
-                   pedagogical(summary='Holmes opens the door.')]
+        replies = [narrative(), pedagogical(summary='Holmes opened [b1].'),
+                   pedagogical(summary='Holmes opened the door.')]
     client = FakeLLMClient(replies)
     await scenario(uow, client, context=builder('a2') if pass_kind == PEDAGOGICAL else builder(),
                    attempts=2)(COMMAND)
@@ -1168,8 +1168,8 @@ async def test_pedagogical_pass_receives_current_chapter_narrative_glossary_and_
     raw_2 = json.loads(narrative(('b1',)).content)
     raw_2['chapter_summary'] = 'Holmes waits on Baker Street and Watson arrives.'
 
-    summary_1 = 'Holmes waits on Baker Street.'
-    summary_2 = 'Holmes waits on Baker Street and Watson arrives.'
+    summary_1 = 'Holmes waited on Baker Street.'
+    summary_2 = 'Holmes waited on Baker Street and Watson arrived.'
     client = FakeLLMClient([
         FakeReply.of_payload(raw_1),
         FakeReply.of_payload(raw_2),
@@ -1354,7 +1354,7 @@ async def test_description_kept_for_person_and_place_only(stored_book):
     }
 
 
-A2_SUMMARY = 'A speaker asks for a small box.'
+A2_SUMMARY = 'A speaker asked for a small box.'
 _LONG_QUOTE = '“Please bring the small red wooden box from the front hall to the kitchen table before noon.”'
 _LONG_CRATE = '“Please carry the small red wooden crate from the front hall to the kitchen table before noon.”'
 
@@ -3708,11 +3708,11 @@ async def test_staged_a2_fragmented_chapter_keeps_full_summary_when_last_fragmen
         ))
 
     full_a2 = (
-        'Nick and Allie wake up in Everlost, meet Lief in the forest, '
-        'and walk to the Twin Towers where Mary lives.'
+        'Nick and Allie woke up in Everlost, met Lief in the forest, '
+        'and walked to the Twin Towers where Mary lived.'
     )
-    short_frag2 = 'They meet Lief in the forest.'
-    short_frag3 = 'Mary lives in the Twin Towers.'
+    short_frag2 = 'They met Lief in the forest.'
+    short_frag3 = 'Mary lived in the Twin Towers.'
 
     client = FakeLLMClient([
         nar_reply('Nick wakes up in Everlost.', 'Ник просыпается в Эверлосте.', ['Nick']),
@@ -4117,7 +4117,7 @@ async def test_staged_analysis_rejects_non_target_scene_summary_and_passes_prior
         on_topic_ped = pedagogical(
             ('b1',),
             treatment_plan=[dict(source_block_id='b1', treatment='TRANSLATE')],
-            summary='Holmes walks across a quiet bridge in London.',
+            summary='Holmes walked across a quiet bridge in London.',
         )
 
         client = FakeLLMClient([bad_lang_narrative, good_narrative, off_topic_ped, on_topic_ped])
@@ -4693,7 +4693,7 @@ async def test_staged_a2_normalization_passes_known_names_fresh_cached_and_assem
     # with known_names=('Hagrid', ...), A2 normalization demotes it to READ_AS_IS!
     ped_reply = pedagogical(
         ('b1',),
-        summary='Hagrid watches the boy.',
+        summary='Hagrid watched the boy.',
         treatment_plan=[dict(source_block_id='b1', treatment='TRANSLATE')],
     )
     ctx = builder('a2')
@@ -4786,7 +4786,7 @@ async def test_staged_a2_vocab_known_names_excludes_terms_fictional_concepts_and
     ]
     ped_reply = pedagogical(
         ('b1', 'b2', 'b3'),
-        summary='Allie is here.',
+        summary='Allie was here.',
         treatment_plan=[
             dict(source_block_id='b1', treatment='READ_AS_IS'),
             dict(source_block_id='b2', treatment='READ_AS_IS'),
@@ -4828,7 +4828,7 @@ async def test_staged_a2_vocab_known_names_excludes_terms_fictional_concepts_and
                 model='fake',
                 payload=ChapterAnalysisResponse(
                     translation_instructions='Keep tone.',
-                    chapter_summary='Hagrid is here.',
+                    chapter_summary='Hagrid was here.',
                     glossary_candidates=(
                         GlossaryCandidateResponse(
                             source_text='skinjacker',
@@ -5403,7 +5403,7 @@ async def test_a2_vocab_known_names_allie_alias_from_note_and_context_facts(stor
     nar_raw['scenes'][0]['participants'] = ['Alexandra']
     ped_reply = pedagogical(
         ('b1',),
-        summary='Alexandra is here.',
+        summary='Alexandra was here.',
         treatment_plan=[dict(source_block_id='b1', treatment='READ_AS_IS')],
     )
     result = await scenario(

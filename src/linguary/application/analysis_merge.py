@@ -5127,6 +5127,10 @@ _A2_B1_PHRASAL_VERB_RE = re.compile(
     r"|\b(?:come|comes|came|coming)\s+across\b"
     r"(?!\s+(?:the|a|an|this|that)\s+"
     r"(?:street|road|room|bridge|river|yard|park|hall|field|floor|path)\b)"
+    r"|\bround(?:s|ed|ing)?\s+on\b"
+    r"|\b(?:get|gets|got|gotten|getting)\s+away\s+with\b"
+    r"|\b(?:make|makes|made|making)\s+out\b"
+    r"|\b(?:put|puts|putting)\s+off\b"
     r")",
     re.IGNORECASE,
 )
@@ -5302,7 +5306,96 @@ _A2_QUOTED_SUBJECT_INVERSION_RE = re.compile(
     r"""(?:said|asked|replied|answered|told|knew|saw|heard|whispered|muttered|thought)\b""",
     re.IGNORECASE,
 )
+_A2_NON_PARTICIPLE_ED = frozenset({
+    "indeed", "wicked", "naked", "sacred", "hundred", "speed", "need",
+    "seed", "feed", "bleed", "breed", "crooked", "ragged", "jagged",
+    "rugged", "wretched", "beloved",
+})
+_A2_STATIVE_ED_ADJECTIVES = frozenset({
+    "tired", "scared", "worried", "excited", "surprised", "pleased", "bored",
+    "interested", "married", "frightened", "relieved", "dressed", "closed",
+    "locked", "packed", "crowded", "amazed", "annoyed", "confused",
+    "disappointed", "embarrassed", "satisfied", "shocked", "exhausted",
+    "delighted", "ashamed", "determined", "named", "called", "used",
+    "supposed", "allowed", "finished", "covered", "filled",
+})
+_A2_PASSIVE_VOICE_RE = re.compile(
+    r"\b(?:was|were|is|are|been|got|wasn['’]t|weren['’]t|isn['’]t|aren['’]t)"
+    r"(?:\s+(?:not|never|already|just|still|often|always)){0,2}"
+    r"\s+(?P<participle>"
+    r"reminded\s+of|told|taken|given|made|found|seen|heard|kept|left|"
+    r"caught|broken|stolen|chosen|written|known|shown|"
+    r"[a-z]{3,}ed"
+    r")\b(?P<after>\s+by\b)?",
+    re.IGNORECASE,
+)
+_A2_PAST_PERFECT_EXCLUDED_ED = _A2_NON_PARTICIPLE_ED | frozenset({
+    "pointed", "colored", "coloured", "fried", "baked", "boiled", "roasted",
+    "sliced", "dried", "smoked", "salted", "pickled", "canned", "bottled",
+    "chilled", "scented", "padded", "lined", "faded", "cracked", "rusted",
+    "stained", "tangled", "matted", "curled", "braided", "bearded", "winged",
+    "horned", "clawed", "fanged", "scaled", "feathered", "armored", "armoured",
+    "jeweled", "beaded", "carved", "painted", "printed", "gilded", "silvered",
+})
+_A2_PAST_PERFECT_RE = re.compile(
+    r"(?:\bhad|\bhadn['’]t|(?<=[A-Za-z])['’]d)"
+    r"(?:\s+(?:not|never|already|just|always|ever|still)){0,2}"
+    r"\s+(?P<participle>"
+    r"been|had|gone|seen|done|made|taken|given|come|found|told|heard|left|"
+    r"kept|got|gotten|known|felt|thought|brought|caught|written|spoken|"
+    r"broken|stolen|forgotten|"
+    r"[a-z]{3,}ed"
+    r")\b",
+    re.IGNORECASE,
+)
+_A2_ALL_CAPS_HEADLINE_RE = re.compile(
+    r"(?<![A-Za-z])[A-Z]{2,}(?:[-'][A-Z]{2,})*"
+    r"(?:(?:\s*[:—–-]\s*|\s+)[A-Z]{2,}(?:[-'][A-Z]{2,})*){2,}(?![A-Za-z])"
+)
+_A2_HEADLINE_COPULAS = frozenset({"IS", "ARE", "WAS", "WERE", "AM"})
+_A2_B1_IDIOM_RE = re.compile(
+    r"\b(?:"
+    r"nothing\s+else\s+for\s+it"
+    r"|out\s+of\s+the\s+question"
+    r"|reminded\s+of"
+    r"|in\s+no\s+time"
+    r")\b",
+    re.IGNORECASE,
+)
 _A2_NONLEXICAL_BACKING_KINDS = frozenset({"grammar", "idiom", "speech_style"})
+
+
+def _has_a2_passive_voice(text: str) -> bool:
+    for match in _A2_PASSIVE_VOICE_RE.finditer(text):
+        participle = match.group("participle").casefold()
+        if participle in _A2_NON_PARTICIPLE_ED:
+            continue
+        if participle in _A2_STATIVE_ED_ADJECTIVES and not match.group("after"):
+            continue
+        return True
+    return False
+
+
+def _has_a2_past_perfect(text: str) -> bool:
+    for match in _A2_PAST_PERFECT_RE.finditer(text):
+        participle = match.group("participle").casefold()
+        if participle in _A2_PAST_PERFECT_EXCLUDED_ED:
+            continue
+        return True
+    return False
+
+
+def _has_a2_telegraphic_headline(text: str) -> bool:
+    if _DIALOGUE_QUOTES.search(text) is not None:
+        return False
+    for match in _A2_ALL_CAPS_HEADLINE_RE.finditer(text):
+        span = match.group(0)
+        if "-" in span or ":" in span:
+            return True
+        tokens = re.findall(r"[A-Z]+", span)
+        if len(tokens) >= 3 and not any(tok in _A2_HEADLINE_COPULAS for tok in tokens):
+            return True
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -5324,6 +5417,10 @@ def _has_a2_nonlexical_stoplist(text: str) -> bool:
         or _A2_STATE_CHANGE_IDIOM_RE.search(text) is not None
         or _A2_IT_IS_TIME_RE.search(text) is not None
         or _A2_QUOTED_SUBJECT_INVERSION_RE.search(text) is not None
+        or _A2_B1_IDIOM_RE.search(text) is not None
+        or _has_a2_passive_voice(text)
+        or _has_a2_past_perfect(text)
+        or _has_a2_telegraphic_headline(text)
     ):
         return True
     if "?" not in text and _A2_INITIAL_WHAT_CLAUSE_RE.search(text) is not None:
@@ -6142,6 +6239,7 @@ def normalize_pedagogical_response(
     reader_level: str | None = None,
     english_help: bool = False,
     known_names: Sequence[str] = (),
+    book_progress: float = 0.0,
 ) -> ChapterAnalysisResponse | PedagogicalAnalysisResponse:
     """Unified 5-step normalization pipeline for pedagogical/chapter analysis responses.
 
@@ -6195,7 +6293,12 @@ def normalize_pedagogical_response(
                 was_demoted = False
                 if block.type in _DEMOTABLE_BLOCK_TYPES:
                     after_demote, demoted = _demote_elementary_reply(
-                        item, updated, block, difficulties, known_names=known_names
+                        item,
+                        updated,
+                        block,
+                        difficulties,
+                        known_names=known_names,
+                        book_progress=book_progress,
                     )
                     was_demoted = after_demote is not updated
                     updated = after_demote
@@ -6376,6 +6479,7 @@ def normalize_a2_dialogue_response(
     reader_level: str | None = None,
     english_help: bool = False,
     known_names: Sequence[str] = (),
+    book_progress: float = 0.0,
 ) -> ChapterAnalysisResponse | PedagogicalAnalysisResponse:
     """Backward-compatible wrapper delegating to `normalize_pedagogical_response`."""
     if reader_level != "a2" or english_help:
@@ -6387,6 +6491,7 @@ def normalize_a2_dialogue_response(
         reader_level=reader_level,
         english_help=english_help,
         known_names=known_names,
+        book_progress=book_progress,
     )
 
 
@@ -6677,6 +6782,7 @@ def _demote_elementary_reply(
     difficulties,
     *,
     known_names: Sequence[str] = (),
+    book_progress: float = 0.0,
 ):
     """Lower a model TRANSLATE on a short elementary reply.
 
@@ -6696,6 +6802,7 @@ def _demote_elementary_reply(
         owners,
         sentence_count=sentence_count,
         known_names=known_names,
+        book_progress=book_progress,
     )
     if mode is None:
         return updated, None
@@ -6715,6 +6822,7 @@ def _elementary_reply_mode(
     *,
     sentence_count: int = 1,
     known_names: Sequence[str] = (),
+    book_progress: float = 0.0,
 ):
     words = expression_words(text)
     if not words:
@@ -6725,7 +6833,8 @@ def _elementary_reply_mode(
         _contains_phrase(words, phrase) for phrase in _SHORT_B1_PHRASES
     ) or _has_b1_phrasal_verb(text):
         return None
-    if len(words) > 8:
+    max_words = 10 if book_progress >= 0.35 else 8
+    if len(words) > max_words:
         return None
     quotes = list(_DIALOGUE_QUOTES.finditer(text))
     if not quotes:
@@ -6763,6 +6872,8 @@ def _elementary_reply_mode(
         )
     )
     if any(difficulty.kind != "vocabulary" for difficulty in related):
+        return None
+    if len(words) > 8 and related:
         return None
     if any(difficulty.owner_block_id in owners for difficulty in related):
         return BlockTreatment.GLOSSARY_ONLY
