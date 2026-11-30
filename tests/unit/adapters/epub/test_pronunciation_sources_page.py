@@ -1,0 +1,264 @@
+"""Unit tests for semantic XHTML rendering of pronunciation-sources.xhtml."""
+
+from __future__ import annotations
+
+from lxml import etree  # ty: ignore[missing-module-member]
+
+from linguary.adapters.epub.book_pages import pronunciation_sources_document
+from linguary.adapters.epub.pronunciation_notices import (
+    IPA_KEY_LINK_LABEL,
+    load_pronunciation_source_notices,
+)
+
+_XHTML_NS = "http://www.w3.org/1999/xhtml"
+_XML_LANG = "{http://www.w3.org/XML/1998/namespace}lang"
+_TITLE = "Источники транскрипций и лицензии"
+
+
+def _elements(root: etree._Element, local_name: str) -> list[etree._Element]:
+    return list(root.findall(f".//{{{_XHTML_NS}}}{local_name}"))
+
+
+def _text(node: etree._Element) -> str:
+    return "".join(node.itertext())
+
+
+def test_pronunciation_sources_document_full_verified_notices_structure() -> None:
+    """Verified NOTICE.md + LICENSES.txt render as semantic XHTML with 0 <pre> tags."""
+    notices_text = load_pronunciation_source_notices()
+    root = pronunciation_sources_document(
+        notices_text,
+        title=_TITLE,
+        language="ru",
+        stylesheet="../styles.css",
+        provenance_href="pronunciation-sources.json",
+        ipa_key_href="ipa-key.xhtml#ipa-key",
+    )
+
+    # Valid serializable XML with explicit lang and xml:lang on <html>.
+    serialized = etree.tostring(root, xml_declaration=True, encoding="utf-8")
+    parsed = etree.fromstring(serialized)
+    assert parsed.tag == f"{{{_XHTML_NS}}}html"
+    assert parsed.get("lang") == "ru"
+    assert parsed.get(_XML_LANG) == "ru"
+
+    sections = _elements(parsed, "section")
+    assert len(sections) == 1
+    section = sections[0]
+    assert section.get("id") == "pronunciation-sources"
+    assert section.get("class") == "lg-sec lg-newpage linguary-pronunciation-sources"
+    assert section.get("lang") == "ru"
+    assert section.get(_XML_LANG) == "ru"
+
+    # Zero <pre> tags anywhere in the document.
+    assert _elements(parsed, "pre") == []
+
+    # Headings from title + NOTICE.md (# -> h2, ## -> h3).
+    assert [_text(h) for h in _elements(parsed, "h1")] == [_TITLE]
+    assert "Данные произношения ipa-dict" in [_text(h) for h in _elements(parsed, "h2")]
+    assert "Происхождение и ограничения" in [_text(h) for h in _elements(parsed, "h3")]
+
+    # Lists (including folded multi-line continuation items).
+    lists = _elements(parsed, "ul")
+    assert len(lists) == 3
+    list_items = [_text(li) for li in _elements(parsed, "li")]
+    assert any(
+        "en_UK.txt — GPL-3.0" in item and "Leonardo Boiko" in item and "melissaboiko/ipacards" in item
+        for item in list_items
+    )
+    assert any(
+        "en_US.txt — MIT" in item and "Lingliang Zhang" in item and "Kyle Gorman" in item
+        for item in list_items
+    )
+
+    # Inline backtick code spans and provenance JSON in <code> (never in <a href>).
+    code_texts = [_text(node) for node in _elements(parsed, "code")]
+    assert "pronunciation-sources.json" in code_texts
+    assert "en_UK.txt" in code_texts
+    assert "en_US.txt" in code_texts
+    assert "LICENSES.txt" in code_texts
+    assert "ipacards" in code_texts
+    assert "CREDITS" in code_texts
+
+    links = _elements(parsed, "a")
+    assert len(links) == 1
+    assert links[0].text == IPA_KEY_LINK_LABEL
+    assert links[0].get("href") == "ipa-key.xhtml#ipa-key"
+    assert all("pronunciation-sources.json" not in (a.get("href") or "") for a in links)
+
+    # Markdown [label](url) and bare URLs are wrapped in <span class="lg-url">.
+    url_spans = [
+        _text(node)
+        for node in _elements(parsed, "span")
+        if node.get("class") == "lg-url"
+    ]
+    assert any(
+        url == "https://github.com/open-dict-data/ipa-dict/tree/972cd67dd5f96bc5660e28070cde26e3928abcd7"
+        for url in url_spans
+    )
+    assert any(url.endswith("/data/en_UK.txt") for url in url_spans)
+    assert any(url.endswith("/data/en_US.txt") for url in url_spans)
+    assert any(url == "http://fsf.org/" for url in url_spans)
+
+    # English licenses wrapped in <div class="lg-license" lang="en" xml:lang="en">.
+    license_divs = [
+        node for node in _elements(parsed, "div") if node.get("class") == "lg-license"
+    ]
+    assert len(license_divs) == 5
+    for div in license_divs:
+        assert div.get("lang") == "en"
+        assert div.get(_XML_LANG) == "en"
+        assert _elements(div, "p")
+        assert "Источник:" not in _text(div)
+
+    licenses_text = "\n".join(_text(div) for div in license_divs)
+    assert "The MIT License (MIT)" in licenses_text
+    assert "Copyright (c) 2016 dohliam" in licenses_text
+    assert "Copyright (c) 2016 Lingliang Zhang" in licenses_text
+    assert "Copyright (c) 2012-2013 Kyle Gorman <gormanky@ohsu.edu>" in licenses_text
+    assert "# Copyright" not in licenses_text
+    assert "Copyright (C) 1993-2015 Carnegie Mellon University" in licenses_text
+    assert "``AS IS''" in licenses_text
+    assert "GNU GENERAL PUBLIC LICENSE" in licenses_text
+    assert "Version 3, 29 June 2007" in licenses_text
+    assert "Preamble" in licenses_text
+    assert "TERMS AND CONDITIONS" in licenses_text
+    assert "END OF TERMS AND CONDITIONS" in licenses_text
+    assert "`show w'" in licenses_text
+
+    full_text = _text(parsed)
+    for phrase in (
+        "GPL-3.0",
+        "MIT",
+        "Copyright (c) 2016 dohliam",
+        "Kyle Gorman",
+        "Leonardo Boiko",
+    ):
+        assert phrase in full_text
+
+
+def test_pronunciation_sources_document_optional_ipa_key_link() -> None:
+    """IPA key link is omitted for None, blank, or external URLs."""
+    for href in (None, "", "   ", "https://example.com/ipa-key.xhtml"):
+        root = pronunciation_sources_document(
+            "Краткое уведомление.",
+            title=_TITLE,
+            language="ru",
+            stylesheet="../styles.css",
+            provenance_href="pronunciation-sources.json",
+            ipa_key_href=href,
+        )
+        assert _elements(root, "a") == []
+        assert IPA_KEY_LINK_LABEL not in _text(root)
+
+
+def test_pronunciation_sources_parser_edge_cases() -> None:
+    """Cover headings, empty input, inline syntax, URL punctuation, and license transitions."""
+    empty_root = pronunciation_sources_document(
+        "   \n\n  ",
+        title=_TITLE,
+        language="ru",
+        stylesheet="../styles.css",
+        provenance_href="pronunciation-sources.json",
+    )
+    assert _elements(empty_root, "pre") == []
+    assert _elements(empty_root, "div") == []
+    assert [_text(h) for h in _elements(empty_root, "h1")] == [_TITLE]
+
+    sample = "\n".join(
+        [
+            "# Раздел с `кодом`",
+            "## Подраздел",
+            "### Глубокий заголовок",
+            "Короткий абзац со ссылкой [пример](https://example.com/ref) и адресом https://example.com/page.",
+            "- Пункт один",
+            "  продолжение пункта.",
+            "- Пункт два",
+            "## После списка без пустой строки",
+            "1234567890 1234567890 1234567890 1234567890 1234567890",
+            "",
+            "Short note.",
+            "",
+            "This standalone English paragraph is definitely longer than forty characters and has no Cyrillic.",
+            "",
+            "Short English continuation.",
+            "",
+            "Русский абзац закрывает лицензию.",
+            "- Сразу список после абзаца",
+            "",
+            "# Copyright (c) 2024 Author",
+            "#",
+            "# Free to use under MIT.",
+            "#",
+            "# See <http://example.org/license/>.",
+            "#",
+            "",
+            "# Pronunciation Notice",
+            "Короткое описание.",
+            "",
+            "# Permission is hereby granted",
+            "# without warranty.",
+            "",
+            "Конец документа.",
+        ]
+    )
+    root = pronunciation_sources_document(
+        sample,
+        title=_TITLE,
+        language="ru",
+        stylesheet="../styles.css",
+        provenance_href="pronunciation-sources.json",
+    )
+
+    assert _elements(root, "pre") == []
+    assert [_text(h) for h in _elements(root, "h2")] == [
+        "Раздел с кодом",
+        "Pronunciation Notice",
+    ]
+    assert [_text(h) for h in _elements(root, "h3")] == [
+        "Подраздел",
+        "После списка без пустой строки",
+    ]
+    assert [_text(h) for h in _elements(root, "h4")] == ["Глубокий заголовок"]
+    assert "кодом" in [_text(c) for c in _elements(root, "code")]
+
+    # Bare URL strips trailing sentence period into tail text.
+    url_spans = [
+        node for node in _elements(root, "span") if node.get("class") == "lg-url"
+    ]
+    assert [_text(span) for span in url_spans] == [
+        "https://example.com/ref",
+        "https://example.com/page",
+        "http://example.org/license/",
+    ]
+    assert url_spans[1].tail == "."
+    assert url_spans[2].tail == ">."
+
+    # List immediately followed by heading and paragraph immediately followed by list.
+    lists = _elements(root, "ul")
+    assert len(lists) == 2
+    assert [_text(li) for li in _elements(lists[0], "li")] == [
+        "Пункт один продолжение пункта.",
+        "Пункт два",
+    ]
+    assert [_text(li) for li in _elements(lists[1], "li")] == [
+        "Сразу список после абзаца",
+    ]
+
+    # Three distinct English license divs: heuristic Latin block, # Copyright block, and #-commented block without trailing '#'.
+    license_divs = [
+        node for node in _elements(root, "div") if node.get("class") == "lg-license"
+    ]
+    assert len(license_divs) == 3
+    assert [_text(p) for p in _elements(license_divs[0], "p")] == [
+        "This standalone English paragraph is definitely longer than forty characters and has no Cyrillic.",
+        "Short English continuation.",
+    ]
+    assert [_text(p) for p in _elements(license_divs[1], "p")] == [
+        "Copyright (c) 2024 Author",
+        "Free to use under MIT.",
+        "See <http://example.org/license/>.",
+    ]
+    assert [_text(p) for p in _elements(license_divs[2], "p")] == [
+        "Permission is hereby granted without warranty.",
+    ]

@@ -69,7 +69,9 @@ def test_legend_and_ipa_key_in_spine_and_nav(tmp_path: Path) -> None:
     ).endswith("ipa-key.xhtml#ipa-key")
     # Bidirectional link: ipa-key.xhtml -> pronunciation-sources.xhtml + linear="no" on sources spine itemref.
     ipa_root = _document(path, "ipa-key.xhtml")
-    assert "Произношение." in "".join(ipa_root.itertext())
+    ipa_text = "".join(ipa_root.itertext())
+    assert "Произношение:" in ipa_text
+    assert "Курсивная подчёркнутая цифра" in ipa_text
     assert _one_link(ipa_root, "Источники транскрипций и лицензии").get(
         "href", ""
     ).endswith("pronunciation-sources.xhtml#pronunciation-sources")
