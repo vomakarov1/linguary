@@ -67,6 +67,7 @@ from linguary.domain import (
     DomainError,
     GlossaryHint,
     GlossarySnapshotEntry,
+    InlineAnnotationType,
     LanguageNote,
     ResultWarning,
     ResultWarningKind,
@@ -76,7 +77,16 @@ from linguary.domain import (
     known_markers_only,
     without_footnote_markers,
 )
+from linguary.domain.inline_markup import (
+    strip_inline_italics,
+    validate_inline_italics,
+)
 from linguary.domain.llm_log import Violation
+
+#: Source inline annotations that authorize `<i>…</i>` in translated text.
+_ITALIC_ANNOTATION_TYPES = frozenset(
+    {InlineAnnotationType.ITALIC, InlineAnnotationType.EMPHASIS}
+)
 
 #: Footnote marker in a translation. The same shape the domain strips or keeps.
 _MARKER = re.compile(r" ?\[\^(\d+)\]")
@@ -175,6 +185,15 @@ class TranslationResultValidator:
                 rule_code="treatment_mismatch",
                 safe_message="Режим блока не совпадает с планом обработки",
             )
+        if not historical:
+            for block in payload.blocks:
+                self._ensure_block(
+                    _inline_markup_violation(block),
+                    expected,
+                    block_id=block.source_block_id,
+                    rule_code="invalid_inline_markup",
+                    safe_message="Некорректная инлайн-разметка курсива <i>…</i> в переводе",
+                )
         for block in payload.blocks:
             single = replace(payload, blocks=(block,))
             self._ensure_block(
@@ -197,11 +216,8 @@ class TranslationResultValidator:
                 rule_code="paragraph_count_mismatch",
                 safe_message="Нарушено число строк или абзацев перевода",
             )
-        normalized_payload = replace(
-            payload,
-            blocks=tuple(_normalize_block(block) for block in payload.blocks),
-        )
         items = {item.block.id: item for item in unit.items}
+        normalized_payload = _normalize_payload(payload, items=items)
         for block in normalized_payload.blocks:
             item = items.get(block.source_block_id)
             if item is None:
@@ -443,13 +459,23 @@ class TranslationResultValidator:
         text = joined_segment_translation(block)
         if text is not None:
             repetition = repetition_warning(
-                text,
+                strip_inline_italics(text),
                 ngram_size=self._repetition_ngram_size,
                 min_repeats=self._repetition_min_repeats,
             )
             if repetition is not None:
                 warnings.append(
                     ResultWarning(kind=ResultWarningKind.REPETITION, message=repetition)
+                )
+        item = next(
+            (unit_item for unit_item in unit.items if unit_item.block.id == block.source_block_id),
+            None,
+        )
+        if item is not None:
+            missing_italics = _missing_italics_warning(block, item=item)
+            if missing_italics is not None:
+                warnings.append(
+                    ResultWarning(kind=ResultWarningKind.QUALITY, message=missing_italics)
                 )
         single = replace(payload, blocks=(block,))
         for message in translation_quality_warnings(
@@ -604,20 +630,198 @@ def _unknown_glossary_hint_warnings(
     return tuple(warnings)
 
 
-def _normalize_block(block: BlockResultResponse) -> BlockResultResponse:
-    """Applies the tail normalization to the block text and to each segment."""
-    translated = (
-        normalized_tail(block.translated_text)
-        if block.translated_text is not None
-        else None
+def _inline_markup_violation(block: BlockResultResponse) -> str | None:
+    """Rejects malformed or disallowed HTML/inline tags in block or segment translations."""
+    if block.translated_text is not None:
+        problem = validate_inline_italics(block.translated_text)
+        if problem is not None:
+            return f"в переводе блока {block.source_block_id}: {problem}"
+    for segment in block.segments:
+        problem = validate_inline_italics(segment.translated_text)
+        if problem is not None:
+            return (
+                f"в переводе сегмента {segment.index} блока "
+                f"{block.source_block_id}: {problem}"
+            )
+    return None
+
+
+def _has_source_italics_in_span(
+    block: DocumentBlock,
+    *,
+    start: int = 0,
+    end: int | None = None,
+) -> bool:
+    """Whether `block` has non-whitespace ITALIC/EMPHASIS overlapping `[start, end)`."""
+    limit = len(block.text) if end is None else end
+    return any(
+        ann.type in _ITALIC_ANNOTATION_TYPES
+        and ann.start < limit
+        and ann.end > start
+        and bool(block.text[max(ann.start, start) : min(ann.end, limit)].strip())
+        for ann in block.inline_annotations
     )
-    segments = tuple(
-        replace(segment, translated_text=normalized_tail(segment.translated_text))
-        for segment in block.segments
+
+
+def _block_allows_italics(item: TranslationUnitItem) -> bool:
+    """Whether a single-segment block may retain `<i>…</i>` in translation."""
+    return item.treatment is BlockTreatment.TRANSLATE and _has_source_italics_in_span(
+        item.block
     )
-    if translated == block.translated_text and segments == block.segments:
+
+
+def _segment_allows_italics(item: TranslationUnitItem, segment_index: int) -> bool:
+    """Whether `segment_index` (1-based) of a segmented block may retain `<i>…</i>`."""
+    modes = planned_segment_modes(item)
+    spans = item.block.segment_spans
+    if not (1 <= segment_index <= len(modes) and 1 <= segment_index <= len(spans)):
+        return False
+    if modes[segment_index - 1] is not BlockTreatment.TRANSLATE:
+        return False
+    span = spans[segment_index - 1]
+    return _has_source_italics_in_span(item.block, start=span.start, end=span.end)
+
+
+def _missing_italics_warning(
+    block: BlockResultResponse, *, item: TranslationUnitItem
+) -> str | None:
+    """Non-blocking warning when a TRANSLATE block/segment with source italics drops all `<i>`."""
+    modes = planned_segment_modes(item)
+    if not modes:
+        if (
+            _block_allows_italics(item)
+            and block.translated_text is not None
+            and "<i>" not in block.translated_text
+        ):
+            return f"блок {block.source_block_id}: потерян курсив <i>…</i> из оригинала"
+        return None
+    by_index = {segment.index: segment.translated_text for segment in block.segments}
+    for index in range(1, len(modes) + 1):
+        if not _segment_allows_italics(item, index):
+            continue
+        translated = by_index.get(index)
+        if translated is not None and "<i>" not in translated:
+            return f"блок {block.source_block_id}: потерян курсив <i>…</i> из оригинала"
+    return None
+
+
+def _strip_italics_preserving_nonempty(text: str) -> str:
+    """Strips literal `<i>`/`</i>`, preserving original if stripping would leave blank text."""
+    stripped = strip_inline_italics(text)
+    if stripped == text:
+        return text
+    return stripped if stripped.strip() else text
+
+
+def _normalize_block(
+    block: BlockResultResponse, *, item: TranslationUnitItem | None = None
+) -> BlockResultResponse:
+    """Applies tail normalization and inline-italic policy to a block, its segments, and hints."""
+    allow_block_italics = item is not None and _block_allows_italics(item)
+    translated = block.translated_text
+    if translated is not None:
+        if not allow_block_italics:
+            translated = _strip_italics_preserving_nonempty(translated)
+        translated = normalized_tail(translated)
+
+    segments = []
+    for segment in block.segments:
+        seg_allow_italics = item is not None and _segment_allows_italics(
+            item, segment.index
+        )
+        seg_text = segment.translated_text
+        if not seg_allow_italics:
+            seg_text = _strip_italics_preserving_nonempty(seg_text)
+        seg_text = normalized_tail(seg_text)
+        segments.append(
+            segment
+            if seg_text == segment.translated_text
+            else replace(segment, translated_text=seg_text)
+        )
+    normalized_segments = tuple(segments)
+
+    hints = []
+    for hint in block.glossary_hints:
+        original = _strip_italics_preserving_nonempty(hint.original)
+        translation = _strip_italics_preserving_nonempty(hint.translation)
+        note = strip_inline_italics(hint.note) if hint.note is not None else None
+        if (
+            original == hint.original
+            and translation == hint.translation
+            and note == hint.note
+        ):
+            hints.append(hint)
+        else:
+            hints.append(
+                replace(hint, original=original, translation=translation, note=note)
+            )
+    normalized_hints = tuple(hints)
+
+    if (
+        translated == block.translated_text
+        and normalized_segments == block.segments
+        and normalized_hints == block.glossary_hints
+    ):
         return block
-    return replace(block, translated_text=translated, segments=segments)
+    return replace(
+        block,
+        translated_text=translated,
+        segments=normalized_segments,
+        glossary_hints=normalized_hints,
+    )
+
+
+def _normalize_payload(
+    payload: TranslationResultResponse,
+    *,
+    items: Mapping[str, TranslationUnitItem],
+) -> TranslationResultResponse:
+    """Normalizes blocks, language notes, and fragment assistances across a unit payload."""
+    blocks = tuple(
+        _normalize_block(block, item=items.get(block.source_block_id))
+        for block in payload.blocks
+    )
+    notes = []
+    for note in payload.language_notes:
+        original_excerpt = _strip_italics_preserving_nonempty(note.original_excerpt)
+        note_text = _strip_italics_preserving_nonempty(note.note)
+        translated_excerpt = (
+            strip_inline_italics(note.translated_excerpt)
+            if note.translated_excerpt is not None
+            else None
+        )
+        if (
+            original_excerpt == note.original_excerpt
+            and note_text == note.note
+            and translated_excerpt == note.translated_excerpt
+        ):
+            notes.append(note)
+        else:
+            notes.append(
+                replace(
+                    note,
+                    original_excerpt=original_excerpt,
+                    note=note_text,
+                    translated_excerpt=translated_excerpt,
+                )
+            )
+    assistances = []
+    for assistance in payload.fragment_assistances:
+        if assistance.text is None:
+            assistances.append(assistance)
+            continue
+        cleaned_text = _strip_italics_preserving_nonempty(assistance.text)
+        assistances.append(
+            assistance
+            if cleaned_text == assistance.text
+            else replace(assistance, text=cleaned_text)
+        )
+    return replace(
+        payload,
+        blocks=blocks,
+        language_notes=tuple(notes),
+        fragment_assistances=tuple(assistances),
+    )
 
 
 def _segment_translations(

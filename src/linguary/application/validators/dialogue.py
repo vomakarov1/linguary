@@ -35,6 +35,7 @@ from linguary.domain import (
     TranslationUnit,
     TranslationUnitItem,
 )
+from linguary.domain.inline_markup import strip_inline_italics
 
 #: Spoken-aloud speech/dialogue verbs (explicitly excluding internal-thought verbs).
 _SPOKEN_VERB_ALT = (
@@ -165,7 +166,10 @@ def dialogue_violation(
         if item is not None and item.block.type is BlockType.POEM:
             continue
         text = joined_segment_translation(block)
-        if text is None or not text.strip():
+        if text is None:
+            continue
+        text = strip_inline_italics(text)
+        if not text.strip():
             continue
         source_text = item.block.text if item is not None else None
         violation = _text_dialogue_violation(
@@ -196,6 +200,7 @@ def _text_dialogue_violation(
     item: TranslationUnitItem | None = None,
 ) -> str | None:
     """Applies rules (a)–(e) and strict v3 checks to one translated Russian block."""
+    text = strip_inline_italics(text)
     source_block = item.block if item is not None else None
     if _has_dialogue_hybrid(text, source_text=source_text, source_block=source_block):
         return (
@@ -256,7 +261,7 @@ def _segmented_monologue_violation(
     for prev_seg, curr_seg in pairwise(ordered):
         if not (1 <= prev_seg.index <= len(spans) and 1 <= curr_seg.index <= len(spans)):
             continue
-        if not curr_seg.translated_text.lstrip().startswith(("—", "–")):
+        if not strip_inline_italics(curr_seg.translated_text).lstrip().startswith(("—", "–")):
             continue
         prev_span = spans[prev_seg.index - 1]
         curr_span = spans[curr_seg.index - 1]
@@ -627,7 +632,9 @@ def _has_block_inline_dialogue_dash(
     """Checks non-leading inline dash per segment when `block.segments` is non-empty."""
     if block is not None and block.segments:
         return any(
-            _has_inline_dialogue_dash(segment.translated_text, source_text=source_text)
+            _has_inline_dialogue_dash(
+                strip_inline_italics(segment.translated_text), source_text=source_text
+            )
             for segment in sorted(block.segments, key=lambda segment: segment.index)
         )
     return _has_inline_dialogue_dash(text, source_text=source_text)
@@ -704,8 +711,9 @@ def _has_block_post_quote_narrative_dash(
                 continue
             span = spans[segment.index - 1]
             seg_source = item.block.text[span.start : span.end]
+            seg_translated = strip_inline_italics(segment.translated_text)
             if _has_dash_before_post_quote_narration(
-                segment.translated_text,
+                seg_translated,
                 source_text=seg_source,
             ):
                 return True
@@ -713,7 +721,7 @@ def _has_block_post_quote_narrative_dash(
                 segment.index > 1
                 and not has_direct_speech_quotes(seg_source)
                 and seg_source.lstrip()[:1].isupper()
-                and segment.translated_text.lstrip().startswith(("—", "–"))
+                and seg_translated.lstrip().startswith(("—", "–"))
             ):
                 prev_span = spans[segment.index - 2]
                 prev_source = item.block.text[prev_span.start : prev_span.end]

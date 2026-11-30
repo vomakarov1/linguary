@@ -24,6 +24,7 @@ import re
 from collections.abc import Iterator, Mapping, Sequence
 
 from linguary.application.llm_dto import BlockResultResponse, TranslationResultResponse
+from linguary.domain.inline_markup import strip_inline_italics
 
 #: Word: a continuous sequence of letters without digits or symbols.
 _LETTERS = re.compile(r"[^\W\d_]+")
@@ -209,6 +210,7 @@ def _note_text_leak(
     text: str, *, allowed_sources: Sequence[str] = ()
 ) -> str | None:
     """Returns a Russian description of the first language leak in one note text, or `None`."""
+    text = strip_inline_italics(text)
     marked_spans: list[tuple[int, int]] = []
     for match in _MARKED_SPAN.finditer(text):
         marked_spans.append(match.span())
@@ -323,7 +325,7 @@ def _note_texts_of(
 
 def mixed_script_word(text: str) -> str | None:
     """First word in the text containing both Latin and Cyrillic characters."""
-    for match in _LETTERS.finditer(text):
+    for match in _LETTERS.finditer(strip_inline_italics(text)):
         word = match.group()
         cyrillic = {letter for letter in word if _is_cyrillic(letter)}
         if any(_is_latin(letter) for letter in word) and cyrillic - _YERS:
