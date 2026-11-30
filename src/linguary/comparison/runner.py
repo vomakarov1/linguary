@@ -373,6 +373,7 @@ async def _run_analysis(protocol, workspace, client_factory, result, budget, sim
                 max_fragment_blocks=application.settings.llm.effective_max_fragment_blocks,
                 conditions_id=conditions.id,
                 staged_analysis=False,
+                extract_scene_visual_facts=application.settings.checks.extract_scene_visual_facts,
                 context_builder=_FixedContext(
                     fixed,
                     ledger,
@@ -381,7 +382,9 @@ async def _run_analysis(protocol, workspace, client_factory, result, budget, sim
                     prompt_templates=conditions.payload['prompt_templates'],
                     name_translation_policy=conditions.payload.get('name_translation_policy'),
                     max_unit_source_chars=application.settings.llm.max_unit_source_chars,
+                    max_unit_blocks=application.settings.llm.max_unit_blocks,
                     language_notes_per_chapter=application.settings.checks.language_notes_per_chapter,
+                    extract_scene_visual_facts=application.settings.checks.extract_scene_visual_facts,
                 ),
             )
         async def analyze_task(task):
@@ -462,6 +465,7 @@ async def _run_processing(protocol, client_factory, result, budget, simulated, s
                     retry_policy=RetryPolicy(max_attempts=application.settings.llm.max_attempts),
                     validator=_validator(application.settings),
                     max_unit_source_chars=application.settings.llm.max_unit_source_chars,
+                    max_unit_blocks=application.settings.llm.max_unit_blocks,
                     context_builder=_ObservedContext(
                         ledger,
                         content_plan_profile=effective_content_plan_profile(conditions),
@@ -469,6 +473,7 @@ async def _run_processing(protocol, client_factory, result, budget, simulated, s
                         prompt_templates=conditions.payload['prompt_templates'],
                         name_translation_policy=conditions.payload.get('name_translation_policy'),
                         max_unit_source_chars=application.settings.llm.max_unit_source_chars,
+                        max_unit_blocks=application.settings.llm.max_unit_blocks,
                         language_notes_per_chapter=application.settings.checks.language_notes_per_chapter,
                     ),
                 ),

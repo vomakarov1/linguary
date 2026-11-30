@@ -388,32 +388,24 @@ async def test_everlost_ch2_single_fragment_and_balanced_explicit_split(
         },
     ]
 
-    # 1. Default configuration (max_fragment_blocks=None): narrative splits 121 dialogue blocks into
-    # 3 balanced fragments (41, 40, 40) to prevent 32K output truncation while passing intra-chapter
-    # glossary candidates forward; pedagogical splits 121 blocks into 3 balanced fragments (41, 40, 40)
-    # under WP4 cap (<= 50 blocks, block_overhead=280).
-    default_nar_sizes = (41, 40, 40)
-    default_ped_sizes = (41, 40, 40)
+    # 1. Default configuration (max_fragment_blocks=None, extract_scene_visual_facts=False):
+    # narrative splits 121 dialogue blocks into 2 balanced fragments (61, 60) while passing
+    # intra-chapter glossary candidates forward; pedagogical splits 121 blocks into 2 balanced
+    # fragments (61, 60) under Stage 3 cap (<= 65 blocks, block_overhead=240, max_weight=32_000).
+    default_nar_sizes = (61, 60)
+    default_ped_sizes = (61, 60)
     default_client = StagedFakeLLMClient.replying(
         [
             FakeReply.of_payload(
                 _narrative_payload(
                     block_count=default_nar_sizes[0],
                     chapter_summary=full_summary,
-                    glossary_candidates=candidates[:2],
+                    glossary_candidates=candidates[:3],
                 )
             ),
             FakeReply.of_payload(
                 _narrative_payload(
                     block_count=default_nar_sizes[1],
-                    chapter_summary=full_summary,
-                    continues_previous_scene=True,
-                    glossary_candidates=candidates[2:3],
-                )
-            ),
-            FakeReply.of_payload(
-                _narrative_payload(
-                    block_count=default_nar_sizes[2],
                     chapter_summary=full_summary,
                     continues_previous_scene=True,
                     glossary_candidates=candidates[3:],
@@ -424,9 +416,6 @@ async def test_everlost_ch2_single_fragment_and_balanced_explicit_split(
             ),
             FakeReply.of_payload(
                 _pedagogical_payload(block_count=default_ped_sizes[1], summary=full_summary)
-            ),
-            FakeReply.of_payload(
-                _pedagogical_payload(block_count=default_ped_sizes[2], summary=full_summary)
             ),
         ]
     )
@@ -440,30 +429,27 @@ async def test_everlost_ch2_single_fragment_and_balanced_explicit_split(
         assert [req.stage for req in default_client.requests] == [
             LLMCallStage.CHAPTER_ANALYSIS_NARRATIVE,
             LLMCallStage.CHAPTER_ANALYSIS_NARRATIVE,
-            LLMCallStage.CHAPTER_ANALYSIS_NARRATIVE,
-            LLMCallStage.CHAPTER_ANALYSIS_PEDAGOGICAL,
             LLMCallStage.CHAPTER_ANALYSIS_PEDAGOGICAL,
             LLMCallStage.CHAPTER_ANALYSIS_PEDAGOGICAL,
         ]
-        nar_req1, nar_req2, nar_req3, ped_req1, ped_req2, ped_req3 = default_client.requests
+        nar_req1, nar_req2, ped_req1, ped_req2 = default_client.requests
         nar_req = nar_req1
         ped_req = ped_req1
-        assert [len(r.ordered_block_ids) for r in (nar_req1, nar_req2, nar_req3)] == list(default_nar_sizes)
-        assert (*nar_req1.ordered_block_ids, *nar_req2.ordered_block_ids, *nar_req3.ordered_block_ids) == tuple(
+        assert [len(r.ordered_block_ids) for r in (nar_req1, nar_req2)] == list(default_nar_sizes)
+        assert (*nar_req1.ordered_block_ids, *nar_req2.ordered_block_ids) == tuple(
             b.id for b in tb
         )
-        assert [len(r.ordered_block_ids) for r in (ped_req1, ped_req2, ped_req3)] == list(default_ped_sizes)
-        assert (*ped_req1.ordered_block_ids, *ped_req2.ordered_block_ids, *ped_req3.ordered_block_ids) == tuple(
+        assert [len(r.ordered_block_ids) for r in (ped_req1, ped_req2)] == list(default_ped_sizes)
+        assert (*ped_req1.ordered_block_ids, *ped_req2.ordered_block_ids) == tuple(
             b.id for b in tb
         )
-        # Adjacent QUOTE blocks stay together inside the same pedagogical fragment and note quota splits evenly.
+        # Adjacent QUOTE blocks stay together inside the same pedagogical fragment and note quota splits evenly (14 -> 7, 7).
         assert all(q.id in ped_req1.ordered_block_ids for q in quote_blocks)
-        assert "не более 5" in ped_req1.input_text
-        assert "не более 5" in ped_req2.input_text
-        assert "не более 4" in ped_req3.input_text
-        # Intra-chapter glossary continuity: fragment 1 candidates are passed to fragments 2 and 3.
+        assert "не более 7" in ped_req1.input_text
+        assert "не более 7" in ped_req2.input_text
+        # Intra-chapter glossary continuity: fragment 1 candidates are passed to fragment 2.
         assert "Everlost" in nar_req2.input_text and "Междумирье" in nar_req2.input_text
-        assert "Mary Hightower" in nar_req3.input_text
+        assert "Mary Hightower" in nar_req2.input_text
         # Narrative translation_instructions are forwarded into pedagogical input.
         assert "Указания переводчику:" in ped_req.input_text
 
@@ -574,21 +560,13 @@ async def test_everlost_ch2_single_fragment_and_balanced_explicit_split(
     finally:
         await explicit_app.aclose()
 
-    # 3. A 50-block chapter stays in a single pedagogical call under WP4 <= 50 cap and 32K budget.
+    # 3. A 50-block chapter stays in a single narrative and single pedagogical call under Stage 3 caps and 32K budget.
     short_tb = tb[:50]
     short_section = replace(section, blocks=short_tb)
-    short_nar_sizes = (25, 25)
     short_client = StagedFakeLLMClient.replying(
         [
             FakeReply.of_payload(
-                _narrative_payload(block_count=short_nar_sizes[0], chapter_summary=full_summary)
-            ),
-            FakeReply.of_payload(
-                _narrative_payload(
-                    block_count=short_nar_sizes[1],
-                    chapter_summary=full_summary,
-                    continues_previous_scene=True,
-                )
+                _narrative_payload(block_count=50, chapter_summary=full_summary)
             ),
             FakeReply.of_payload(_pedagogical_payload(block_count=50, summary=full_summary)),
         ]

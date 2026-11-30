@@ -32,6 +32,7 @@ from decimal import Decimal
 from pathlib import Path
 from hashlib import sha256
 import threading
+from typing import Literal
 
 from linguary.adapters.config import AppSettings, load_settings
 from linguary.adapters.config.settings import SettingsError
@@ -208,7 +209,9 @@ class Application:
         """Complete notices for the locally supplied pronunciation snapshot."""
         return load_pronunciation_source_notices()
 
-    def start_processing(self) -> StartProcessing:
+    def start_processing(
+        self, *, correction_mode: str | None = None
+    ) -> StartProcessing:
         """Book processing start use case.
 
         Assembled on demand rather than at application startup: it freezes a snapshot
@@ -217,6 +220,9 @@ class Application:
         """
         settings = self.settings
         settings.llm.ensure_ready()
+        effective_mode = _resolve_correction_mode(
+            correction_mode, settings.checks.correction_mode
+        )
         return StartProcessing(
             unit_of_work=self.unit_of_work,
             book_conditions=self.book_conditions,
@@ -226,7 +232,10 @@ class Application:
             glossary_review_min_mentions=settings.checks.glossary_review_min_mentions,
             glossary_review_min_chapters=settings.checks.glossary_review_min_chapters,
             llm_settings_snapshot=_llm_snapshot(settings),
-            correction_snapshot=correction_snapshot(settings),
+            correction_snapshot=(
+                None if effective_mode == "off" else correction_snapshot(settings)
+            ),
+            correction_mode=effective_mode,
             validate_route=self.book_runtime.validate_route,
         )
 
@@ -447,6 +456,7 @@ def build_application(
         async def _start_book_processing(book_id: str) -> object:
             live = runtime_settings.current.settings
             live.llm.ensure_ready()
+            effective_mode = live.checks.correction_mode
             start_use_case = StartProcessing(
                 unit_of_work=unit_of_work,
                 book_conditions=book_conditions if conditions is not None else None,
@@ -454,7 +464,10 @@ def build_application(
                 glossary_review_min_mentions=live.checks.glossary_review_min_mentions,
                 glossary_review_min_chapters=live.checks.glossary_review_min_chapters,
                 llm_settings_snapshot=_llm_snapshot(live),
-                correction_snapshot=correction_snapshot(live),
+                correction_snapshot=(
+                    None if effective_mode == "off" else correction_snapshot(live)
+                ),
+                correction_mode=effective_mode,
                 validate_route=book_runtime.validate_route,
             )
             start_use_case(StartProcessingCommand(book_id=book_id))
@@ -777,6 +790,7 @@ def _analysis_sequence(
             sequential_analysis=settings.checks.sequential_analysis,
             max_output_tokens=settings.llm.effective_output_token_budget_for(32_768),
             staged_analysis=settings.llm.staged_analysis,
+            extract_scene_visual_facts=settings.checks.extract_scene_visual_facts,
             on_narrative_ready=on_narrative_ready,
         ),
     )
@@ -810,6 +824,7 @@ def _processing_sequence(
             retry_policy=RetryPolicy(max_attempts=settings.llm.max_attempts),
             validator=_validator(settings),
             max_unit_source_chars=settings.llm.max_unit_source_chars,
+            max_unit_blocks=settings.llm.max_unit_blocks,
             context_builder=_context_builder(settings, content_plan_profile=content_plan_profile, prompt_templates=prompt_templates, name_translation_policy=name_translation_policy),
         ),
     )
@@ -860,6 +875,22 @@ def _llm_snapshot(settings: AppSettings) -> LLMSettingsSnapshot:
     )
 
 
+def _resolve_correction_mode(
+    override: str | None,
+    fallback: Literal["full", "flagged_only", "off"],
+) -> Literal["full", "flagged_only", "off"]:
+    if override is None:
+        return fallback
+    normalized = override.strip().lower()
+    if normalized == "full":
+        return "full"
+    if normalized == "flagged_only":
+        return "flagged_only"
+    if normalized == "off":
+        return "off"
+    raise ValueError(f"неподдерживаемый режим коррекции: {override!r}")
+
+
 def _context_builder(settings: AppSettings, *, content_plan_profile: str = "content-plan-v3", prompt_templates=None,
                      name_translation_policy: NameTranslationPolicy | None = None) -> ContextBuilder:
     """Model request context policy (PRD § 13)."""
@@ -868,9 +899,11 @@ def _context_builder(settings: AppSettings, *, content_plan_profile: str = "cont
         prompt_templates=prompt_templates,
         name_translation_policy=name_translation_policy,
         max_unit_source_chars=settings.llm.max_unit_source_chars,
+        max_unit_blocks=settings.llm.max_unit_blocks,
         regeneration_context_blocks=DEFAULT_REGENERATION_CONTEXT_BLOCKS,
         language_notes_per_chapter=settings.checks.language_notes_per_chapter,
         reader_level=settings.reading.normalized_level,
+        extract_scene_visual_facts=settings.checks.extract_scene_visual_facts,
     )
 
 

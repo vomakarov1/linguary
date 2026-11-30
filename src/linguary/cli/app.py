@@ -182,6 +182,12 @@ def _parser() -> argparse.ArgumentParser:
         "process", parents=[common_parent], help="enqueue book processing tasks"
     )
     process.add_argument("book_id")
+    process.add_argument(
+        "--correction-mode",
+        choices=("full", "flagged_only", "off"),
+        default=None,
+        help="override chapter correction mode for this processing run",
+    )
     process.set_defaults(handler=_process)
 
     pause = subparsers.add_parser(
@@ -736,7 +742,9 @@ def _process(args: argparse.Namespace) -> int:
     """Freeze glossary and enqueue processing tasks."""
     application = _application(args)
     try:
-        run = application.start_processing()(StartProcessingCommand(book_id=args.book_id))
+        run = application.start_processing(
+            correction_mode=getattr(args, "correction_mode", None)
+        )(StartProcessingCommand(book_id=args.book_id))
         with application.unit_of_work.transaction() as tx:
             set_book_paused = getattr(tx.work, "set_book_paused", None)
             if callable(set_book_paused):

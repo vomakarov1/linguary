@@ -3413,8 +3413,8 @@ def test_a2_ch1_ch7_reading_quality_fixes_end_to_end(tmp_path: Path) -> None:
         narrative_summary="Summary.",
         cumulative_words_before=50_000,
     )
-    assert "70–82%" in ped_early.request.input_text
-    assert "62–72%" in ped_late.request.input_text
+    assert "82–88%" in ped_early.request.input_text
+    assert "64–72%" in ped_late.request.input_text
     assert "used to" in ped_early.request.input_text
     sha_early = cb.pedagogical_input_sha256(
         document, sections[0], narrative_output_sha256="nsha", cumulative_words_before=0
@@ -3722,7 +3722,7 @@ def test_a2_ch1_ch7_reading_quality_fixes_end_to_end(tmp_path: Path) -> None:
         asyncio.run(analyze(AnalyzeChapterCommand(book_id="st-book", section_id="st-2")))
         assert len(fake_llm.requests) == 4
         ped_req_1, ped_req_2 = fake_llm.requests[2], fake_llm.requests[3]
-        assert "72–80%" in ped_req_1.input_text
+        assert "82–88%" in ped_req_1.input_text
         assert "Уже объяснено в предыдущих фрагментах этой главы" in ped_req_2.input_text
         assert "used to" in ped_req_2.input_text
     finally:

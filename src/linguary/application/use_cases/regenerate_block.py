@@ -23,9 +23,9 @@ Each explicit repeat creates an operation with a pinned policy; completed tasks 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from uuid import uuid4
 
 from linguary.application.block_processing import (
@@ -40,6 +40,7 @@ from linguary.application.block_processing import (
 )
 from linguary.application.context_builder import ContextBuilder, is_textual
 from linguary.application.correction import _scoped_reconcile_section
+from linguary.application.layout.notes import vocabulary_dedup_key
 from linguary.application.ports.llm import LLMClient
 from linguary.application.ports.pronunciation import PronunciationSource, PronunciationVariant
 from linguary.application.ports.persistence import BookRecord, UnitOfWork
@@ -123,6 +124,7 @@ class _BlockWork:
     used_note_ids: frozenset[str]
     task_id: str | None = None
     note_numbering: str = "reading-order"
+    prior_glossed_lemmas: frozenset[str] = field(default_factory=frozenset)
 
     @property
     def target_language(self) -> str:
@@ -196,6 +198,7 @@ class RegenerateBlock:
             glossary=work.run.glossary_snapshot,
             book_candidates=work.book_candidates,
             policy_version=root.policy_version,
+            previously_glossed_lemmas=work.prior_glossed_lemmas,
         )
         context = replace(
             context,
@@ -324,6 +327,9 @@ class RegenerateBlock:
                 for candidate in chapter.glossary_candidates
             )
             note_numbering = run_note_numbering(transaction, run.id)
+            prior_glossed_lemmas = _prior_glossed_lemmas_from_analyses(
+                document, section, all_analyses
+            )
         section_block_ids = {item.id for item in section.ordered_blocks}
         return _BlockWork(
             document=document,
@@ -340,7 +346,49 @@ class RegenerateBlock:
             ),
             task_id=command.task_id,
             note_numbering=note_numbering,
+            prior_glossed_lemmas=prior_glossed_lemmas,
         )
+
+
+def _prior_glossed_lemmas_from_analyses(
+    document: CanonicalDocument,
+    section: DocumentSection,
+    all_analyses: Sequence[ChapterAnalysis],
+) -> frozenset[str]:
+    """Deterministically collect normalized vocabulary lemmas from all earlier story chapters."""
+    is_non_story = getattr(
+        document,
+        "is_non_story_section",
+        getattr(document, "is_front_matter", lambda _s: False),
+    )
+    ordered_sections = getattr(document, "ordered_sections", document.sections)
+    prior_section_ids = {
+        other.id
+        for other in ordered_sections
+        if other.order < section.order
+        and not is_non_story(other)
+        and not getattr(other, "is_notes_only", False)
+    }
+    if not prior_section_ids:
+        return frozenset()
+    lemmas: set[str] = set()
+    for chapter in all_analyses:
+        if chapter.section_id not in prior_section_ids:
+            continue
+        for entry in chapter.before_you_read:
+            key = vocabulary_dedup_key(entry.expression)
+            if key:
+                lemmas.add(key)
+        plan = chapter.content_plan
+        if plan is not None:
+            for difficulty in plan.difficulties:
+                if difficulty.kind != "vocabulary":
+                    continue
+                for anchor in difficulty.anchors:
+                    key = vocabulary_dedup_key(anchor.quote)
+                    if key:
+                        lemmas.add(key)
+    return frozenset(lemmas)
 
 
 class BlockRegenerationSequence:

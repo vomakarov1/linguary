@@ -165,6 +165,7 @@ class BookConditionsService:
             raise ConditionsError('conditions_unavailable')
         payload.setdefault('checks', {}).setdefault('auto_approve_glossary', False)
         payload.setdefault('checks', {}).setdefault('sequential_analysis', True)
+        payload.setdefault('checks', {}).setdefault('extract_scene_visual_facts', False)
         if seed_first_chapter is not None:
             if type(seed_first_chapter) is not bool:
                 raise ConditionsError('invalid_conditions_choice')
@@ -211,6 +212,9 @@ class BookConditionsService:
                 validators_version=validators_version,
                 name_translation_policy=payload.get('name_translation_policy'),
                 analysis_contract_version=5,
+                extract_scene_visual_facts=bool(
+                    payload.get('checks', {}).get('extract_scene_visual_facts', False)
+                ),
             )
             payload['prompt_sha256'] = payload_digest(payload['prompt_templates'])
         payload['source_sha256'] = self.source_digest(book) if source_sha256 is None else source_sha256

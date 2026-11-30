@@ -25,7 +25,7 @@ along with its results (P3.T7).
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
@@ -44,6 +44,7 @@ from linguary.application.block_processing import (
     total_usage,
 )
 from linguary.application.context_builder import ContextBuilder, textual_blocks
+from linguary.application.layout.notes import vocabulary_dedup_key
 from linguary.application.ports.llm import LLMClient, LLMResponse
 from linguary.application.ports.pronunciation import PronunciationSource, PronunciationVariant
 from linguary.application.ports.persistence import UnitOfWork
@@ -53,6 +54,7 @@ from linguary.application.translation_compatibility import ensure_legacy_operati
 from linguary.application.translation_policy import LEGACY_TRANSLATION_POLICY
 from linguary.application.task_runner import TaskQueue
 from linguary.application.translation_units import (
+    DEFAULT_MAX_UNIT_BLOCKS,
     DEFAULT_MAX_UNIT_SOURCE_CHARS,
     plan_translation_units,
 )
@@ -141,6 +143,7 @@ class _ChapterWork:
     source_texts: Mapping[str, str] = field(default_factory=dict)
     pronunciation_help_enabled: bool = False
     note_numbering: str = "reading-order"
+    prior_glossed_lemmas: frozenset[str] = field(default_factory=frozenset)
 
     @property
     def target_language(self) -> str:
@@ -168,6 +171,7 @@ class ProcessChapter:
         retry_policy: RetryPolicy,
         validator: TranslationResultValidator,
         max_unit_source_chars: int = DEFAULT_MAX_UNIT_SOURCE_CHARS,
+        max_unit_blocks: int = DEFAULT_MAX_UNIT_BLOCKS,
         max_concurrent_units: int = 1,
         context_builder: ContextBuilder | None = None,
         pronunciation_source: PronunciationSource | None = None,
@@ -189,6 +193,7 @@ class ProcessChapter:
             pronunciation_variant=pronunciation_variant,
         )
         self._max_unit_source_chars = max_unit_source_chars
+        self._max_unit_blocks = max_unit_blocks
         self._max_concurrent_units = max(1, max_concurrent_units)
         self._context_builder = context_builder or ContextBuilder()
         self._id_factory = id_factory or _new_id
@@ -230,6 +235,7 @@ class ProcessChapter:
                 work.analysis.treatment_plan,
                 id_factory=self._id_factory,
                 max_source_chars=self._max_unit_source_chars,
+                max_blocks=self._max_unit_blocks,
                 scenes=work.analysis.scenes,
             )
             refs = None
@@ -401,6 +407,7 @@ class ProcessChapter:
             book_candidates=work.book_candidates,
             recovery_child=recovery_child,
             policy_version=root.policy_version,
+            previously_glossed_lemmas=work.prior_glossed_lemmas,
         )
         context = replace(
             context,
@@ -629,6 +636,9 @@ class ProcessChapter:
                 for block in section.blocks
             }
             note_numbering = run_note_numbering(tx, run.id)
+            prior_glossed_lemmas = _prior_glossed_lemmas_from_analyses(
+                document, section, all_analyses
+            )
         section_block_ids = {block.id for block in section.ordered_blocks}
         return _ChapterWork(
             document=document,
@@ -651,7 +661,49 @@ class ProcessChapter:
             source_texts=source_texts,
             pronunciation_help_enabled=pronunciation_help_enabled,
             note_numbering=note_numbering,
+            prior_glossed_lemmas=prior_glossed_lemmas,
         )
+
+
+def _prior_glossed_lemmas_from_analyses(
+    document: CanonicalDocument,
+    section: DocumentSection,
+    all_analyses: Sequence[ChapterAnalysis],
+) -> frozenset[str]:
+    """Deterministically collect normalized vocabulary lemmas from all earlier story chapters."""
+    is_non_story = getattr(
+        document,
+        "is_non_story_section",
+        getattr(document, "is_front_matter", lambda _s: False),
+    )
+    ordered_sections = getattr(document, "ordered_sections", document.sections)
+    prior_section_ids = {
+        other.id
+        for other in ordered_sections
+        if other.order < section.order
+        and not is_non_story(other)
+        and not getattr(other, "is_notes_only", False)
+    }
+    if not prior_section_ids:
+        return frozenset()
+    lemmas: set[str] = set()
+    for chapter in all_analyses:
+        if chapter.section_id not in prior_section_ids:
+            continue
+        for entry in chapter.before_you_read:
+            key = vocabulary_dedup_key(entry.expression)
+            if key:
+                lemmas.add(key)
+        plan = chapter.content_plan
+        if plan is not None:
+            for difficulty in plan.difficulties:
+                if difficulty.kind != "vocabulary":
+                    continue
+                for anchor in difficulty.anchors:
+                    key = vocabulary_dedup_key(anchor.quote)
+                    if key:
+                        lemmas.add(key)
+    return frozenset(lemmas)
 
 
 

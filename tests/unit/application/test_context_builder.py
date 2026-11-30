@@ -2044,10 +2044,9 @@ def test_a2_word_share_progression_in_input_text_and_sha() -> None:
     )
 
     expected_bands = (
-        (0, "70–82%"),
-        (12_000, "72–80%"),
-        (30_000, "68–76%"),
-        (50_000, "62–72%"),
+        (0, "82–88%"),
+        (20_000, "74–80%"),
+        (50_000, "64–72%"),
     )
     all_bands = tuple(band for _, band in expected_bands)
     shas: list[str] = []
@@ -2058,7 +2057,7 @@ def test_a2_word_share_progression_in_input_text_and_sha() -> None:
             narrative_summary="Harry arrives at the hut.",
             cumulative_words_before=words_before,
         )
-        assert f"целевая доля слов в режиме TRANSLATE — {band}" in ctx.request.input_text
+        assert f"типичный коридор {band}" in ctx.request.input_text
         for other_band in all_bands:
             if other_band != band:
                 assert other_band not in ctx.request.input_text
@@ -2101,8 +2100,8 @@ def test_a2_word_share_progression_in_input_text_and_sha() -> None:
         narrative_summary="Harry arrives at the hut.",
         cumulative_words_before=30_000,
     )
-    assert "70–82%" not in b2_ctx.request.input_text
-    assert "68–76%" not in b2_ctx.request.input_text
+    assert "82–88%" not in b2_ctx.request.input_text
+    assert "74–80%" not in b2_ctx.request.input_text
 
     # Prompt updates for false_friend, strict A2 reader_chapter_summary, contextual notes, and ты/вы pairs.
     a2_ped = frozen_a2_templates["pedagogical_analysis"]
@@ -3383,9 +3382,14 @@ def test_p5_t3_note_budget_split_a2_calibration_antispoiler_and_summary() -> Non
     assert scaled_chapter_note_limit(300, 6) == 18
     assert scaled_chapter_note_limit(300, 8) == 18
 
-    assert _a2_word_share_corridor(0) == (70, 82)
-    assert _a2_word_share_corridor(9_999) == (70, 82)
-    assert _a2_word_share_corridor(10_000) == (72, 80)
+    assert _a2_word_share_corridor(0) == (82, 88)
+    assert _a2_word_share_corridor(14_999) == (82, 88)
+    assert _a2_word_share_corridor(15_000) == (74, 80)
+    assert _a2_word_share_corridor(45_000) == (64, 72)
+    assert _a2_word_share_corridor(2_000, total_story_words=3_000) == (82, 88)
+    assert _a2_word_share_corridor(0, total_story_words=80_000) == (82, 88)
+    assert _a2_word_share_corridor(25_000, total_story_words=80_000) == (74, 80)
+    assert _a2_word_share_corridor(60_000, total_story_words=80_000) == (64, 72)
 
     section = make_analysis_section(
         section_id="sec-quota",
@@ -3990,6 +3994,232 @@ def test_unmatched_suggested_concepts_use_compact_backfill_and_do_not_evict_matc
     assert "подробная заметка 0" not in text
     assert "SideCharacter000" in text
     assert len(text.encode("utf-8")) < 25_000
+
+
+def test_stage3_a2_progression_guidance_bilateral_guardrail_and_relative_progress() -> None:
+    """Stage 3: _a2_progression_guidance keeps 'до 30 слов', dynamic 1–10 window at >=35%, and bilateral guardrail."""
+    from linguary.application.context_builder import (
+        _a2_progression_guidance,
+        _a2_word_share_corridor,
+    )
+
+    # Short book (< 15,000 story words) never drops into finale band on chapter 3.
+    assert _a2_word_share_corridor(2_500, total_story_words=3_000) == (82, 88)
+
+    early = _a2_progression_guidance(5_000, total_story_words=80_000)
+    mid = _a2_progression_guidance(32_000, total_story_words=80_000)
+    late = _a2_progression_guidance(60_000, total_story_words=80_000)
+
+    for text in (early, mid, late):
+        assert "до 30 слов" in text
+        assert "неадаптированной художественной прозы" in text
+        assert "НЕ обязательный минимум" in text
+        assert "Peppa Pig" in text and "graded reader" in text
+        assert "не добавляй TRANSLATE к простым абзацам ради попадания в процент" in text
+        assert "не снимай TRANSLATE с трудных блоков ради процента" in text
+
+    assert "82–88%" in early and "1–8 слов" in early and "1–10 слов" not in early
+    assert "74–80%" in mid and "1–10 слов" in mid
+    assert "64–72%" in late and "1–10 слов" in late
+
+
+def test_stage3_analysis_note_groups_respect_max_unit_blocks_and_container_wiring() -> None:
+    """Stage 3: _analysis_note_groups uses max_unit_blocks and container._context_builder forwards settings."""
+    from linguary.adapters.config.settings import AppSettings, CheckSettings, LLMSettings
+    from linguary.composition.container import _context_builder
+
+    section = make_analysis_section(
+        section_id="sec-notes-28",
+        title="Chapter 1",
+        order=0,
+        texts=tuple(f"Short dialogue turn number {i}." for i in range(40)),
+    )
+    builder_28 = ContextBuilder(
+        content_plan_profile="content-plan-v3",
+        max_unit_blocks=28,
+        max_unit_source_chars=8000,
+        language_notes_per_chapter=8,
+    )
+    groups_28 = builder_28._analysis_note_groups(section, list(section.ordered_blocks))
+    assert len(groups_28) == 2
+    assert all(len(owners) <= 28 for owners, _ in groups_28)
+
+    settings = AppSettings(
+        llm=LLMSettings(max_unit_blocks=28, max_unit_source_chars=9000),
+        checks=CheckSettings(extract_scene_visual_facts=True),
+    )
+    built = _context_builder(settings)
+    assert built._max_unit_blocks == 28
+    assert built._extract_scene_visual_facts is True
+
+
+def test_stage3_prior_glossed_lemmas_in_pedagogical_translation_and_lazy_input() -> None:
+    """Stage 3: prior_glossed_lemmas in pedagogical prompt/SHA and unit-filtered previously_glossed_lemmas in translation + _LazyTranslationInput."""
+    from linguary.domain import (
+        BlockTreatment,
+        ChapterAnalysis,
+        GlossarySnapshot,
+        TranslationUnit,
+        TreatmentPlan,
+    )
+
+    section = make_analysis_section(
+        section_id="sec-lemmas",
+        title="Chapter 4",
+        order=3,
+        texts=(
+            "Before context block with cauldron.",
+            "Harry carried two cauldrons and rounded on Ron.",
+            "After context block with broomstick.",
+        ),
+    )
+    document = make_analysis_document((section,))
+    builder = ContextBuilder(content_plan_profile="content-plan-v3", reader_level="a2")
+
+    sha_empty = builder.pedagogical_input_sha256(
+        document, section, narrative_output_sha256="nsha", narrative_summary="Summary."
+    )
+    sha_with_lemmas = builder.pedagogical_input_sha256(
+        document,
+        section,
+        narrative_output_sha256="nsha",
+        narrative_summary="Summary.",
+        prior_glossed_lemmas=("cauldron", "round on"),
+    )
+    assert sha_empty != sha_with_lemmas
+    ped_ctx = builder.for_chapter_pedagogical_analysis(
+        document,
+        section,
+        narrative_summary="Summary.",
+        prior_glossed_lemmas=("cauldron", "round on"),
+    )
+    assert "Уже разобранная лексика прошлых глав" in ped_ctx.request.input_text
+    assert "cauldron, round on" in ped_ctx.request.input_text
+
+    target_block = section.ordered_blocks[1]
+    plan = TreatmentPlan.of_treatments(
+        section.id,
+        tuple((b.id, BlockTreatment.TRANSLATE) for b in section.ordered_blocks),
+    )
+    unit = TranslationUnit.of_blocks(id="u-1", blocks=(target_block,), plan=plan)
+    analysis = ChapterAnalysis.create(
+        id="an-1",
+        section_id=section.id,
+        treatment_plan=plan,
+        translation_instructions="Keep tone.",
+        chapter_summary="Summary.",
+        expected_block_ids=[b.id for b in section.ordered_blocks],
+    )
+    from linguary.application.translation_policy import CURRENT_TRANSLATION_POLICY
+
+    tr_ctx = builder.for_translation_unit(
+        document=document,
+        section=section,
+        unit=unit,
+        analysis=analysis,
+        glossary=GlossarySnapshot(),
+        policy_version=CURRENT_TRANSLATION_POLICY,
+        previously_glossed_lemmas=("cauldron", "round on", "broomstick", "unseen"),
+    )
+    assert "Лексика, уже объяснённая в прошлых главах" in tr_ctx.request.input_text
+    assert "cauldron" in tr_ctx.request.input_text
+    assert "round on" in tr_ctx.request.input_text
+    assert "broomstick" not in tr_ctx.request.input_text.split("Лексика, уже объяснённая в прошлых главах", 1)[1].splitlines()[0]
+    assert "unseen" not in tr_ctx.request.input_text
+
+    without_neighbours = tr_ctx.without_optional_neighbours()
+    assert "Лексика, уже объяснённая в прошлых главах" in without_neighbours.request.input_text
+    assert "cauldron" in without_neighbours.request.input_text
+    assert "round on" in without_neighbours.request.input_text
+
+
+def test_stage3_inline_italics_per_segment_clipping_shape_rule_and_analysis_isolation() -> None:
+    """Stage 3: multi-segment mixed blocks clip <i>…</i> per TRANSLATE segment only; analysis stays plain."""
+    from linguary.application.context_builder import (
+        _ITALIC_TRANSLATION_RULE,
+        _format_unit_block,
+        _shape_instructions,
+        source_text_for_model,
+    )
+    from linguary.domain import (
+        BlockSegment,
+        BlockTreatment,
+        BlockType,
+        DocumentBlock,
+        InlineAnnotation,
+        InlineAnnotationType,
+        SourceReference,
+        TranslationUnit,
+        TreatmentPlan,
+        TreatmentPlanItem,
+    )
+
+    text = "Never say that! Look away now."
+    block = DocumentBlock.create(
+        document_id="doc-1",
+        section_id="sec-1",
+        type=BlockType.PARAGRAPH,
+        order=0,
+        text=text,
+        source_reference=SourceReference("ch1.xhtml", "/body/p[1]"),
+        inline_annotations=(
+            # Spans across the segment boundary (0..20)
+            InlineAnnotation(InlineAnnotationType.ITALIC, 0, 20),
+        ),
+        segments=(
+            BlockSegment(0, 16),   # "Never say that! " -> TRANSLATE
+            BlockSegment(16, 30),  # "Look away now." -> GLOSSARY_ONLY
+        ),
+    )
+    # Analysis text stays 100% plain (include_italics=False).
+    assert source_text_for_model(block) == text
+    assert "<i>" not in source_text_for_model(block)
+
+    plan = TreatmentPlan(
+        section_id="sec-1",
+        items=(
+            TreatmentPlanItem(
+                block_id=block.id,
+                treatment=BlockTreatment.TRANSLATE,
+                segment_treatments=(BlockTreatment.TRANSLATE, BlockTreatment.GLOSSARY_ONLY),
+                sentence_indexes=(0, 1),
+            ),
+        ),
+    )
+    unit = TranslationUnit.of_blocks(id="u-seg", blocks=(block,), plan=plan)
+    formatted = _format_unit_block(1, unit.items[0], frozenset(), segment_lines=True)
+    assert "[b1.1] режим TRANSLATE\n<i>Never say that!</i>" in formatted
+    assert "[b1.2] режим GLOSSARY_ONLY\nLook away now." in formatted
+    assert _ITALIC_TRANSLATION_RULE in _shape_instructions(unit, segment_lines=True)
+
+    # When italic is ONLY in READ_AS_IS segment, neither formatted text nor shape instructions include italics.
+    only_read_italic = DocumentBlock.create(
+        document_id="doc-1",
+        section_id="sec-1",
+        type=BlockType.PARAGRAPH,
+        order=1,
+        text=text,
+        source_reference=SourceReference("ch1.xhtml", "/body/p[2]"),
+        inline_annotations=(InlineAnnotation(InlineAnnotationType.ITALIC, 16, 20),),
+        segments=(BlockSegment(0, 16), BlockSegment(16, 30)),
+    )
+    plan_no_tr_italic = TreatmentPlan(
+        section_id="sec-1",
+        items=(
+            TreatmentPlanItem(
+                block_id=only_read_italic.id,
+                treatment=BlockTreatment.TRANSLATE,
+                segment_treatments=(BlockTreatment.TRANSLATE, BlockTreatment.READ_AS_IS),
+                sentence_indexes=(0, 1),
+            ),
+        ),
+    )
+    unit_no_tr_italic = TranslationUnit.of_blocks(
+        id="u-seg-2", blocks=(only_read_italic,), plan=plan_no_tr_italic
+    )
+    formatted_no_tr = _format_unit_block(1, unit_no_tr_italic.items[0], frozenset(), segment_lines=True)
+    assert "<i>" not in formatted_no_tr
+    assert _ITALIC_TRANSLATION_RULE not in _shape_instructions(unit_no_tr_italic, segment_lines=True)
 
 
 

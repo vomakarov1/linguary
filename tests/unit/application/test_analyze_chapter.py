@@ -2031,7 +2031,7 @@ async def test_analyze_chapter_passes_cumulative_words_to_sha_and_pedagogical_pa
             r for r in ch1_client.requests if r.stage is LLMCallStage.CHAPTER_ANALYSIS_PEDAGOGICAL
         )
         assert "прочитано до этой главы: 0 слов" in ch1_ped_req.input_text
-        assert "70–82%" in ch1_ped_req.input_text
+        assert "82–88%" in ch1_ped_req.input_text
 
         # Chapter 2: strictly before = 12,000 words from Chapter 1 (neither front matter nor Chapter 3).
         sha_words_seen.clear()
@@ -2055,15 +2055,15 @@ async def test_analyze_chapter_passes_cumulative_words_to_sha_and_pedagogical_pa
             r for r in ch2_client.requests if r.stage is LLMCallStage.CHAPTER_ANALYSIS_PEDAGOGICAL
         )
         assert "прочитано до этой главы: 12000 слов" in ch2_ped_req.input_text
-        assert "72–80%" in ch2_ped_req.input_text
+        assert "74–80%" in ch2_ped_req.input_text
 
-        # Growing Chapter 1 to 30,000 words changes pedagogical_input_sha256 -> recomputes only pedagogical pass.
+        # Growing Chapter 1 to 40,000 words changes pedagogical_input_sha256 -> recomputes only pedagogical pass.
         from linguary.adapters.db.models import DocumentBlockRow
 
         with uow.transaction() as tx:
             row = tx.documents._session.get(DocumentBlockRow, ch1.ordered_blocks[0].id)
             assert row is not None
-            row.text = " ".join(["story"] * 30_000)
+            row.text = " ".join(["story"] * 40_000)
         sha_words_seen.clear()
         ped_words_seen.clear()
         ch2_recompute_client = FakeLLMClient([_staged_pedagogical_reply(("b1",))])
@@ -2082,9 +2082,9 @@ async def test_analyze_chapter_passes_cumulative_words_to_sha_and_pedagogical_pa
         assert [r.stage for r in ch2_recompute_client.requests] == [
             LLMCallStage.CHAPTER_ANALYSIS_PEDAGOGICAL
         ]
-        assert sha_words_seen == [30_000]
-        assert ped_words_seen == [30_000, 30_000, 30_000]
-        assert "68–76%" in ch2_recompute_client.requests[0].input_text
+        assert sha_words_seen == [40_000]
+        assert ped_words_seen == [40_000, 40_000, 40_000]
+        assert "64–72%" in ch2_recompute_client.requests[0].input_text
     finally:
         engine.dispose()
 
