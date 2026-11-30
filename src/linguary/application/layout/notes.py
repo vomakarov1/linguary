@@ -29,6 +29,7 @@ from linguary.domain.content_plan import (
     artifact_key,
 )
 from linguary.domain.learning import FragmentAssistance
+from linguary.domain.pronunciation_normalize import pronunciation_lemma_key
 
 KIND_LABELS: Mapping[str, str | None] = {
     "wordplay": "Игра слов.",
@@ -550,6 +551,7 @@ class LayoutNote:
     difficulty_kinds: tuple[str, ...]
     ipa_form: str | None = None
     is_standalone_ipa: bool = False
+    body_language: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -568,6 +570,7 @@ class _Draft:
     ipa_form: str | None = None
     explicit_labels: tuple[str, ...] = ()
     is_standalone_ipa: bool = False
+    body_language: str | None = None
 
 
 @dataclass(slots=True)
@@ -577,6 +580,7 @@ class _PronunciationTarget:
     draft: _Draft
     spans: tuple[tuple[int, int], ...]
     original: str | None = None
+    assistance_kind: str | None = None
 
 
 def collect_block_notes_and_standalone_candidates(
@@ -590,6 +594,9 @@ def collect_block_notes_and_standalone_candidates(
     suppressed_hint_indices: frozenset[int] = frozenset(),
     stripped_hint_indices: frozenset[int] = frozenset(),
     suppressed_note_indices: frozenset[int] = frozenset(),
+    seen_ipa_lemmas: set[str] | None = None,
+    source_language: str | None = None,
+    target_language: str | None = None,
 ) -> tuple[tuple[LayoutNote, ...], tuple[PronunciationOccurrence, ...]]:
     """Collect base notes (with merged IPA) and non-overlapping standalone IPA candidates."""
     evidences = _evidences(result)
@@ -662,16 +669,35 @@ def collect_block_notes_and_standalone_candidates(
                 spans=() if n_span is None else (n_span,),
             )
         )
-    for assistance in result.fragment_assistances:
-        if not assistance.resolved or assistance.difficulty_id in dropped_difficulty_ids:
-            continue
-        a_draft = _assistance_draft(assistance, block.id, known, english_help=english_help)
-        a_spans = tuple(
-            (anchor.start, anchor.end)
-            for anchor in assistance.anchors
-            if anchor.block_id == block.id and anchor.start < anchor.end
+    active_assistances = [
+        assistance
+        for assistance in result.fragment_assistances
+        if assistance.resolved and assistance.difficulty_id not in dropped_difficulty_ids
+    ]
+    deduped_assistances = _deduplicate_fragment_assistances(
+        active_assistances,
+        block.id,
+        block.text,
+        known,
+    )
+    for assistance in deduped_assistances:
+        a_draft = _assistance_draft(
+            assistance,
+            block.id,
+            known,
+            english_help=english_help,
+            source_language=source_language,
+            target_language=target_language,
+            block_text=block.text,
         )
-        secondary_targets.append(_PronunciationTarget(draft=a_draft, spans=a_spans))
+        a_spans = _assistance_marker_spans(assistance, block.id, block.text, a_draft.marker_end)
+        secondary_targets.append(
+            _PronunciationTarget(
+                draft=a_draft,
+                spans=a_spans,
+                assistance_kind=assistance.kind,
+            )
+        )
     excluded_hints_meta: list[tuple[GlossaryHint, tuple[int, int] | None, int | None]] = []
     for hint in omitted_hints:
         raw_ids = _ids_for(evidences, _hint_evidence_keys(hint, result.block_id))
@@ -695,11 +721,17 @@ def collect_block_notes_and_standalone_candidates(
         block.id,
         excluded_hints=excluded_hints_meta,
         block_text=block.text,
+        seen_ipa_lemmas=seen_ipa_lemmas,
     )
     drafts = [*(target.draft for target in hint_targets), *(target.draft for target in secondary_targets)]
     notes = [
         note
-        for note in _collapse(drafts, plan)
+        for note in _collapse(
+            drafts,
+            plan,
+            source_language=source_language,
+            target_language=target_language,
+        )
         if note.body or note.ipa
     ]
     return tuple(sorted(notes, key=_marker_key)), unmatched
@@ -732,6 +764,9 @@ def block_notes(
     stripped_hint_indices: frozenset[int] = frozenset(),
     suppressed_note_indices: frozenset[int] = frozenset(),
     standalone_ipa_filter: Callable[[PronunciationOccurrence], bool] | None = None,
+    seen_ipa_lemmas: set[str] | None = None,
+    source_language: str | None = None,
+    target_language: str | None = None,
 ) -> tuple[LayoutNote, ...]:
     """Project help for `block` into notes ordered by marker.
 
@@ -757,6 +792,9 @@ def block_notes(
         suppressed_hint_indices=suppressed_hint_indices,
         stripped_hint_indices=stripped_hint_indices,
         suppressed_note_indices=suppressed_note_indices,
+        seen_ipa_lemmas=seen_ipa_lemmas,
+        source_language=source_language,
+        target_language=target_language,
     )
     selected = (
         unmatched
@@ -871,8 +909,302 @@ def _evidences(result: BlockProcessingResult) -> tuple[HelpEvidence, ...]:
     return tuple(item for item in evidence.evidence if isinstance(item, HelpEvidence))
 
 
+_REPHRASE_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "that",
+        "with",
+        "for",
+        "was",
+        "were",
+        "had",
+        "his",
+        "her",
+        "him",
+        "she",
+        "you",
+        "not",
+        "but",
+        "all",
+        "are",
+        "has",
+        "have",
+        "from",
+        "this",
+        "they",
+        "into",
+        "very",
+        "just",
+        "when",
+        "then",
+        "what",
+        "out",
+        "about",
+    }
+)
+_REPHRASE_DASH_RE = re.compile(r"[—–-]+")
+_REPHRASE_SPACE_RE = re.compile(r"\s+")
+_SENTENCE_BOUNDARY_RE = re.compile(r"[.!?…]")
+_SURROUNDING_QUOTES = " \t\r\n'\"‘’“”"
+
+
+def _normalize_rephrase_exact(text: str) -> str:
+    """Normalize assistance text for exact duplicate matching."""
+    current = text.strip().casefold()
+    while current:
+        stripped = current.strip(_SURROUNDING_QUOTES).rstrip(".!?…").strip(_SURROUNDING_QUOTES)
+        if stripped == current:
+            break
+        current = stripped
+    current = _REPHRASE_DASH_RE.sub(" ", current)
+    return _REPHRASE_SPACE_RE.sub(" ", current).strip()
+
+
+def _rephrase_content_tokens(text: str) -> frozenset[str]:
+    """Significant non-stopword content tokens for assistance similarity checks."""
+    tokens: set[str] = set()
+    for raw in expression_words(text):
+        word = raw[:-2] if raw.endswith("'s") and len(raw) > 2 else raw
+        if len(word) < 3 or word in _REPHRASE_STOPWORDS:
+            continue
+        lemma = _canonical_vocab_word(word)
+        if len(lemma) >= 3 and lemma not in _REPHRASE_STOPWORDS:
+            tokens.add(lemma)
+    return frozenset(tokens)
+
+
+def _is_sentence_shaped_lexical_hint(text: str) -> bool:
+    """Whether a `lexical_hint` mistakenly has full-sentence form (>= 10 words, capital start, terminal `.!?`)."""
+    unquoted = text.strip().strip(_SURROUNDING_QUOTES)
+    if not unquoted or not unquoted[0].isupper() or unquoted[-1] not in ".!?":
+        return False
+    return len(expression_words(unquoted)) >= 10
+
+
+def _assistance_block_span(
+    assistance: FragmentAssistance,
+    block_id: str,
+    block_len: int,
+) -> tuple[int, int] | None:
+    local = [
+        (anchor.start, anchor.end)
+        for anchor in assistance.anchors
+        if anchor.block_id == block_id and 0 <= anchor.start < anchor.end <= block_len
+    ]
+    if not local:
+        return None
+    return (min(start for start, _ in local), max(end for _, end in local))
+
+
+def _has_sentence_boundary(block_text: str, left_end: int, right_start: int) -> bool:
+    """Whether non-abbreviation terminal punctuation `[.!?…]` separates `left_end` and `right_start`."""
+    if right_start <= left_end:
+        return False
+    gap = block_text[left_end:right_start]
+    for match in _SENTENCE_BOUNDARY_RE.finditer(gap):
+        ch = match.group(0)
+        if ch != ".":
+            return True
+        abs_end = left_end + match.end()
+        if _TITLE_ABBREV_RE.search(block_text[:abs_end]) is None:
+            return True
+    return False
+
+
+def _same_sentence(
+    block_text: str,
+    span_a: tuple[int, int] | None,
+    span_b: tuple[int, int] | None,
+) -> bool:
+    """Whether two spans lie in the same sentence (or cannot be separated by sentence punctuation)."""
+    if span_a is None or span_b is None:
+        return True
+    s1, e1 = span_a
+    s2, e2 = span_b
+    if max(s1, s2) < min(e1, e2):
+        return True
+    if s1 <= s2:
+        left_end = _trim_terminal_punctuation(block_text, s1, e1)
+        return not _has_sentence_boundary(block_text, left_end, s2)
+    left_end = _trim_terminal_punctuation(block_text, s2, e2)
+    return not _has_sentence_boundary(block_text, left_end, s1)
+
+
+def _assistance_has_visible_label(
+    assistance: FragmentAssistance,
+    known: Mapping[str, Difficulty],
+) -> bool:
+    difficulty = known.get(assistance.difficulty_id)
+    if difficulty is None:
+        return False
+    if assistance.kind in {"lexical_hint", "sentence_rephrase"} and difficulty.kind == "speech_style":
+        return False
+    return KIND_LABELS.get(difficulty.kind) is not None
+
+
+def _assistance_pair_is_duplicate(
+    kind_a: str,
+    text_a: str,
+    norm_a: str,
+    tokens_a: frozenset[str],
+    kind_b: str,
+    text_b: str,
+    norm_b: str,
+    tokens_b: frozenset[str],
+) -> bool:
+    exact = bool(norm_a) and norm_a == norm_b
+    if kind_a == "lexical_hint" and kind_b == "lexical_hint":
+        return exact
+    inter = len(tokens_a & tokens_b)
+    union = len(tokens_a | tokens_b)
+    min_len = min(len(tokens_a), len(tokens_b))
+    jaccard = inter / union if len(tokens_a) >= 4 and len(tokens_b) >= 4 and union > 0 else 0.0
+    containment = inter / min_len if min_len > 0 else 0.0
+    if kind_a == "sentence_rephrase" and kind_b == "sentence_rephrase":
+        return exact or jaccard >= 0.45 or (min_len >= 6 and containment >= 0.65)
+    # Mixed pair: sentence_rephrase <-> lexical_hint.
+    lh_text = text_a if kind_a == "lexical_hint" else text_b
+    if not _is_sentence_shaped_lexical_hint(lh_text):
+        return False
+    return exact or (min_len >= 4 and containment >= 0.75) or jaccard >= 0.55
+
+
+def _deduplicate_fragment_assistances(
+    assistances: Sequence[FragmentAssistance],
+    block_id: str,
+    block_text: str,
+    known: Mapping[str, Difficulty],
+) -> list[FragmentAssistance]:
+    """Collapse duplicate same-sentence rephrases before IPA attachment while protecting `russian_explanation`."""
+    if len(assistances) <= 1:
+        return list(assistances)
+
+    block_len = len(block_text)
+    eligible: list[int] = []
+    cleaned_texts: dict[int, str] = {}
+    norms: dict[int, str] = {}
+    token_sets: dict[int, frozenset[str]] = {}
+    spans: dict[int, tuple[int, int] | None] = {}
+    markers: dict[int, int | None] = {}
+    word_counts: dict[int, int] = {}
+
+    for idx, item in enumerate(assistances):
+        if item.kind == "russian_explanation" or not item.resolved:
+            continue
+        body_pieces = _body(item.text or "")
+        if not body_pieces:
+            continue
+        stripped_pieces, _ = _extract_leading_kind_labels(body_pieces, ())
+        cleaned = " ".join(stripped_pieces)
+        if not cleaned:
+            continue
+        eligible.append(idx)
+        cleaned_texts[idx] = cleaned
+        norms[idx] = _normalize_rephrase_exact(cleaned)
+        token_sets[idx] = _rephrase_content_tokens(cleaned)
+        spans[idx] = _assistance_block_span(item, block_id, block_len)
+        markers[idx] = _last_anchor_end(block_id, item.anchors, block_text=block_text)
+        word_counts[idx] = len(expression_words(cleaned))
+
+    if len(eligible) <= 1:
+        return list(assistances)
+
+    parent = {idx: idx for idx in eligible}
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(x: int, y: int) -> None:
+        rx, ry = _find(x), _find(y)
+        if rx != ry:
+            parent[ry] = rx
+
+    for pos_a, idx_a in enumerate(eligible):
+        item_a = assistances[idx_a]
+        for idx_b in eligible[pos_a + 1 :]:
+            item_b = assistances[idx_b]
+            if not _same_sentence(block_text, spans[idx_a], spans[idx_b]):
+                continue
+            if _assistance_pair_is_duplicate(
+                item_a.kind,
+                cleaned_texts[idx_a],
+                norms[idx_a],
+                token_sets[idx_a],
+                item_b.kind,
+                cleaned_texts[idx_b],
+                norms[idx_b],
+                token_sets[idx_b],
+            ):
+                _union(idx_a, idx_b)
+
+    components: dict[int, list[int]] = {}
+    for idx in eligible:
+        components.setdefault(_find(idx), []).append(idx)
+
+    suppressed: set[int] = set()
+    for group in components.values():
+        if len(group) <= 1:
+            continue
+
+        def _winner_key(idx: int) -> tuple[int, int, int, int, int, int, int, int]:
+            item = assistances[idx]
+            wc = word_counts[idx]
+            marker = markers[idx]
+            within_limit = 0 if wc <= 30 else 1
+            informativeness = -len(token_sets[idx]) if wc <= 30 else wc
+            length_tie = -wc if wc <= 30 else wc
+            return (
+                0 if _assistance_has_visible_label(item, known) else 1,
+                0 if item.kind == "sentence_rephrase" else 1,
+                within_limit,
+                informativeness,
+                length_tie,
+                0 if marker is not None else 1,
+                marker if marker is not None else 0,
+                idx,
+            )
+
+        best = min(group, key=_winner_key)
+        for idx in group:
+            if idx != best:
+                suppressed.add(idx)
+
+    if not suppressed:
+        return list(assistances)
+    return [item for idx, item in enumerate(assistances) if idx not in suppressed]
+
+
+def _assistance_marker_spans(
+    assistance: FragmentAssistance,
+    block_id: str,
+    block_text: str,
+    marker_end: int | None,
+) -> tuple[tuple[int, int], ...]:
+    """Return only the local anchor span(s) ending at `marker_end` after trimming terminal punctuation."""
+    if marker_end is None:
+        return ()
+    text_len = len(block_text)
+    matched: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for anchor in assistance.anchors:
+        if anchor.block_id != block_id or not (0 <= anchor.start < anchor.end <= text_len):
+            continue
+        trimmed_end = _trim_terminal_punctuation(block_text, anchor.start, anchor.end)
+        if trimmed_end != marker_end:
+            continue
+        bounds = (anchor.start, anchor.end)
+        if bounds not in seen:
+            seen.add(bounds)
+            matched.append(bounds)
+    return tuple(matched)
+
+
 def _with_pronunciation(draft: _Draft, occ: PronunciationOccurrence) -> _Draft:
-    """Attach `occ` to `draft`, preserving `term` and inheriting fallback `marker_end`."""
+    """Attach `occ` to `draft`, preserving `term`, `body_language`, and inheriting fallback `marker_end`."""
     if draft.term is None:
         ipa_form = occ.quote.strip() or None
     else:
@@ -891,6 +1223,7 @@ def _with_pronunciation(draft: _Draft, occ: PronunciationOccurrence) -> _Draft:
         ipa_form=ipa_form,
         explicit_labels=draft.explicit_labels,
         is_standalone_ipa=draft.is_standalone_ipa,
+        body_language=draft.body_language,
     )
 
 
@@ -907,6 +1240,32 @@ def _occ_matches_hint_target(
     return marker_end is not None and occ.end == marker_end
 
 
+def _occ_matches_assistance_target(
+    occ: PronunciationOccurrence,
+    target: _PronunciationTarget,
+    *,
+    block_text: str | None = None,
+) -> bool:
+    """Strict IPA predicate for `FragmentAssistance`: bypasses `_occ_overlaps_target`."""
+    if target.assistance_kind == "sentence_rephrase":
+        return False
+    if target.assistance_kind not in {"lexical_hint", "russian_explanation"}:
+        return False
+    if len(target.spans) != 1 or block_text is None or target.draft.marker_end is None:
+        return False
+    start, end = target.spans[0]
+    if not (0 <= start < end <= len(block_text)):
+        return False
+    if len(expression_words(block_text[start:end])) != 1:
+        return False
+    if not (start <= occ.start and occ.end <= end):
+        return False
+    trimmed_span_end = _trim_terminal_punctuation(block_text, start, end)
+    trimmed_marker_end = _trim_terminal_punctuation(block_text, start, target.draft.marker_end)
+    trimmed_occ_end = _trim_terminal_punctuation(block_text, occ.start, occ.end)
+    return trimmed_span_end == trimmed_marker_end and trimmed_occ_end == trimmed_span_end
+
+
 def _occ_overlaps_target(
     occ: PronunciationOccurrence,
     spans: Sequence[tuple[int, int]],
@@ -915,7 +1274,8 @@ def _occ_overlaps_target(
     block_text: str | None = None,
 ) -> bool:
     if marker_end is not None and occ.end == marker_end:
-        return True
+        if not spans or any(max(start, occ.start) < min(end, occ.end) for start, end in spans):
+            return True
     for start, end in spans:
         if (
             block_text is not None
@@ -935,20 +1295,38 @@ def _attach_pronunciations(
     *,
     excluded_hints: Sequence[tuple[GlossaryHint, tuple[int, int] | None, int | None]] = (),
     block_text: str | None = None,
+    seen_ipa_lemmas: set[str] | None = None,
 ) -> tuple[PronunciationOccurrence, ...]:
     """Attach pronunciations to hints, language notes, and assistances without duplicate notes.
 
     Pass 1 pairs visible glossary hints (by quote match, enclosed span, or marker end),
     consuming extra copies of the same hint so they never leak as standalone IPA.
-    Pass 2 merges remaining pronunciations into non-empty language notes and fragment
-    assistances (skipping empty-body drafts) only when the target span is compact
-    (`<= 6` words, matching `_suppress_hints_covered_by_notes`) or when `occ.end`
-    matches `target.draft.marker_end`. Non-conflicting candidates inside longer
-    grammar/style notes stay in `unmatched`.
+    Pass 2 merges remaining pronunciations into non-empty language notes (compact `<= 6`
+    words or exact `marker_end` within `n_span`) and strict single-word non-rephrase
+    assistances (`_occ_matches_assistance_target`). Non-matching candidates stay in
+    `unmatched`.
     Pass 3 consumes pronunciations belonging to suppressed/dropped hints.
+    When `seen_ipa_lemmas` is provided, already-seen lemmas are marked `used` before
+    Pass 1 and every newly attached lemma is recorded and deduplicated within the block.
     """
     local = [item for item in pronunciations if item.block_id == block_id]
     used: set[int] = set()
+    local_lemmas = [pronunciation_lemma_key(item.quote) for item in local]
+    if seen_ipa_lemmas is not None:
+        for index, lemma in enumerate(local_lemmas):
+            if lemma and lemma in seen_ipa_lemmas:
+                used.add(index)
+
+    def _record_attached(attached_index: int) -> None:
+        used.add(attached_index)
+        if seen_ipa_lemmas is not None:
+            lemma = local_lemmas[attached_index]
+            if lemma:
+                seen_ipa_lemmas.add(lemma)
+                for other_index, other_lemma in enumerate(local_lemmas):
+                    if other_lemma == lemma:
+                        used.add(other_index)
+
     # Pass 1: visible glossary hints (first matching pronunciation fills the hint).
     for target in hint_targets:
         if not target.draft.body:
@@ -961,7 +1339,7 @@ def _attach_pronunciations(
             if not _occ_matches_hint_target(occ, original, span, target.draft.marker_end):
                 continue
             target.draft = _with_pronunciation(target.draft, occ)
-            used.add(index)
+            _record_attached(index)
             break
     for index, occ in enumerate(local):
         if index in used:
@@ -985,11 +1363,15 @@ def _attach_pronunciations(
         overlapping = [
             target
             for target in non_empty_secondary
-            if _occ_overlaps_target(
-                occ,
-                target.spans,
-                target.draft.marker_end,
-                block_text=block_text,
+            if (
+                _occ_matches_assistance_target(occ, target, block_text=block_text)
+                if target.draft.origin == "assistance"
+                else _occ_overlaps_target(
+                    occ,
+                    target.spans,
+                    target.draft.marker_end,
+                    block_text=block_text,
+                )
             )
         ]
         if not overlapping:
@@ -997,7 +1379,9 @@ def _attach_pronunciations(
         available = next((target for target in overlapping if target.draft.ipa is None), None)
         if available is not None:
             available.draft = _with_pronunciation(available.draft, occ)
-        used.add(index)
+            _record_attached(index)
+        else:
+            used.add(index)
     # Pass 3: suppressed/dropped hints consume matching pronunciations.
     for index, occ in enumerate(local):
         if index in used:
@@ -1564,14 +1948,28 @@ def _assistance_draft(
     known: Mapping[str, Difficulty],
     *,
     english_help: bool,
+    source_language: str | None = None,
+    target_language: str | None = None,
+    block_text: str | None = None,
 ) -> _Draft:
     """Resolved assistance. The marker is the last anchor end in this block.
 
     Under `english_help`, `lexical_hint` keeps its kind and loses the label.
+    English-bodied assistance (`lexical_hint` / `sentence_rephrase`) also hides
+    the Russian `speech_style` label (`Речь персонажа.`) to avoid RU+EN hybrids.
     """
     difficulty = known.get(assistance.difficulty_id)
     linked = () if difficulty is None else (difficulty.id,)
-    hide_label = english_help and assistance.kind == "lexical_hint"
+    is_source_body = assistance.kind in {"lexical_hint", "sentence_rephrase"}
+    hide_label = (english_help and assistance.kind == "lexical_hint") or (
+        is_source_body and difficulty is not None and difficulty.kind == "speech_style"
+    )
+    if is_source_body:
+        body_language: str | None = source_language or "en"
+    elif assistance.kind == "russian_explanation":
+        body_language = target_language or "ru"
+    else:
+        body_language = target_language
     return _Draft(
         label_ids=() if hide_label else linked,
         kind_ids=linked,
@@ -1579,9 +1977,10 @@ def _assistance_draft(
         ipa=None,
         variant=None,
         body=_body(assistance.text or ""),
-        marker_end=_last_anchor_end(block_id, assistance.anchors),
+        marker_end=_last_anchor_end(block_id, assistance.anchors, block_text=block_text),
         origin="assistance",
         anchors=None if difficulty is None else difficulty.anchors,
+        body_language=body_language,
     )
 
 
@@ -1626,7 +2025,7 @@ def _shared_anchors(
     return None
 
 
-_TERMINAL_PUNCT = frozenset({".", "!", "?", "…"})
+_TERMINAL_PUNCT = frozenset({".", "!", "?", "…", ",", ";", ":"})
 _CLOSING_DOUBLE_QUOTES = frozenset({'"', "”"})
 _TITLE_ABBREV_RE = re.compile(
     r"(?:(?i:(?<!\w)(?:mr|mrs|ms|dr|st|prof)\.|(?<!\w)[ap]\.m\.)|(?<!\w)[A-Z]\.)$"
@@ -2042,12 +2441,20 @@ def _strip_leading_translation(note: str, translation: str) -> str:
     return rest[1:].lstrip()
 
 
-def _last_anchor_end(block_id: str, anchors: Sequence[SourceAnchor]) -> int | None:
+def _last_anchor_end(
+    block_id: str,
+    anchors: Sequence[SourceAnchor],
+    *,
+    block_text: str | None = None,
+) -> int | None:
     """End of the rightmost anchor that belongs to this block."""
-    ends = [anchor.end for anchor in anchors if anchor.block_id == block_id]
-    if not ends:
+    local = [anchor for anchor in anchors if anchor.block_id == block_id]
+    if not local:
         return None
-    return max(ends)
+    rightmost = max(local, key=lambda anchor: (anchor.end, anchor.start))
+    if block_text is not None and 0 <= rightmost.start < rightmost.end <= len(block_text):
+        return _trim_terminal_punctuation(block_text, rightmost.start, rightmost.end)
+    return rightmost.end
 
 
 _DECLENSION_TAIL = re.compile(
@@ -2412,7 +2819,13 @@ def _regular_ru_past(word: str) -> str | None:
     return None
 
 
-def _collapse(drafts: Sequence[_Draft], plan: ContentPlan | None) -> list[LayoutNote]:
+def _collapse(
+    drafts: Sequence[_Draft],
+    plan: ContentPlan | None,
+    *,
+    source_language: str | None = None,
+    target_language: str | None = None,
+) -> list[LayoutNote]:
     """Collapse drafts that share one difficulty anchor tuple into one note."""
     notes: list[LayoutNote] = []
     consumed = [False] * len(drafts)
@@ -2421,7 +2834,14 @@ def _collapse(drafts: Sequence[_Draft], plan: ContentPlan | None) -> list[Layout
             continue
         if draft.anchors is None:
             consumed[index] = True
-            notes.append(_note_from((draft,), plan))
+            notes.append(
+                _note_from(
+                    (draft,),
+                    plan,
+                    source_language=source_language,
+                    target_language=target_language,
+                )
+            )
             continue
         group: list[_Draft] = []
         for other_index, other in enumerate(drafts):
@@ -2429,15 +2849,28 @@ def _collapse(drafts: Sequence[_Draft], plan: ContentPlan | None) -> list[Layout
                 continue
             consumed[other_index] = True
             group.append(other)
-        notes.append(_note_from(tuple(group), plan))
+        notes.append(
+            _note_from(
+                tuple(group),
+                plan,
+                source_language=source_language,
+                target_language=target_language,
+            )
+        )
     return notes
 
 
 def _extract_leading_kind_labels(
     body: tuple[str, ...],
     labels: tuple[str, ...],
+    *,
+    suppress_promoted_labels: frozenset[str] = frozenset(),
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Promote leading canonical `KIND_LABELS` prefixes from `body[0]` into `labels`."""
+    """Promote leading canonical `KIND_LABELS` prefixes from `body[0]` into `labels`.
+
+    Labels listed in `suppress_promoted_labels` are stripped from `body[0]` without
+    being promoted into `labels` (preventing Russian prefixes on English bodies).
+    """
     if not body:
         return body, labels
     label_list = list(labels)
@@ -2456,7 +2889,7 @@ def _extract_leading_kind_labels(
                     if rest:
                         if "а" <= rest[0] <= "я" or rest[0] == "ё":
                             rest = rest[0].upper() + rest[1:]
-                        if canonical not in label_list:
+                        if canonical not in label_list and canonical not in suppress_promoted_labels:
                             label_list.append(canonical)
                         first = rest
                         changed = True
@@ -2510,7 +2943,13 @@ def _strip_duplicate_kind_prefixes(
     return tuple(cleaned_pieces)
 
 
-def _note_from(drafts: Sequence[_Draft], plan: ContentPlan | None) -> LayoutNote:
+def _note_from(
+    drafts: Sequence[_Draft],
+    plan: ContentPlan | None,
+    *,
+    source_language: str | None = None,
+    target_language: str | None = None,
+) -> LayoutNote:
     """One note. Labels follow plan order; body pieces keep source order."""
     label_ids = [item_id for draft in drafts for item_id in draft.label_ids]
     kind_ids = [item_id for draft in drafts for item_id in draft.kind_ids]
@@ -2525,7 +2964,23 @@ def _note_from(drafts: Sequence[_Draft], plan: ContentPlan | None) -> LayoutNote
     )
     all_labels = (*labels, *extra_labels)
     raw_body = tuple(piece for draft in drafts for piece in draft.body)
-    promoted_body, promoted_labels = _extract_leading_kind_labels(raw_body, all_labels)
+    body_language = _first(draft.body_language for draft in drafts)
+    effective_source = source_language or "en"
+    effective_target = target_language or "ru"
+    speech_label = KIND_LABELS.get("speech_style")
+    suppress_promoted: frozenset[str] = frozenset()
+    if (
+        speech_label is not None
+        and body_language is not None
+        and body_language == effective_source
+        and body_language != effective_target
+    ):
+        suppress_promoted = frozenset({speech_label})
+    promoted_body, promoted_labels = _extract_leading_kind_labels(
+        raw_body,
+        all_labels,
+        suppress_promoted_labels=suppress_promoted,
+    )
     cleaned_body = _strip_duplicate_kind_prefixes(promoted_body, promoted_labels)
     ipa_owner = next((draft for draft in drafts if draft.ipa is not None), None)
     return LayoutNote(
@@ -2539,6 +2994,7 @@ def _note_from(drafts: Sequence[_Draft], plan: ContentPlan | None) -> LayoutNote
         difficulty_kinds=kinds,
         ipa_form=None if ipa_owner is None else ipa_owner.ipa_form,
         is_standalone_ipa=any(draft.is_standalone_ipa for draft in drafts),
+        body_language=body_language,
     )
 
 

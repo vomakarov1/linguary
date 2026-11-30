@@ -16,6 +16,7 @@ from lxml import etree  # ty: ignore[missing-module-member]
 from linguary.adapters.epub.inline import local_name
 from linguary.adapters.epub.writer import (
     _EPUB_NAMESPACE,
+    _XML_LANG,
     _SectionState,
     _anchors,
     _append_range,
@@ -32,7 +33,7 @@ from linguary.application.layout.sentences import (
     _is_word_final_apostrophe_stem,
     _right_single_closers_ahead,
 )
-from linguary.application.layout.units import LayoutUnit, NumberedNote
+from linguary.application.layout.units import LayoutUnit, NumberedNote, ipa_marker_label
 from linguary.domain import (
     BlockType,
     DocumentBlock,
@@ -58,6 +59,11 @@ _VERSE_STRONG_END_RE = re.compile(r"[.!?…:][’”\"')\]»]*$")
 _VERSE_MEDIUM_END_RE = re.compile(r"[,;—–-][’”\"')\]»]*$")
 _ITALIC_TAG_RE = re.compile(r"</?i>")
 _OUTER_QUOTE_PAIRS: dict[str, str] = {"‘": "’", "“": "”", '"': '"', "'": "'"}
+
+
+def _lang_attrs(lang: str) -> dict[str, str]:
+    """Return both `lang` and `xml:lang` attributes for EPUB 3 XHTML compatibility."""
+    return {"lang": lang, _XML_LANG: lang}
 
 
 def render_cover_image(
@@ -394,12 +400,13 @@ def render_verse_stanza(
         for block, _unit in chunk:
             _place_anchors(reading, block, state)
 
-        # Renumber notes sequentially 1..k within each chunk before placing markers.
+        # Renumber notes sequentially within each chunk: regular 1..N, standalone IPA a..z.
         line_prepared: list[list[tuple[NumberedNote, tuple[str, ...], str]]] = [
             [] for _ in chunk
         ]
         all_prepared: list[tuple[NumberedNote, tuple[str, ...], str]] = []
-        next_number = 0
+        next_regular = 0
+        next_ipa = 0
         for line_index, (_block, unit) in enumerate(chunk):
             for numbered in unit.notes:
                 body = _visible_body(numbered.note)
@@ -411,8 +418,20 @@ def render_verse_stanza(
                 ):
                     continue
                 if numbered.number is not None:
-                    next_number += 1
-                    renumbered = replace(numbered, number=next_number)
+                    if numbered.note.is_standalone_ipa:
+                        next_ipa += 1
+                        renumbered = replace(
+                            numbered,
+                            number=next_ipa,
+                            marker_label=ipa_marker_label(next_ipa),
+                        )
+                    else:
+                        next_regular += 1
+                        renumbered = replace(
+                            numbered,
+                            number=next_regular,
+                            marker_label=str(next_regular),
+                        )
                 else:
                     renumbered = numbered
                 state.notes += 1
@@ -427,7 +446,7 @@ def render_verse_stanza(
                 line_prepared[line_index].append(entry)
                 all_prepared.append(entry)
 
-        source = _sub(reading, "p", {"class": "lg-src", "lang": source_language})
+        source = _sub(reading, "p", {"class": "lg-src", **_lang_attrs(source_language)})
         for line_index, (block, unit) in enumerate(chunk):
             if line_index > 0:
                 _sub(source, "br")
@@ -457,7 +476,7 @@ def render_verse_stanza(
         ]
         if translated_lines:
             paragraph = _sub(
-                reading, "p", {"class": "lg-tr", "lang": target_language}
+                reading, "p", {"class": "lg-tr", **_lang_attrs(target_language)}
             )
             for line_index, (block, unit) in enumerate(translated_lines):
                 if line_index > 0:
@@ -506,7 +525,7 @@ def render_unit(
     heading = block.type is BlockType.HEADING
     if not heading and not unit.continues:
         _place_anchors(reading, block, state)
-    source_attributes = {"lang": source_language}
+    source_attributes = _lang_attrs(source_language)
     if not heading:
         source_attributes["class"] = "lg-src"
     source = _sub(reading, _source_tag(block), source_attributes)
@@ -713,7 +732,7 @@ def _append_translation(
 ) -> None:
     """Translation paragraph. The speaker name is not written into it."""
     css_class = "lg-tr lg-heading-tr" if block.type is BlockType.HEADING else "lg-tr"
-    paragraph = _sub(reading, "p", {"class": css_class, "lang": target_language})
+    paragraph = _sub(reading, "p", {"class": css_class, **_lang_attrs(target_language)})
     assert unit.translation is not None
     _append_translation_segments(paragraph, unit.translation, block, state=state)
 
@@ -725,16 +744,18 @@ def _append_regular_note_item(
     note_id: str,
     *,
     source_language: str,
+    target_language: str,
     show_ipa_variant: bool,
 ) -> None:
+    marker = numbered.display_marker
     attrs = {"id": note_id}
-    if numbered.number is None:
+    if marker is None:
         attrs["class"] = "lg-note-plain"
     item = _sub(listing, "li", attrs)
     note = numbered.note
-    if numbered.number is not None:
+    if marker is not None:
         number = _sub(item, "span", {"class": "lg-num"})
-        number.text = str(numbered.number)
+        number.text = marker
         number.tail = " "
     for label in note.labels:
         kind = _sub(item, "span", {"class": "lg-kind"})
@@ -785,9 +806,14 @@ def _append_regular_note_item(
             pronunciation.tail = f"{variant_suffix} — "
         else:
             pronunciation.tail = variant_suffix or None
+    body_lang = (
+        note.body_language
+        if note.body_language and note.body_language != target_language
+        else None
+    )
     previous: etree._Element | None = None
     for piece in body:
-        paragraph = _sub(item, "p")
+        paragraph = _sub(item, "p", _lang_attrs(body_lang) if body_lang is not None else None)
         _append_text(paragraph, piece)
         if previous is not None:
             previous.tail = " — "
@@ -804,7 +830,7 @@ def _append_notes(
 ) -> None:
     """One list: regular notes, grouped standalone IPA, then speaker notes."""
     listing = _sub(
-        reading, "ol", {"class": "lg-notes", "lang": target_language}
+        reading, "ol", {"class": "lg-notes", **_lang_attrs(target_language)}
     )
     regular = [
         entry
@@ -827,6 +853,7 @@ def _append_notes(
             body,
             note_id,
             source_language=source_language,
+            target_language=target_language,
             show_ipa_variant=show_ipa_variant,
         )
 
@@ -841,9 +868,10 @@ def _append_notes(
             entry_el = _sub(
                 group_item, "span", {"class": "lg-ipa-item", "id": note_id}
             )
-            if numbered.number is not None:
+            marker = numbered.display_marker
+            if marker is not None:
                 number = _sub(entry_el, "span", {"class": "lg-num"})
-                number.text = str(numbered.number)
+                number.text = marker
                 number.tail = " "
             if note.term:
                 term = _sub(
@@ -867,6 +895,7 @@ def _append_notes(
             body,
             note_id,
             source_language=source_language,
+            target_language=target_language,
             show_ipa_variant=show_ipa_variant,
         )
 
@@ -887,24 +916,24 @@ def _insert_markers(
     render_start: int | None = None,
     render_end: int | None = None,
 ) -> None:
-    """Digit links after each numbered marker that falls inside this slice."""
+    """Marker links after each numbered marker that falls inside this slice."""
     r_start = unit.start if render_start is None else render_start
     r_end = unit.end if render_end is None else render_end
-    grouped: dict[int, list[tuple[int, int, str, bool]]] = {}
+    grouped: dict[int, list[tuple[int, str, str, bool]]] = {}
     for index, (numbered, _, note_id) in enumerate(prepared):
-        number = numbered.number
-        if number is None or numbered.note.marker_end is None:
+        label = numbered.display_marker
+        if label is None or numbered.note.marker_end is None:
             continue
         raw_offset = numbered.note.marker_end
         if unit.start < raw_offset <= unit.end:
             offset = min(max(raw_offset, r_start), r_end)
             grouped.setdefault(offset, []).append(
-                (index, number, note_id, numbered.note.is_standalone_ipa)
+                (index, label, note_id, numbered.note.is_standalone_ipa)
             )
     for offset in sorted(grouped, reverse=True):
         group = tuple(
-            (number, note_id, is_standalone_ipa)
-            for _, number, note_id, is_standalone_ipa in sorted(
+            (label, note_id, is_standalone_ipa)
+            for _, label, note_id, is_standalone_ipa in sorted(
                 grouped[offset], key=lambda item: item[0]
             )
         )
@@ -913,12 +942,12 @@ def _insert_markers(
 
 
 def _marker_link(
-    number: int, note_id: str, *, is_standalone_ipa: bool = False
+    label: str, note_id: str, *, is_standalone_ipa: bool = False
 ) -> etree._Element:
     """Build one footnote reference link ``<a class="lg-ref[ lg-ref-ipa]"><sup>N</sup></a>``."""
     css_class = "lg-ref lg-ref-ipa" if is_standalone_ipa else "lg-ref"
     link = _element("a", {"class": css_class, "href": f"#{note_id}"})
-    _sub(link, "sup").text = str(number)
+    _sub(link, "sup").text = str(label)
     return link
 
 
@@ -932,14 +961,14 @@ def _marker_separator() -> etree._Element:
 def _insert_marker_group(
     source: etree._Element,
     position: int,
-    group: Sequence[tuple[int, str, bool]],
+    group: Sequence[tuple[str, str, bool]],
 ) -> None:
     """Place a group of ``a.lg-ref`` links at ``position`` without nesting inside a link."""
     if not group:
         return
     links = [
-        _marker_link(number, note_id, is_standalone_ipa=is_standalone_ipa)
-        for number, note_id, is_standalone_ipa in group
+        _marker_link(label, note_id, is_standalone_ipa=is_standalone_ipa)
+        for label, note_id, is_standalone_ipa in group
     ]
     slots, length = _text_slots(source)
     if position >= length:

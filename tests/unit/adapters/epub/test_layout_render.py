@@ -1820,4 +1820,325 @@ def test_render_unit_trims_newlines_only_for_prose_and_split_leading_headings_sk
     assert _split_leading_headings((opaque_other, heading, para)) == ((), (opaque_other, heading, para))
 
 
+def test_body_language_and_xml_lang_on_notes_source_and_translation() -> None:
+    """English note bodies get `lang="en" xml:lang="en"`, while `.lg-src`, `.lg-tr`, and `ol.lg-notes` all carry `lang` + `xml:lang`."""
+    from linguary.adapters.epub.layout_render import render_verse_stanza
+    from linguary.adapters.epub.writer import _SectionState, _XML_LANG
+
+    text = "She looked up with a faint smile and grinned."
+    block = _block(text)
+    section = DocumentSection(
+        id="sec-1",
+        document_id="book-1",
+        title="Chapter One",
+        order=0,
+        source_resource_path="chapter.xhtml",
+        blocks=(block,),
+    )
+    notes = (
+        NumberedNote(
+            1,
+            LayoutNote(
+                labels=("Игра слов.",),
+                term=None,
+                ipa=None,
+                variant=None,
+                body=("weak, soft, hard to see",),
+                marker_end=text.index("faint") + len("faint"),
+                origin="assistance",
+                difficulty_kinds=("wordplay",),
+                body_language="en",
+            ),
+            marker_label="1",
+        ),
+        NumberedNote(
+            2,
+            LayoutNote(
+                labels=(),
+                term="grinned",
+                ipa=None,
+                variant=None,
+                body=("ухмыльнулась",),
+                marker_end=text.index("grinned") + len("grinned"),
+                origin="glossary_hint",
+                difficulty_kinds=(),
+                body_language="ru",
+            ),
+            marker_label="2",
+        ),
+    )
+    root = _chapter(
+        block,
+        layout=_layout(
+            section,
+            {block.id: (_unit(block, translation="Она подняла взгляд.", notes=notes),)},
+        ),
+    )
+    unit = _units(root)[0]
+    src = _source(unit)
+    assert src.get("lang") == "en"
+    assert src.get(_XML_LANG) == "en"
+    tr = next(el for el in _elements(unit, "p") if "lg-tr" in _classes(el))
+    assert tr.get("lang") == "ru"
+    assert tr.get(_XML_LANG) == "ru"
+
+    ol = _elements(unit, "ol")[0]
+    assert ol.get("lang") == "ru"
+    assert ol.get(_XML_LANG) == "ru"
+
+    items = _elements(ol, "li")
+    assert len(items) == 2
+    kind_span = next(el for el in _elements(items[0], "span") if "lg-kind" in _classes(el))
+    assert kind_span.text == "Игра слов."
+    assert kind_span.get("lang") is None
+    en_p = _elements(items[0], "p")[0]
+    assert en_p.get("lang") == "en"
+    assert en_p.get(_XML_LANG) == "en"
+
+    ru_p = _elements(items[1], "p")[0]
+    assert ru_p.get("lang") is None
+    assert ru_p.get(_XML_LANG) is None
+
+    # Verse stanza branch also sets both `lang` and `xml:lang` on `.lg-src`, `.lg-tr`, and `ol.lg-notes`.
+    l1 = _block("Line one", block_id="v1", block_type=BlockType.POEM, order=0)
+    l2 = _block("Line two", block_id="v2", block_type=BlockType.POEM, order=1)
+    v_sec = DocumentSection(
+        id="sec-1",
+        document_id="book-1",
+        title="Verse",
+        order=1,
+        source_resource_path="verse.xhtml",
+        blocks=(l1, l2),
+    )
+    host = etree.Element(f"{{{_XHTML}}}div")
+    render_verse_stanza(
+        host,
+        [
+            (l1, _unit(l1, translation="Строка один", lines=True)),
+            (l2, _unit(l2, translation="Строка два", lines=True)),
+        ],
+        state=_SectionState(section=v_sec, href="verse.xhtml", number=1),
+        source_language="en",
+        target_language="ru",
+    )
+    v_src = next(el for el in _elements(host, "p") if "lg-src" in _classes(el))
+    v_tr = next(el for el in _elements(host, "p") if "lg-tr" in _classes(el))
+    assert v_src.get("lang") == "en" and v_src.get(_XML_LANG) == "en"
+    assert v_tr.get("lang") == "ru" and v_tr.get(_XML_LANG) == "ru"
+
+
+def test_standalone_ipa_renders_letter_markers_with_sequential_regular_numbers() -> None:
+    """Standalone IPA with `marker_label='a'` renders `<sup>a</sup>` and `<span class='lg-num'>a</span>`, while regular notes stay `1, 2, 3`."""
+    text = "He expected mysterious nonsense today."
+    block = _block(text)
+    section = DocumentSection(
+        id="sec-1",
+        document_id="book-1",
+        title="Chapter One",
+        order=0,
+        source_resource_path="chapter.xhtml",
+        blocks=(block,),
+    )
+    notes = (
+        NumberedNote(
+            1,
+            LayoutNote(
+                labels=(),
+                term="expected",
+                ipa=None,
+                variant=None,
+                body=("ожидал",),
+                marker_end=text.index("expected") + len("expected"),
+                origin="glossary_hint",
+                difficulty_kinds=(),
+            ),
+            marker_label="1",
+        ),
+        NumberedNote(
+            1,
+            LayoutNote(
+                labels=("Произношение.",),
+                term="mysterious",
+                ipa="/mɪˈstɪərɪəs/",
+                variant="uk",
+                body=(),
+                marker_end=text.index("mysterious") + len("mysterious"),
+                origin="pronunciation",
+                difficulty_kinds=(),
+                is_standalone_ipa=True,
+            ),
+            marker_label="a",
+        ),
+        NumberedNote(
+            2,
+            LayoutNote(
+                labels=(),
+                term="nonsense",
+                ipa=None,
+                variant=None,
+                body=("чепуха",),
+                marker_end=text.index("nonsense") + len("nonsense"),
+                origin="glossary_hint",
+                difficulty_kinds=(),
+            ),
+            marker_label="2",
+        ),
+        NumberedNote(
+            3,
+            LayoutNote(
+                labels=(),
+                term="today",
+                ipa=None,
+                variant=None,
+                body=("сегодня",),
+                marker_end=text.index("today") + len("today"),
+                origin="glossary_hint",
+                difficulty_kinds=(),
+            ),
+            marker_label="3",
+        ),
+    )
+    root = _chapter(block, layout=_layout(section, {block.id: (_unit(block, notes=notes),)}))
+    unit = _units(root)[0]
+    refs = [node for node in _elements(_source(unit), "a") if "lg-ref" in _classes(node)]
+    assert [_elements(ref, "sup")[0].text for ref in refs] == ["1", "a", "2", "3"]
+    assert "lg-ref-ipa" in _classes(refs[1])
+    assert all("lg-ref-ipa" not in _classes(refs[i]) for i in (0, 2, 3))
+
+    items = _elements(unit, "li")
+    assert len(items) == 4
+    assert [
+        _elements(items[i], "span")[0].text for i in (0, 1, 2)
+    ] == ["1", "2", "3"]
+    ipa_group = items[3]
+    assert "lg-ipa-group" in _classes(ipa_group)
+    ipa_item = next(el for el in _elements(ipa_group, "span") if "lg-ipa-item" in _classes(el))
+    ipa_num = next(el for el in _elements(ipa_item, "span") if "lg-num" in _classes(el))
+    assert ipa_num.text == "a"
+    assert refs[1].get("href") == f"#{ipa_item.get('id')}"
+
+
+def test_render_verse_stanza_dual_counters_a_b_and_1_2() -> None:
+    """2-line verse chunk with 1 regular + 1 standalone IPA per line renumbers regular `1, 2` and IPA `a, b` (never `a, a`)."""
+    from linguary.adapters.epub.layout_render import render_verse_stanza
+    from linguary.adapters.epub.writer import _SectionState
+
+    line1 = _block("Colonel stood by the gate,", block_id="l1", block_type=BlockType.POEM, order=0)
+    line2 = _block("Queueing long and staying late.", block_id="l2", block_type=BlockType.POEM, order=1)
+    section = DocumentSection(
+        id="sec-1",
+        document_id="book-1",
+        title="Verse",
+        order=0,
+        source_resource_path="verse.xhtml",
+        blocks=(line1, line2),
+    )
+    u1 = _unit(
+        line1,
+        translation="Полковник стоял у ворот,",
+        lines=True,
+        notes=(
+            NumberedNote(
+                1,
+                LayoutNote(
+                    labels=("Произношение.",),
+                    term="Colonel",
+                    ipa="/ˈkɜːnəl/",
+                    variant="uk",
+                    body=(),
+                    marker_end=len("Colonel"),
+                    origin="pronunciation",
+                    difficulty_kinds=(),
+                    is_standalone_ipa=True,
+                ),
+                marker_label="a",
+            ),
+            NumberedNote(
+                1,
+                LayoutNote(
+                    labels=(),
+                    term="gate",
+                    ipa=None,
+                    variant=None,
+                    body=("ворота",),
+                    marker_end=line1.text.index("gate") + len("gate"),
+                    origin="glossary_hint",
+                    difficulty_kinds=(),
+                ),
+                marker_label="1",
+            ),
+        ),
+    )
+    u2 = _unit(
+        line2,
+        translation="В очереди стоял долго.",
+        lines=True,
+        notes=(
+            NumberedNote(
+                1,
+                LayoutNote(
+                    labels=("Произношение.",),
+                    term="Queueing",
+                    ipa="/ˈkjuːɪŋ/",
+                    variant="uk",
+                    body=(),
+                    marker_end=len("Queueing"),
+                    origin="pronunciation",
+                    difficulty_kinds=(),
+                    is_standalone_ipa=True,
+                ),
+                marker_label="a",
+            ),
+            NumberedNote(
+                1,
+                LayoutNote(
+                    labels=(),
+                    term="late",
+                    ipa=None,
+                    variant=None,
+                    body=("поздно",),
+                    marker_end=line2.text.index("late") + len("late"),
+                    origin="glossary_hint",
+                    difficulty_kinds=(),
+                ),
+                marker_label="1",
+            ),
+        ),
+    )
+    host = etree.Element(f"{{{_XHTML}}}div")
+    render_verse_stanza(
+        host,
+        [(line1, u1), (line2, u2)],
+        state=_SectionState(section=section, href="verse.xhtml", number=1),
+        source_language="en",
+        target_language="ru",
+        show_ipa_variant=False,
+    )
+    src = next(el for el in _elements(host, "p") if "lg-src" in _classes(el))
+    refs = [el for el in _elements(src, "a") if "lg-ref" in _classes(el)]
+    assert [_elements(ref, "sup")[0].text for ref in refs] == ["a", "1", "b", "2"]
+    assert "lg-ref-ipa" in _classes(refs[0])
+    assert "lg-ref-ipa" not in _classes(refs[1])
+    assert "lg-ref-ipa" in _classes(refs[2])
+    assert "lg-ref-ipa" not in _classes(refs[3])
+
+    items = _elements(host, "li")
+    assert len(items) == 3
+    regular_nums = [
+        next(el for el in _elements(li, "span") if "lg-num" in _classes(el)).text
+        for li in items[:2]
+    ]
+    assert regular_nums == ["1", "2"]
+    ipa_items = [el for el in _elements(items[2], "span") if "lg-ipa-item" in _classes(el)]
+    assert len(ipa_items) == 2
+    ipa_nums = [
+        next(el for el in _elements(el, "span") if "lg-num" in _classes(el)).text
+        for el in ipa_items
+    ]
+    assert ipa_nums == ["a", "b"]
+    assert refs[0].get("href") == f"#{ipa_items[0].get('id')}"
+    assert refs[2].get("href") == f"#{ipa_items[1].get('id')}"
+
+
+
 

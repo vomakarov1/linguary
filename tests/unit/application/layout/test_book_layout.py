@@ -521,12 +521,12 @@ def test_repeated_speech_style_same_speaker_dropped() -> None:
         first.id: BlockProcessingResult(
             first.id,
             BlockTreatment.READ_AS_IS,
-            fragment_assistances=(_assistance(early, "первое появление", "sentence_rephrase"),),
+            fragment_assistances=(_assistance(early, "первое появление", "russian_explanation"),),
         ),
         second.id: BlockProcessingResult(
             second.id,
             BlockTreatment.READ_AS_IS,
-            fragment_assistances=(_assistance(late, "повтор", "sentence_rephrase"),),
+            fragment_assistances=(_assistance(late, "повтор", "russian_explanation"),),
         ),
     }
     layout = build_book_layout(_inputs(
@@ -584,7 +584,7 @@ def test_repeated_speech_style_id_scoped_to_its_chapter() -> None:
         first.id: BlockProcessingResult(
             first.id,
             BlockTreatment.READ_AS_IS,
-            fragment_assistances=(_assistance(early, "первое появление", "sentence_rephrase"),),
+            fragment_assistances=(_assistance(early, "первое появление", "russian_explanation"),),
         ),
         grammar_block.id: BlockProcessingResult(
             grammar_block.id,
@@ -594,12 +594,12 @@ def test_repeated_speech_style_id_scoped_to_its_chapter() -> None:
         repeated.id: BlockProcessingResult(
             repeated.id,
             BlockTreatment.READ_AS_IS,
-            fragment_assistances=(_assistance(late, "повтор", "sentence_rephrase"),),
+            fragment_assistances=(_assistance(late, "повтор", "russian_explanation"),),
         ),
         again.id: BlockProcessingResult(
             again.id,
             BlockTreatment.READ_AS_IS,
-            fragment_assistances=(_assistance(late_style, "ещё стиль", "sentence_rephrase"),),
+            fragment_assistances=(_assistance(late_style, "ещё стиль", "russian_explanation"),),
         ),
     }
     layout = build_book_layout(_inputs(
@@ -642,12 +642,12 @@ def test_speech_style_without_speaker_not_dropped() -> None:
         rough.id: BlockProcessingResult(
             rough.id,
             BlockTreatment.READ_AS_IS,
-            fragment_assistances=(_assistance(first, "грубо", "sentence_rephrase"),),
+            fragment_assistances=(_assistance(first, "грубо", "russian_explanation"),),
         ),
         again.id: BlockProcessingResult(
             again.id,
             BlockTreatment.READ_AS_IS,
-            fragment_assistances=(_assistance(second, "снова грубо", "sentence_rephrase"),),
+            fragment_assistances=(_assistance(second, "снова грубо", "russian_explanation"),),
         ),
         named.id: BlockProcessingResult(named.id, BlockTreatment.READ_AS_IS),
     }
@@ -1285,6 +1285,7 @@ def test_features_collected_for_legend() -> None:
         fades_translation=False,
         ipa_variants=frozenset({"uk"}),
         has_standalone_ipa=True,
+        english_help=True,
     )
     assert "previously" in layout.features.sections
     assert "review" not in layout.features.sections
@@ -2123,7 +2124,7 @@ def test_book_layout_keeps_first_two_speech_style_and_unique_idioms() -> None:
         blk.id: BlockProcessingResult(
             blk.id,
             BlockTreatment.READ_AS_IS,
-            fragment_assistances=(_assistance(diff, f"пояснение {diff.id}", "sentence_rephrase"),),
+            fragment_assistances=(_assistance(diff, f"пояснение {diff.id}", "russian_explanation"),),
         )
         for blk, diff in ((b1, d1), (b2, d2), (b3, d3), (b4, d4), (b5, d5), (b6, d6), (b7, d7))
     }
@@ -3391,8 +3392,8 @@ def test_self_identifies_speaker_suppresses_intro_line_but_keeps_generic_phrase(
     assert _part_self_identifies_speaker("“I'm the boy who stayed behind.”", ("the boy",)) is False
 
     nick_intro = _block("c1", 0, "“My name’s Nick.”")
-    allie_intro = _block("c1", 1, "“My name’s Allie.”")
-    generic_line = _block("c1", 2, "“I'm the boy who stayed behind.”")
+    generic_line = _block("c1", 1, "“I'm the boy who stayed behind.”")
+    allie_intro = _block("c1", 2, "“My name’s Allie.”")
     nick_other = _block("c1", 3, "“Let’s go.”")
 
     facts = (
@@ -3413,7 +3414,7 @@ def test_self_identifies_speaker_suppresses_intro_line_but_keeps_generic_phrase(
             note="Краткое имя: Allie (Элли).",
         ),
     )
-    section = _section("c1", 0, "Chapter 1", (nick_intro, allie_intro, generic_line, nick_other))
+    section = _section("c1", 0, "Chapter 1", (nick_intro, generic_line, allie_intro, nick_other))
     doc = _document((section,))
     layout = build_book_layout(
         _inputs(doc, {}, (_analysis("a1", "c1", plan=_plan(facts=facts)),), concepts)
@@ -3510,35 +3511,35 @@ def test_speech_style_subject_anchor_block_fallback_in_pattern_and_book_cap() ->
         b1.id: BlockProcessingResult(
             b1.id,
             BlockTreatment.READ_AS_IS,
-            fragment_assistances=(_assistance(d1, "пояснение d1", "sentence_rephrase"),),
+            fragment_assistances=(_assistance(d1, "пояснение d1", "russian_explanation"),),
         ),
         b2.id: BlockProcessingResult(
             b2.id,
             BlockTreatment.READ_AS_IS,
-            fragment_assistances=(_assistance(d2, "пояснение d2", "sentence_rephrase"),),
+            fragment_assistances=(_assistance(d2, "пояснение d2", "russian_explanation"),),
         ),
         b3.id: BlockProcessingResult(
             b3.id,
             BlockTreatment.READ_AS_IS,
             fragment_assistances=(
-                _assistance(d3_in, "пояснение d3-in", "sentence_rephrase"),
-                _assistance(d3_unique, "пояснение d3-unique", "sentence_rephrase"),
+                _assistance(d3_in, "пояснение d3-in", "russian_explanation"),
+                _assistance(d3_unique, "пояснение d3-unique", "russian_explanation"),
             ),
         ),
         b4.id: BlockProcessingResult(
             b4.id,
             BlockTreatment.READ_AS_IS,
-            fragment_assistances=(_assistance(d4, "пояснение d4", "sentence_rephrase"),),
+            fragment_assistances=(_assistance(d4, "пояснение d4", "russian_explanation"),),
         ),
         b5.id: BlockProcessingResult(
             b5.id,
             BlockTreatment.READ_AS_IS,
-            fragment_assistances=(_assistance(d5, "пояснение d5", "sentence_rephrase"),),
+            fragment_assistances=(_assistance(d5, "пояснение d5", "russian_explanation"),),
         ),
         b6.id: BlockProcessingResult(
             b6.id,
             BlockTreatment.READ_AS_IS,
-            fragment_assistances=(_assistance(d6, "пояснение d6", "sentence_rephrase"),),
+            fragment_assistances=(_assistance(d6, "пояснение d6", "russian_explanation"),),
         ),
     }
     layout = build_book_layout(
@@ -4050,8 +4051,11 @@ def test_standalone_ipa_lemma_dedup_a1_filter_and_chapter_budget() -> None:
     ]
     assert len(ch1_standalone) == MAX_STANDALONE_IPA_PER_CHAPTER
 
-    # Chapter 2 skips whisper (already seen in ch1) and quux16/quux17 (non-primary repeats in ch2).
-    assert _notes(layout, b_ch2.id) == ()
+    # Chapter 2 skips whisper and words[16] (already shown in ch1), while words[17]
+    # (dropped by the ch1 quintile budget) remains eligible and is shown once in ch2.
+    ch2_notes = _notes(layout, b_ch2.id)
+    assert [note.term for note in ch2_notes] == [words[17]]
+    assert ch2_notes[0].is_standalone_ipa is True
 
 
 def test_standalone_ipa_quintile_distribution_and_phonetic_difficulty_ranking() -> None:

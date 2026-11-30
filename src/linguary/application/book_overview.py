@@ -148,6 +148,7 @@ class BookProgress:
 
     total_sections: int = 0
     analyzed_sections: int = 0
+    total_blocks: int = 0
     planned_blocks: int = 0
     processed_blocks: int = 0
     treatment_counts: Mapping[BlockTreatment, int] = field(default_factory=dict)
@@ -193,7 +194,9 @@ class BookOverview:
     epub_ready: bool = False
     ordinary_cost: Mapping = field(default_factory=dict)
     pending_corrections: int = 0
-    correction_mode: str = 'full'
+    correction_mode: str | None = None
+    correction_mode_source: str | None = None
+    correction_skipped_reason: str | None = None
     pause_requested: bool = False
     is_paused: bool = False
     stage_estimate: Mapping[str, object] = field(default_factory=dict)
@@ -315,7 +318,9 @@ class BookResultSummary:
     ordinary_cost: Mapping = field(default_factory=dict)
     tasks: tuple[ProcessingTask, ...] = ()
     pending_corrections: int = 0
-    correction_mode: str = 'full'
+    correction_mode: str | None = None
+    correction_mode_source: str | None = None
+    correction_skipped_reason: str | None = None
     pause_requested: bool = False
     is_paused: bool = False
     reading_support: Mapping = field(default_factory=dict)
@@ -345,7 +350,7 @@ def _chapter_for_blocks(block_sections, ordered_blocks):
     return first.id, first.title
 
 
-def _quality_projection(transaction, book, document, analyses, run, tasks, *, stored_results=None, stored_calls=None, result_block_ids=None, preload=None):
+def _quality_projection(transaction, book, document, analyses, run, tasks, *, stored_results=None, stored_calls=None, result_block_ids=None, preload=None, configured_correction_mode: str | None = None):
     """Current technical coverage and optional review, without accepting or scheduling work."""
     from linguary.application.use_cases.quality_review import quality_review_state
     from linguary.application.use_cases.export_book import _ensure_ready, _validate_content_plans, ExportBookError
@@ -602,17 +607,42 @@ def _quality_projection(transaction, book, document, analyses, run, tasks, *, st
     get_binding = getattr(transaction.work, 'get_binding', None)
     run_binding = None if run is None or not callable(get_binding) else get_binding('run', run.id)
     run_payload = run_binding.get('payload_json') if isinstance(run_binding, Mapping) else None
-    raw_correction_mode = (
+    raw_run_mode = (
         run_payload.get('correction_mode') if isinstance(run_payload, Mapping) else None
     )
-    correction_mode = (
-        str(raw_correction_mode)
-        if isinstance(raw_correction_mode, str) and raw_correction_mode.strip()
-        else 'full'
+    raw_skipped_reason = (
+        run_payload.get('correction_skipped_reason') if isinstance(run_payload, Mapping) else None
     )
+    conditions_checks = (
+        conditions.payload.get('checks')
+        if conditions is not None and isinstance(conditions.payload, Mapping)
+        else None
+    )
+    raw_conditions_mode = (
+        conditions_checks.get('correction_mode')
+        if isinstance(conditions_checks, Mapping)
+        else None
+    )
+    correction_mode: str | None = None
+    correction_mode_source: str | None = None
+    correction_skipped_reason: str | None = None
+    if isinstance(raw_run_mode, str) and raw_run_mode.strip():
+        correction_mode = raw_run_mode.strip()
+        correction_mode_source = 'run'
+        if isinstance(raw_skipped_reason, str) and raw_skipped_reason.strip():
+            correction_skipped_reason = raw_skipped_reason.strip()
+    elif isinstance(raw_conditions_mode, str) and raw_conditions_mode.strip():
+        correction_mode = raw_conditions_mode.strip()
+        correction_mode_source = 'conditions'
+    elif isinstance(configured_correction_mode, str) and configured_correction_mode.strip():
+        correction_mode = configured_correction_mode.strip()
+        correction_mode_source = 'configured'
     return dict(conditions=summary, reproducibility='unknown' if conditions is None else conditions.reproducibility,
         recovery=recovery, quality_review=quality_review_state(transaction, book.id),
-        epub_ready=epub_ready, ordinary_cost=ordinary_cost, correction_mode=correction_mode)
+        epub_ready=epub_ready, ordinary_cost=ordinary_cost,
+        correction_mode=correction_mode,
+        correction_mode_source=correction_mode_source,
+        correction_skipped_reason=correction_skipped_reason)
 
 
 _ANALYSIS_STAGES = {
@@ -661,6 +691,7 @@ def book_overview(
     requests_per_minute: int | None = None,
     input_price_per_mtok: float | None = None,
     output_price_per_mtok: float | None = None,
+    configured_correction_mode: str | None = None,
 ) -> BookOverview:
     """Book card: status, progress, treatment counters, and failed tasks.
 
@@ -700,6 +731,7 @@ def book_overview(
             stored_calls=calls,
             result_block_ids=done_block_ids,
             preload=preload,
+            configured_correction_mode=configured_correction_mode,
         )
         import_warnings = transaction.documents.import_warnings(book_id)
         result_warning_count = 0
@@ -972,6 +1004,7 @@ def book_result(
     include_quality: bool = True,
     block_ids: Collection[str] | None = None,
     include_chapters: bool = True,
+    configured_correction_mode: str | None = None,
 ) -> BookResultSummary:
     """Processing results by block in stable original document order.
 
@@ -1025,6 +1058,7 @@ def book_result(
                     tasks,
                     stored_results=stored_results or None,
                     result_block_ids=done_block_ids,
+                    configured_correction_mode=configured_correction_mode,
                 )
                 if include_quality
                 else {}
@@ -1061,6 +1095,7 @@ def book_result(
                     run,
                     tasks,
                     stored_results=stored_results,
+                    configured_correction_mode=configured_correction_mode,
                 )
                 if include_quality
                 else {}
@@ -1171,6 +1206,7 @@ def book_result(
                     analyses,
                     run,
                     tasks,
+                    configured_correction_mode=configured_correction_mode,
                 )
                 if include_quality
                 else {}
@@ -1608,6 +1644,11 @@ def _progress(
     return BookProgress(
         total_sections=len(sections),
         analyzed_sections=len(analyses),
+        total_blocks=(
+            0
+            if document is None
+            else sum(len(textual_blocks(section)) for section in sections)
+        ),
         planned_blocks=sum(
             len(analysis.treatment_plan.textual_block_ids) for analysis in analyses
         ),

@@ -37,6 +37,11 @@ from linguary.domain.content_plan import (
     artifact_key,
     has_subject_attribution_conflict,
 )
+from linguary.domain.dialogue_quotes import (
+    dialogue_quote_spans,
+    has_dialogue_quotes,
+    mask_dialogue_quotes,
+)
 from linguary.domain.llm_log import Violation
 
 from linguary.application.a2_core_vocab import (
@@ -3319,7 +3324,7 @@ _JOINT_SPEECH_RE = re.compile(
 
 def _mask_dialogue_quotes(text: str) -> str:
     """Replace quoted dialogue spans with spaces of equal length, keeping author text offsets."""
-    return _DIALOGUE_QUOTES.sub(lambda match: " " * len(match.group(0)), text)
+    return mask_dialogue_quotes(text)
 
 
 def _author_text_for_joint_group(
@@ -3343,7 +3348,7 @@ def _author_text_for_joint_group(
     if block_text is not None:
         masked = masked_for(subject_anchor.block_id)
         assert masked is not None
-        quote_spans = [(match.start(), match.end()) for match in _DIALOGUE_QUOTES.finditer(block_text)]
+        quote_spans = dialogue_quote_spans(block_text)
         span_start = subject_anchor.start
         span_end = subject_anchor.end
         for q_start, q_end in quote_spans:
@@ -3522,9 +3527,7 @@ def _collect_speaker_subject_anchor_issues(
                 subject_span = (found[0][0], found[0][1]) if found else None
         if subject_span is None:
             continue
-        dialogue_spans = tuple(
-            (match.start(), match.end()) for match in _DIALOGUE_QUOTES.finditer(text)
-        )
+        dialogue_spans = dialogue_quote_spans(text)
         if not dialogue_spans:
             continue
         sub_start, sub_end = subject_span
@@ -4881,11 +4884,153 @@ def validate_content_plan(
         raise _analysis_error(
             msg, rule_code="note_chapter_budget", block_ids=target_owners
         )
+    if english_help:
+        _validate_english_help_difficulty_budget(plan, texts, aliases_by_block_id)
     if mandatory_facts is not None:
         validate_fact_glossary(
             plan, mandatory_facts, aliases_by_block_id=aliases_by_block_id
         )
     return plan
+
+
+MAX_ENGLISH_HELP_DIFFICULTIES_PER_BLOCK = 8
+_ENGLISH_HELP_EXPLANATION_MIN_GAP_CHARS = 50
+_ENGLISH_HELP_EXPLANATION_EXEMPT_KINDS = frozenset(
+    {"wordplay", "false_friend", "cultural_reference"}
+)
+_ENGLISH_HELP_SENTENCE_ABBREVIATIONS = frozenset(
+    {"mr", "mrs", "ms", "dr", "st", "prof"}
+)
+_TRAILING_QUOTE_OR_BRACKET = frozenset("’”»\"')]} ")
+
+
+def _is_non_abbreviation_terminal_punct(text: str, index: int) -> bool:
+    ch = text[index]
+    if ch in "!?…":
+        return True
+    if ch != ".":
+        return False
+    start = index - 1
+    while start >= 0 and text[start].isalpha():
+        start -= 1
+    word = text[start + 1 : index]
+    if not word:
+        return True
+    if word.casefold() in _ENGLISH_HELP_SENTENCE_ABBREVIATIONS:
+        return False
+    return not (len(word) == 1 and word.isupper())
+
+
+def _has_sentence_boundary_between(
+    text: str,
+    left_start: int,
+    left_end: int,
+    right_start: int,
+) -> bool:
+    """Return True if non-abbreviation terminal punctuation separates two anchors."""
+    if right_start <= left_end:
+        return False
+    probe = left_end - 1
+    while probe >= left_start and text[probe] in _TRAILING_QUOTE_OR_BRACKET:
+        probe -= 1
+    if probe >= left_start and _is_non_abbreviation_terminal_punct(text, probe):
+        return True
+    return any(
+        _is_non_abbreviation_terminal_punct(text, idx)
+        for idx in range(left_end, min(right_start, len(text)))
+    )
+
+
+def _validate_english_help_difficulty_budget(
+    plan: ContentPlan,
+    texts: Mapping[str, str],
+    aliases_by_block_id: Mapping[str, str],
+) -> None:
+    """Enforce per-block cap and soft same-sentence explanation collision guard for english_help."""
+    difficulties_by_block: dict[str, list[Difficulty]] = {}
+    for difficulty in plan.difficulties:
+        difficulties_by_block.setdefault(difficulty.owner_block_id, []).append(difficulty)
+
+    over_cap_blocks = [
+        block_id
+        for block_id, items in difficulties_by_block.items()
+        if len(items) > MAX_ENGLISH_HELP_DIFFICULTIES_PER_BLOCK
+    ]
+    if over_cap_blocks:
+        labels = ", ".join(aliases_by_block_id.get(b, b) for b in over_cap_blocks)
+        msg = (
+            "превышен потолок трудностей английской помощи на блок "
+            f"(максимум {MAX_ENGLISH_HELP_DIFFICULTIES_PER_BLOCK}: {labels})"
+        )
+        raise _analysis_error(
+            msg,
+            rule_code="english_help_block_budget",
+            block_ids=over_cap_blocks,
+        )
+
+    for block_id, items in difficulties_by_block.items():
+        block_text = texts.get(block_id, "")
+        if not block_text:
+            continue
+        explanations: list[tuple[int, int, Difficulty]] = []
+        for difficulty in items:
+            if (
+                difficulty.help_kind != "explanation"
+                or difficulty.kind in _ENGLISH_HELP_EXPLANATION_EXEMPT_KINDS
+            ):
+                continue
+            owner_anchors = [a for a in difficulty.anchors if a.block_id == block_id]
+            if not owner_anchors:
+                continue
+            span_start = min(a.start for a in owner_anchors)
+            span_end = max(a.end for a in owner_anchors)
+            explanations.append((span_start, span_end, difficulty))
+        if len(explanations) < 2:
+            continue
+        explanations.sort(key=lambda entry: (entry[0], entry[1]))
+        groups: list[list[tuple[int, int, Difficulty]]] = [[explanations[0]]]
+        group_anchor_start = explanations[0][0]
+        group_max_end = explanations[0][1]
+        for entry in explanations[1:]:
+            start, end, _ = entry
+            if start < group_max_end or not _has_sentence_boundary_between(
+                block_text, group_anchor_start, group_max_end, start
+            ):
+                groups[-1].append(entry)
+                if end >= group_max_end:
+                    group_anchor_start = start
+                    group_max_end = end
+            else:
+                groups.append([entry])
+                group_anchor_start = start
+                group_max_end = end
+        label = aliases_by_block_id.get(block_id, block_id)
+        for group in groups:
+            if len(group) >= 3:
+                ids = ", ".join(d.id for _, _, d in group)
+                msg = (
+                    "в одном предложении слишком много объяснений английской помощи — "
+                    f"объедини их или используй lexical_hint ({label}: {ids})"
+                )
+                raise _analysis_error(
+                    msg,
+                    rule_code="english_help_explanation_collision",
+                    block_ids=(block_id,),
+                )
+            for idx in range(len(group) - 1):
+                _, prev_end, prev_diff = group[idx]
+                next_start, _, next_diff = group[idx + 1]
+                if next_start - prev_end <= _ENGLISH_HELP_EXPLANATION_MIN_GAP_CHARS:
+                    msg = (
+                        "два объяснения английской помощи в одном предложении перекрываются "
+                        "или стоят слишком близко — объедини их или используй lexical_hint "
+                        f"({label}: {prev_diff.id}, {next_diff.id})"
+                    )
+                    raise _analysis_error(
+                        msg,
+                        rule_code="english_help_explanation_collision",
+                        block_ids=(block_id,),
+                    )
 
 
 def _quotation_key(text: str) -> str:
@@ -4898,31 +5043,102 @@ def _quotation_key(text: str) -> str:
     return text[start:end]
 
 
-_GENDER_NOTE_PATTERN = re.compile(
-    r"\b("
-    r"мужск\w*\s+(?:род\w*|пол\w*)"
-    r"|женск\w*\s+(?:род\w*|пол\w*)"
-    r"|средн\w*\s+род\w*"
-    r"|male|female|neuter"
-    r"|(?:мужск(?:ой|ого)|женск(?:ий|ого)|средн(?:ий|его))(?=$|[\s,;:.(\[])(?!(?:\s+\w))"
-    r")\b",
+_COMMON_GENDER_RE = re.compile(
+    r"(?:"
+    r"\bобщ\w*\s+род\w*"
+    r"|\bcommon\s+gender\b"
+    r"|\bмуж\.?\s*/\s*жен\.?"
+    r"|\bжен\.?\s*/\s*муж\.?"
+    r"|\bм\.?\s*/\s*ж\.?"
+    r"|\bж\.?\s*/\s*м\.?"
+    r"|\bmale\s*/\s*female\b"
+    r"|\bfemale\s*/\s*male\b"
+    r")",
     re.IGNORECASE,
 )
+
+_GENDER_MARKER_GROUP_A_BODY = (
+    r"(?P<female_a>"
+    r"жен\.(?!\s*/\s*(?:муж|м\.?))(?=$|[\s,;:.(\[)\]—–-])"
+    r"|ж\.\s*(?:р\.|р(?=$|[\s,;:(\[)\]—–-])|род\w*)(?!\s*/\s*(?:муж|м\.?))"
+    r"|женск\w*\s+(?:род\w*|пол\w*)"
+    r"|female\b(?!\s*/\s*male\b)"
+    r")"
+    r"|(?P<male_a>"
+    r"муж\.(?!\s*/\s*(?:жен|ж\.?))(?=$|[\s,;:.(\[)\]—–-])"
+    r"|м\.\s*(?:р\.|р(?=$|[\s,;:(\[)\]—–-])|род\w*)(?!\s*/\s*(?:жен|ж\.?))"
+    r"|мужск\w*\s+(?:род\w*|пол\w*)"
+    r"|male\b(?!\s*/\s*female\b)"
+    r")"
+    r"|(?P<neuter_a>"
+    r"сред\.(?=$|[\s,;:.(\[)\]—–-])"
+    r"|ср\.\s*(?:р\.|р(?=$|[\s,;:(\[)\]—–-])|род\w*)"
+    r"|средн\w*\s+род\w*"
+    r"|neuter\b"
+    r")"
+)
+
+_GENDER_MARKER_GROUP_B_BODY = (
+    r"(?P<female_b>женск(?:ий|ого))(?=$|[\s,;:.(\[)\]—–-])(?!(?:\s+\w))"
+    r"|(?P<male_b>мужск(?:ой|ого))(?=$|[\s,;:.(\[)\]—–-])(?!(?:\s+\w))"
+    r"|(?P<neuter_b>средн(?:ий|его))(?=$|[\s,;:.(\[)\]—–-])(?!(?:\s+\w))"
+)
+
+_GENDER_PREFIX_A_RE = re.compile(rf"^\s*(?:{_GENDER_MARKER_GROUP_A_BODY})", re.IGNORECASE)
+_GENDER_PREFIX_B_RE = re.compile(rf"^\s*(?:{_GENDER_MARKER_GROUP_B_BODY})", re.IGNORECASE)
+_GENDER_FALLBACK_RE = re.compile(
+    rf"(?<!\w)(?:{_GENDER_MARKER_GROUP_A_BODY}|{_GENDER_MARKER_GROUP_B_BODY})",
+    re.IGNORECASE,
+)
+
+_META_GENDER_CLAUSE_RE = re.compile(
+    r"\b(?:титул\w*|слов\w*|форм\w*|существительн\w*|кличк\w*|обращени\w*|звани\w*)"
+    r"[^,.;()\n]{0,60}?"
+    r"(?:мужск\w*|женск\w*|средн\w*|муж\.|жен\.|сред\.|м\.\s*р\.?|ж\.\s*р\.?|ср\.\s*р\.?)"
+    r"(?:\s+род\w*)?",
+    re.IGNORECASE,
+)
+
+_NOTE_FIRST_SENTENCE_BREAK_RE = re.compile(r"[.!?…]+(?=\s+[A-ZА-ЯЁ«\"‘“]|$)|\n")
+
+
+def _gender_from_match(match: re.Match[str]) -> str | None:
+    groups = match.groupdict()
+    if groups.get("female_a") or groups.get("female_b"):
+        return "female"
+    if groups.get("male_a") or groups.get("male_b"):
+        return "male"
+    if groups.get("neuter_a") or groups.get("neuter_b"):
+        return "neuter"
+    return None
 
 
 def _extract_gender(note: str | None) -> str | None:
     if not note:
         return None
-    match = _GENDER_NOTE_PATTERN.search(note)
-    if match is None:
+    cleaned = note.strip()
+    if not cleaned:
         return None
-    label = match.group(1).casefold()
-    if label.startswith("мужск") or label == "male":
-        return "male"
-    if label.startswith("женск") or label == "female":
-        return "female"
-    if label.startswith("средн") or label == "neuter":
-        return "neuter"
+    # Reject explicit common / dual gender markers in the leading clause.
+    if _COMMON_GENDER_RE.match(cleaned) is not None:
+        return None
+    # Priority 1: explicit prefix markers (Group A abbreviations/phrases, then Group B standalone adjectives).
+    prefix_match = _GENDER_PREFIX_A_RE.match(cleaned) or _GENDER_PREFIX_B_RE.match(cleaned)
+    if prefix_match is not None:
+        return _gender_from_match(prefix_match)
+    # Priority 2: fallback over the first sentence after removing meta-mentions of title/word/form gender.
+    break_match = _NOTE_FIRST_SENTENCE_BREAK_RE.search(cleaned)
+    first_sentence = cleaned[: break_match.start()] if break_match is not None else cleaned
+    if _COMMON_GENDER_RE.search(first_sentence) is not None:
+        return None
+    sanitized = _META_GENDER_CLAUSE_RE.sub(" ", first_sentence)
+    found = {
+        gender
+        for match in _GENDER_FALLBACK_RE.finditer(sanitized)
+        if (gender := _gender_from_match(match)) is not None
+    }
+    if len(found) == 1:
+        return next(iter(found))
     return None
 
 
@@ -4980,16 +5196,26 @@ def validate_fact_glossary(
         )
 
 
-# ’ inside a word (Don’t, car’s), before a word (’em), or after a word when a
-# closing ’ still follows inside the same replica (boys’ room, Dursleys’,) is
-# an apostrophe, not the quote closer.
-_SINGLE_QUOTE_APOSTROPHE = (
-    r"’(?=\w)"
-    r"|(?<=\w)’(?=(?:\s+\w|[,;:])(?:[^‘’]|’(?=\w))*’(?!\w))"
-)
-_DIALOGUE_QUOTES = re.compile(
-    rf"‘(?:[^‘’]|{_SINGLE_QUOTE_APOSTROPHE})*’(?!\w)|“[^“”]*”|\"[^\"“”]*\"|«[^«»]*»"
-)
+_MATCHING_DIALOGUE_CLOSER: dict[str, str] = {
+    "‘": "’",
+    "“": "”",
+    "«": "»",
+    '"': '"',
+}
+
+
+def _inner_quote_text(text: str, start: int, end: int) -> str:
+    """Return quoted text without outer quotes, preserving the last char of unclosed speech."""
+    if end <= start:
+        return ""
+    inner_start = start + 1
+    expected_closer = _MATCHING_DIALOGUE_CLOSER.get(text[start])
+    inner_end = (
+        end - 1
+        if end > inner_start and expected_closer is not None and text[end - 1] == expected_closer
+        else end
+    )
+    return text[inner_start:inner_end]
 _SUBORDINATORS = frozenset({
     "if",
     "when",
@@ -5393,7 +5619,7 @@ def _has_a2_past_perfect(text: str) -> bool:
 
 
 def _has_a2_telegraphic_headline(text: str) -> bool:
-    if _DIALOGUE_QUOTES.search(text) is not None:
+    if has_dialogue_quotes(text):
         return False
     for match in _A2_ALL_CAPS_HEADLINE_RE.finditer(text):
         span = match.group(0)
@@ -5451,9 +5677,6 @@ _TRIVIAL_A2_ANCHORS = frozenset({
     ("brazil",),
     ("mr", "h", "potter"),
 })
-_SPEECH_POINT_QUOTES = re.compile(
-    rf'"([^"]+)"|«([^»]+)»|“([^”]+)”|‘((?:[^‘’]|{_SINGLE_QUOTE_APOSTROPHE})+)’(?!\w)'
-)
 _LEMMA_GLOSS = re.compile(r"(?<![\w'’])([A-Za-z][\w'’]*)\s*=\s*[^,;\n]+")
 _STANDARD_SPEECH_GLOSS_WORDS = frozenset({
     "you", "your", "yours", "to", "for", "of", "from", "my", "myself",
@@ -6687,7 +6910,7 @@ def _dialogue_needs_translation(
     *,
     is_glossary_only: bool = False,
 ) -> bool:
-    quotes = list(_DIALOGUE_QUOTES.finditer(text))
+    quotes = dialogue_quote_spans(text)
     if not quotes:
         return False
     all_words = expression_words(text)
@@ -6704,7 +6927,7 @@ def _dialogue_needs_translation(
     long_reply = len(all_words) > _DIALOGUE_GLOSSARY_WORD_LIMIT or (
         has_dialect_or_idiom and len(all_words) > 8
     )
-    quoted = " ".join(match.group(0)[1:-1] for match in quotes)
+    quoted = " ".join(_inner_quote_text(text, start, end) for start, end in quotes)
     quoted_words = expression_words(quoted)
     if any(word in _SUBORDINATORS for word in quoted_words):
         return True
@@ -6743,13 +6966,16 @@ def _difficulty_covers_remark_word(
     return False
 
 
-def _remark_ranges(quotes, length) -> tuple[tuple[int, int], ...]:
-    ranges = []
+def _remark_ranges(
+    quotes: Sequence[tuple[int, int]],
+    length: int,
+) -> tuple[tuple[int, int], ...]:
+    ranges: list[tuple[int, int]] = []
     cursor = 0
-    for match in quotes:
-        if match.start() > cursor:
-            ranges.append((cursor, match.start()))
-        cursor = match.end()
+    for start, end in quotes:
+        if start > cursor:
+            ranges.append((cursor, start))
+        cursor = end
     if cursor < length:
         ranges.append((cursor, length))
     return tuple(ranges)
@@ -6843,7 +7069,7 @@ def _elementary_reply_mode(
     max_words = 10 if book_progress >= 0.35 else 8
     if len(words) > max_words:
         return None
-    quotes = list(_DIALOGUE_QUOTES.finditer(text))
+    quotes = dialogue_quote_spans(text)
     if not quotes:
         if sentence_count > 1:
             return None
@@ -6858,7 +7084,7 @@ def _elementary_reply_mode(
     else:
         if len(quotes) > 2:
             return None
-        quoted = " ".join(match.group(0)[1:-1] for match in quotes)
+        quoted = " ".join(_inner_quote_text(text, start, end) for start, end in quotes)
         quoted_words = expression_words(quoted)
         if any(word in _SUBORDINATORS for word in quoted_words):
             return None
@@ -7552,8 +7778,8 @@ def _is_forward_speech_point(description, block_words, owner_index) -> bool:
 def _quotes_later_block(description, block_words, owner_index, *, min_words: int = 1) -> bool:
     earlier = block_words[:owner_index + 1]
     later = block_words[owner_index + 1:]
-    for match in _SPEECH_POINT_QUOTES.finditer(description):
-        raw = next((group for group in match.groups() if group), "")
+    for start, end in dialogue_quote_spans(description, include_unclosed=False):
+        raw = _inner_quote_text(description, start, end)
         phrase = expression_words(raw)
         if not phrase or len(phrase) < min_words:
             continue
@@ -7881,15 +8107,15 @@ def _clause_pronoun_for_verb(clause_words: tuple[str, ...], verb_index: int) -> 
 
 
 def _opening_remark_pronoun_gender(text: str) -> str | None:
-    quotes = list(_DIALOGUE_QUOTES.finditer(text))
+    quotes = dialogue_quote_spans(text)
     if not quotes:
         return None
-    first = quotes[0]
-    previous = _sentence_end_before(text, first.start())
+    first_start, first_end = quotes[0]
+    previous = _sentence_end_before(text, first_start)
     prefix_start = previous + 1 if previous >= 0 else 0
-    next_quote = quotes[1].start() if len(quotes) > 1 else len(text)
-    prefix = text[prefix_start:first.start()]
-    trailing = _trailing_remark(text, first.end(), next_quote)
+    next_quote = quotes[1][0] if len(quotes) > 1 else len(text)
+    prefix = text[prefix_start:first_start]
+    trailing = _trailing_remark(text, first_end, next_quote)
 
     trailing_words = expression_words(trailing)
     if trailing_words:
@@ -8066,17 +8292,19 @@ def _speaker_name_words(value: str) -> tuple[str, ...]:
 
 def _opening_remark(text: str) -> str:
     """Remark around the first quote. Mr./Mrs./Ms./Dr./St. are not sentence ends."""
-    quotes = list(_DIALOGUE_QUOTES.finditer(text))
+    quotes = dialogue_quote_spans(text)
     if not quotes:
         return ""
-    first = quotes[0]
-    previous = _sentence_end_before(text, first.start())
+    first_start, first_end = quotes[0]
+    previous = _sentence_end_before(text, first_start)
     prefix_start = previous + 1 if previous >= 0 else 0
-    next_quote = quotes[1].start() if len(quotes) > 1 else len(text)
-    return text[prefix_start:first.start()] + _trailing_remark(text, first.end(), next_quote)
+    next_quote = quotes[1][0] if len(quotes) > 1 else len(text)
+    return text[prefix_start:first_start] + _trailing_remark(text, first_end, next_quote)
 
 
 def _trailing_remark(text: str, first_end: int, next_quote_start: int) -> str:
+    if first_end >= next_quote_start:
+        return ""
     if (
         first_end >= 2
         and text[first_end - 2] == "."

@@ -2659,3 +2659,88 @@ def test_exported_epub_passes_epubcheck_usage_zero_messages(tmp_path) -> None:
     assert report["messages"] == [], report["messages"]
 
 
+def test_append_previously_normalizes_english_apostrophes() -> None:
+    """`_append_previously` converts straight ASCII apostrophes inside English words to typographic `’`."""
+    from linguary.domain import LearningMaterial
+
+    ch1 = DocumentSection(
+        id="sec-ch1",
+        document_id="book-prev",
+        title="Chapter 1",
+        order=0,
+        source_resource_path="ch1.xhtml",
+        blocks=(
+            _block("sec-ch1", "c1-h", "Chapter 1", BlockType.HEADING, 0),
+            _block("sec-ch1", "c1-p", "Harry visited the zoo.", BlockType.PARAGRAPH, 1),
+        ),
+    )
+    ch2 = DocumentSection(
+        id="sec-ch2",
+        document_id="book-prev",
+        title="Chapter 2",
+        order=1,
+        source_resource_path="ch2.xhtml",
+        blocks=(
+            _block("sec-ch2", "c2-h", "Chapter 2", BlockType.HEADING, 0),
+            _block("sec-ch2", "c2-p", "A letter arrived.", BlockType.PARAGRAPH, 1),
+        ),
+    )
+    doc = CanonicalDocument(
+        id="book-prev",
+        metadata=BookMetadata(title="Story"),
+        source_language="en",
+        target_language="ru",
+        sections=(ch1, ch2),
+    )
+    materials = {
+        ch1.id: LearningMaterial.for_chapter(
+            section_id=ch1.id,
+            before_you_read=(),
+            chapter_summary=(
+                "It was Dudley's birthday and Harry didn't want to leave the Dursleys' house "
+                "before heading to King's Cross with 'magic' on his mind."
+            ),
+            language_notes=(),
+        )
+    }
+    rendered = _render_chapters(
+        EpubWriteRequest(
+            document=doc,
+            target_path="unused.epub",
+            learning_materials=materials,
+        ),
+        opaque=_OpaqueSource(None),
+        warnings=_ExportWarnings(),
+    )
+    ch2_root = rendered[1].root
+    asides = [
+        el
+        for el in ch2_root.iter()
+        if isinstance(el.tag, str)
+        and el.tag.rpartition("}")[2] == "aside"
+        and el.get("class") == "linguary-previously"
+    ]
+    assert len(asides) == 1
+    paragraph_text = "".join(
+        "".join(el.itertext())
+        for el in asides[0]
+        if isinstance(el.tag, str) and el.tag.rpartition("}")[2] == "p"
+    )
+    assert "Dudley’s" in paragraph_text
+    assert "didn’t" in paragraph_text
+    assert "Dursleys’ house" in paragraph_text
+    assert "King’s Cross" in paragraph_text
+    assert "'magic'" in paragraph_text
+    assert "Dudley's" not in paragraph_text
+    assert "King's Cross" not in paragraph_text
+
+
+def test_stylesheet_includes_example_ref_ipa_and_grouped_ipa_key_rules() -> None:
+    """EPUB `_STYLESHEET` defines `.lg-example-ref-ipa sup` and `tr.lg-key-group th` in parity with Web CSS."""
+    from linguary.adapters.epub.writer import _STYLESHEET
+
+    assert ".lg-example-ref-ipa sup" in _STYLESHEET
+    assert "tr.lg-key-group th" in _STYLESHEET
+
+
+

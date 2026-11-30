@@ -26,8 +26,8 @@ from linguary.application.chapter_instructions import instructions_respecting_gl
 from linguary.application.context_builder import _extract_word_stems
 from linguary.application.correction import (
     _glossary_snapshot_payload,
-    correction_inputs, reconcile_corrections, task_matches_inputs, unchecked_blocks,
-    current_correction_candidates, candidate_is_current, model_correction_blocks,
+    correction_inputs, flagged_correction_stats, reconcile_corrections, task_matches_inputs,
+    unchecked_blocks, current_correction_candidates, candidate_is_current, model_correction_blocks,
     correction_input_fingerprint, matches_glossary_entry_in_text, merge_corrected_segments,
     segments_for_correction_request, translation_covers_anchor,
 )
@@ -83,6 +83,33 @@ from linguary.domain.inline_markup import strip_inline_italics
 from linguary.domain.llm_log import CallContext
 
 logger = logging.getLogger(__name__)
+
+
+def _log_flagged_correction_selectivity(command: CorrectChapterCommand, inputs: Any) -> None:
+    if getattr(inputs, 'correction_mode', 'full') != 'flagged_only':
+        return
+    flagged, eligible = flagged_correction_stats(inputs)
+    ratio = (flagged / eligible) if eligible else 0.0
+    run_id = getattr(getattr(inputs, 'run', None), 'id', None)
+    logger.info(
+        "Chapter flagged_only correction selectivity: book_id=%s section_id=%s "
+        "run_id=%s flagged=%d eligible=%d ratio=%.3f",
+        command.book_id,
+        command.section_id,
+        run_id or '',
+        flagged,
+        eligible,
+        ratio,
+        extra={
+            'book_id': command.book_id,
+            'section_id': command.section_id,
+            'run_id': run_id,
+            'correction_mode': 'flagged_only',
+            'flagged': flagged,
+            'eligible': eligible,
+            'ratio': round(ratio, 4),
+        },
+    )
 
 
 def _accepts_keyword(method: Any, name: str) -> bool:
@@ -1544,10 +1571,14 @@ class CorrectChapter:
 
     async def __call__(self, command):
         checked = 0
+        logged_selectivity = False
         while True:
             with self.uow.transaction() as tx:
                 inputs, _task, _ = self._load(tx, command)
                 missing = unchecked_blocks(tx, inputs)
+            if not logged_selectivity:
+                _log_flagged_correction_selectivity(command, inputs)
+                logged_selectivity = True
             if not missing:
                 return CorrectChapterResult(command.section_id, inputs.run.id, checked)
             max_chars = getattr(self.snapshot, 'parameters', {}).get('max_unit_source_chars')
@@ -2200,6 +2231,7 @@ class CorrectChapterV2(CorrectChapter):
 
     async def __call__(self, command):
         checked = 0
+        logged_selectivity = False
         while True:
             with self.uow.transaction() as tx:
                 inputs, _, _ = self._load(tx, command)
@@ -2214,6 +2246,9 @@ class CorrectChapterV2(CorrectChapter):
                             binding = get_binding('correction_group', gid)
                             payload_json = binding['payload_json'] if isinstance(binding, Mapping) else {}
                             group_unchanged[gid] = tuple(payload_json.get('unchanged_block_ids', ()))
+            if not logged_selectivity:
+                _log_flagged_correction_selectivity(command, inputs)
+                logged_selectivity = True
             max_chars = getattr(self.snapshot, 'parameters', {}).get('max_unit_source_chars')
             if pending:
                 block_order = {

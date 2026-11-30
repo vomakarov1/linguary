@@ -1807,7 +1807,8 @@ def test_a2_apostrophe_inside_single_quotes_is_not_the_closer():
         BlockTreatment.GLOSSARY_ONLY,
         BlockTreatment.GLOSSARY_ONLY,
         BlockTreatment.READ_AS_IS,
-        BlockTreatment.READ_AS_IS,
+        # Linear-time FSM now recognizes unclosed multi-paragraph dialogue (28 words > A2 limit).
+        BlockTreatment.TRANSLATE,
     ]
     assert [item.help_kind for item in normalized.difficulties] == [
         'lexical_hint',
@@ -4553,7 +4554,8 @@ async def test_staged_narrative_candidates_findings_and_narrative_instructions_f
     assert len(narrative_reqs) == 2
     assert 'Кандидаты глоссария из предыдущих частей этой главы:' in narrative_reqs[1].input_text
     assert 'Everlost [place] -> Вечноземье' in narrative_reqs[1].input_text
-    assert 'Промежуточный мир для погибших детей.' in narrative_reqs[1].input_text
+    assert 'мир между мирами' in narrative_reqs[1].input_text
+    assert 'Промежуточный мир для погибших детей.' not in narrative_reqs[1].input_text
 
     assert len(pedagogical_reqs) == 2
     for req in pedagogical_reqs:
@@ -4911,11 +4913,10 @@ async def test_staged_fragment_cache_preserves_v6_name_policy_and_enforces_fresh
     from linguary.application.analysis_merge import ChapterFragment
     from linguary.application.analysis_pass_cache import decode_pass
     from linguary.application.use_cases.analyze_chapter import (
-        _normalize_fragment_header_for_sha,
+        _fragment_input_sha,
         _pass_model_dependencies,
     )
     from linguary.domain.book_conditions import BookConditions
-    from linguary.domain.content_plan import canonical_sha
     from linguary.domain.name_translation import NameTranslationPolicy, NameTranslationStrategy
 
     _, uow, _ = stored_book
@@ -4970,31 +4971,25 @@ async def test_staged_fragment_cache_preserves_v6_name_policy_and_enforces_fresh
         name_translation_policy=policy,
         conditions_id=v6_id,
     )
-    nar_hash = ctx.narrative_input_sha256(
-        doc,
-        sec,
-        (),
-        (),
-        (),
-        model_dependencies=_pass_model_dependencies(v6_conditions.payload, AnalysisPassKind.NARRATIVE),
-        max_fragment_blocks=ac_v6._narrative_max_fragment_blocks(),
-    )
     frag0 = ChapterFragment(order=0, blocks=(sec.blocks[0],))
     frag0_ctx = ctx.for_chapter_narrative_analysis(
         doc, sec, (), (), (), fragment=frag0, fragment_count=2, findings=None,
     )
     frag0_scope_key = f'{sec.blocks[0].id}:{sec.blocks[0].id}'
-    frag0_sha = canonical_sha(
-        dict(
-            schema_version=1,
-            chapter_input_sha256=nar_hash,
-            scope_key=frag0_scope_key,
-            instructions=frag0_ctx.request.instructions,
-            input=_normalize_fragment_header_for_sha(frag0_ctx.request.input_text),
-            contract_version=frag0_ctx.request.contract_version,
-            before_you_read_limit=frag0_ctx.before_you_read_limit,
-            notes=frag0_ctx.language_notes_per_chapter,
-        )
+    frag0_sha = _fragment_input_sha(
+        pass_kind=AnalysisPassKind.NARRATIVE,
+        scope_key=frag0_scope_key,
+        source_language=doc.source_language,
+        target_language=doc.target_language,
+        name_translation_policy=policy,
+        model_dependencies=_pass_model_dependencies(
+            v6_conditions.payload, AnalysisPassKind.NARRATIVE
+        ),
+        instructions=frag0_ctx.request.instructions,
+        input_text=frag0_ctx.request.input_text,
+        contract_version=frag0_ctx.request.contract_version,
+        before_you_read_limit=frag0_ctx.before_you_read_limit,
+        language_notes_per_chapter=frag0_ctx.language_notes_per_chapter,
     )
     frag0_raw = json.loads(narrative(('b1',)).content)
     frag0_raw['glossary_candidates'] = [conflicting_candidate]

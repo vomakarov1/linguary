@@ -797,12 +797,14 @@ def test_result_api_returns_units_per_block(client: TestClient, application: App
         "speaker": "Алиса",
         "notes": [{
             "number": 1,
+            "marker_label": "1",
             "labels": [],
             "term": None,
             "ipa": None,
             "ipa_form": None,
             "variant": None,
             "body": ["Пояснение."],
+            "body_language": None,
             "marker_end": hello + len("hello"),
             "is_standalone_ipa": False,
         }],
@@ -2802,6 +2804,252 @@ def test_web_ui_exposes_correction_mode_on_detail_and_result_endpoints(
         headers={"accept": "text/html"},
     )
     assert result_html.status_code == 200
+
+
+def test_result_block_renders_letter_ipa_markers_and_note_body_language(
+    client: TestClient, application: Application
+) -> None:
+    """Regular notes keep `1, 2` with `lang` from `body_language`, while standalone IPA uses `a`."""
+    from linguary.domain.content_plan import SourceAnchor
+    from linguary.domain.learning import FragmentAssistance
+    from linguary.domain.pronunciation import PronunciationAssistance, PronunciationEvidence
+
+    text = "She gave a faint mysterious smile."
+    scenario = store_book(
+        application,
+        book_id="book-web-ipa-markers-lang",
+        status=BookStatus.COMPLETED,
+        chapters=((text,),),
+        treatments={0: (BlockTreatment.READ_AS_IS,)},
+    )
+    block, = scenario.section().ordered_blocks
+    faint_start = text.index("faint")
+    mysterious_start = text.index("mysterious")
+    smile_start = text.index("smile")
+
+    start_run(
+        application,
+        scenario,
+        results=(
+            BlockProcessingResult(
+                block_id=block.id,
+                treatment=BlockTreatment.READ_AS_IS,
+                fragment_assistances=(
+                    FragmentAssistance(
+                        difficulty_id="diff-faint",
+                        point_ids=("p-faint",),
+                        kind="lexical_hint",
+                        text="weak, soft, hard to see",
+                        anchors=(
+                            SourceAnchor(
+                                block.id,
+                                faint_start,
+                                faint_start + len("faint"),
+                                "faint",
+                            ),
+                        ),
+                    ),
+                    FragmentAssistance(
+                        difficulty_id="diff-smile",
+                        point_ids=("p-smile",),
+                        kind="russian_explanation",
+                        text="Тёплая улыбка.",
+                        anchors=(
+                            SourceAnchor(
+                                block.id,
+                                smile_start,
+                                smile_start + len("smile"),
+                                "smile",
+                            ),
+                        ),
+                    ),
+                ),
+                pronunciation_assistances=(
+                    PronunciationAssistance(
+                        anchor=SourceAnchor(
+                            block.id,
+                            mysterious_start,
+                            mysterious_start + len("mysterious"),
+                            "mysterious",
+                        ),
+                        form="mysterious",
+                        ipa="mɪˈstɪərɪəs",
+                        variant="uk",
+                        hint_id="ph-mysterious",
+                        evidence=PronunciationEvidence(
+                            "private-source",
+                            "v1",
+                            "e-mysterious",
+                            "s1",
+                            "adj",
+                            "mysterious",
+                            "mɪˈstɪərɪəs",
+                            "Synthetic",
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    payload = client.get(f"/books/{scenario.book_id}/result").json()
+    notes_json = payload["chapters"][0]["blocks"][0]["units"][0]["notes"]
+    assert [
+        (n["number"], n["marker_label"], n["body_language"], n["is_standalone_ipa"])
+        for n in notes_json
+    ] == [
+        (1, "1", "en", False),
+        (1, "a", None, True),
+        (2, "2", "ru", False),
+    ]
+
+    for response in (
+        client.get(f"/books/{scenario.book_id}/result", headers={"accept": "text/html"}),
+        client.get(
+            f"/books/{scenario.book_id}/blocks/{block.id}",
+            headers={"accept": "text/html", "x-linguary-fragment": "result-block"},
+        ),
+    ):
+        assert response.status_code == 200
+        tree = html.fromstring(response.text)
+        refs = tree.xpath('//p[@class="lg-src"]//a[contains(@class, "lg-ref")]')
+        assert [ref.xpath("./sup")[0].text for ref in refs] == ["1", "a", "2"]
+        assert "lg-ref-ipa" not in (refs[0].get("class") or "").split()
+        assert "lg-ref-ipa" in (refs[1].get("class") or "").split()
+        assert "lg-ref-ipa" not in (refs[2].get("class") or "").split()
+
+        regular_items = tree.xpath('//ol[@class="lg-notes"]/li[not(contains(@class, "lg-ipa-group"))]')
+        assert len(regular_items) == 2
+        assert regular_items[0].xpath('./span[@class="lg-num"]')[0].text == "1"
+        en_p, = regular_items[0].xpath("./p")
+        assert en_p.get("lang") == "en"
+        assert en_p.text == "weak, soft, hard to see"
+
+        assert regular_items[1].xpath('./span[@class="lg-num"]')[0].text == "2"
+        ru_p, = regular_items[1].xpath("./p")
+        assert ru_p.get("lang") == "ru"
+        assert ru_p.text == "Тёплая улыбка."
+
+        ipa_group, = tree.xpath('//ol[@class="lg-notes"]/li[contains(@class, "lg-ipa-group")]')
+        ipa_item, = ipa_group.xpath('./span[@class="lg-ipa-item"]')
+        assert ipa_item.xpath('./span[@class="lg-num"]')[0].text == "a"
+        assert ipa_item.xpath('./span[@class="lg-term"]')[0].text == "mysterious"
+        assert ipa_item.xpath('./span[@class="lg-ipa"]')[0].text == "/mɪˈstɪərɪəs/"
+        assert refs[1].get("href") == f"#{ipa_item.get('id')}"
+
+
+def test_result_groups_renders_grouped_ipa_key_without_us_noise_for_uk_book(
+    client: TestClient, application: Application
+) -> None:
+    """`result_groups.html` groups IPA key in canonical `IPA_GROUP_LABELS` order and cleans UK-only copy."""
+    from linguary.application.book_overview import BookResultSummary
+    from linguary.application.layout.ipa_reference import IPA_GROUP_LABELS, IpaSymbol
+    from linguary.domain.content_plan import SourceAnchor
+    from linguary.domain.pronunciation import PronunciationAssistance, PronunciationEvidence
+    from linguary.web.schemas import BookResultResponse
+
+    text = "The zorpblat echoed softly."
+    scenario = store_book(
+        application,
+        book_id="book-uk-grouped-ipa-key",
+        status=BookStatus.COMPLETED,
+        chapters=((text,),),
+        treatments={0: (BlockTreatment.READ_AS_IS,)},
+    )
+    block, = scenario.section().ordered_blocks
+    word_start = text.index("zorpblat")
+    # Covers all 5 canonical groups: short_vowels (ɒ, i), long_vowels (ɔː), diphthongs (əʊ),
+    # consonants (tʃ), stress (ˈ).
+    uk_ipa = "ˈtʃɒɔːəʊi"
+    start_run(
+        application,
+        scenario,
+        results=(
+            BlockProcessingResult(
+                block_id=block.id,
+                treatment=BlockTreatment.READ_AS_IS,
+                pronunciation_assistances=(
+                    PronunciationAssistance(
+                        anchor=SourceAnchor(
+                            block.id,
+                            word_start,
+                            word_start + len("zorpblat"),
+                            "zorpblat",
+                        ),
+                        form="zorpblat",
+                        ipa=uk_ipa,
+                        variant="uk",
+                        hint_id="ph-zorpblat",
+                        evidence=PronunciationEvidence(
+                            "private-source",
+                            "v1",
+                            "e-zorpblat",
+                            "s1",
+                            "noun",
+                            "zorpblat",
+                            uk_ipa,
+                            "Synthetic",
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    payload = client.get(f"/books/{scenario.book_id}/result").json()
+    ipa_rows = payload["ipa_key"]
+    expected_groups = [group_id for group_id, _ in IPA_GROUP_LABELS]
+    expected_labels = [label for _, label in IPA_GROUP_LABELS]
+
+    seen_groups: list[str] = []
+    for row in ipa_rows:
+        if not seen_groups or seen_groups[-1] != row["group"]:
+            seen_groups.append(row["group"])
+    assert seen_groups == expected_groups
+
+    by_symbol = {row["symbol"]: row for row in ipa_rows}
+    assert by_symbol["əʊ"]["example"] == "go /ɡəʊ/"
+    assert by_symbol["əʊ"]["description"] == "от неясного звука к «у»"
+    assert "US" not in by_symbol["i"]["description"]
+    assert "(UK)" not in by_symbol["ɒ"]["example"]
+
+    tree = _groups_tree(client, scenario)
+    table, = tree.xpath('.//table[@class="lg-key"]')
+    group_headers = [
+        cell.text_content().strip()
+        for cell in table.xpath('./tbody/tr[@class="lg-key-group"]/th[@colspan="3"]')
+    ]
+    assert group_headers == expected_labels
+    table_text = table.text_content()
+    assert "US" not in table_text
+    assert "(UK)" not in table_text
+
+    # Fallback to `conditions["pronunciation_variant"]` when pronunciations are empty,
+    # plus fallback group for custom 3-arg IpaSymbol.
+    with application.unit_of_work.transaction() as uow:
+        book_rec = uow.books.get(scenario.book_id)
+        assert book_rec is not None
+    fallback_dto = BookResultResponse.of_result(
+        BookResultSummary(
+            book=book_rec,
+            conditions={"pronunciation_variant": "uk"},
+            ipa_key=(
+                IpaSymbol("əʊ", "go /ɡəʊ/ (UK)", "от неясного звука к «у»; в US — /oʊ/", "diphthongs"),
+                IpaSymbol("ʔ", "uh-oh /ˈʌʔəʊ/", "гортанная смычка"),
+            ),
+        )
+    )
+    assert fallback_dto.ipa_key[0].example == "go /ɡəʊ/"
+    assert fallback_dto.ipa_key[0].description == "от неясного звука к «у»"
+    assert fallback_dto.ipa_key[0].group == "diphthongs"
+    assert fallback_dto.ipa_key[0].group_label == "Дифтонги"
+    assert fallback_dto.ipa_key[1].group == "other"
+    assert fallback_dto.ipa_key[1].group_label == "Прочие знаки"
+
+    css = client.get("/static/linguary.css").text
+    assert "tr.lg-key-group th" in css
+    assert ".lg-example-ref-ipa sup" in css
+
 
 
 

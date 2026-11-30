@@ -153,7 +153,7 @@ def _parser() -> argparse.ArgumentParser:
         "--english-help",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="enable or disable simple English explanations",
+        help="Read in original language with simple English notes only (disables Russian paragraph and poem translations; default: off).",
     )
     analyze.add_argument(
         "--pronunciation-help",
@@ -485,7 +485,16 @@ def _status(args: argparse.Namespace) -> int:
     """Print concise book status, section progress, tasks, corrections, and warnings."""
     application = _application(args)
     try:
-        overview = book_overview(application.unit_of_work, args.book_id)
+        checks_settings = getattr(getattr(application, "settings", None), "checks", None)
+        configured_correction_mode = getattr(checks_settings, "correction_mode", None)
+        if configured_correction_mode is not None:
+            overview = book_overview(
+                application.unit_of_work,
+                args.book_id,
+                configured_correction_mode=configured_correction_mode,
+            )
+        else:
+            overview = book_overview(application.unit_of_work, args.book_id)
         with application.unit_of_work.read_transaction() as tx:
             tasks = tx.tasks.list_for_book(args.book_id)
         tasks_by_type_and_status: dict[str, dict[str, int]] = {}
@@ -502,7 +511,20 @@ def _status(args: argparse.Namespace) -> int:
         sorted_by_status = dict(sorted(tasks_by_status.items()))
         title = overview.book.metadata.title
         correction_mode = getattr(overview, "correction_mode", None)
+        correction_mode_source = getattr(overview, "correction_mode_source", None)
+        correction_skipped_reason = getattr(overview, "correction_skipped_reason", None)
+        total_blocks = getattr(overview.progress, "total_blocks", 0)
+        planned_blocks = overview.progress.planned_blocks
+        processed_blocks = overview.progress.processed_blocks
+        percent_complete = overview.progress.percent_complete
         if getattr(args, "json_output", False):
+            blocks_payload: dict[str, int] = {
+                "processed": processed_blocks,
+                "planned": planned_blocks,
+                "percent_complete": percent_complete,
+            }
+            if total_blocks > 0 or planned_blocks == 0:
+                blocks_payload["total"] = total_blocks
             payload = {
                 "book_id": overview.book.id,
                 "title": title,
@@ -514,11 +536,7 @@ def _status(args: argparse.Namespace) -> int:
                     "analyzed": overview.progress.analyzed_sections,
                     "total": overview.progress.total_sections,
                 },
-                "blocks": {
-                    "processed": overview.progress.processed_blocks,
-                    "planned": overview.progress.planned_blocks,
-                    "percent_complete": overview.progress.percent_complete,
-                },
+                "blocks": blocks_payload,
                 "tasks": tasks_summary,
                 "tasks_by_status": sorted_by_status,
                 "pending_tasks": overview.progress.pending_tasks,
@@ -529,22 +547,39 @@ def _status(args: argparse.Namespace) -> int:
             }
             if isinstance(correction_mode, str) and correction_mode.strip():
                 payload["correction_mode"] = correction_mode
+                if isinstance(correction_mode_source, str) and correction_mode_source.strip():
+                    payload["correction_mode_source"] = correction_mode_source
+                if (
+                    isinstance(correction_skipped_reason, str)
+                    and correction_skipped_reason.strip()
+                ):
+                    payload["correction_skipped_reason"] = correction_skipped_reason
             print(json.dumps(payload, ensure_ascii=False))
             return 0
         print(f"Book: {overview.book.id}")
         print(f"Title: {title}")
         print(f"Status: {overview.book.status.value}")
-        if isinstance(correction_mode, str) and correction_mode.strip():
-            print(f"Correction mode: {correction_mode}")
+        if correction_skipped_reason == "english_help_unsupported":
+            print("Correction mode: off (skipped: english_help)")
+        elif isinstance(correction_mode, str) and correction_mode.strip():
+            if correction_mode_source in {"conditions", "configured"}:
+                print(f"Correction mode: {correction_mode} (configured)")
+            else:
+                print(f"Correction mode: {correction_mode}")
+        else:
+            print("Correction mode: pending")
         if overview.is_paused or overview.pause_requested:
             print(f"Paused: {overview.is_paused} (requested: {overview.pause_requested})")
         print(
             f"Sections: {overview.progress.analyzed_sections}/{overview.progress.total_sections}"
         )
-        print(
-            f"Blocks: {overview.progress.processed_blocks}/{overview.progress.planned_blocks} "
-            f"({overview.progress.percent_complete}%)"
-        )
+        if total_blocks > 0 and planned_blocks < total_blocks:
+            print(
+                f"Blocks: {processed_blocks}/{total_blocks} "
+                f"(analyzed: {planned_blocks}/{total_blocks}, {percent_complete}%)"
+            )
+        else:
+            print(f"Blocks: {processed_blocks}/{planned_blocks} ({percent_complete}%)")
         print(f"Awaiting human: {overview.pending_corrections}")
         print(f"Warnings: {overview.warning_count}")
         print(f"EPUB ready: {overview.epub_ready}")
@@ -883,6 +918,7 @@ def _glossary_list(args: argparse.Namespace) -> int:
             and not item.is_auto_mandatory
             and not item.awaits_decision
         )
+        policy_summary = review.policy_summary_counts()
         if args.json_output:
             payload = {
                 "book_id": args.book_id,
@@ -894,6 +930,7 @@ def _glossary_list(args: argparse.Namespace) -> int:
                     "awaiting_review": awaiting_review_count,
                     "suggested": suggested_count,
                 },
+                "policy_summary": policy_summary,
                 "items": [
                     {
                         "concept_id": item.concept_id,
@@ -918,6 +955,14 @@ def _glossary_list(args: argparse.Namespace) -> int:
             f"(pending: {pending_count}, decided: {decided_count}, "
             f"auto_mandatory: {auto_mandatory_count}, awaiting_review: {awaiting_review_count}, "
             f"suggested: {suggested_count})"
+        )
+        print(
+            "Policy summary: "
+            f"total_items={policy_summary['total_items']}, "
+            f"approved_explicit={policy_summary['approved_explicit']}, "
+            f"auto_approved_by_policy={policy_summary['auto_approved_by_policy']}, "
+            f"awaiting_decision={policy_summary['awaiting_decision']}, "
+            f"model_flagged_review={policy_summary['model_flagged_review']}"
         )
         for item in items:
             if item.decision is not None:

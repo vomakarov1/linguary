@@ -215,6 +215,7 @@ class BookConditionsService:
                 extract_scene_visual_facts=bool(
                     payload.get('checks', {}).get('extract_scene_visual_facts', False)
                 ),
+                source_dialect=payload['pronunciation_variant'],
             )
             payload['prompt_sha256'] = payload_digest(payload['prompt_templates'])
         payload['source_sha256'] = self.source_digest(book) if source_sha256 is None else source_sha256

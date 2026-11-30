@@ -258,6 +258,7 @@ def test_unresolved_assistance_omitted() -> None:
             gamma.end,
             "assistance",
             ("grammar",),
+            body_language="en",
         ),
     )
     assert gamma.end == 16
@@ -313,6 +314,7 @@ def test_language_reference_phrase_stripped_anywhere() -> None:
             _end(text, "here"),
             "assistance",
             (),
+            body_language="en",
         ),
     )
 
@@ -484,6 +486,7 @@ def test_english_help_lexical_hint_has_no_label() -> None:
             _end(text, "remarked"),
             "assistance",
             ("false_friend",),
+            body_language="en",
         ),
         LayoutNote(
             (),
@@ -494,6 +497,7 @@ def test_english_help_lexical_hint_has_no_label() -> None:
             _end(text, "goose"),
             "assistance",
             ("grammar",),
+            body_language="en",
         ),
     )
     assert shown[0].labels == ("Ложный друг.",)
@@ -586,6 +590,7 @@ def test_identical_anchor_difficulties_merge_labels() -> None:
             shared.end,
             "assistance",
             ("grammar", "vocabulary", "wordplay"),
+            body_language="en",
         ),
         LayoutNote(
             (),
@@ -596,6 +601,7 @@ def test_identical_anchor_difficulties_merge_labels() -> None:
             nearby.end,
             "assistance",
             ("idiom",),
+            body_language="en",
         ),
     )
     assert all("," not in label for note in notes for label in note.labels)
@@ -649,6 +655,7 @@ def test_editorial_self_check_and_redundant_agreement_hint_note_stripped() -> No
             _end(text, "the"),
             "assistance",
             ("grammar",),
+            body_language="en",
         ),
         LayoutNote(
             (),
@@ -2002,12 +2009,12 @@ def test_ipa_merges_into_language_note_and_fragment_assistance() -> None:
     assert notes_ln[0].ipa_form == "comprehensive"
     assert notes_ln[0].is_standalone_ipa is False
 
-    # 2. FragmentAssistance merges first overlapping IPA; duplicate quote on same span does not leak.
+    # 2. Single-word `russian_explanation` FragmentAssistance merges matching IPA; duplicate quote on same span does not leak.
     text_fa = "He studied at a comprehensive school, comprehensive indeed."
     block_fa = _block(text_fa)
-    anchor_fa = _anchor(block_fa, "comprehensive school")
+    anchor_fa = _anchor(block_fa, "comprehensive")
     diff_fa = _difficulty(block_fa.id, (anchor_fa,), "cultural_reference", difficulty_id="d-fa")
-    assist = _assistance(diff_fa, "Британская общеобразовательная школа.")
+    assist = _assistance(diff_fa, "Британская общеобразовательная школа.", kind="russian_explanation")
     occ_first = _pron(block_fa, "comprehensive", "/ˌkɒmprɪˈhɛnsɪv/", "uk", start=text_fa.find("comprehensive"))
     occ_dup_same = _pron(block_fa, "comprehensive", "/ˌkɑːmprəˈhɛnsɪv/", "us", start=text_fa.find("comprehensive"))
     res_fa = _result(block_fa, assistances=(assist,))
@@ -2020,6 +2027,19 @@ def test_ipa_merges_into_language_note_and_fragment_assistance() -> None:
     assert notes_fa[0].variant == "uk"
     assert notes_fa[0].ipa_form == "comprehensive"
     assert notes_fa[0].is_standalone_ipa is False
+    assert notes_fa[0].body_language == "ru"
+
+    # 3. Multi-word `sentence_rephrase` FragmentAssistance never glues single-word IPA into its header.
+    anchor_rephrase = _anchor(block_fa, "comprehensive school")
+    diff_rephrase = _difficulty(block_fa.id, (anchor_rephrase,), "cultural_reference", difficulty_id="d-rep")
+    assist_rephrase = _assistance(diff_rephrase, "A local state secondary school.", kind="sentence_rephrase")
+    res_rephrase = _result(block_fa, assistances=(assist_rephrase,))
+    notes_rephrase = block_notes(block_fa, res_rephrase, _plan(diff_rephrase), (occ_first,))
+
+    assert [n.origin for n in notes_rephrase] == ["pronunciation", "assistance"]
+    assert notes_rephrase[1].ipa is None
+    assert notes_rephrase[1].ipa_form is None
+    assert notes_rephrase[1].body_language == "en"
 
 
 def test_long_translate_hint_with_term_none_sets_ipa_form_from_pronunciation_quote() -> None:

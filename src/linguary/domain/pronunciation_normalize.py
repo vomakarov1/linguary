@@ -9,6 +9,9 @@ _ED_VOICELESS_RE = re.compile(r"([pkfʃ]|tʃ)d$")
 _S_VOICELESS_RE = re.compile(r"([pkftθ])z$")
 _POSSESSIVE_SUFFIX_RE = re.compile(r"['’]s$")
 _UK_WEAK_FINAL_SEC_STRESS_RE = re.compile(r"ˌ(i|iz|ɪvz?)$")
+_UK_PALATAL_YOD_RE = re.compile(r"(tʃ|dʒ|ʃ)j([ˈˌ]?(?:uː|ɔː))")
+_STRESS_INSIDE_CLUSTER_RE = re.compile(r"tˈʃ|dˈʒ|tʃˈj|dʒˈj")
+_UK_PALATAL_YOD_ISSUE_RE = re.compile(r"(?:tʃ|dʒ|ʃ)j(?:uː|ɔː)")
 
 _UK_DISPLAY_ERRATA: Mapping[str, str] = {
     "monkshood": "ˈmʌŋkshʊd",
@@ -18,6 +21,44 @@ _UK_DISPLAY_ERRATA: Mapping[str, str] = {
     "trousers": "ˈtraʊzəz",
     "paisley": "ˈpeɪzli",
     "handsome": "ˈhænsəm",
+    "ahem": "əˈhɛm",
+    "asphodel": "ˈæsfədɛl",
+    "galosh": "ɡəˈlɒʃ",
+    "galoshes": "ɡəˈlɒʃɪz",
+    "dormice": "ˈdɔːmaɪs",
+    "scissors": "ˈsɪzəz",
+    "frantic": "ˈfræntɪk",
+    "frantically": "ˈfræntɪkli",
+    "raspberry": "ˈrɑːzbəri",
+    "raspberries": "ˈrɑːzbəriz",
+    "handkerchief": "ˈhæŋkətʃɪf",
+    "handkerchiefs": "ˈhæŋkətʃɪfs",
+    "falter": "ˈfɔːltə",
+    "falters": "ˈfɔːltəz",
+    "faltered": "ˈfɔːltəd",
+    "faltering": "ˈfɔːltərɪŋ",
+    "opposite": "ˈɒpəzɪt",
+    "opposites": "ˈɒpəzɪts",
+    "suppose": "səˈpəʊz",
+    "supposes": "səˈpəʊzɪz",
+    "supposed": "səˈpəʊzd",
+    "supposing": "səˈpəʊzɪŋ",
+    "supposedly": "səˈpəʊzɪdli",
+    "column": "ˈkɒləm",
+    "columns": "ˈkɒləmz",
+    "tapestry": "ˈtæpɪstri",
+    "tapestries": "ˈtæpɪstriz",
+    "curious": "ˈkjʊəriəs",
+    "curiously": "ˈkjʊəriəsli",
+    "dumbfound": "dʌmˈfaʊnd",
+    "dumbfounded": "dʌmˈfaʊndɪd",
+    "fungi": "ˈfʌŋɡaɪ",
+    "transfiguration": "ˌtrænsfɪɡəˈreɪʃən",
+    "bezoar": "ˈbiːzɔː",
+    "deputy": "ˈdɛpjʊti",
+    "deputies": "ˈdɛpjʊtiz",
+    "porcupine": "ˈpɔːkjʊpaɪn",
+    "porcupines": "ˈpɔːkjʊpaɪnz",
 }
 
 _OPAQUE_SPELLING_RE = re.compile(
@@ -65,6 +106,9 @@ _VOICED_TH_ED_ERRATA: frozenset[str] = frozenset({"scythed", "seethed", "teethed
 _VOWEL_CHARS: frozenset[str] = frozenset("ɪieɛæʌɒɑɔʊuəɜɝao")
 _STRESS_MARKS: frozenset[str] = frozenset("ˈˌ")
 _NON_CONSONANT_CHARS: frozenset[str] = _VOWEL_CHARS | _STRESS_MARKS | frozenset("ː. ,/-")
+_STRESSED_SCHWA_RE = re.compile(
+    rf"ˈ[^{re.escape(''.join(sorted(_NON_CONSONANT_CHARS)))}]*ə(?!ʊ)"
+)
 
 _ONSET_CLUSTERS_3: frozenset[str] = frozenset({"spl", "spr", "str", "skr", "skw"})
 _ONSET_CLUSTERS_2: frozenset[str] = frozenset(
@@ -175,7 +219,7 @@ def _normalize_token(token: str, *, variant: str, form: str | None) -> str:
         if folded is not None and folded in _UK_DISPLAY_ERRATA:
             return _UK_DISPLAY_ERRATA[folded]
         text = text.replace("mˈʌnk", "mˈʌŋk").replace("mʌnk", "mʌŋk")
-        text = text.replace("ʃjˈɔː", "ˈʃɔː")
+        text = _UK_PALATAL_YOD_RE.sub(r"\1\2", text)
         if "ˈ" in text and text.rfind("ˌ") > text.rfind("ˈ"):
             text = _UK_WEAK_FINAL_SEC_STRESS_RE.sub(r"\1", text)
     if folded is not None:
@@ -266,6 +310,22 @@ def _longest_onset_suffix(consonants: str) -> int:
 
 def _count_syllable_nuclei(token: str) -> int:
     return len(_NUCLEUS_RE.findall(token))
+
+
+def ipa_sanity_issues(display_ipa: str, *, variant: str) -> tuple[str, ...]:
+    """Return diagnostic codes for phonologically impossible display IPA patterns."""
+    cleaned = display_ipa.strip().strip("/")
+    if not cleaned:
+        return ()
+    normalized_variant = variant.strip().lower()
+    issues: list[str] = []
+    if _STRESSED_SCHWA_RE.search(cleaned) is not None:
+        issues.append("stressed_schwa")
+    if _STRESS_INSIDE_CLUSTER_RE.search(cleaned) is not None:
+        issues.append("stress_inside_cluster")
+    if normalized_variant == "uk" and _UK_PALATAL_YOD_ISSUE_RE.search(cleaned) is not None:
+        issues.append("uk_palatal_yod")
+    return tuple(issues)
 
 
 def phonetic_difficulty_score(form: str, display_ipa: str) -> int:

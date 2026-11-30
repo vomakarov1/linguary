@@ -6,6 +6,7 @@ import pytest
 
 from linguary.domain.pronunciation_normalize import (
     _longest_onset_suffix,
+    ipa_sanity_issues,
     normalize_display_ipa,
     phonetic_difficulty_score,
     pronunciation_lemma_key,
@@ -285,3 +286,86 @@ def test_phonetic_difficulty_score_ignores_sentence_initial_case() -> None:
     assert phonetic_difficulty_score("Protection", "/prəˈtɛkʃən/") == phonetic_difficulty_score(
         "protection", "/prəˈtɛkʃən/"
     )
+
+
+_RUN1_ESPEAK_CASES: tuple[tuple[str, str, str, str], ...] = (
+    # Palatal yod after affricates and sibilants (tʃj, dʒj, ʃj).
+    ("/tʃjˈuːɪŋ/", "uk", "chewing", "/ˈtʃuːɪŋ/"),
+    ("/tʃjˈuːd/", "uk", "chewed", "/tʃuːd/"),
+    ("/tʃjˈuː/", "uk", "chew", "/tʃuː/"),
+    ("/tʃjˈuːz/", "uk", "chews", "/tʃuːz/"),
+    ("/ɐbdʒjˈɔː/", "uk", "abjure", "/əbˈdʒɔː/"),
+    ("/kˈæʃjuː/", "uk", "cashew", "/ˈkæʃuː/"),
+    ("/pˈɜːdʒjɔː/", "uk", "perjure", "/ˈpɜːdʒɔː/"),
+    ("/əʃjˈɔːd/", "uk", "assured", "/əˈʃɔːd/"),
+    ("/ɹˌiːəʃjˈɔː/", "uk", "reassure", "/ˌriːəˈʃɔː/"),
+    # 20 verified UK eSpeak errata families (including linguist P1.4 words).
+    ("/əhˈəm/", "uk", "ahem", "/əˈhɛm/"),
+    ("/ɐsfˈəʊdəl/", "uk", "asphodel", "/ˈæsfədɛl/"),
+    ("/ɡˈælɒʃɪz/", "uk", "galoshes", "/ɡəˈlɒʃɪz/"),
+    ("/dˈɔːmɪs/", "uk", "dormice", "/ˈdɔːmaɪs/"),
+    ("/sˈɪsəz/", "uk", "scissors", "/ˈsɪzəz/"),
+    ("/fɹˈɑːntɪkli/", "uk", "frantically", "/ˈfræntɪkli/"),
+    ("/ɹˈɑːsbəɹi/", "uk", "raspberry", "/ˈrɑːzbəri/"),
+    ("/hˈændkətʃˌiːf/", "uk", "handkerchief", "/ˈhæŋkətʃɪf/"),
+    ("/fˈɒltɐ/", "uk", "falter", "/ˈfɔːltə/"),
+    ("/fˈɒltəd/", "uk", "faltered", "/ˈfɔːltəd/"),
+    ("/fˈɒltəɹɪŋ/", "uk", "faltering", "/ˈfɔːltərɪŋ/"),
+    ("/ˈɒpəsˌɪt/", "uk", "opposite", "/ˈɒpəzɪt/"),
+    ("/sʌpˈəʊz/", "uk", "suppose", "/səˈpəʊz/"),
+    ("/sʌpˈəʊzd/", "uk", "supposed", "/səˈpəʊzd/"),
+    ("/kˈɒlʌm/", "uk", "column", "/ˈkɒləm/"),
+    ("/kˈɒlʌmz/", "uk", "columns", "/ˈkɒləmz/"),
+    ("/tˈæpəstɹˌi/", "uk", "tapestry", "/ˈtæpɪstri/"),
+    ("/tˈæpəstɹˌɪz/", "uk", "tapestries", "/ˈtæpɪstriz/"),
+    ("/kjˈʊɹɪəs/", "uk", "curious", "/ˈkjʊəriəs/"),
+    ("/kjˈʊɹɪəsli/", "uk", "curiously", "/ˈkjʊəriəsli/"),
+    ("/dˈʌmfaʊndɪd/", "uk", "dumbfounded", "/dʌmˈfaʊndɪd/"),
+    ("/fˈʌŋɡi/", "uk", "fungi", "/ˈfʌŋɡaɪ/"),
+    ("/tɹænsfˌɪɡjʊɹˈeɪʃən/", "uk", "transfiguration", "/ˌtrænsfɪɡəˈreɪʃən/"),
+    ("/bˈɛzɔː/", "uk", "bezoar", "/ˈbiːzɔː/"),
+    ("/dˈɛpjuːti/", "uk", "deputy", "/ˈdɛpjʊti/"),
+    ("/pˈɔːkjuːpˌaɪn/", "uk", "porcupine", "/ˈpɔːkjʊpaɪn/"),
+    # US variant must not be overwritten by UK errata or UK palatal yod rule.
+    ("/səˈpoʊz/", "us", "suppose", "/səˈpoʊz/"),
+)
+
+
+@pytest.mark.parametrize(
+    ("raw_ipa", "variant", "form", "expected"),
+    _RUN1_ESPEAK_CASES,
+    ids=[f"{variant}-{form}" for _, variant, form, _ in _RUN1_ESPEAK_CASES],
+)
+def test_normalize_display_ipa_run1_espeak_bugs(
+    raw_ipa: str, variant: str, form: str, expected: str
+) -> None:
+    normalized = normalize_display_ipa(raw_ipa, variant=variant, form=form)
+    assert normalized == expected
+    assert ipa_sanity_issues(normalized, variant=variant) == ()
+
+
+def test_ipa_sanity_issues() -> None:
+    assert "stressed_schwa" in ipa_sanity_issues("/əˈhəm/", variant="uk")
+    assert "stressed_schwa" in ipa_sanity_issues("/əˈhəm/", variant="us")
+    assert "stressed_schwa" in ipa_sanity_issues("/ˈəm/", variant="uk")
+    assert "stress_inside_cluster" in ipa_sanity_issues("/tʃˈjuːɪŋ/", variant="uk")
+    assert "stress_inside_cluster" in ipa_sanity_issues("/tˈʃiːz/", variant="uk")
+    assert "stress_inside_cluster" in ipa_sanity_issues("/dˈʒʌmp/", variant="us")
+    assert "stress_inside_cluster" in ipa_sanity_issues("/dʒˈjɔː/", variant="uk")
+    assert "uk_palatal_yod" in ipa_sanity_issues("/tʃjuːd/", variant="uk")
+    assert "uk_palatal_yod" in ipa_sanity_issues("/ˈkæʃjuː/", variant="uk")
+    assert ipa_sanity_issues("/tʃjuːd/", variant="us") == ()
+    assert ipa_sanity_issues("", variant="uk") == ()
+    # Valid RP forms (including /əʊ/ diphthong) must report zero issues.
+    for valid_uk in (
+        "/ɒlˈðəʊ/",
+        "/vɒlts/",
+        "/fɒlt/",
+        "/ˈpɔːtreɪt/",
+        "/səˈpəʊz/",
+        "/ˈtʃuːɪŋ/",
+        "/tʃuːd/",
+    ):
+        assert ipa_sanity_issues(valid_uk, variant="uk") == ()
+    for _, variant, _, expected in _RUN1_ESPEAK_CASES:
+        assert ipa_sanity_issues(expected, variant=variant) == ()
