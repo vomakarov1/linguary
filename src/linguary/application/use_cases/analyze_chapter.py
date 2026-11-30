@@ -168,6 +168,21 @@ DEFAULT_MAX_PRIOR_GLOSSED_LEMMAS = 120
 _A2_RELATIVE_PROGRESS_MIN_STORY_WORDS = 15_000
 
 
+def _cumulative_source_texts_up_to(
+    section_blocks: Sequence[DocumentBlock],
+    fragment_blocks: Sequence[DocumentBlock],
+) -> tuple[str, ...]:
+    if not fragment_blocks:
+        return ()
+    last_id = fragment_blocks[-1].id
+    collected: list[str] = []
+    for block in section_blocks:
+        collected.append(block.text)
+        if block.id == last_id:
+            return tuple(collected)
+    return tuple(block.text for block in fragment_blocks)
+
+
 def _bounded_findings_instructions(
     instruction_lines: Sequence[str],
     scene_line: str | None,
@@ -1046,10 +1061,11 @@ class AnalyzeChapter:
         prior_glossed_lemmas: Sequence[str] = (),
     ) -> tuple[list, int, TokenUsage | None]:
         is_narrative = pass_kind is AnalysisPassKind.NARRATIVE
+        section_blocks = textual_blocks(section)
         if is_narrative:
             if not self._extract_scene_visual_facts:
                 fragments = plan_fragments(
-                    textual_blocks(section),
+                    section_blocks,
                     max_blocks=self._narrative_max_fragment_blocks(),
                     max_chars=DEFAULT_MAX_NARRATIVE_FRAGMENT_CHARS,
                     block_overhead=220,
@@ -1057,7 +1073,7 @@ class AnalyzeChapter:
                 )
             else:
                 fragments = plan_fragments(
-                    textual_blocks(section),
+                    section_blocks,
                     max_blocks=self._narrative_max_fragment_blocks(),
                     max_chars=DEFAULT_MAX_FRAGMENT_CHARS,
                     block_overhead=450,
@@ -1065,7 +1081,7 @@ class AnalyzeChapter:
                 )
         else:
             fragments = plan_fragments(
-                textual_blocks(section),
+                section_blocks,
                 max_blocks=self._pedagogical_max_fragment_blocks(),
                 max_chars=DEFAULT_MAX_FRAGMENT_CHARS,
                 block_overhead=240,
@@ -1292,11 +1308,16 @@ class AnalyzeChapter:
                 combined = combine_staged_analysis_responses(
                     NarrativeAnalysisResponse(narrative.translation_instructions, narrative.chapter_summary), payload)
                 if self._is_a2_reader():
-                    validate_a2_summary(payload.reader_chapter_summary or '',
-                        source_texts=tuple(b.text for b in _fragment.blocks), source_language=document.source_language,
+                    validate_a2_summary(
+                        payload.reader_chapter_summary or '',
+                        source_texts=_cumulative_source_texts_up_to(
+                            section_blocks, _fragment.blocks
+                        ),
+                        source_language=document.source_language,
                         language_detector=self._language_detector,
                         narrative_summary=narrative.chapter_summary,
-                        known_names=ped_known_names or _fragment_known_names)
+                        known_names=ped_known_names or _fragment_known_names,
+                    )
                 _ensure_plan_covers_chapter(combined, _context)
                 resolved_plan = self._validate_pedagogical(combined, _context, _fragment.blocks)
                 # The first fragment has no prior parts, but segment indexes are still rejected here.
@@ -1781,6 +1802,7 @@ class AnalyzeChapter:
         analysed: list[FragmentAnalysis] = []
         attempts = 0
         usages: list[TokenUsage | None] = []
+        section_blocks = textual_blocks(section)
         queue: list[ChapterFragment] = list(fragments)
         base_notes = self._context_builder._language_notes_per_chapter
         logger.info(
@@ -1867,6 +1889,9 @@ class AnalyzeChapter:
                     concepts=concepts,
                     known_names=fragment_known_names,
                     book_progress=book_progress,
+                    summary_source_texts=_cumulative_source_texts_up_to(
+                        section_blocks, fragment.blocks
+                    ),
                 )
             except LLMResponseFormatError as error:
                 if error.truncated and len(fragment.blocks) > 1:
@@ -2076,6 +2101,7 @@ class AnalyzeChapter:
         part_divider: bool = False,
         known_names: Sequence[str] = (),
         book_progress: float = 0.0,
+        summary_source_texts: tuple[str, ...] | None = None,
     ) -> tuple[ChapterAnalysisResponse, int, TokenUsage | None]:
         """Executes model call with retries per policy (ALG-05).
 
@@ -2148,7 +2174,11 @@ class AnalyzeChapter:
                         if self._context_builder._reader_level == "a2":
                             validate_a2_summary(
                                 response.payload.chapter_summary,
-                                source_texts=tuple(block.text for block in blocks),
+                                source_texts=(
+                                    summary_source_texts
+                                    if summary_source_texts is not None
+                                    else tuple(block.text for block in blocks)
+                                ),
                                 source_language=source_language,
                                 language_detector=self._language_detector,
                                 known_names=response_known_names,

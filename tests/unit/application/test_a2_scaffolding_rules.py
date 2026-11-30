@@ -5,6 +5,8 @@ import pytest
 
 from linguary.application.analysis_merge import (
     _has_a2_nonlexical_stoplist,
+    _has_a2_past_perfect,
+    _has_a2_telegraphic_headline,
     _has_b1_phrasal_verb,
     normalize_a2_dialogue_response,
     normalize_pedagogical_response,
@@ -39,6 +41,10 @@ def _block(block_id: str, text: str, *, order: int = 0) -> DocumentBlock:
         "GRINGOTTS BREAK-IN LATEST",
         "There was nothing else for it.",
         "That was out of the question.",
+        "He finished the work in no time.",
+        "He'd already left.",
+        "She'd gone home.",
+        "He'd already come back.",
     ],
 )
 def test_a2_nonlexical_stoplist_promotes_bare_blocks_to_translate(text: str) -> None:
@@ -58,8 +64,16 @@ def test_a2_nonlexical_stoplist_promotes_bare_blocks_to_translate(text: str) -> 
     assert normalized.treatment_plan[0].treatment is BlockTreatment.TRANSLATE
 
 
-def test_a2_b1_phrasal_verb_never_left_bare() -> None:
-    text = "He rounded on Ron."
+@pytest.mark.parametrize(
+    "text",
+    [
+        "He rounded on Ron.",
+        "They will not get away with this.",
+        "Harry could barely make out the sign.",
+        "She put off the trip until Monday.",
+    ],
+)
+def test_a2_b1_phrasal_verb_never_left_bare(text: str) -> None:
     assert _has_b1_phrasal_verb(text) is True
 
     block = _block("b-1", text)
@@ -72,7 +86,7 @@ def test_a2_b1_phrasal_verb_never_left_bare() -> None:
         {"b1": block.id},
         reader_level="a2",
         english_help=False,
-        known_names=("Ron",),
+        known_names=("Ron", "Harry"),
     )
     assert isinstance(normalized, PedagogicalAnalysisResponse)
     assert normalized.treatment_plan[0].treatment is not BlockTreatment.READ_AS_IS
@@ -91,12 +105,55 @@ def test_a2_b1_phrasal_verb_never_left_bare() -> None:
         "She was confused.",
         "The boy was called Tom.",
         "The door was closed.",
+        "She had tired eyes.",
+        "He had pointed ears.",
+        "She had frightened eyes.",
+        "He had worried parents.",
+        "She had broken glasses.",
+        "The shop had closed doors.",
+        "They had fixed rules.",
+        "The house had locked gates.",
+        "The wall had painted birds.",
+        "The city had crowded streets.",
+        "He had mixed feelings.",
+        "The cup had cracked sides.",
+        "He had torn clothes.",
         "‘STOP RIGHT THERE!’",
         "‘GET OUT OF HERE!’",
     ],
 )
 def test_a2_nonlexical_stoplist_avoids_false_positives(text: str) -> None:
     assert _has_a2_nonlexical_stoplist(text) is False
+
+
+def test_a2_past_perfect_contraction_distinguishes_would_come_from_past_perfect() -> None:
+    # `I'd come` = `would come` (caught by `_A2_WOULD_RE`, NOT Past Perfect).
+    assert _has_a2_past_perfect("I'd come with you.") is False
+    assert _has_a2_past_perfect("I’d come with you.") is False
+    assert _has_a2_nonlexical_stoplist("I'd come with you.") is True
+
+    # Unambiguous Past Perfect contractions and `had come` still trigger Past Perfect.
+    assert _has_a2_past_perfect("He'd already left.") is True
+    assert _has_a2_past_perfect("She'd gone home.") is True
+    assert _has_a2_past_perfect("He'd already come back.") is True
+    assert _has_a2_past_perfect("He had come back.") is True
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("GRINGOTTS BREAK-IN LATEST", True),
+        ("DAILY PROPHET: BOY LIVES", True),
+        ("NEWS: HE IS HERE", True),
+        ("MAGIC SHOP OPEN", True),
+        ("HE IS HERE", False),
+        ("THEY ARE BACK", False),
+        ("IT WAS DARK", False),
+        ("‘STOP RIGHT THERE!’", False),
+    ],
+)
+def test_a2_telegraphic_headline_branches(text: str, expected: bool) -> None:
+    assert _has_a2_telegraphic_headline(text) is expected
 
 
 def test_a2_passive_with_agentive_by_still_caught() -> None:
@@ -111,27 +168,29 @@ def test_book_progress_widens_elementary_reply_window_only_for_pure_a1_replies()
         treatment_plan=(TreatmentPlanItemResponse("b1", BlockTreatment.TRANSLATE),),
     )
 
-    # Early book (book_progress=0.1): threshold remains 8 words -> stays TRANSLATE.
-    early = normalize_a2_dialogue_response(
-        payload_pure,
-        (block_pure,),
-        {"b1": block_pure.id},
-        reader_level="a2",
-        english_help=False,
-        book_progress=0.1,
-    )
-    assert early.treatment_plan[0].treatment is BlockTreatment.TRANSLATE
+    # Early book (book_progress=0.1 and right below boundary 0.349): threshold remains 8 words -> stays TRANSLATE.
+    for progress in (0.1, 0.349):
+        early = normalize_a2_dialogue_response(
+            payload_pure,
+            (block_pure,),
+            {"b1": block_pure.id},
+            reader_level="a2",
+            english_help=False,
+            book_progress=progress,
+        )
+        assert early.treatment_plan[0].treatment is BlockTreatment.TRANSLATE
 
-    # Mid/late book (book_progress=0.5): 9-10 word pure A1 reply demotes to READ_AS_IS.
-    mid = normalize_a2_dialogue_response(
-        payload_pure,
-        (block_pure,),
-        {"b1": block_pure.id},
-        reader_level="a2",
-        english_help=False,
-        book_progress=0.5,
-    )
-    assert mid.treatment_plan[0].treatment is BlockTreatment.READ_AS_IS
+    # Exact boundary (book_progress=0.35) and mid/late book (0.5): 9-10 word pure A1 reply demotes to READ_AS_IS.
+    for progress in (0.35, 0.5):
+        mid = normalize_a2_dialogue_response(
+            payload_pure,
+            (block_pure,),
+            {"b1": block_pure.id},
+            reader_level="a2",
+            english_help=False,
+            book_progress=progress,
+        )
+        assert mid.treatment_plan[0].treatment is BlockTreatment.READ_AS_IS
 
     # S3-R2-P1-3 guard: 9-10 word reply with a vocabulary difficulty MUST NOT demote to GLOSSARY_ONLY!
     b1_reply_9_words = "‘Put the cauldron near the warm fire,’ he said."

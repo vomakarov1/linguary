@@ -5336,10 +5336,12 @@ _A2_PAST_PERFECT_EXCLUDED_ED = _A2_NON_PARTICIPLE_ED | frozenset({
     "stained", "tangled", "matted", "curled", "braided", "bearded", "winged",
     "horned", "clawed", "fanged", "scaled", "feathered", "armored", "armoured",
     "jeweled", "beaded", "carved", "painted", "printed", "gilded", "silvered",
+    "tired", "frightened", "worried", "broken", "closed", "fixed", "locked",
+    "crowded", "mixed", "torn",
 })
 _A2_PAST_PERFECT_RE = re.compile(
-    r"(?:\bhad|\bhadn['’]t|(?<=[A-Za-z])['’]d)"
-    r"(?:\s+(?:not|never|already|just|always|ever|still)){0,2}"
+    r"(?P<aux>\bhad|\bhadn['’]t|(?<=[A-Za-z])['’]d)"
+    r"(?P<adverbs>(?:\s+(?:not|never|already|just|always|ever|still)){0,2})"
     r"\s+(?P<participle>"
     r"been|had|gone|seen|done|made|taken|given|come|found|told|heard|left|"
     r"kept|got|gotten|known|felt|thought|brought|caught|written|spoken|"
@@ -5381,6 +5383,11 @@ def _has_a2_past_perfect(text: str) -> bool:
         participle = match.group("participle").casefold()
         if participle in _A2_PAST_PERFECT_EXCLUDED_ED:
             continue
+        aux = match.group("aux").casefold()
+        if aux in {"'d", "’d"} and participle == "come":
+            adverbs = match.group("adverbs").casefold().split()
+            if "already" not in adverbs:
+                continue
         return True
     return False
 

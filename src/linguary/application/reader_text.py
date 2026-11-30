@@ -144,10 +144,14 @@ _A2_SUMMARY_AMBIGUOUS_PLURAL_NOUNS = frozenset({
     "pulls", "pushes", "drops", "picks", "reaches", "laughs", "cries", "shouts",
     "whispers", "burns", "drives", "shakes", "knocks", "throws", "fights",
     "climbs", "jumps", "needs", "finds", "hides", "saves", "reads",
+    "promises", "notices", "escapes", "scares", "catches", "waits",
 })
+_A2_SUMMARY_MODIFIER_WORD = (
+    r"(?!(?:and|but|or|so|because|when|while|that|which|who|where)\b)[a-z]+"
+)
 _A2_SUMMARY_PLURAL_OR_PREP_BEFORE_RE = re.compile(
     r"\b(?:these|those|some|many|several|two|three|few|all|both|other|no|any|"
-    r"of|in|on|at|with|from|into|by|for|to|about|under|over)\s+(?:[a-z]+\s+){0,2}$",
+    rf"of|in|on|at|with|from|into|by|for|to|about|under|over)\s+(?:{_A2_SUMMARY_MODIFIER_WORD}\s+){{0,2}}$",
     re.IGNORECASE,
 )
 _A2_SUMMARY_DIRECT_DET_BEFORE_RE = re.compile(
@@ -156,7 +160,7 @@ _A2_SUMMARY_DIRECT_DET_BEFORE_RE = re.compile(
 )
 _A2_SUMMARY_MODIFIED_DET_BEFORE_RE = re.compile(
     r"(?P<before>.*?)\b(?:the|a|an|his|her|their|our|my|its|this|that|every|each|another)"
-    r"\s+(?:[a-z]+\s+){1,2}$",
+    rf"\s+(?:{_A2_SUMMARY_MODIFIER_WORD}\s+){{1,2}}$",
     re.IGNORECASE,
 )
 _A2_SUMMARY_CLAUSE_START_BEFORE_DET_RE = re.compile(
@@ -290,9 +294,14 @@ def _has_ungrammatical_present_for(sentence: str) -> bool:
     return False
 
 
-def _has_past_verb_in_clause(text_after: str) -> bool:
-    same_clause = _A2_SUMMARY_CLAUSE_SPLIT_RE.split(text_after, maxsplit=1)[0]
+def _has_past_verb_in_clause(text: str, *, from_end: bool = False) -> bool:
+    if from_end:
+        same_clause = _A2_SUMMARY_CLAUSE_SPLIT_RE.split(text)[-1]
+    else:
+        same_clause = _A2_SUMMARY_CLAUSE_SPLIT_RE.split(text, maxsplit=1)[0]
     for past_match in _A2_SUMMARY_PAST_VERB_RE.finditer(same_clause):
+        if past_match.start() > 0 and same_clause[past_match.start() - 1] == "-":
+            continue
         prefix = same_clause[:past_match.start()]
         if _A2_DETERMINER_BEFORE.search(prefix):
             continue
@@ -306,6 +315,8 @@ def _is_plural_noun_use(word: str, prefix: str, after: str) -> bool:
     if _A2_SUMMARY_PLURAL_OR_PREP_BEFORE_RE.search(prefix) is not None:
         return True
     if _A2_SUMMARY_DIRECT_DET_BEFORE_RE.search(prefix) is not None:
+        return True
+    if _has_past_verb_in_clause(prefix, from_end=True):
         return True
     mod_match = _A2_SUMMARY_MODIFIED_DET_BEFORE_RE.search(prefix)
     if mod_match is None:
@@ -397,19 +408,58 @@ def _allowed_story_words(
     return frozenset(words)
 
 
+def _story_word_stems(word: str) -> set[str]:
+    stems: set[str] = {word}
+    if word.endswith("ies") and len(word) > 4:
+        stems.add(f"{word[:-3]}y")
+    if word.endswith("ied") and len(word) > 4:
+        stems.add(f"{word[:-3]}y")
+    if word.endswith("es") and len(word) > 3:
+        stems.add(word[:-2])
+    if word.endswith("s") and len(word) > 2:
+        stems.add(word[:-1])
+    if word.endswith("ed") and len(word) >= 4:
+        stems.add(word[:-1])
+        if len(word) >= 5:
+            base = word[:-2]
+            stems.add(base)
+            if len(base) >= 4 and base[-1] == base[-2]:
+                stems.add(base[:-1])
+    if word.endswith("ing") and len(word) >= 5:
+        base = word[:-3]
+        if len(base) >= 3:
+            stems.add(base)
+            stems.add(f"{base}e")
+            if len(base) >= 4 and base[-1] == base[-2]:
+                stems.add(base[:-1])
+        elif len(base) == 2:
+            stems.add(f"{base}e")
+    return stems
+
+
 def _in_allowed_story_words(word: str, allowed: frozenset[str]) -> bool:
     if word in allowed:
         return True
-    if f"{word}s" in allowed or f"{word}es" in allowed:
-        return True
-    if word.endswith("s") and len(word) > 2 and word[:-1] in allowed:
-        return True
-    if word.endswith("es") and len(word) > 3 and word[:-2] in allowed:
-        return True
-    if word.endswith("ies") and len(word) > 4 and f"{word[:-3]}y" in allowed:
-        return True
-    if word.endswith("y") and len(word) > 2 and f"{word[:-1]}ies" in allowed:
-        return True
+    for stem in _story_word_stems(word):
+        if stem in allowed:
+            return True
+        if (
+            f"{stem}s" in allowed
+            or f"{stem}es" in allowed
+            or f"{stem}ed" in allowed
+            or f"{stem}ing" in allowed
+        ):
+            return True
+        if stem.endswith("e") and len(stem) >= 3:
+            if f"{stem}d" in allowed or f"{stem[:-1]}ing" in allowed:
+                return True
+        if stem.endswith("y") and len(stem) > 2:
+            if f"{stem[:-1]}ies" in allowed or f"{stem[:-1]}ied" in allowed:
+                return True
+        if len(stem) >= 3 and stem[-1] not in "aeiouywx":
+            doubled = f"{stem}{stem[-1]}"
+            if f"{doubled}ed" in allowed or f"{doubled}ing" in allowed:
+                return True
     return False
 
 

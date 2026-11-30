@@ -3,8 +3,26 @@ from __future__ import annotations
 
 import pytest
 
+from linguary.adapters.db.engine import create_database_engine
+from linguary.adapters.db.models import Base
+from linguary.adapters.db.unit_of_work import SqlAlchemyUnitOfWork
+from linguary.adapters.llm import FakeLLMClient, FakeReply
 from linguary.adapters.validation import Py3LangidDetector
-from linguary.application.reader_text import ReaderTextError, validate_a2_summary
+from linguary.application.context_builder import ContextBuilder, snapshot_prompt_templates
+from linguary.application.reader_text import (
+    ReaderTextError,
+    _in_allowed_story_words,
+    validate_a2_summary,
+)
+from linguary.application.retry_policy import RetryPolicy
+from linguary.application.use_cases.analyze_chapter import AnalyzeChapter, AnalyzeChapterCommand
+from analysis_fakes import (
+    BOOK_ID,
+    FakeLanguageDetector,
+    make_analysis_document,
+    make_analysis_section,
+    make_book_record,
+)
 
 LANGUAGE_DETECTOR = Py3LangidDetector()
 
@@ -27,6 +45,18 @@ def test_a2_summary_accepts_past_simple_and_present_perfect() -> None:
     validate_a2_summary(
         "They read the letter and ran down the stairs.",
         source_texts=("They read the letter and ran down the stairs.",),
+        source_language="en",
+        language_detector=LANGUAGE_DETECTOR,
+    )
+    validate_a2_summary(
+        "They have stayed here.",
+        source_texts=("They have stayed here.",),
+        source_language="en",
+        language_detector=LANGUAGE_DETECTOR,
+    )
+    validate_a2_summary(
+        "Did they find the key?",
+        source_texts=("Did they find the key?",),
         source_language="en",
         language_detector=LANGUAGE_DETECTOR,
     )
@@ -59,6 +89,12 @@ def test_a2_summary_accepts_past_simple_and_present_perfect() -> None:
         "The cold wind kills the small flowers.",
         "Hermione saves her friend from danger.",
         "The old king dies at the end of winter.",
+        "Harry cries in the dark.",
+        "She leaves the room.",
+        "He whispers to Ron.",
+        "Harry walked into the room, and Ron cries in the dark.",
+        "Harry opened the door and leaves.",
+        "They have a cat.",
     ],
 )
 def test_a2_summary_rejects_present_simple_narrative(summary: str) -> None:
@@ -128,6 +164,16 @@ def test_a2_summary_validation_priority_order() -> None:
         "He checked the locks on the heavy front door.",
         "They took two short breaks along the long road.",
         "The flies buzzed near the warm kitchen lamp.",
+        "Harry heard cries in the dark.",
+        "She saw leaves on the ground.",
+        "They heard whispers in the hall.",
+        "He saved lives.",
+        "He kept his promises.",
+        "After two escapes, he returned.",
+        "They saw notices on the wall.",
+        "Harry had many scares during the night.",
+        "The team made good catches in the rain.",
+        "They endured long waits at the station.",
         'Hagrid shouted "The train leaves now!" and ran to the gate.',
         "Hagrid shouted “It’s a magic door!” and opened the gate.",
         "Hagrid shouted ‘He knows the truth!’ before they left.",
@@ -200,3 +246,176 @@ def test_a2_summary_b1_vocabulary_filter_rejects_ungrounded_and_allows_story_wor
         narrative_summary=None,
         known_names=("Hagrid", "Harry", "Hogwarts"),
     )
+
+
+def test_a2_summary_b1_vocabulary_exact_threshold_two_passes_three_fails() -> None:
+    # Exactly 2 ungrounded non-core A2 words (`bewildered`, `reluctantly`) -> passes.
+    validate_a2_summary(
+        "Harry felt bewildered and reluctantly stepped inside.",
+        source_texts=("Harry opened the door and stepped inside quietly.",),
+        source_language="en",
+        language_detector=LANGUAGE_DETECTOR,
+        narrative_summary=None,
+        known_names=("Harry",),
+    )
+
+    # Exactly 3 ungrounded non-core A2 words (`bewildered`, `reluctantly`, `consequently`) -> fails.
+    with pytest.raises(ReaderTextError) as exc_info:
+        validate_a2_summary(
+            "Harry felt bewildered and reluctantly stepped inside. Consequently he stayed quiet.",
+            source_texts=("Harry opened the door and stepped inside quietly.",),
+            source_language="en",
+            language_detector=LANGUAGE_DETECTOR,
+            narrative_summary=None,
+            known_names=("Harry",),
+        )
+    assert exc_info.value.reason_code == "a2_summary_non_a2_vocabulary"
+
+
+@pytest.mark.parametrize(
+    ("word", "allowed", "expected"),
+    [
+        ("vanished", frozenset({"vanish"}), True),
+        ("vanish", frozenset({"vanished"}), True),
+        ("vanished", frozenset({"vanishing"}), True),
+        ("walking", frozenset({"walk"}), True),
+        ("walk", frozenset({"walking"}), True),
+        ("escaped", frozenset({"escape"}), True),
+        ("escape", frozenset({"escaped"}), True),
+        ("escaping", frozenset({"escape"}), True),
+        ("escaped", frozenset({"escaping"}), True),
+        ("sobbed", frozenset({"sob"}), True),
+        ("sob", frozenset({"sobbing"}), True),
+        ("mysteries", frozenset({"mystery"}), True),
+        ("mystery", frozenset({"mysteries"}), True),
+        ("carried", frozenset({"carry"}), True),
+        ("cauldrons", frozenset({"cauldron"}), True),
+        ("cauldron", frozenset({"cauldrons"}), True),
+        ("bewildered", frozenset({"opened", "stepped"}), False),
+        ("bar", frozenset({"bard"}), False),
+    ],
+)
+def test_in_allowed_story_words_morphology(
+    word: str, allowed: frozenset[str], expected: bool
+) -> None:
+    assert _in_allowed_story_words(word, allowed) is expected
+
+
+def test_a2_summary_allows_inflected_story_words_from_source() -> None:
+    validate_a2_summary(
+        "The wizard vanished while carrying cauldrons and escaping the castle.",
+        source_texts=("The wizard will vanish if you carry a cauldron and escape the castle.",),
+        source_language="en",
+        language_detector=LANGUAGE_DETECTOR,
+    )
+
+
+async def test_staged_a2_cumulative_summary_grounds_vocab_from_earlier_fragment(tmp_path) -> None:
+    engine = create_database_engine(tmp_path / "cumulative_a2.db")
+    Base.metadata.create_all(engine)
+    uow = SqlAlchemyUnitOfWork.for_engine(engine)
+    try:
+        section = make_analysis_section(
+            texts=(
+                "Harry found a cauldron, a broomstick, and parchment in the room.",
+                "Harry opened the door and walked outside.",
+            )
+        )
+        document = make_analysis_document((section,))
+        with uow.transaction() as tx:
+            tx.books.add(make_book_record())
+            tx.documents.save(document)
+
+        narrative_frag_1 = FakeReply.of_payload(
+            dict(
+                translation_instructions="Сохранять простые имена.",
+                chapter_summary="Harry looked inside the room.",
+                glossary_candidates=[],
+                context_facts=[],
+                scenes=[
+                    dict(
+                        start_block_id="b1",
+                        end_block_id="b1",
+                        summary="Гарри осмотрел комнату.",
+                        location="Room",
+                        participants=["Harry"],
+                        visual_facts=[],
+                        visual_assumptions=[],
+                    )
+                ],
+            )
+        )
+        narrative_frag_2 = FakeReply.of_payload(
+            dict(
+                translation_instructions="Сохранять простые имена.",
+                chapter_summary="Harry looked inside the room and then walked outside.",
+                glossary_candidates=[],
+                context_facts=[],
+                scenes=[
+                    dict(
+                        start_block_id="b1",
+                        end_block_id="b1",
+                        summary="Гарри вышел наружу.",
+                        location="Outside",
+                        participants=["Harry"],
+                        visual_facts=[],
+                        visual_assumptions=[],
+                    )
+                ],
+            )
+        )
+        pedagogical_frag_1 = FakeReply.of_payload(
+            dict(
+                reader_chapter_summary=(
+                    "Harry found a cauldron, a broomstick, and parchment in the room."
+                ),
+                treatment_plan=[dict(source_block_id="b1", treatment="TRANSLATE")],
+                before_you_read=[],
+                difficulties=[],
+                before_you_read_evidence=[],
+            )
+        )
+        pedagogical_frag_2 = FakeReply.of_payload(
+            dict(
+                reader_chapter_summary=(
+                    "Harry found a cauldron, a broomstick, and parchment, "
+                    "and then he walked outside."
+                ),
+                treatment_plan=[dict(source_block_id="b1", treatment="TRANSLATE")],
+                before_you_read=[],
+                difficulties=[],
+                before_you_read_evidence=[],
+            )
+        )
+        client = FakeLLMClient(
+            [narrative_frag_1, narrative_frag_2, pedagogical_frag_1, pedagogical_frag_2]
+        )
+        context_builder = ContextBuilder(
+            content_plan_profile="content-plan-v3",
+            reader_level="a2",
+            language_notes_per_chapter=8,
+            prompt_templates=snapshot_prompt_templates(
+                source_language="en",
+                target_language="ru",
+                reader_level="a2",
+                profile="content-plan-v3",
+                english_help=False,
+            ),
+        )
+        use_case = AnalyzeChapter(
+            unit_of_work=uow,
+            llm_client=client,
+            language_detector=FakeLanguageDetector(),
+            retry_policy=RetryPolicy(max_attempts=1),
+            glossary_confidence_threshold=0.8,
+            context_builder=context_builder,
+            staged_analysis=True,
+            max_fragment_blocks=1,
+        )
+        result = await use_case(AnalyzeChapterCommand(BOOK_ID, "section-1"))
+        assert result.analysis.is_complete
+        assert "cauldron" in result.analysis.chapter_summary
+        assert "broomstick" in result.analysis.chapter_summary
+        assert "parchment" in result.analysis.chapter_summary
+    finally:
+        engine.dispose()
