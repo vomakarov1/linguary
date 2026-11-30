@@ -320,6 +320,12 @@ sup.lg-ref-sep {
   line-height: 0;
 }
 
+.lg-example-ref-ipa sup {
+  font-style: italic;
+  border-bottom: 0.12em solid currentColor;
+  padding-bottom: 0.06em;
+}
+
 .lg-term {
   font-weight: bold;
 }
@@ -429,6 +435,11 @@ p {
   vertical-align: top;
   border-bottom: 0.04em solid;
   color: inherit;
+}
+
+.lg-key tr.lg-key-group th {
+  padding-top: 0.7em;
+  font-weight: bold;
 }
 
 .lg-url {
@@ -660,6 +671,9 @@ def _insert_book_pages(
                         (layout.features.has_translation or layout.features.has_notes)
                         and source == "en"
                     ),
+                    english_help=layout.features.english_help,
+                    has_translation=layout.features.has_translation,
+                    has_standalone_ipa=layout.features.has_standalone_ipa,
                 ),
                 language=target,
             )
@@ -682,6 +696,7 @@ def _insert_book_pages(
                     stylesheet=_relative_href(pages.ipa, _STYLESHEET_FILE),
                     sources_href=sources_link,
                     has_standalone_ipa=layout.features.has_standalone_ipa,
+                    ipa_variants=layout.features.ipa_variants,
                 ),
                 language=target,
             )
@@ -1483,13 +1498,20 @@ class _ChapterRenderer:
             return
         block = _sub(container, "aside", {"class": "linguary-previously"})
         _sub(block, "h2").text = _previously_heading(previous.title)
+        normalize_en_apostrophes = self._document.source_language.strip().lower() == "en"
         for index, paragraph in enumerate(_paragraphs(summary)):
+            is_ru_translation = index % 2 == 1 and _is_russian_paragraph(paragraph)
             attributes = (
                 {"class": "linguary-summary-translation", "lang": "ru"}
-                if index % 2 == 1 and _is_russian_paragraph(paragraph)
+                if is_ru_translation
                 else None
             )
-            _append_text(_sub(block, "p", attributes), paragraph)
+            text = (
+                _normalize_previously_apostrophes(paragraph)
+                if normalize_en_apostrophes and not is_ru_translation
+                else paragraph
+            )
+            _append_text(_sub(block, "p", attributes), text)
 
     def _append_before_you_read(
         self, container: etree._Element, section: DocumentSection
@@ -3178,6 +3200,23 @@ def _is_russian_paragraph(text: str) -> bool:
         return False
     cyrillic = sum("\u0400" <= character <= "\u052F" for character in letters)
     return cyrillic / len(letters) > 0.5
+
+
+_PREVIOUSLY_ENGLISH_APOSTROPHE_RE = re.compile(
+    r"(?P<quoted>(?<![A-Za-z])'[A-Za-z]+')"
+    r"|(?P<apos>(?<=[A-Za-z])'(?=[A-Za-z])|(?<=[A-Za-z]s)'(?!\w)|(?<=[A-Za-z]in)'(?!\w))",
+    re.IGNORECASE,
+)
+
+
+def _normalize_previously_apostrophes(text: str) -> str:
+    """Replace straight ASCII apostrophes inside English words with typographic `’`, keeping paired `'word'` intact."""
+    if "'" not in text:
+        return text
+    return _PREVIOUSLY_ENGLISH_APOSTROPHE_RE.sub(
+        lambda match: match.group("quoted") if match.group("quoted") is not None else "’",
+        text,
+    )
 
 
 def _previously_heading(previous_title: str) -> str:

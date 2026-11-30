@@ -279,7 +279,7 @@ def test_ipa_key_document_toggles_standalone_ipa_note() -> None:
         has_standalone_ipa=True,
     )
     with_text = _text(with_standalone)
-    assert "Курсивная подчёркнутая цифра" in with_text
+    assert "Курсивная подчёркнутая буква" in with_text
     assert "Произношение:" in with_text
 
     without_standalone = ipa_key_document(
@@ -291,6 +291,103 @@ def test_ipa_key_document_toggles_standalone_ipa_note() -> None:
     )
     without_text = _text(without_standalone)
     assert "Здесь только знаки, которые встречаются в этой книге." in without_text
-    assert "Курсивная подчёркнутая цифра" not in without_text
+    assert "Курсивная подчёркнутая буква" not in without_text
     assert "Произношение:" not in without_text
+
+
+def test_ipa_key_document_groups_symbols_cleans_uk_display_and_handles_missing_group() -> None:
+    """`ipa_key_document` groups symbols into 5 categories, shows UK non-rhotic note without US noise, and preserves 3-arg `IpaSymbol`."""
+    from linguary.adapters.epub.book_pages import ipa_key_document
+    from linguary.application.layout.ipa_reference import IPA_GROUP_LABELS, IPA_REFERENCE, IpaSymbol
+
+    uk_symbols = tuple(
+        item
+        for item in IPA_REFERENCE
+        if item.symbol in {"ɪ", "i", "ɒ", "iː", "əʊ", "tʃ", "ˈ"}
+    )
+    uk_doc = ipa_key_document(
+        uk_symbols,
+        language="ru",
+        example_language="en",
+        stylesheet="../linguary.css",
+        has_standalone_ipa=True,
+        ipa_variants=frozenset({"uk"}),
+    )
+    group_rows = [
+        row for row in _elements(uk_doc, "tr") if row.get("class") == "lg-key-group"
+    ]
+    assert [_text(row) for row in group_rows] == [label for _, label in IPA_GROUP_LABELS]
+    for row in group_rows:
+        headers = _elements(row, "th")
+        assert len(headers) == 1 and headers[0].get("colspan") == "3"
+
+    uk_text = _text(uk_doc)
+    assert "буква r на конце слова и перед согласными обычно не произносится" in uk_text
+    assert "в US" not in uk_text
+    assert "(UK)" not in uk_text
+
+    # 3-argument IpaSymbol without `group`: known symbol uses `_GROUP_BY_SYMBOL`, unknown falls back to «Прочие знаки».
+    legacy_doc = ipa_key_document(
+        (
+            IpaSymbol("ʊ", "foot /fʊt/", "краткое «у»"),
+            IpaSymbol("ʔ", "uh-oh /ˈʌʔəʊ/", "гортанная смычка"),
+        ),
+        language="ru",
+        example_language="en",
+        stylesheet="../linguary.css",
+        has_standalone_ipa=False,
+    )
+    legacy_groups = [
+        _text(row)
+        for row in _elements(legacy_doc, "tr")
+        if row.get("class") == "lg-key-group"
+    ]
+    assert legacy_groups == ["Краткие гласные", "Прочие знаки"]
+    data_rows = [row for row in _elements(legacy_doc, "tr") if _elements(row, "td")]
+    assert len(data_rows) == 2
+    assert [_text(_elements(row, "td")[0]) for row in data_rows] == ["ʊ", "ʔ"]
+
+
+def test_legend_document_english_help_example_has_no_translation_and_uses_letter_ipa() -> None:
+    """`legend_document` renders an original-only English-help mini-example without `<p class="lg-tr">` and with letter IPA marker `a`."""
+    from linguary.adapters.epub.book_pages import legend_document
+    from linguary.adapters.epub.writer import _XML_LANG
+
+    doc = legend_document(
+        ("Абзац оригинала всегда идёт первым.",),
+        language="ru",
+        stylesheet="../linguary.css",
+        source_language="en",
+        include_example=True,
+        english_help=True,
+        has_translation=False,
+        has_standalone_ipa=True,
+    )
+    assert [p for p in _elements(doc, "p") if p.get("class") == "lg-tr"] == []
+    src = next(p for p in _elements(doc, "p") if p.get("class") == "lg-src")
+    assert src.get("lang") == "en"
+    assert src.get(_XML_LANG) == "en"
+    ipa_refs = [
+        span
+        for span in _elements(src, "span")
+        if {"lg-example-ref", "lg-example-ref-ipa"} <= set((span.get("class") or "").split())
+    ]
+    assert len(ipa_refs) == 1
+    assert [_text(sup) for sup in _elements(ipa_refs[0], "sup")] == ["a"]
+
+    ol = _elements(doc, "ol")[0]
+    assert ol.get("lang") == "ru"
+    assert ol.get(_XML_LANG) == "ru"
+    en_paragraphs = [
+        p for p in _elements(ol, "p") if p.get("lang") == "en" and p.get(_XML_LANG) == "en"
+    ]
+    assert [_text(p) for p in en_paragraphs] == [
+        "weak, soft, hard to see",
+        "She could not stop herself from laughing.",
+    ]
+    ipa_group = next(
+        li for li in _elements(ol, "li") if "lg-ipa-group" in (li.get("class") or "").split()
+    )
+    assert "Произношение: a mysterious /mɪˈstɪərɪəs/" in _text(ipa_group)
+
 

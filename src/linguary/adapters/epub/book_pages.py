@@ -16,7 +16,12 @@ from linguary.adapters.epub.pronunciation_notices import (
     sources_ipa_key_href,
 )
 from linguary.adapters.epub.writer import _XHTML_NAMESPACE, _sub, _xhtml_document
-from linguary.application.layout.ipa_reference import IpaSymbol
+from linguary.application.layout.ipa_reference import (
+    IPA_GROUP_LABELS,
+    IpaSymbol,
+    _GROUP_BY_SYMBOL,
+    ipa_symbol_display,
+)
 from linguary.application.layout.review import ReviewEntry
 from linguary.application.layout.who_is_who import WhoEntry
 from linguary.domain import ConceptType
@@ -29,10 +34,15 @@ _IPA_INTRO = (
     "Здесь только знаки, которые встречаются в этой книге. "
     "Русские соответствия приблизительны."
 )
-_IPA_STANDALONE_NOTE = (
-    "Курсивная подчёркнутая цифра после слова — подсказка только произношения (без перевода); "
-    "такие слова собраны в строке «Произношение:» под абзацем."
+_IPA_UK_NON_RHOTIC_NOTE = (
+    "В британском произношении буква r на конце слова и перед согласными обычно не произносится "
+    "(car /kɑː/, bird /bɜːd/)."
 )
+_IPA_STANDALONE_NOTE = (
+    "Курсивная подчёркнутая буква после слова (a, b, c…) — подсказка только произношения "
+    "(без перевода); такие слова собраны в строке «Произношение:» под абзацем."
+)
+_IPA_FALLBACK_GROUP_LABEL = "Прочие знаки"
 _PRONUNCIATION_SOURCES_LINK_LABEL = "Источники транскрипций и лицензии"
 _PRONUNCIATION_SOURCES_INTRO = (
     "Сведения об источнике добавленных транскрипций и условия использования словарных данных."
@@ -84,6 +94,9 @@ def legend_document(
     ipa_key_href: str | None = None,
     source_language: str | None = None,
     include_example: bool = False,
+    english_help: bool = False,
+    has_translation: bool = True,
+    has_standalone_ipa: bool = False,
 ) -> etree._Element:
     """One paragraph per legend sentence. The key phrase is a link only when given."""
     root = _xhtml_document(title=LEGEND_TITLE, language=language, stylesheet=stylesheet)
@@ -95,10 +108,89 @@ def legend_document(
     for line in lines:
         _append_legend_line(section, line, ipa_key_href)
     if include_example and source_language == "en":
-        _append_english_legend_example(
-            section, language=language, source_language=source_language
-        )
+        if english_help and not has_translation:
+            _append_english_help_legend_example(
+                section,
+                language=language,
+                source_language=source_language,
+                has_standalone_ipa=has_standalone_ipa,
+            )
+        else:
+            _append_english_legend_example(
+                section, language=language, source_language=source_language
+            )
     return root
+
+
+def _append_english_help_legend_example(
+    section: etree._Element,
+    *,
+    language: str,
+    source_language: str,
+    has_standalone_ipa: bool = False,
+) -> None:
+    """Append an original-only English-help mini-example (no translation line)."""
+    _sub(section, "h2").text = "Пример"
+    unit = _sub(section, "div", {"class": "lg-unit lg-end"})
+    source = _sub(
+        unit,
+        "p",
+        {"class": "lg-src", "lang": source_language, _XML_LANG: source_language},
+    )
+    source.text = "She looked up with a faint"
+    ref1 = _sub(source, "span", {"class": "lg-example-ref"})
+    _sub(ref1, "sup").text = "1"
+    if has_standalone_ipa:
+        ref1.tail = ", mysterious"
+        ref_ipa = _sub(source, "span", {"class": "lg-example-ref lg-example-ref-ipa"})
+        _sub(ref_ipa, "sup").text = "a"
+        ref_ipa.tail = " smile and couldn’t help laughing"
+    else:
+        ref1.tail = " smile and couldn’t help laughing"
+    ref2 = _sub(source, "span", {"class": "lg-example-ref"})
+    _sub(ref2, "sup").text = "2"
+    ref2.tail = "."
+
+    notes = _sub(
+        unit,
+        "ol",
+        {"class": "lg-notes", "lang": language, _XML_LANG: language},
+    )
+    item1 = _sub(notes, "li", {"id": "lg-legend-ex1"})
+    num1 = _sub(item1, "span", {"class": "lg-num"})
+    num1.text = "1"
+    num1.tail = " "
+    _sub(
+        item1,
+        "p",
+        {"lang": source_language, _XML_LANG: source_language},
+    ).text = "weak, soft, hard to see"
+
+    item2 = _sub(notes, "li", {"id": "lg-legend-ex2"})
+    num2 = _sub(item2, "span", {"class": "lg-num"})
+    num2.text = "2"
+    num2.tail = " "
+    _sub(
+        item2,
+        "p",
+        {"lang": source_language, _XML_LANG: source_language},
+    ).text = "She could not stop herself from laughing."
+
+    if has_standalone_ipa:
+        group_item = _sub(notes, "li", {"class": "lg-note-plain lg-ipa-group"})
+        kind = _sub(group_item, "span", {"class": "lg-kind"})
+        kind.text = "Произношение:"
+        kind.tail = " "
+        ipa_item = _sub(
+            group_item, "span", {"class": "lg-ipa-item", "id": "lg-legend-ex-ipa"}
+        )
+        ipa_num = _sub(ipa_item, "span", {"class": "lg-num"})
+        ipa_num.text = "a"
+        ipa_num.tail = " "
+        ipa_term = _sub(ipa_item, "span", {"class": "lg-term", "lang": source_language})
+        ipa_term.text = "mysterious"
+        ipa_term.tail = " "
+        _sub(ipa_item, "span", {"class": "lg-ipa"}).text = "/mɪˈstɪərɪəs/"
 
 
 def _append_english_legend_example(
@@ -149,8 +241,9 @@ def ipa_key_document(
     stylesheet: str,
     sources_href: str | None = None,
     has_standalone_ipa: bool = True,
+    ipa_variants: frozenset[str] = frozenset(),
 ) -> etree._Element:
-    """A row per given sign, in that order. No sign is added."""
+    """Grouped IPA table containing only the given signs, variant-clean for UK/US books."""
     root = _xhtml_document(title=IPA_KEY_TITLE, language=language, stylesheet=stylesheet)
     body = root.find(f"{{{_XHTML_NAMESPACE}}}body")
     section = _sub(
@@ -158,6 +251,11 @@ def ipa_key_document(
     )
     _sub(section, "h1").text = IPA_KEY_TITLE
     _sub(section, "p").text = _IPA_INTRO
+    active_variants = {
+        item.strip().lower() for item in ipa_variants if item and item.strip()
+    }
+    if active_variants == {"uk"}:
+        _sub(section, "p").text = _IPA_UK_NON_RHOTIC_NOTE
     if has_standalone_ipa:
         _sub(section, "p").text = _IPA_STANDALONE_NOTE
     table = _sub(section, "table", {"class": "lg-key"})
@@ -165,11 +263,31 @@ def ipa_key_document(
     for label in ("Знак", "Пример", "Как звучит"):
         _sub(head, "th").text = label
     rows = _sub(table, "tbody")
+    known_groups = {group_id for group_id, _ in IPA_GROUP_LABELS}
+    grouped: dict[str, list[IpaSymbol]] = {group_id: [] for group_id, _ in IPA_GROUP_LABELS}
+    other_items: list[IpaSymbol] = []
     for item in symbols:
-        row = _sub(rows, "tr")
-        _sub(row, "td").text = item.symbol
-        _sub(row, "td", {"lang": example_language}).text = item.example
-        _sub(row, "td").text = item.description
+        group_id = item.group or _GROUP_BY_SYMBOL.get(item.symbol, "")
+        if group_id in known_groups:
+            grouped[group_id].append(item)
+        else:
+            other_items.append(item)
+    sections_to_render: list[tuple[str, Sequence[IpaSymbol]]] = [
+        (group_label, grouped[group_id])
+        for group_id, group_label in IPA_GROUP_LABELS
+        if grouped[group_id]
+    ]
+    if other_items:
+        sections_to_render.append((_IPA_FALLBACK_GROUP_LABEL, other_items))
+    for group_label, items in sections_to_render:
+        group_row = _sub(rows, "tr", {"class": "lg-key-group"})
+        _sub(group_row, "th", {"colspan": "3"}).text = group_label
+        for item in items:
+            example, description = ipa_symbol_display(item, ipa_variants=ipa_variants)
+            row = _sub(rows, "tr")
+            _sub(row, "td").text = item.symbol
+            _sub(row, "td", {"lang": example_language}).text = example
+            _sub(row, "td").text = description
     link_href = sources_ipa_key_href(sources_href)
     if link_href is not None:
         paragraph = _sub(section, "p")

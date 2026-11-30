@@ -71,7 +71,7 @@ def test_legend_and_ipa_key_in_spine_and_nav(tmp_path: Path) -> None:
     ipa_root = _document(path, "ipa-key.xhtml")
     ipa_text = "".join(ipa_root.itertext())
     assert "Произношение:" in ipa_text
-    assert "Курсивная подчёркнутая цифра" in ipa_text
+    assert "Курсивная подчёркнутая буква" in ipa_text
     assert _one_link(ipa_root, "Источники транскрипций и лицензии").get(
         "href", ""
     ).endswith("pronunciation-sources.xhtml#pronunciation-sources")
@@ -290,8 +290,59 @@ def test_ipa_key_omits_standalone_note_when_no_standalone_ipa(tmp_path: Path) ->
     ipa_root = _document(path, "ipa-key.xhtml")
     ipa_text = "".join(ipa_root.itertext())
     assert "Здесь только знаки, которые встречаются в этой книге." in ipa_text
-    assert "Курсивная подчёркнутая цифра" not in ipa_text
+    assert "Курсивная подчёркнутая буква" not in ipa_text
     assert "Произношение:" not in ipa_text
+    assert verify_exported_epub(path, expected_spine=spine_hrefs(path)) == ()
+
+
+def test_english_help_legend_and_uk_grouped_ipa_key_export_end_to_end(tmp_path: Path) -> None:
+    """Writer forwards `english_help`, `has_translation`, `has_standalone_ipa`, and `ipa_variants` to legend and IPA key."""
+    from linguary.adapters.epub.writer import _XML_LANG
+    from linguary.application.layout.ipa_reference import IPA_GROUP_LABELS, IPA_REFERENCE
+
+    uk_subset = tuple(
+        item
+        for item in IPA_REFERENCE
+        if item.symbol in {"ɪ", "i", "ɒ", "iː", "əʊ", "tʃ", "ˈ"}
+    )
+    path = _export(
+        tmp_path,
+        "english-help-uk",
+        ipa_key=uk_subset,
+        has_translation=False,
+        has_notes=True,
+        has_ipa=True,
+        has_standalone_ipa=True,
+        english_help=True,
+        ipa_variants=frozenset({"uk"}),
+    )
+    legend_root = _document(path, "legend.xhtml")
+    assert [node for node in elements(legend_root, "p") if node.get("class") == "lg-tr"] == []
+    en_notes = [
+        node
+        for node in elements(legend_root, "p")
+        if node.get("lang") == "en"
+        and node.get(_XML_LANG) == "en"
+        and node.get("class") != "lg-src"
+    ]
+    assert "".join(en_notes[0].itertext()) == "weak, soft, hard to see"
+    ipa_refs = [
+        span
+        for span in elements(legend_root, "span")
+        if {"lg-example-ref", "lg-example-ref-ipa"} <= set((span.get("class") or "").split())
+    ]
+    assert len(ipa_refs) == 1
+    assert "".join(ipa_refs[0].itertext()) == "a"
+
+    ipa_root = _document(path, "ipa-key.xhtml")
+    group_rows = [row for row in elements(ipa_root, "tr") if row.get("class") == "lg-key-group"]
+    assert ["".join(row.itertext()) for row in group_rows] == [
+        label for _, label in IPA_GROUP_LABELS
+    ]
+    ipa_text = "".join(ipa_root.itertext())
+    assert "буква r на конце слова и перед согласными обычно не произносится" in ipa_text
+    assert "в US" not in ipa_text
+    assert "(UK)" not in ipa_text
     assert verify_exported_epub(path, expected_spine=spine_hrefs(path)) == ()
 
 
@@ -311,6 +362,8 @@ def _export(
     has_notes: bool = False,
     has_ipa: bool = True,
     has_standalone_ipa: bool = True,
+    english_help: bool = False,
+    ipa_variants: frozenset[str] = frozenset(),
 ) -> Path:
     """Import a small book and export it with an explicit layout."""
     source = build_epub(
@@ -451,7 +504,9 @@ def _export(
             False,
             False,
             feature_sections,
+            ipa_variants=ipa_variants,
             has_standalone_ipa=has_standalone_ipa,
+            english_help=english_help,
         ),
     )
     target = tmp_path / f"{name}.epub"
