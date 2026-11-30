@@ -151,6 +151,17 @@ _OVERSIZED_BLOCK_CHARS = 8_000
 #: Class and `epub:type` markers indicating verse lines or stanzas.
 _VERSE_MARKERS = frozenset({"l", "line", "verse", "poem", "stanza", "linegroup"})
 
+#: Narrow set of CSS class tokens indicating centered layout (front matter / titles / dedications).
+_CENTER_ALIGN_CLASSES = frozenset(
+    {"center", "centred", "centered", "titlepage", "halftitle", "dedication"}
+)
+
+#: Inline CSS `text-align` declaration extractor.
+_TEXT_ALIGN_STYLE_RE = re.compile(
+    r"(?:^|;)\s*text-align\s*:\s*([a-z-]+)\s*(?:!important\s*)?(?:;|$)",
+    re.IGNORECASE,
+)
+
 #: Markers indicating page breaks and print original page numbers.
 _PAGE_BREAK_MARKERS = frozenset({"pagebreak", "pageno", "page-break", "pagenum"})
 
@@ -823,6 +834,7 @@ class _SectionBuilder:
             content=content,
             support_status=block_support_status(block_type),
             context=context,
+            container=container,
         )
 
     def _add_block(
@@ -834,6 +846,7 @@ class _SectionBuilder:
         content: InlineContent,
         support_status: SupportStatus,
         context: _BlockContext,
+        container: etree._Element | None = None,
     ) -> DocumentBlock:
         """Adds a block to the section and returns it: it may become the parent of nested blocks."""
         element_id = element.get("id") if element is not None else None
@@ -851,7 +864,13 @@ class _SectionBuilder:
             support_status=support_status,
             inline_annotations=content.annotations,
             parent_id=context.parent_id,
-            attributes=self._attributes(element, content=content, element_id=element_id),
+            attributes=self._attributes(
+                element,
+                content=content,
+                element_id=element_id,
+                block_type=type,
+                container=container,
+            ),
             segments=_import_segments(type, content),
         )
         self.blocks.append(block)
@@ -884,6 +903,8 @@ class _SectionBuilder:
         *,
         content: InlineContent,
         element_id: str | None,
+        block_type: BlockType,
+        container: etree._Element | None = None,
     ) -> dict[str, str]:
         """Auxiliary block attributes that do not affect its text."""
         attributes: dict[str, str] = {}
@@ -896,6 +917,8 @@ class _SectionBuilder:
             attributes["anchor_ids"] = " ".join(anchors)
         if element is not None and local_name(element) in _IMAGE_TAGS:
             attributes.update(self._image_attributes(element))
+        if _is_centered(element, container=container, block_type=block_type):
+            attributes["align"] = "center"
         return attributes
 
     def _image_attributes(self, element: etree._Element) -> dict[str, str]:
@@ -1115,6 +1138,51 @@ def _markers(element: etree._Element) -> frozenset[str]:
         if value:
             tokens.update(value.split())
     return frozenset(tokens)
+
+
+def _explicit_text_align(element: etree._Element) -> str | None:
+    """Return the last declared `text-align` value in an element's inline `style`, if any."""
+    style = element.get("style")
+    if not style:
+        return None
+    matches = _TEXT_ALIGN_STYLE_RE.findall(style)
+    return matches[-1].lower() if matches else None
+
+
+def _has_center_class(element: etree._Element, *, block_type: BlockType) -> bool:
+    """Whether `element` carries a narrow centered-layout CSS class token."""
+    raw = element.get("class")
+    if not raw:
+        return False
+    allowed = (
+        _CENTER_ALIGN_CLASSES | {"title"}
+        if block_type is BlockType.HEADING
+        else _CENTER_ALIGN_CLASSES
+    )
+    return any(token.lower() in allowed for token in raw.split())
+
+
+def _is_centered(
+    element: etree._Element | None,
+    *,
+    container: etree._Element | None,
+    block_type: BlockType,
+) -> bool:
+    """Whether the block element or its immediate container requests centered alignment."""
+    if element is not None:
+        own_align = _explicit_text_align(element)
+        if own_align is not None:
+            return own_align == "center"
+        if _has_center_class(element, block_type=block_type):
+            return True
+        ancestor = element.getparent()
+    else:
+        ancestor = container
+    if ancestor is None:
+        return False
+    return _explicit_text_align(ancestor) == "center" or _has_center_class(
+        ancestor, block_type=block_type
+    )
 
 
 def _structural_path(element: etree._Element) -> str:
