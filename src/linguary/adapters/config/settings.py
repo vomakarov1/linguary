@@ -12,6 +12,7 @@ repository; overrides made via the web interface are persisted in SQLite within 
 
 from __future__ import annotations
 
+import math
 from base64 import b64encode
 from dataclasses import dataclass, field
 from typing import Literal
@@ -178,6 +179,8 @@ class LLMSettings:
     max_fragment_blocks: int | None = None
     max_unit_blocks: int = DEFAULT_MAX_UNIT_BLOCKS
     max_unit_source_chars: int = DEFAULT_MAX_UNIT_SOURCE_CHARS
+    scene_boundary_min_fill: float = 0.4
+    read_as_is_block_weight: float = 1.0
     max_correction_request_bytes: int = DEFAULT_CORRECTION_MAX_REQUEST_BYTES
     requests_per_minute: int | None = None
     debug_llm_payloads: bool = False
@@ -233,6 +236,18 @@ class LLMSettings:
             raise SettingsError("предел числа блоков в группе должен быть положительным целым числом")
         if self.max_unit_source_chars < 1:
             raise SettingsError("размер группы блоков должен быть положительным")
+        for name in ("scene_boundary_min_fill", "read_as_is_block_weight"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int | float)
+                or not math.isfinite(value)
+                or not (0.0 < value <= 1.0)
+            ):
+                raise SettingsError(
+                    f"настройка {name} должна быть конечным числом в диапазоне (0, 1]"
+                )
+            object.__setattr__(self, name, float(value))
         if (
             isinstance(self.max_correction_request_bytes, bool)
             or not isinstance(self.max_correction_request_bytes, int)
@@ -358,6 +373,7 @@ class CheckSettings:
     sequential_analysis: bool = True
     correction_mode: Literal["full", "flagged_only", "off"] = "full"
     extract_scene_visual_facts: bool = False
+    compact_pronunciation_candidates: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.auto_approve_glossary, bool):
@@ -378,6 +394,8 @@ class CheckSettings:
         object.__setattr__(self, "correction_mode", normalized_correction_mode)
         if not isinstance(self.extract_scene_visual_facts, bool):
             raise SettingsError("extract_scene_visual_facts должен быть булевым значением")
+        if not isinstance(self.compact_pronunciation_candidates, bool):
+            raise SettingsError("compact_pronunciation_candidates должен быть булевым значением")
         for name in ("glossary_confidence_threshold", "target_language_min_share"):
             value: float = getattr(self, name)
             if not 0.0 <= value <= 1.0:
