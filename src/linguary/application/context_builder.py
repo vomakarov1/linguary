@@ -843,8 +843,9 @@ class ContextBuilder:
             dynamic_notes.append('Это служебный раздел: верни scenes=[].')
         if fragment is not None and fragment_count > 1:
             dynamic_notes.append(
-                'Заполняй context_facts (speaker, pronoun_referent) равномерно с первого '
-                'до последнего диалогового блока текущего фрагмента, не пропуская начало нового фрагмента.'
+                'Заполняй context_facts (speaker, pronoun_referent) для неатрибутированных/местоименных '
+                'реплик и неоднозначных местоимений равномерно с первого до последнего диалогового '
+                'блока текущего фрагмента, не пропуская начало нового фрагмента.'
             )
         if fragment is not None and findings is not None:
             dynamic_notes.append(
