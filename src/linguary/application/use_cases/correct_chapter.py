@@ -2,7 +2,7 @@
 
 import asyncio
 from bisect import bisect_left
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import copy
 from dataclasses import asdict, dataclass, replace
 import difflib
@@ -45,7 +45,12 @@ from linguary.application.llm_dto import (
     TranslationResultResponse,
 )
 from linguary.application.llm_rejections import finalize_response, record_rejection
-from linguary.application.ports.llm import LLMContextCapacityError, LLMRequest, LLMResponseFormatError
+from linguary.application.ports.llm import (
+    LLMContextCapacityError,
+    LLMRequest,
+    LLMRequestTooLargeError,
+    LLMResponseFormatError,
+)
 from linguary.application.reader_text import ReaderTextPolicy, source_quote_fragments
 from linguary.application.recovery import RecoveryError
 from linguary.application.retry_policy import (
@@ -361,98 +366,233 @@ def _request_input_json(
     )
 
 
-_CORRECTION_FIXED_OVERHEAD_BYTES = 22_000  # instructions + JSON schema + filtered glossary + compact scenes
+# Calibrated wire-envelope overhead constants (JSON schema + request wrapper + provider metadata,
+# measured against serialize_request(..., include_openrouter_provider=True) + ~1.4-1.7 KB margin).
+_PROPOSE_V2_WIRE_ENVELOPE_BYTES = 6_000
+_PROPOSE_V1_WIRE_ENVELOPE_BYTES = 4_500
+_REVIEW_WIRE_ENVELOPE_BYTES = 2_500
 
 
-def _serialized_utf8_bytes(value: Any) -> int:
-    if value is None:
-        return 0
-    try:
-        return len(_json(thaw(value)).encode('utf-8'))
-    except TypeError:
-        if hasattr(value, '__dataclass_fields__'):
-            return len(_json(asdict(value)).encode('utf-8'))
-        return len(str(value).encode('utf-8'))
+def _snapshot_prompt_text(snapshot: Any, attr: str) -> str:
+    value = getattr(snapshot, attr, '')
+    return value if isinstance(value, str) else ''
 
 
-def _per_block_analysis_bytes(inputs: Any) -> dict[str, int]:
-    context = getattr(inputs, 'context', None)
-    analysis = context.get('chapter_analysis') if isinstance(context, Mapping) else None
-    if not isinstance(analysis, Mapping):
-        return {}
-    alias_to_id = getattr(inputs, 'alias_to_block_id', None) or {}
-    per_block: dict[str, int] = {}
-    tp = analysis.get('treatment_plan')
-    if isinstance(tp, Mapping) and isinstance(tp.get('items'), (list, tuple)):
-        for item in tp['items']:
-            if isinstance(item, Mapping) and isinstance(item.get('block_id'), str):
-                bid = alias_to_id.get(item['block_id'], item['block_id'])
-                per_block[bid] = per_block.get(bid, 0) + _serialized_utf8_bytes(item)
-    cp = analysis.get('content_plan')
-    if isinstance(cp, Mapping):
-        if isinstance(cp.get('difficulties'), (list, tuple)):
-            for diff in cp['difficulties']:
-                if isinstance(diff, Mapping) and isinstance(diff.get('owner_block_id'), str):
-                    bid = alias_to_id.get(diff['owner_block_id'], diff['owner_block_id'])
-                    per_block[bid] = per_block.get(bid, 0) + _serialized_utf8_bytes(diff)
-        if isinstance(cp.get('context_facts'), (list, tuple)):
-            for fact in cp['context_facts']:
-                if isinstance(fact, Mapping):
-                    subj = fact.get('subject_anchor')
-                    if isinstance(subj, Mapping) and isinstance(subj.get('block_id'), str):
-                        bid = alias_to_id.get(subj['block_id'], subj['block_id'])
-                        per_block[bid] = per_block.get(bid, 0) + _serialized_utf8_bytes(fact)
-    return per_block
-
-
-def _estimate_propose_result_bytes(
-    result: Any,
-    aliases: Mapping[str, str],
-    difficulty_aliases: Mapping[str, str],
+def _wire_request_bytes(
+    input_text: str,
+    instructions: str,
+    *,
+    envelope_bytes: int,
 ) -> int:
-    if result is None:
-        return 0
-    raw = asdict(result) if hasattr(result, '__dataclass_fields__') else result
-    if isinstance(raw, Mapping):
-        return _serialized_utf8_bytes(
-            _llm_block_result(raw, aliases, difficulty_aliases=difficulty_aliases)
+    return (
+        len(json.dumps(input_text, ensure_ascii=False).encode('utf-8'))
+        + len(json.dumps(instructions, ensure_ascii=False).encode('utf-8'))
+        + envelope_bytes
+    )
+
+
+def _build_propose_input_text(
+    inputs: Any,
+    block_ids: Sequence[str],
+    *,
+    is_v2: bool,
+) -> str:
+    difficulty_aliases = _inputs_difficulty_aliases(inputs)
+    fact_aliases = _inputs_fact_aliases(inputs)
+    context = _filtered_chapter_context(inputs, block_ids)
+    aliases = getattr(inputs, 'block_aliases', {}) or {}
+    results = getattr(inputs, 'results', None) or {}
+    blocks_payload = []
+    for block_id in block_ids:
+        alias = aliases.get(block_id, block_id)
+        result = results.get(block_id)
+        current_result = (
+            _llm_block_result(
+                asdict(result) if hasattr(result, '__dataclass_fields__') else thaw(result),
+                aliases,
+                difficulty_aliases=difficulty_aliases,
+            )
+            if result is not None
+            else {}
         )
-    return _serialized_utf8_bytes(raw)
+        block_entry: dict[str, Any] = dict(
+            block_id=alias,
+            current_result=current_result,
+        )
+        warnings = getattr(result, 'warnings', None) if result is not None else None
+        if is_v2 and warnings:
+            aliased_warnings: list[str] = []
+            for w in warnings:
+                raw_msg = w.get('message') if isinstance(w, Mapping) else getattr(w, 'message', None)
+                if not isinstance(raw_msg, str) or not raw_msg.strip():
+                    continue
+                aliased_warnings.append(
+                    _alias_error_for_retry(
+                        raw_msg.strip(),
+                        aliases,
+                        difficulty_aliases,
+                        fact_aliases,
+                    )
+                )
+            deduped_warnings = list(dict.fromkeys(aliased_warnings))
+            if deduped_warnings:
+                block_entry['validator_warnings'] = deduped_warnings
+        blocks_payload.append(block_entry)
+    return _request_input_json(context, payload_key='blocks', payload_value=blocks_payload)
 
 
-def _estimate_candidate_review_bytes(
-    candidate: Any,
-    aliases: Mapping[str, str],
-    difficulty_aliases: Mapping[str, str],
-) -> int:
-    payload = getattr(candidate, 'payload', None)
-    if not isinstance(payload, Mapping):
-        return 0
-    cur_raw = payload.get('current_result')
-    prop_raw = payload.get('result')
-    cur_llm = (
-        _llm_block_result(thaw(cur_raw), aliases, difficulty_aliases=difficulty_aliases)
-        if isinstance(cur_raw, Mapping)
-        else cur_raw
+def _build_review_input_text(
+    inputs: Any,
+    candidates: Sequence[Any],
+) -> str:
+    difficulty_aliases = _inputs_difficulty_aliases(inputs)
+    allowed_block_ids = {c.block_id for c in candidates}
+    # Do NOT add referenced bN blocks into allowed_block_ids so scenes/analysis stay compact.
+    context = _filtered_chapter_context(inputs, allowed_block_ids)
+    for key in ('run_glossary', 'chapter_analysis', 'chapter_blocks'):
+        context.setdefault(key, None)
+    aliases = getattr(inputs, 'block_aliases', {}) or {}
+    alias_to_block_id = getattr(inputs, 'alias_to_block_id', None) or {
+        alias: bid for bid, alias in aliases.items()
+    }
+    section = getattr(inputs, 'section', None)
+    ordered_blocks = (
+        section.ordered_blocks
+        if section is not None and hasattr(section, 'ordered_blocks')
+        else getattr(inputs, 'blocks', ())
     )
-    prop_llm = (
-        _llm_block_result(thaw(prop_raw), aliases, difficulty_aliases=difficulty_aliases)
-        if isinstance(prop_raw, Mapping)
-        else prop_raw
-    )
-    changes = (
-        _candidate_changes(cur_llm, prop_llm)
-        if isinstance(cur_llm, Mapping) and isinstance(prop_llm, Mapping)
-        else ()
-    )
-    proposal = payload.get('proposal')
-    issues = proposal.get('issues') if isinstance(proposal, Mapping) else ()
-    return _serialized_utf8_bytes(
-        {
-            'current_result': cur_llm,
-            'changes': changes,
-            'issues': issues,
+    ordered_ids = [b.id for b in ordered_blocks if hasattr(b, 'id')]
+    blocks_by_id = {b.id: b for b in ordered_blocks if hasattr(b, 'id')}
+    block_order = {bid: idx for idx, bid in enumerate(ordered_ids)}
+
+    neighbor_block_ids: set[str] = set()
+    for idx, bid in enumerate(ordered_ids):
+        if bid in allowed_block_ids:
+            for n_idx in range(max(0, idx - 2), min(len(ordered_ids), idx + 3)):
+                neighbor_bid = ordered_ids[n_idx]
+                if neighbor_bid not in allowed_block_ids:
+                    neighbor_block_ids.add(neighbor_bid)
+
+    referenced_ids = _referenced_block_ids(candidates, alias_to_block_id) - allowed_block_ids
+    if referenced_ids and isinstance(context.get('chapter_blocks'), (list, tuple)):
+        existing_blocks = list(context['chapter_blocks'])
+        existing_aliases = {
+            cb.get('block_id')
+            for cb in existing_blocks
+            if isinstance(cb, Mapping)
         }
+        for ref_bid in referenced_ids:
+            ref_alias = aliases.get(ref_bid, ref_bid)
+            if ref_alias not in existing_aliases and ref_bid in blocks_by_id:
+                existing_blocks.append({'block_id': ref_alias, 'text': blocks_by_id[ref_bid].text})
+                existing_aliases.add(ref_alias)
+        existing_blocks.sort(
+            key=lambda cb: (
+                block_order.get(
+                    alias_to_block_id.get(cb.get('block_id', ''), cb.get('block_id', '')),
+                    len(ordered_ids),
+                )
+                if isinstance(cb, Mapping)
+                else len(ordered_ids)
+            )
+        )
+        context['chapter_blocks'] = existing_blocks
+
+    results_map = getattr(inputs, 'results', None) or {}
+    neighbor_translations: dict[str, str] = {}
+    for bid in sorted(
+        neighbor_block_ids | referenced_ids,
+        key=lambda item_id: block_order.get(item_id, len(ordered_ids)),
+    ):
+        tr_text = _block_translation_text(results_map.get(bid))
+        if tr_text is not None:
+            neighbor_translations[aliases.get(bid, bid)] = tr_text
+    context['neighbor_translations'] = neighbor_translations
+
+    candidates_payload = []
+    for idx, c in enumerate(candidates, start=1):
+        payload = getattr(c, 'payload', None) or {}
+        cur_raw = payload.get('current_result')
+        prop_raw = payload.get('result')
+        current_llm = (
+            _llm_block_result(
+                thaw(cur_raw),
+                aliases,
+                difficulty_aliases=difficulty_aliases,
+            )
+            if isinstance(cur_raw, Mapping)
+            else cur_raw
+        )
+        proposed_llm = (
+            _llm_block_result(
+                thaw(prop_raw),
+                aliases,
+                difficulty_aliases=difficulty_aliases,
+            )
+            if isinstance(prop_raw, Mapping)
+            else prop_raw
+        )
+        changes = (
+            _candidate_changes(current_llm, proposed_llm)
+            if isinstance(current_llm, Mapping) and isinstance(proposed_llm, Mapping)
+            else ()
+        )
+        proposal = payload.get('proposal')
+        issues = thaw(proposal.get('issues', ())) if isinstance(proposal, Mapping) else ()
+        candidates_payload.append(
+            dict(
+                candidate_id=f'c{idx}',
+                block_id=aliases.get(c.block_id, c.block_id),
+                current_result=current_llm,
+                changes=changes,
+                issues=issues,
+            )
+        )
+    return _request_input_json(context, payload_key='candidates', payload_value=candidates_payload)
+
+
+def _measure_propose_request_bytes(
+    inputs: Any,
+    block_ids: Sequence[str],
+    *,
+    instructions: str = '',
+    is_v2: bool = True,
+) -> int:
+    input_text = _build_propose_input_text(inputs, block_ids, is_v2=is_v2)
+    envelope = _PROPOSE_V2_WIRE_ENVELOPE_BYTES if is_v2 else _PROPOSE_V1_WIRE_ENVELOPE_BYTES
+    return _wire_request_bytes(input_text, instructions, envelope_bytes=envelope)
+
+
+def _measure_review_request_bytes(
+    inputs: Any,
+    block_ids: Sequence[str],
+    candidates_by_block: Mapping[str, Any],
+    *,
+    instructions: str = '',
+) -> int:
+    candidates = tuple(
+        candidates_by_block[bid] for bid in block_ids if bid in candidates_by_block
+    )
+    input_text = _build_review_input_text(inputs, candidates)
+    return _wire_request_bytes(
+        input_text,
+        instructions,
+        envelope_bytes=_REVIEW_WIRE_ENVELOPE_BYTES,
+    )
+
+
+def _fit_chunk_to_byte_budget(
+    chunk: tuple[str, ...],
+    *,
+    byte_limit: int,
+    measure: Callable[[Sequence[str]], int],
+) -> list[tuple[str, ...]]:
+    if len(chunk) <= 1 or measure(chunk) <= byte_limit:
+        return [chunk]
+    mid = len(chunk) // 2
+    return (
+        _fit_chunk_to_byte_budget(chunk[:mid], byte_limit=byte_limit, measure=measure)
+        + _fit_chunk_to_byte_budget(chunk[mid:], byte_limit=byte_limit, measure=measure)
     )
 
 
@@ -463,6 +603,7 @@ def _chunk_correction_blocks(
     *,
     max_request_bytes: int | None = None,
     candidates_by_block: Mapping[str, Any] | None = None,
+    measure_bytes: Callable[[Sequence[str]], int] | None = None,
 ) -> tuple[tuple[str, ...], ...]:
     ordered = tuple(block_ids)
     if not ordered:
@@ -470,7 +611,13 @@ def _chunk_correction_blocks(
     blocks = getattr(inputs, 'blocks', None)
     char_limit = max_chars if (max_chars is not None and max_chars > 1) else None
     byte_limit = max_request_bytes if (max_request_bytes is not None and max_request_bytes > 0) else None
-    if not blocks or (char_limit is None and byte_limit is None):
+    if char_limit is None and byte_limit is None:
+        return (ordered,)
+    if not blocks:
+        if byte_limit is not None and measure_bytes is not None:
+            return tuple(
+                _fit_chunk_to_byte_budget(ordered, byte_limit=byte_limit, measure=measure_bytes)
+            )
         return (ordered,)
     blocks_by_id = {
         block.id: block
@@ -478,51 +625,79 @@ def _chunk_correction_blocks(
         if hasattr(block, 'id') and hasattr(block, 'text')
     }
     if not blocks_by_id:
+        if byte_limit is not None and measure_bytes is not None:
+            return tuple(
+                _fit_chunk_to_byte_budget(ordered, byte_limit=byte_limit, measure=measure_bytes)
+            )
         return (ordered,)
 
-    per_block_analysis = _per_block_analysis_bytes(inputs) if byte_limit is not None else {}
-    results = (getattr(inputs, 'results', None) or {}) if byte_limit is not None else {}
-    aliases = (getattr(inputs, 'block_aliases', None) or {}) if byte_limit is not None else {}
-    difficulty_aliases = _inputs_difficulty_aliases(inputs) if byte_limit is not None else {}
+    if char_limit is not None:
+        char_chunks: list[tuple[str, ...]] = []
+        current: list[str] = []
+        current_chars = 0
+        for block_id in ordered:
+            block = blocks_by_id.get(block_id)
+            block_len = len(block.text) if block is not None else 0
+            if current and current_chars + block_len > char_limit:
+                char_chunks.append(tuple(current))
+                current = []
+                current_chars = 0
+            current.append(block_id)
+            current_chars += block_len
+        if current:
+            char_chunks.append(tuple(current))
+    else:
+        char_chunks = [ordered]
 
-    def _estimate_block_bytes(bid: str) -> int:
-        block = blocks_by_id.get(bid)
-        text_bytes = len(block.text.encode('utf-8')) if block is not None else 0
-        analysis_bytes = per_block_analysis.get(bid, 0)
-        if candidates_by_block is not None and bid in candidates_by_block:
-            cand_bytes = _estimate_candidate_review_bytes(
-                candidates_by_block[bid], aliases, difficulty_aliases
-            )
-            return text_bytes * 2 + cand_bytes + analysis_bytes + 384
-        res_bytes = _estimate_propose_result_bytes(
-            results.get(bid), aliases, difficulty_aliases
-        )
-        return text_bytes * 2 + res_bytes + analysis_bytes + 256
+    if byte_limit is None:
+        return tuple(char_chunks)
 
-    chunks: list[list[str]] = []
-    current: list[str] = []
-    current_chars = 0
-    current_bytes = 0
-    for block_id in ordered:
-        block = blocks_by_id.get(block_id)
-        block_len = len(block.text) if block is not None else 0
-        block_bytes = _estimate_block_bytes(block_id) if byte_limit is not None else 0
-        exceeds_chars = char_limit is not None and current_chars + block_len > char_limit
-        exceeds_bytes = (
-            byte_limit is not None
-            and _CORRECTION_FIXED_OVERHEAD_BYTES + current_bytes + block_bytes > byte_limit
+    if measure_bytes is not None:
+        effective_measure = measure_bytes
+    else:
+        snapshot = getattr(inputs, 'snapshot', None)
+        if candidates_by_block is not None:
+            raw_review_prompt = getattr(snapshot, 'review_prompt', '')
+            review_instructions = raw_review_prompt if isinstance(raw_review_prompt, str) else ''
+
+            def effective_measure(
+                chunk: Sequence[str],
+                *,
+                _inputs: Any = inputs,
+                _cands: Mapping[str, Any] = candidates_by_block,
+                _instr: str = review_instructions,
+            ) -> int:
+                return _measure_review_request_bytes(
+                    _inputs,
+                    chunk,
+                    _cands,
+                    instructions=_instr,
+                )
+        else:
+            raw_prompt = getattr(snapshot, 'prompt', '')
+            propose_instructions = raw_prompt if isinstance(raw_prompt, str) else ''
+            is_v2 = isinstance(snapshot, CorrectionSnapshotV2) or hasattr(snapshot, 'review_prompt')
+
+            def effective_measure(
+                chunk: Sequence[str],
+                *,
+                _inputs: Any = inputs,
+                _instr: str = propose_instructions,
+                _is_v2: bool = is_v2,
+            ) -> int:
+                return _measure_propose_request_bytes(
+                    _inputs,
+                    chunk,
+                    instructions=_instr,
+                    is_v2=_is_v2,
+                )
+
+    fitted: list[tuple[str, ...]] = []
+    for chunk in char_chunks:
+        fitted.extend(
+            _fit_chunk_to_byte_budget(chunk, byte_limit=byte_limit, measure=effective_measure)
         )
-        if current and (exceeds_chars or exceeds_bytes):
-            chunks.append(current)
-            current = []
-            current_chars = 0
-            current_bytes = 0
-        current.append(block_id)
-        current_chars += block_len
-        current_bytes += block_bytes
-    if current:
-        chunks.append(current)
-    return tuple(tuple(chunk) for chunk in chunks)
+    return tuple(fitted)
 
 
 def _needs_plan_id_alias(raw_id: Any, prefix: str) -> bool:
@@ -1511,53 +1686,23 @@ class CorrectChapter:
         return inputs, task, payload
 
     def _request(self, inputs, task, block_ids):
-        difficulty_aliases = _inputs_difficulty_aliases(inputs)
-        fact_aliases = _inputs_fact_aliases(inputs)
-        context = _filtered_chapter_context(inputs, block_ids)
         aliases = getattr(inputs, 'block_aliases', {})
         is_v2 = isinstance(self.snapshot, CorrectionSnapshotV2)
-        blocks_payload = []
-        for block_id in block_ids:
-            alias = aliases.get(block_id, block_id)
-            result = inputs.results.get(block_id)
-            current_result = (
-                _llm_block_result(
-                    asdict(result),
-                    aliases,
-                    difficulty_aliases=difficulty_aliases,
-                )
-                if result is not None
-                else {}
-            )
-            block_entry: dict[str, Any] = dict(
-                block_id=alias,
-                current_result=current_result,
-            )
-            warnings = getattr(result, 'warnings', None) if result is not None else None
-            if is_v2 and warnings:
-                aliased_warnings: list[str] = []
-                for w in warnings:
-                    raw_msg = w.get('message') if isinstance(w, Mapping) else getattr(w, 'message', None)
-                    if not isinstance(raw_msg, str) or not raw_msg.strip():
-                        continue
-                    aliased_warnings.append(
-                        _alias_error_for_retry(
-                            raw_msg.strip(),
-                            aliases,
-                            difficulty_aliases,
-                            fact_aliases,
-                        )
-                    )
-                deduped_warnings = list(dict.fromkeys(aliased_warnings))
-                if deduped_warnings:
-                    block_entry['validator_warnings'] = deduped_warnings
-            blocks_payload.append(block_entry)
         block_aliases = tuple((aliases[b], b) for b in block_ids if b in aliases)
+        max_request_bytes = (
+            self._max_request_bytes
+            if (
+                self._max_request_bytes is not None
+                and self._max_request_bytes > 0
+                and len(block_ids) > 1
+            )
+            else None
+        )
         request = LLMRequest.for_chapter_correction(
             instructions=self.snapshot.prompt,
-            input_text=_request_input_json(context, payload_key='blocks', payload_value=blocks_payload),
+            input_text=_build_propose_input_text(inputs, block_ids, is_v2=is_v2),
             ordered_block_ids=block_ids,
-            contract_version=2 if isinstance(self.snapshot, CorrectionSnapshotV2) else 1,
+            contract_version=2 if is_v2 else 1,
             block_aliases=block_aliases,
         ).with_logging(
             book_id=task.book_id,
@@ -1567,7 +1712,11 @@ class CorrectChapter:
             ordered_block_ids=block_ids,
             run_id=inputs.run.id,
         )
-        return replace(request, max_completion_tokens=self.snapshot.parameters['max_output_tokens'])
+        return replace(
+            request,
+            max_completion_tokens=self.snapshot.parameters['max_output_tokens'],
+            max_request_bytes=max_request_bytes,
+        )
 
     async def __call__(self, command):
         checked = 0
@@ -1582,7 +1731,20 @@ class CorrectChapter:
             if not missing:
                 return CorrectChapterResult(command.section_id, inputs.run.id, checked)
             max_chars = getattr(self.snapshot, 'parameters', {}).get('max_unit_source_chars')
-            for chunk in _chunk_correction_blocks(missing, inputs, max_chars):
+            is_v2 = isinstance(self.snapshot, CorrectionSnapshotV2)
+            propose_prompt = _snapshot_prompt_text(self.snapshot, 'prompt')
+            for chunk in _chunk_correction_blocks(
+                missing,
+                inputs,
+                max_chars,
+                max_request_bytes=self._max_request_bytes,
+                measure_bytes=lambda c, _inputs=inputs, _is_v2=is_v2, _prompt=propose_prompt: _measure_propose_request_bytes(
+                    _inputs,
+                    c,
+                    instructions=_prompt,
+                    is_v2=_is_v2,
+                ),
+            ):
                 checked += await self._group(command, chunk)
 
     async def _group(self, command, block_ids):
@@ -1694,8 +1856,10 @@ class CorrectChapter:
                               for b in block_ids))
                     finalize_response(self.uow, response, 'accepted', transaction=tx)
                 return len(block_ids)
-            except LLMContextCapacityError:
+            except (LLMContextCapacityError, LLMRequestTooLargeError) as error:
                 if len(block_ids) == 1:
+                    if isinstance(error, LLMRequestTooLargeError):
+                        raise
                     raise LLMContextCapacityError('целый блок с обязательным контекстом исправления не помещается') from None
                 middle = len(block_ids) // 2
                 return (await self._group(command, block_ids[:middle])
@@ -2266,12 +2430,19 @@ class CorrectChapterV2(CorrectChapter):
                     if cand.block_id not in by_block:
                         by_block[cand.block_id] = cand.candidate_id
                         candidates_by_block[cand.block_id] = cand
+                review_prompt = _snapshot_prompt_text(self.snapshot, 'review_prompt')
                 chunks = _chunk_correction_blocks(
                     tuple(by_block),
                     inputs,
                     max_chars,
                     max_request_bytes=self._max_request_bytes,
                     candidates_by_block=candidates_by_block,
+                    measure_bytes=lambda c, _inputs=inputs, _cands=candidates_by_block, _prompt=review_prompt: _measure_review_request_bytes(
+                        _inputs,
+                        c,
+                        _cands,
+                        instructions=_prompt,
+                    ),
                 )
                 if len(chunks) > 1 and self._max_concurrent_chunks > 1:
                     ordered_ids = _review_ordered_block_ids(inputs)
@@ -2360,23 +2531,38 @@ class CorrectChapterV2(CorrectChapter):
                             command, tuple(by_block[b] for b in chunk)
                         )
             elif missing:
+                propose_prompt = _snapshot_prompt_text(self.snapshot, 'prompt')
                 chunks = _chunk_correction_blocks(
                     missing,
                     inputs,
                     max_chars,
                     max_request_bytes=self._max_request_bytes,
+                    measure_bytes=lambda c, _inputs=inputs, _prompt=propose_prompt: _measure_propose_request_bytes(
+                        _inputs,
+                        c,
+                        instructions=_prompt,
+                        is_v2=True,
+                    ),
                 )
-                if len(chunks) > 1 and self._max_concurrent_chunks > 1:
-                    sem = asyncio.Semaphore(self._max_concurrent_chunks)
-
+                sem = (
+                    asyncio.Semaphore(self._max_concurrent_chunks)
+                    if self._max_concurrent_chunks > 1
+                    else None
+                )
+                pass_semaphore = sem is not None and _accepts_keyword(self._propose_group, 'semaphore')
+                if len(chunks) > 1 and sem is not None:
                     async def _run_propose(
                         chunk: tuple[str, ...],
                         *,
                         semaphore: asyncio.Semaphore = sem,
+                        use_semaphore: bool = pass_semaphore,
                     ) -> tuple[int, Exception | None]:
                         try:
-                            async with semaphore:
-                                return await self._propose_group(command, chunk), None
+                            if use_semaphore:
+                                return await self._propose_group(
+                                    command, chunk, semaphore=semaphore
+                                ), None
+                            return await self._propose_group(command, chunk), None
                         except Exception as error:
                             return 0, error
 
@@ -2405,7 +2591,10 @@ class CorrectChapterV2(CorrectChapter):
                     checked += sum(count for count, _ in outcomes)
                 else:
                     for chunk in chunks:
-                        checked += await self._propose_group(command, chunk)
+                        if pass_semaphore:
+                            checked += await self._propose_group(command, chunk, semaphore=sem)
+                        else:
+                            checked += await self._propose_group(command, chunk)
             else:
                 return CorrectChapterResult(command.section_id, inputs.run.id, checked)
 
@@ -2502,7 +2691,46 @@ class CorrectChapterV2(CorrectChapter):
             if attempt is not None and attempt.state == 'validated':
                 tx.work.transition_attempt(attempt.id, 'rejected', expected_state='validated')
 
-    async def _propose_group(self, command, block_ids):
+    async def _split_propose_group(
+        self,
+        command,
+        block_ids: tuple[str, ...],
+        *,
+        semaphore: asyncio.Semaphore | None,
+    ) -> int:
+        middle = len(block_ids) // 2
+        left_ids = block_ids[:middle]
+        right_ids = block_ids[middle:]
+        if self._max_concurrent_chunks > 1:
+            left_task = asyncio.create_task(
+                self._propose_group(command, left_ids, semaphore=semaphore)
+            )
+            right_task = asyncio.create_task(
+                self._propose_group(command, right_ids, semaphore=semaphore)
+            )
+            try:
+                left, right = await asyncio.gather(left_task, right_task)
+            except BaseException:
+                for t in (left_task, right_task):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(left_task, right_task, return_exceptions=True)
+                raise
+            return left + right
+        return (
+            await self._propose_group(command, left_ids, semaphore=semaphore)
+            + await self._propose_group(command, right_ids, semaphore=semaphore)
+        )
+
+    async def _propose_group(
+        self,
+        command,
+        block_ids,
+        *,
+        semaphore: asyncio.Semaphore | None = None,
+    ):
+        if semaphore is None and self._max_concurrent_chunks > 1:
+            semaphore = asyncio.Semaphore(self._max_concurrent_chunks)
         repair_turns = ()
         repair_instructions = ()
         for ordinal in range(1, self.retry.max_attempts + 1):
@@ -2521,7 +2749,11 @@ class CorrectChapterV2(CorrectChapter):
                 expected = inputs.manifest
             batch_expectation = _batch_expectation(inputs, block_ids)
             try:
-                response = await self.client.generate(request)
+                if semaphore is not None:
+                    async with semaphore:
+                        response = await self.client.generate(request)
+                else:
+                    response = await self.client.generate(request)
                 if (response.truncated or not isinstance(response.payload, ChapterCorrectionV2Response)
                         or response.call_context != context):
                     raise LLMResponseFormatError(
@@ -2619,18 +2851,18 @@ class CorrectChapterV2(CorrectChapter):
                                 current.checksums[b], attempt.id, 'unchanged') for b in unchanged))
                     finalize_response(self.uow, response, 'accepted', transaction=tx)
                 return len(block_ids) - sum(1 for c in candidates if c.state == 'awaiting_review')
-            except LLMContextCapacityError:
+            except (LLMContextCapacityError, LLMRequestTooLargeError) as error:
                 if len(block_ids) == 1:
+                    if isinstance(error, LLMRequestTooLargeError):
+                        raise
                     raise LLMContextCapacityError('блок с контекстом предложения не помещается') from None
-                middle = len(block_ids) // 2
-                return await self._propose_group(command, block_ids[:middle]) + await self._propose_group(command, block_ids[middle:])
+                return await self._split_propose_group(command, block_ids, semaphore=semaphore)
             except Exception as error:
                 self._reject(response, context, error)
                 if isinstance(error, RecoveryError):
                     raise
                 if isinstance(error, LLMResponseFormatError) and error.truncated and len(block_ids) > 1:
-                    middle = len(block_ids) // 2
-                    return await self._propose_group(command, block_ids[:middle]) + await self._propose_group(command, block_ids[middle:])
+                    return await self._split_propose_group(command, block_ids, semaphore=semaphore)
                 retry_error = _with_batch_expectation(error, batch_expectation)
                 aliased_error = _alias_error_for_retry(
                     retry_error,
@@ -2654,94 +2886,18 @@ class CorrectChapterV2(CorrectChapter):
         raise ResultValidationError('исчерпаны попытки предложения исправления')
 
     def _review_request(self, inputs, task, candidates):
-        difficulty_aliases = _inputs_difficulty_aliases(inputs)
-        allowed_block_ids = {c.block_id for c in candidates}
-        # Do NOT add referenced bN blocks into allowed_block_ids so scenes/analysis stay compact.
-        context = _filtered_chapter_context(inputs, allowed_block_ids)
-        for key in ('run_glossary', 'chapter_analysis', 'chapter_blocks'):
-            context.setdefault(key, None)
-        aliases = getattr(inputs, 'block_aliases', {}) or {}
-        alias_to_block_id = getattr(inputs, 'alias_to_block_id', None) or {
-            alias: bid for bid, alias in aliases.items()
-        }
-        section = getattr(inputs, 'section', None)
-        ordered_blocks = (
-            section.ordered_blocks
-            if section is not None and hasattr(section, 'ordered_blocks')
-            else getattr(inputs, 'blocks', ())
+        max_request_bytes = (
+            self._max_request_bytes
+            if (
+                self._max_request_bytes is not None
+                and self._max_request_bytes > 0
+                and len(candidates) > 1
+            )
+            else None
         )
-        ordered_ids = [b.id for b in ordered_blocks if hasattr(b, 'id')]
-        blocks_by_id = {b.id: b for b in ordered_blocks if hasattr(b, 'id')}
-        block_order = {bid: idx for idx, bid in enumerate(ordered_ids)}
-
-        neighbor_block_ids: set[str] = set()
-        for idx, bid in enumerate(ordered_ids):
-            if bid in allowed_block_ids:
-                for n_idx in range(max(0, idx - 2), min(len(ordered_ids), idx + 3)):
-                    neighbor_bid = ordered_ids[n_idx]
-                    if neighbor_bid not in allowed_block_ids:
-                        neighbor_block_ids.add(neighbor_bid)
-
-        referenced_ids = _referenced_block_ids(candidates, alias_to_block_id) - allowed_block_ids
-        if referenced_ids and isinstance(context.get('chapter_blocks'), (list, tuple)):
-            existing_blocks = list(context['chapter_blocks'])
-            existing_aliases = {
-                cb.get('block_id')
-                for cb in existing_blocks
-                if isinstance(cb, Mapping)
-            }
-            for ref_bid in referenced_ids:
-                ref_alias = aliases.get(ref_bid, ref_bid)
-                if ref_alias not in existing_aliases and ref_bid in blocks_by_id:
-                    existing_blocks.append({'block_id': ref_alias, 'text': blocks_by_id[ref_bid].text})
-                    existing_aliases.add(ref_alias)
-            existing_blocks.sort(
-                key=lambda cb: (
-                    block_order.get(
-                        alias_to_block_id.get(cb.get('block_id', ''), cb.get('block_id', '')),
-                        len(ordered_ids),
-                    )
-                    if isinstance(cb, Mapping)
-                    else len(ordered_ids)
-                )
-            )
-            context['chapter_blocks'] = existing_blocks
-
-        results_map = getattr(inputs, 'results', None) or {}
-        neighbor_translations: dict[str, str] = {}
-        for bid in sorted(
-            neighbor_block_ids | referenced_ids,
-            key=lambda item_id: block_order.get(item_id, len(ordered_ids)),
-        ):
-            tr_text = _block_translation_text(results_map.get(bid))
-            if tr_text is not None:
-                neighbor_translations[aliases.get(bid, bid)] = tr_text
-        context['neighbor_translations'] = neighbor_translations
-
-        candidates_payload = []
-        for idx, c in enumerate(candidates, start=1):
-            current_llm = _llm_block_result(
-                thaw(c.payload['current_result']),
-                aliases,
-                difficulty_aliases=difficulty_aliases,
-            )
-            proposed_llm = _llm_block_result(
-                thaw(c.payload['result']),
-                aliases,
-                difficulty_aliases=difficulty_aliases,
-            )
-            candidates_payload.append(
-                dict(
-                    candidate_id=f'c{idx}',
-                    block_id=aliases.get(c.block_id, c.block_id),
-                    current_result=current_llm,
-                    changes=_candidate_changes(current_llm, proposed_llm),
-                    issues=thaw(c.payload['proposal']['issues']),
-                )
-            )
-        return LLMRequest.for_chapter_correction_review(
+        request = LLMRequest.for_chapter_correction_review(
             instructions=self.snapshot.review_prompt,
-            input_text=_request_input_json(context, payload_key='candidates', payload_value=candidates_payload),
+            input_text=_build_review_input_text(inputs, candidates),
             ordered_block_ids=tuple(c.block_id for c in candidates),
             candidate_refs=tuple((c.candidate_id, c.proposal_sha256) for c in candidates),
         ).with_logging(
@@ -2751,6 +2907,7 @@ class CorrectChapterV2(CorrectChapter):
             scope_id=task.scope_id,
             run_id=inputs.run.id,
         )
+        return replace(request, max_request_bytes=max_request_bytes)
 
     async def _review_group(
         self,
@@ -2771,12 +2928,20 @@ class CorrectChapterV2(CorrectChapter):
                     raise RecoveryError('interrupted')
                 max_chars = getattr(self.snapshot, 'parameters', {}).get('max_unit_source_chars')
                 by_block = {c.block_id: c.candidate_id for c in candidates}
+                candidates_by_block = {c.block_id: c for c in candidates}
+                review_prompt = _snapshot_prompt_text(self.snapshot, 'review_prompt')
                 chunks = _chunk_correction_blocks(
                     tuple(by_block),
                     inputs,
                     max_chars,
                     max_request_bytes=self._max_request_bytes,
-                    candidates_by_block={c.block_id: c for c in candidates},
+                    candidates_by_block=candidates_by_block,
+                    measure_bytes=lambda c, _inputs=inputs, _cands=candidates_by_block, _prompt=review_prompt: _measure_review_request_bytes(
+                        _inputs,
+                        c,
+                        _cands,
+                        instructions=_prompt,
+                    ),
                 )
                 if len(chunks) <= 1:
                     refs = tuple((c.candidate_id, c.proposal_sha256) for c in candidates)
@@ -2915,8 +3080,10 @@ class CorrectChapterV2(CorrectChapter):
                     tx.work.replace_correction_checks(current.run.id, command.section_id, tuple(checks))
                     finalize_response(self.uow, response, 'accepted', transaction=tx)
                 return len(candidate_ids)
-            except LLMContextCapacityError:
+            except (LLMContextCapacityError, LLMRequestTooLargeError) as error:
                 if len(candidate_ids) == 1:
+                    if isinstance(error, LLMRequestTooLargeError):
+                        raise
                     raise LLMContextCapacityError('кандидат с контекстом проверки не помещается') from None
                 middle = len(candidate_ids) // 2
                 return (
