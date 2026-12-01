@@ -6,7 +6,7 @@ The writer passes units from ``request.layout`` and does not build them here.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 import math
 import re
@@ -447,6 +447,7 @@ def render_verse_stanza(
                 all_prepared.append(entry)
 
         source = _sub(reading, "p", {"class": "lg-src", **_lang_attrs(source_language)})
+        emitted_ref_ids: dict[str, str | None] = {}
         for line_index, (block, unit) in enumerate(chunk):
             if line_index > 0:
                 _sub(source, "br")
@@ -460,7 +461,15 @@ def render_verse_stanza(
                 end=unit.end,
                 state=state,
             )
-            _insert_markers(temp, unit, line_prepared[line_index])
+            emitted_ref_ids.update(
+                _insert_markers(
+                    temp,
+                    unit,
+                    line_prepared[line_index],
+                    is_long=False,
+                    state=state,
+                )
+            )
             if temp.text:
                 if len(source):
                     source[-1].tail = (source[-1].tail or "") + temp.text
@@ -493,6 +502,7 @@ def render_verse_stanza(
                 source_language=source_language,
                 target_language=target_language,
                 show_ipa_variant=show_ipa_variant,
+                emitted_ref_ids=emitted_ref_ids,
             )
 
 
@@ -517,7 +527,10 @@ def render_unit(
         classes.append("lg-unit-compact")
     if unit.lines:
         classes.append("lg-poem")
-    if _is_long_unit(block, unit):
+    if block.type is BlockType.QUOTE:
+        classes.append("lg-quote")
+    is_long = _is_long_unit(block, unit)
+    if is_long:
         classes.append("lg-unit-long")
     if block.attributes.get("align") == "center":
         classes.append("center")
@@ -547,8 +560,14 @@ def render_unit(
         state=state,
     )
     prepared = _prepare_notes(unit, state)
-    _insert_markers(
-        source, unit, prepared, render_start=render_start, render_end=render_end
+    emitted_ref_ids = _insert_markers(
+        source,
+        unit,
+        prepared,
+        render_start=render_start,
+        render_end=render_end,
+        is_long=is_long,
+        state=state,
     )
     if heading and not unit.continues:
         _place_anchors(source, block, state)
@@ -563,6 +582,7 @@ def render_unit(
             source_language=source_language,
             target_language=target_language,
             show_ipa_variant=show_ipa_variant,
+            emitted_ref_ids=emitted_ref_ids,
         )
 
 
@@ -746,11 +766,15 @@ def _append_regular_note_item(
     source_language: str,
     target_language: str,
     show_ipa_variant: bool,
+    is_noteref_target: bool = False,
+    backref_id: str | None = None,
 ) -> None:
     marker = numbered.display_marker
-    attrs = {"id": note_id}
+    attrs: dict[str, str] = {"id": note_id}
     if marker is None:
         attrs["class"] = "lg-note-plain"
+    if is_noteref_target:
+        attrs[f"{{{_EPUB_NAMESPACE}}}type"] = "footnote"
     item = _sub(listing, "li", attrs)
     note = numbered.note
     if marker is not None:
@@ -818,6 +842,23 @@ def _append_regular_note_item(
         if previous is not None:
             previous.tail = " — "
         previous = paragraph
+    if backref_id is not None:
+        if previous is not None:
+            previous.tail = " "
+        elif len(item) > 0:
+            last = item[-1]
+            if not (last.tail or "").endswith(" "):
+                last.tail = (last.tail or "") + " "
+        backref = _sub(
+            item,
+            "a",
+            {
+                "class": "lg-backref",
+                "href": f"#{backref_id}",
+                "aria-label": "Вернуться к тексту",
+            },
+        )
+        backref.text = "↩"
 
 
 def _append_notes(
@@ -827,6 +868,7 @@ def _append_notes(
     source_language: str,
     target_language: str,
     show_ipa_variant: bool = True,
+    emitted_ref_ids: Mapping[str, str | None] | None = None,
 ) -> None:
     """One list: regular notes, grouped standalone IPA, then speaker notes."""
     listing = _sub(
@@ -846,6 +888,7 @@ def _append_notes(
         if not entry[0].note.is_standalone_ipa and entry[0].note.origin == "speaker"
     ]
 
+    emitted = emitted_ref_ids or {}
     for numbered, body, note_id in regular:
         _append_regular_note_item(
             listing,
@@ -855,6 +898,8 @@ def _append_notes(
             source_language=source_language,
             target_language=target_language,
             show_ipa_variant=show_ipa_variant,
+            is_noteref_target=note_id in emitted,
+            backref_id=emitted.get(note_id),
         )
 
     if standalone_ipa:
@@ -915,11 +960,18 @@ def _insert_markers(
     *,
     render_start: int | None = None,
     render_end: int | None = None,
-) -> None:
-    """Marker links after each numbered marker that falls inside this slice."""
+    is_long: bool = False,
+    state: _SectionState | None = None,
+) -> dict[str, str | None]:
+    """Marker links after each numbered marker that falls inside this slice.
+
+    Returns ``{note_id: ref_id | None}`` strictly for regular notes whose
+    ``noteref`` link was actually emitted into ``source``. ``ref_id`` is set
+    only when ``is_long=True``.
+    """
     r_start = unit.start if render_start is None else render_start
     r_end = unit.end if render_end is None else render_end
-    grouped: dict[int, list[tuple[int, str, str, bool]]] = {}
+    grouped: dict[int, list[tuple[int, str, str, bool, bool]]] = {}
     for index, (numbered, _, note_id) in enumerate(prepared):
         label = numbered.display_marker
         if label is None or numbered.note.marker_end is None:
@@ -927,26 +979,49 @@ def _insert_markers(
         raw_offset = numbered.note.marker_end
         if unit.start < raw_offset <= unit.end:
             offset = min(max(raw_offset, r_start), r_end)
+            is_noteref = (
+                not numbered.note.is_standalone_ipa and numbered.note.origin != "speaker"
+            )
             grouped.setdefault(offset, []).append(
-                (index, label, note_id, numbered.note.is_standalone_ipa)
+                (index, label, note_id, numbered.note.is_standalone_ipa, is_noteref)
             )
+    emitted_ref_ids: dict[str, str | None] = {}
     for offset in sorted(grouped, reverse=True):
-        group = tuple(
-            (label, note_id, is_standalone_ipa)
-            for _, label, note_id, is_standalone_ipa in sorted(
-                grouped[offset], key=lambda item: item[0]
-            )
-        )
+        group: list[tuple[str, str, bool, bool, str | None]] = []
+        for _, label, note_id, is_standalone_ipa, is_noteref in sorted(
+            grouped[offset], key=lambda item: item[0]
+        ):
+            ref_id: str | None = None
+            if is_noteref:
+                if is_long:
+                    ref_id = (
+                        _unique_id(f"ref-{note_id}", state.used_ids)
+                        if state is not None
+                        else f"ref-{note_id}"
+                    )
+                emitted_ref_ids[note_id] = ref_id
+            group.append((label, note_id, is_standalone_ipa, is_noteref, ref_id))
         _insert_marker_group(source, offset - r_start, group)
     _separate_adjacent_markers(source)
+    return emitted_ref_ids
 
 
 def _marker_link(
-    label: str, note_id: str, *, is_standalone_ipa: bool = False
+    label: str,
+    note_id: str,
+    *,
+    is_standalone_ipa: bool = False,
+    is_noteref: bool = False,
+    ref_id: str | None = None,
 ) -> etree._Element:
     """Build one footnote reference link ``<a class="lg-ref[ lg-ref-ipa]"><sup>N</sup></a>``."""
     css_class = "lg-ref lg-ref-ipa" if is_standalone_ipa else "lg-ref"
-    link = _element("a", {"class": css_class, "href": f"#{note_id}"})
+    attrs: dict[str, str] = {"class": css_class, "href": f"#{note_id}"}
+    if is_noteref:
+        attrs[f"{{{_EPUB_NAMESPACE}}}type"] = "noteref"
+        if ref_id is not None:
+            attrs["id"] = ref_id
+    link = _element("a", attrs)
     _sub(link, "sup").text = str(label)
     return link
 
@@ -961,14 +1036,20 @@ def _marker_separator() -> etree._Element:
 def _insert_marker_group(
     source: etree._Element,
     position: int,
-    group: Sequence[tuple[str, str, bool]],
+    group: Sequence[tuple[str, str, bool, bool, str | None]],
 ) -> None:
     """Place a group of ``a.lg-ref`` links at ``position`` without nesting inside a link."""
     if not group:
         return
     links = [
-        _marker_link(label, note_id, is_standalone_ipa=is_standalone_ipa)
-        for label, note_id, is_standalone_ipa in group
+        _marker_link(
+            label,
+            note_id,
+            is_standalone_ipa=is_standalone_ipa,
+            is_noteref=is_noteref,
+            ref_id=ref_id,
+        )
+        for label, note_id, is_standalone_ipa, is_noteref, ref_id in group
     ]
     slots, length = _text_slots(source)
     if position >= length:

@@ -346,9 +346,9 @@ def test_correction_prompt_v2_and_a2_dialogue_rules_sync_post_speech_narrative_g
     from linguary.application.prompts import dialogue_and_style_rules
 
     dialogue_rules = dialogue_and_style_rules(target_language="ru")
-    for text in (CORRECTION_PROMPT_V2, dialogue_rules):
-        assert "— Реплика!\\nАвторское предложение." in text
-        assert "— Реплика 1.\\nАвторское предложение.\\n— Реплика 2." in text
+    for text in (CORRECTION_PROMPT_V2, CORRECTION_REVIEW_PROMPT, dialogue_rules):
+        assert "\\n" not in text
+        assert "в ту же строку" in text
         assert "Авторское предложение. — Реплика 2." in text
     assert "кавычки-ёлочки с начала абзаца" in CORRECTION_PROMPT_V2
     assert "кавычки-ёлочки с начала абзаца" in dialogue_rules
@@ -521,13 +521,13 @@ def test_correction_prompts_sync_orthography_warnings_and_review_criteria() -> N
         "glossary_hints.note",
         "грамматического рода животных",
         "«ты/вы»",
-        "— Реплика!\\nАвторское предложение.",
-        "— Реплика 1.\\nАвторское предложение.\\n— Реплика 2.",
+        "в ту же строку",
         "Авторское предложение. — Реплика 2.",
         "кавычек-ёлочек с начала абзаца",
         "changes",
     ):
         assert expected in CORRECTION_REVIEW_PROMPT
+    assert "\\n" not in CORRECTION_REVIEW_PROMPT
     assert "proposal_sha256" not in CORRECTION_REVIEW_PROMPT
     assert CORRECTION_POLICY_VERSION_V3 == "chapter-correction-v3"
     assert CORRECTION_VERSIONS_V3 == {

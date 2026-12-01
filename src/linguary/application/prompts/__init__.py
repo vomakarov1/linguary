@@ -19,6 +19,7 @@ from linguary.application.prompts.shared import (
     english_help_reliability_v2,
     name_policy_rules,
     note_discipline_rules,
+    pronunciation_candidates_compact_rule,
     pronunciation_candidates_rule,
     quote_anchor_v5_rule,
     translation_reliability_v2_core,
@@ -43,11 +44,14 @@ def build_v9_prompt_templates(
     name_policy: NameTranslationPolicy | None = None,
     pronunciation_help_enabled: bool = False,
     pronunciation_level: Any = _UNSET,
+    pronunciation_candidates_version: int = 1,
     analysis_contract_version: int | None = 5,
     extract_scene_visual_facts: bool = False,
     source_dialect: str | None = None,
 ) -> dict[str, Any]:
     """Build the immutable prompt_templates snapshot for v9 (`prompt_pack_version=2`)."""
+    if type(pronunciation_candidates_version) is not int or pronunciation_candidates_version not in {1, 2}:
+        raise ValueError("неизвестный режим кандидатов произношения")
     level = (reader_level or "b2").strip().lower()
     result: dict[str, Any] = {
         "prompt_pack_version": 2,
@@ -109,9 +113,12 @@ def build_v9_prompt_templates(
             "strategy": name_policy.strategy.value,
         }
     if pronunciation_help_enabled:
-        result["pronunciation_candidates_version"] = 1
-        result["pronunciation_processing"] = pronunciation_candidates_rule(
-            reader_level if pronunciation_level is _UNSET else pronunciation_level
+        result["pronunciation_candidates_version"] = pronunciation_candidates_version
+        level_for_pron = reader_level if pronunciation_level is _UNSET else pronunciation_level
+        result["pronunciation_processing"] = (
+            pronunciation_candidates_compact_rule(level_for_pron)
+            if pronunciation_candidates_version == 2
+            else pronunciation_candidates_rule(level_for_pron)
         )
     return result
 
@@ -131,6 +138,7 @@ __all__ = [
     "note_discipline_rules",
     "pedagogical_english_help_prompt",
     "pedagogical_prompt",
+    "pronunciation_candidates_compact_rule",
     "pronunciation_candidates_rule",
     "quote_anchor_v5_rule",
     "translation_prompt",

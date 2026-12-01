@@ -186,6 +186,20 @@ img {
   margin-bottom: 0.45em;
 }
 
+blockquote {
+  margin: 0.8em 0;
+  padding: 0;
+}
+
+.lg-quote {
+  margin-left: 1.2em;
+  margin-right: 1.2em;
+}
+
+.lg-quote > .lg-src {
+  text-indent: 0;
+}
+
 .lg-src {
   -webkit-hyphens: auto;
   -epub-hyphens: auto;
@@ -312,6 +326,13 @@ sup.lg-ref-sep {
   vertical-align: super;
   line-height: 0;
   margin: 0 0.05em;
+}
+
+a.lg-backref {
+  text-decoration: none;
+  margin-left: 0.35em;
+  opacity: 0.7;
+  color: inherit;
 }
 
 .lg-example-ref sup {
@@ -452,6 +473,10 @@ p {
 .lg-license {
   margin-top: 0.8em;
   font-size: 0.92em;
+}
+
+.linguary-pronunciation-sources {
+  font-size: 0.9em;
 }
 
 .lg-newpage {
@@ -674,6 +699,7 @@ def _insert_book_pages(
                     english_help=layout.features.english_help,
                     has_translation=layout.features.has_translation,
                     has_standalone_ipa=layout.features.has_standalone_ipa,
+                    has_speakers=layout.features.has_speakers,
                 ),
                 language=target,
             )
@@ -2238,6 +2264,21 @@ def _navigation(
     if cover_chapter is not None:
         landmarks.append(
             ("cover", cover_chapter.href, cover_chapter.title or "Cover", cover_chapter.language)
+        )
+    legend_chapter = next(
+        (ch for ch in chapters if ch.section_id == "linguary-legend"),
+        None,
+    )
+    if legend_chapter is not None:
+        from linguary.adapters.epub.book_pages import LEGEND_TITLE
+
+        landmarks.append(
+            (
+                "frontmatter",
+                legend_chapter.href,
+                legend_chapter.title or LEGEND_TITLE,
+                legend_chapter.language,
+            )
         )
     body_chapter = next(
         (

@@ -222,6 +222,7 @@ class SqliteTaskStore:
             TaskType.PREPARE_CHAPTER_ILLUSTRATIONS.value,
         )
         priority_expr = case(
+            (ProcessingTaskRow.task_type == TaskType.CHAPTER_CORRECTION.value, -1),
             (ProcessingTaskRow.task_type.in_(low_priority), 1),
             else_=0,
         )

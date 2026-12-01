@@ -1897,7 +1897,7 @@ def test_wp5_suppress_hints_covered_by_notes_preserves_ipa_and_glossary_segment_
     )
     ipa_projected = block_notes(ipa_block, ipa_res, None, (ipa_occ,))
     assert [(item.origin, item.term, item.ipa, item.ipa_form) for item in ipa_projected] == [
-        ("pronunciation", "Fancy", "ˈfænsi", None),
+        ("pronunciation", "fancy", "ˈfænsi", None),
         ("language_note", None, None, None),
     ]
     assert ipa_projected[0].is_standalone_ipa is True

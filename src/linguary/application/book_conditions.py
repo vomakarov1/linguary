@@ -166,6 +166,7 @@ class BookConditionsService:
         payload.setdefault('checks', {}).setdefault('auto_approve_glossary', False)
         payload.setdefault('checks', {}).setdefault('sequential_analysis', True)
         payload.setdefault('checks', {}).setdefault('extract_scene_visual_facts', False)
+        payload.setdefault('checks', {}).setdefault('compact_pronunciation_candidates', False)
         if seed_first_chapter is not None:
             if type(seed_first_chapter) is not bool:
                 raise ConditionsError('invalid_conditions_choice')
@@ -202,6 +203,9 @@ class BookConditionsService:
             payload.get('llm_parameters', {}).get('staged_analysis', False)
         )
         if english_help or reader_level is not None or pronunciation_help_enabled or validators_version == 4:
+            compact_pronunciation = bool(
+                payload.get('checks', {}).get('compact_pronunciation_candidates', False)
+            )
             payload['prompt_templates'] = snapshot_prompt_templates(
                 source_language=book.source_language,
                 target_language=book.target_language,
@@ -209,6 +213,9 @@ class BookConditionsService:
                 profile='content-plan-v3',
                 english_help=english_help,
                 pronunciation_help_enabled=pronunciation_help_enabled,
+                pronunciation_candidates_version=(
+                    2 if pronunciation_help_enabled and compact_pronunciation else 1
+                ),
                 validators_version=validators_version,
                 name_translation_policy=payload.get('name_translation_policy'),
                 analysis_contract_version=5,

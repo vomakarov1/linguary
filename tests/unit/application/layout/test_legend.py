@@ -146,14 +146,14 @@ def test_multichar_symbols_matched_greedily() -> None:
 
     assert _symbols(["/dʒʌmp/"]) == tuple(symbol for symbol in order if symbol in {"dʒ", "ʌ"})
     assert "ʒ" not in _symbols(["/dʒʌmp/"])
-    assert _symbols(["/siː/"]) == ("iː",)
+    assert _symbols(["/siː/"]) == ("iː", "ː")
     assert "i" not in _symbols(["/siː/"])
     assert _symbols(["/ˈhæpi/"]) == tuple(symbol for symbol in order if symbol in {"ˈ", "æ", "i"})
 
     assert _symbols(["/teɪl/"]) == ("eɪ",)
     assert "e" not in _symbols(["/teɪl/"])
     assert "ɪ" not in _symbols(["/teɪl/"])
-    assert _symbols(["/bɜːd/"]) == ("ɜː",)
+    assert _symbols(["/bɜːd/"]) == ("ɜː", "ː")
     assert _symbols(["/ɡəʊ/"]) == ("əʊ", "ɡ")
     assert "ʊ" not in _symbols(["/əˈbaʊt/"])
     assert "aʊ" in _symbols(["/əˈbaʊt/"])

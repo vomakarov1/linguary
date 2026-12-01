@@ -107,6 +107,8 @@ _LLM_FIELDS: Mapping[str, Callable[[object, str], object]] = {
     "max_fragment_blocks": _as_int,
     "max_unit_blocks": _as_int,
     "max_unit_source_chars": _as_int,
+    "scene_boundary_min_fill": _as_float,
+    "read_as_is_block_weight": _as_float,
     "max_correction_request_bytes": _as_int,
     "requests_per_minute": _as_int,
     "debug_llm_payloads": _as_bool,
@@ -130,6 +132,7 @@ _CHECK_FIELDS: Mapping[str, Callable[[object, str], object]] = {
     "sequential_analysis": _as_bool,
     "correction_mode": _as_str,
     "extract_scene_visual_facts": _as_bool,
+    "compact_pronunciation_candidates": _as_bool,
 }
 
 #: Parsers for the [storage] section.

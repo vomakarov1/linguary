@@ -1,6 +1,7 @@
 """Conservative local selection, independent of translations and model retries."""
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
+import re
 import unicodedata
 
 from linguary.application.llm_dto import PronunciationAnchorResponse, PronunciationCandidateResponse
@@ -29,6 +30,167 @@ class PronunciationSelection:
 
 
 _WORD_JOINERS = frozenset("'’‘ʼ-‐‑")
+
+_CAPITALIZED_TITLE_WORDS: frozenset[str] = frozenset(
+    {
+        "colonel",
+        "lieutenant",
+        "sergeant",
+        "professor",
+        "captain",
+        "general",
+        "madam",
+    }
+)
+
+_NON_PROPER_CAPITALIZED_WORDS: frozenset[str] = (
+    frozenset(
+        {
+            "monday",
+            "tuesday",
+            "wednesday",
+            "thursday",
+            "friday",
+            "saturday",
+            "sunday",
+            "january",
+            "february",
+            "march",
+            "april",
+            "may",
+            "june",
+            "july",
+            "august",
+            "september",
+            "october",
+            "november",
+            "december",
+            "christmas",
+            "easter",
+            "english",
+            "british",
+            "irish",
+            "scottish",
+            "welsh",
+            "gaelic",
+            "french",
+            "german",
+            "latin",
+            "greek",
+        }
+    )
+    | _CAPITALIZED_TITLE_WORDS
+)
+
+_LEXICON_HOMOGRAPH_STOPLIST: frozenset[str] = frozenset(
+    {"row", "rows", "entrance", "entrances", "sewer", "sewers", "house", "number"}
+)
+
+_BLOCK_START_RE = re.compile(r'^[\s"\'“‘«(\[—–-]*$')
+_SENTENCE_START_RE = re.compile(r'[.!?…:\n][\s"\'”’»)\]]*[\s"\'“‘«(\[—–-]*$')
+_DIRECT_SPEECH_COMMA_START_RE = re.compile(
+    r'(?:,\s+["\']|,\s*[“‘«])[\s"\'“‘«(\[—–-]*$'
+)
+_TITLE_ABBREV_BEFORE_DOT_RE = re.compile(
+    r"(?<!\w)(?:mr|mrs|ms|dr|st|prof|rev|col|lt|sgt|capt|gen|hon|no)$",
+    re.IGNORECASE,
+)
+_INITIAL_BEFORE_DOT_RE = re.compile(r"(?<!\w)[A-Za-z]$")
+
+
+def _is_word_char(char: str) -> bool:
+    return char not in _WORD_JOINERS and unicodedata.category(char).startswith(("L", "M", "N"))
+
+
+def _is_word_boundary(text: str, start: int, end: int) -> bool:
+    if start > 0:
+        prev = text[start - 1]
+        if _is_word_char(prev):
+            return False
+        if prev in _WORD_JOINERS and start > 1 and _is_word_char(text[start - 2]):
+            return False
+    if end < len(text):
+        nxt = text[end]
+        if _is_word_char(nxt):
+            return False
+        if nxt in _WORD_JOINERS and end + 1 < len(text) and _is_word_char(text[end + 1]):
+            return False
+    return True
+
+
+def _compile_phrase_patterns(phrases: Collection[str]) -> tuple[re.Pattern[str], ...]:
+    patterns: list[re.Pattern[str]] = []
+    seen: set[str] = set()
+    for phrase in phrases:
+        if not isinstance(phrase, str):
+            continue
+        norm = _normalized(phrase)
+        parts = norm.split()
+        if not parts:
+            continue
+        key = " ".join(parts)
+        if key in seen:
+            continue
+        seen.add(key)
+        body = r"\s+".join(re.escape(part) for part in parts)
+        patterns.append(re.compile(rf"(?<!\w){body}(?:'s)?(?!\w)", re.IGNORECASE))
+    return tuple(patterns)
+
+
+def _is_sentence_or_block_start(text: str, start: int) -> bool:
+    prefix = text[:start]
+    if _BLOCK_START_RE.match(prefix) or _DIRECT_SPEECH_COMMA_START_RE.search(prefix):
+        return True
+    match = _SENTENCE_START_RE.search(prefix)
+    if match is None:
+        return False
+    if prefix[match.start()] == ".":
+        before_dot = prefix[: match.start()]
+        for abbrev_re in (_TITLE_ABBREV_BEFORE_DOT_RE, _INITIAL_BEFORE_DOT_RE):
+            abbrev_match = abbrev_re.search(before_dot)
+            if abbrev_match is not None and _is_word_boundary(
+                before_dot, abbrev_match.start(), abbrev_match.end()
+            ):
+                return False
+    return True
+
+
+def _is_lexicon_proper_name(
+    anchor: SourceAnchor,
+    text: str,
+    *,
+    proper_name_keys: frozenset[str],
+    proper_name_patterns: tuple[re.Pattern[str], ...],
+) -> bool:
+    quote = anchor.quote
+    if not quote or not quote[:1].isupper():
+        return False
+    norm_quote = _normalized(quote)
+    base_word = norm_quote[:-2] if norm_quote.endswith("'s") else norm_quote
+    if norm_quote in proper_name_keys or base_word in proper_name_keys:
+        return True
+    if (
+        proper_name_patterns
+        and norm_quote not in _CAPITALIZED_TITLE_WORDS
+        and base_word not in _CAPITALIZED_TITLE_WORDS
+    ):
+        canon_text = canonicalize_pronunciation_apostrophes(text)
+        for pattern in proper_name_patterns:
+            for match in pattern.finditer(canon_text):
+                if (
+                    match.start() <= anchor.start
+                    and anchor.end <= match.end()
+                    and _is_word_boundary(canon_text, match.start(), match.end())
+                ):
+                    return True
+    if (
+        not quote.isupper()
+        and norm_quote not in _NON_PROPER_CAPITALIZED_WORDS
+        and base_word not in _NON_PROPER_CAPITALIZED_WORDS
+        and not _is_sentence_or_block_start(text, anchor.start)
+    ):
+        return True
+    return False
 
 
 def _iter_pronunciation_word_spans(text: str):
@@ -167,9 +329,22 @@ def _candidate_dedup_key(candidate: PronunciationCandidateResponse) -> tuple:
     )
 
 
-async def verify_candidates(candidates, *, source: PronunciationSource, texts, variant, scope_id):
+async def verify_candidates(
+    candidates,
+    *,
+    source: PronunciationSource,
+    texts,
+    variant,
+    scope_id,
+    proper_name_keys: Collection[str] = (),
+    proper_name_phrases: Collection[str] = (),
+):
     if not source.configured:
         return PronunciationSelection(unavailable=True)
+    normalized_proper_keys = frozenset(
+        _normalized(key) for key in proper_name_keys if isinstance(key, str) and key.strip()
+    )
+    proper_name_patterns = _compile_phrase_patterns(proper_name_phrases)
     accepted, skipped, unavailable = [], [], []
     used_spans: set[tuple[str, int, int]] = set()
     candidate_cache: dict[tuple, tuple[PronunciationCandidateResponse, SourceAnchor]] = {}
@@ -240,6 +415,14 @@ async def verify_candidates(candidates, *, source: PronunciationSource, texts, v
             skipped.append(PronunciationSkip(candidate, 'source_unavailable'))
             continue
         if any(item.evidence.kind == 'lexicon_form' for item in found.entries):
+            if _is_lexicon_proper_name(
+                anchor,
+                texts[anchor.block_id],
+                proper_name_keys=normalized_proper_keys,
+                proper_name_patterns=proper_name_patterns,
+            ):
+                skipped.append(PronunciationSkip(candidate, 'proper_name'))
+                continue
             matches = _lexicon_matches(found.entries, candidate, variant)
         else:
             if any(not isinstance(value, str) or not value.strip() for value in
@@ -274,6 +457,8 @@ async def verify_candidates(candidates, *, source: PronunciationSource, texts, v
 
 def _lexicon_matches(entries, candidate, variant):
     expected_form = canonical_pronunciation_form(candidate.form)
+    if expected_form in _LEXICON_HOMOGRAPH_STOPLIST:
+        return []
     if candidate.context.is_proper_name or any(
             item.evidence.kind != 'lexicon_form'
             or canonical_pronunciation_form(item.form) != expected_form

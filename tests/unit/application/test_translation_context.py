@@ -1659,7 +1659,7 @@ def test_to_block_ids_preserves_misordered_blocks_without_duplicating_pure_read_
     ]
 
 
-def test_translation_instructions_preserve_escaped_newline_literal() -> None:
+def test_translation_instructions_avoid_literal_escaped_newline_in_dialogue_rules() -> None:
     from linguary.application.context_builder import (
         block_regeneration_instructions,
         translation_unit_instructions,
@@ -1669,8 +1669,10 @@ def test_translation_instructions_preserve_escaped_newline_literal() -> None:
         translation_unit_instructions(source_language="en", target_language="ru"),
         block_regeneration_instructions(source_language="en", target_language="ru"),
     ):
-        assert r"— Реплика!\nАвторское предложение." in instructions
+        assert r"— Реплика!\nАвторское предложение." not in instructions
         assert "— Реплика!\nАвторское предложение." not in instructions
+        assert "в ту же строку" in instructions
+        assert "самостоятельное авторское предложение с прописной буквы" in instructions
 
 
 def test_translation_context_evaluates_input_without_neighbours_lazily(

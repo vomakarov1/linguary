@@ -516,7 +516,7 @@ class BookRuntimeResolver:
     def settings_for(self, conditions):
         payload = conditions.payload
         marker = payload['prompt_templates'].get('pronunciation_candidates_version')
-        if marker is not None and (type(marker) is not int or marker != 1
+        if marker is not None and (type(marker) is not int or marker not in {1, 2}
                 or not payload.get('pronunciation_help_enabled') or payload.get('source_language') != 'en'
                 or not payload['prompt_templates'].get('pronunciation_processing')):
             raise ConditionsError('conditions_unavailable')

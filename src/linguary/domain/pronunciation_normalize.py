@@ -59,6 +59,23 @@ _UK_DISPLAY_ERRATA: Mapping[str, str] = {
     "deputies": "ˈdɛpjʊtiz",
     "porcupine": "ˈpɔːkjʊpaɪn",
     "porcupines": "ˈpɔːkjʊpaɪnz",
+    "moustached": "məˈstɑːʃt",
+    "mustached": "məˈstɑːʃt",
+    "although": "ɔːlˈðəʊ",
+    "portrait": "ˈpɔːtrət",
+    "portraits": "ˈpɔːtrəts",
+    "troublesome": "ˈtrʌbəlsəm",
+    "courageous": "kəˈreɪdʒəs",
+    "fault": "fɔːlt",
+    "faults": "fɔːlts",
+    "somersault": "ˈsʌməsɔːlt",
+    "somersaults": "ˈsʌməsɔːlts",
+    "toward": "təˈwɔːd",
+    "towards": "təˈwɔːdz",
+    "alchemist": "ˈælkəmɪst",
+    "alchemists": "ˈælkəmɪsts",
+    "furious": "ˈfjʊəriəs",
+    "furiously": "ˈfjʊəriəsli",
 }
 
 _OPAQUE_SPELLING_RE = re.compile(
@@ -170,6 +187,112 @@ _NUCLEUS_RE = re.compile(
 
 _ASCII_VOWELS: frozenset[str] = frozenset("aeiouy")
 _DOUBLED_LEMMA_CONSONANTS: frozenset[str] = frozenset("bdgmnprt")
+_UN_PREFIX_BLOCKLIST: tuple[str, ...] = (
+    "under",
+    "uncl",
+    "uni",
+    "uno",
+    "unr",
+    "unt",
+    "unle",
+    "unan",
+    "unca",
+)
+_LY_STOPLIST: frozenset[str] = frozenset(
+    {
+        "lively",
+        "only",
+        "early",
+        "daily",
+        "lonely",
+        "lovely",
+        "deadly",
+        "friendly",
+        "costly",
+        "ghastly",
+        "ghostly",
+        "elderly",
+        "orderly",
+        "melancholy",
+        "woolly",
+        "belly",
+        "bully",
+        "folly",
+        "gully",
+        "holly",
+        "jolly",
+        "rally",
+        "sally",
+        "tally",
+        "ally",
+        "rely",
+        "reply",
+        "apply",
+        "supply",
+        "imply",
+        "comply",
+        "multiply",
+        "family",
+        "homily",
+        "anomaly",
+        "monopoly",
+        "assembly",
+        "italy",
+        "july",
+        "lily",
+        "ugly",
+        "silly",
+        "chilly",
+        "hilly",
+        "oily",
+        "wily",
+        "burly",
+        "curly",
+        "surly",
+        "girly",
+        "butterfly",
+        "dragonfly",
+        "firefly",
+    }
+)
+_SILENT_E_EXACT: Mapping[str, str] = {
+    "moustach": "moustache",
+    "ach": "ache",
+    "cach": "cache",
+    "breath": "breathe",
+    "bath": "bathe",
+    "interfer": "interfere",
+    "examin": "examine",
+    "imagin": "imagine",
+    "determin": "determine",
+}
+_LE_CONSONANTS: frozenset[str] = frozenset("bcdfgkpstz")
+_OES_KEEP_E: frozenset[str] = frozenset({"shoes", "canoes", "hoes", "toes"})
+_EN_DERIVATIVE_MAP: Mapping[str, str] = {
+    "tighten": "tight",
+    "brighten": "bright",
+    "frighten": "fright",
+    "lighten": "light",
+    "stiffen": "stiff",
+    "soften": "soft",
+    "sharpen": "sharp",
+    "darken": "dark",
+    "widen": "wide",
+    "weaken": "weak",
+    "harden": "hard",
+    "loosen": "loose",
+    "straighten": "straight",
+    "quieten": "quiet",
+    "sweeten": "sweet",
+    "deafen": "deaf",
+    "flatten": "flat",
+    "sadden": "sad",
+    "madden": "mad",
+    "redden": "red",
+    "gladden": "glad",
+    "thicken": "thick",
+    "quicken": "quick",
+}
 
 
 def normalize_display_ipa(ipa: str, *, variant: str, form: str | None = None) -> str:
@@ -391,25 +514,59 @@ def _simplify_doubled_tail(stem: str) -> str:
     return stem
 
 
+def _restore_silent_e(stem: str) -> str:
+    if stem in _SILENT_E_EXACT:
+        return _SILENT_E_EXACT[stem]
+    if len(stem) >= 4 and stem[-1] == "l" and stem[-2] in _LE_CONSONANTS:
+        return stem + "e"
+    if stem.endswith(("v", "c", "dg", "is", "iz")):
+        return stem + "e"
+    if (
+        len(stem) >= 4
+        and stem.endswith(("at", "ut"))
+        and stem[-3] not in _ASCII_VOWELS
+        and sum(1 for ch in stem if ch in _ASCII_VOWELS) >= 2
+    ):
+        return stem + "e"
+    return stem
+
+
 def pronunciation_lemma_key(form: str) -> str:
     """Normalize regular English inflections to a base lemma key for deduplication."""
     word = _POSSESSIVE_SUFFIX_RE.sub("", form.strip().casefold())
     if len(word) <= 3:
         return word
+    if (
+        word.startswith("un")
+        and len(word) >= 6
+        and not word.startswith(_UN_PREFIX_BLOCKLIST)
+    ):
+        rest = word[2:]
+        if len(rest) >= 4 and _has_ascii_vowel(rest):
+            word = rest
+    if len(word) > 5 and word not in _LY_STOPLIST:
+        if word.endswith("ily"):
+            word = word[:-3] + "y"
+        elif word.endswith("ly"):
+            word = word[:-2]
+    if len(word) > 6 and word.endswith("ings"):
+        word = word[:-1]
     if len(word) > 4 and word.endswith(("ies", "ied")):
-        return word[:-3] + "y"
-    if word.endswith("ing"):
+        word = word[:-3] + "y"
+    elif word.endswith("ing"):
         stem = word[:-3]
         if len(stem) >= 2 and _has_ascii_vowel(stem):
-            return _simplify_doubled_tail(stem)
-        return word
-    if word.endswith("ed"):
+            simplified = _simplify_doubled_tail(stem)
+            word = simplified if simplified != stem else _restore_silent_e(stem)
+    elif word.endswith("ed"):
         stem = word[:-2]
         if len(stem) >= 2 and _has_ascii_vowel(stem):
-            return _simplify_doubled_tail(stem)
-        return word
-    if word.endswith(("shes", "ches", "xes", "zes", "sses")):
-        return word[:-2]
-    if word.endswith("s") and not word.endswith(("ss", "us", "is")):
-        return word[:-1]
-    return word
+            simplified = _simplify_doubled_tail(stem)
+            word = simplified if simplified != stem else _restore_silent_e(stem)
+    elif len(word) > 4 and word.endswith("oes") and word not in _OES_KEEP_E:
+        word = word[:-2]
+    elif word.endswith(("shes", "ches", "xes", "zes", "sses")):
+        word = word[:-2]
+    elif word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        word = word[:-1]
+    return _EN_DERIVATIVE_MAP.get(word, word)

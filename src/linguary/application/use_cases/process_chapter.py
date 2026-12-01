@@ -25,6 +25,7 @@ along with its results (P3.T7).
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
@@ -61,6 +62,8 @@ from linguary.application.task_runner import TaskQueue
 from linguary.application.translation_units import (
     DEFAULT_MAX_UNIT_BLOCKS,
     DEFAULT_MAX_UNIT_SOURCE_CHARS,
+    DEFAULT_READ_AS_IS_BLOCK_WEIGHT,
+    DEFAULT_SCENE_BOUNDARY_MIN_FILL,
     plan_translation_units,
 )
 from linguary.application.validators import TranslationResultValidator
@@ -177,6 +180,8 @@ class ProcessChapter:
         validator: TranslationResultValidator,
         max_unit_source_chars: int = DEFAULT_MAX_UNIT_SOURCE_CHARS,
         max_unit_blocks: int = DEFAULT_MAX_UNIT_BLOCKS,
+        scene_boundary_min_fill: float = DEFAULT_SCENE_BOUNDARY_MIN_FILL,
+        read_as_is_block_weight: float = DEFAULT_READ_AS_IS_BLOCK_WEIGHT,
         max_concurrent_units: int = 1,
         context_builder: ContextBuilder | None = None,
         pronunciation_source: PronunciationSource | None = None,
@@ -205,8 +210,24 @@ class ProcessChapter:
             raise ValueError(
                 f"max_unit_blocks must be an integer >= 1, got {max_unit_blocks!r}"
             )
+        for param_name, param_value in (
+            ("scene_boundary_min_fill", scene_boundary_min_fill),
+            ("read_as_is_block_weight", read_as_is_block_weight),
+        ):
+            if (
+                isinstance(param_value, bool)
+                or not isinstance(param_value, (int, float))
+                or not math.isfinite(param_value)
+                or param_value <= 0.0
+                or param_value > 1.0
+            ):
+                raise ValueError(
+                    f"{param_name} must be a finite float in (0.0, 1.0], got {param_value!r}"
+                )
         self._max_unit_source_chars = max_unit_source_chars
         self._max_unit_blocks = max_unit_blocks
+        self._scene_boundary_min_fill = float(scene_boundary_min_fill)
+        self._read_as_is_block_weight = float(read_as_is_block_weight)
         self._max_concurrent_units = max(1, max_concurrent_units)
         self._context_builder = context_builder or ContextBuilder()
         self._id_factory = id_factory or _new_id
@@ -243,6 +264,7 @@ class ProcessChapter:
         transaction_context = nullcontext(transaction) if transaction is not None else self._unit_of_work.transaction()
         with transaction_context as tx:
             work = self._load(command, transaction=tx)
+            full_weight_block_ids = _uncovered_difficulty_owner_ids(work)
             units = plan_translation_units(
                 work.section.ordered_blocks,
                 work.analysis.treatment_plan,
@@ -250,6 +272,9 @@ class ProcessChapter:
                 max_source_chars=self._max_unit_source_chars,
                 max_blocks=self._max_unit_blocks,
                 scenes=work.analysis.scenes,
+                scene_boundary_min_fill=self._scene_boundary_min_fill,
+                read_as_is_block_weight=self._read_as_is_block_weight,
+                full_weight_block_ids=full_weight_block_ids,
             )
             refs = None
             conditions = tx.work.latest_conditions(command.book_id)
@@ -308,21 +333,8 @@ class ProcessChapter:
         )
         plan = work.analysis.content_plan
         unit_block_ids = set(unit.block_ids)
-        covered_points = (
-            set()
-            if plan is None or work.section.is_notes_only
-            else {(e.difficulty_id, e.point_id) for e in plan.before_you_read_evidence}
-        )
         has_uncovered_owned_difficulties = bool(
-            plan
-            and any(
-                d.owner_block_id in unit_block_ids
-                and (
-                    not d.required_points
-                    or any((d.id, p.id) not in covered_points for p in d.required_points)
-                )
-                for d in plan.difficulties
-            )
+            unit_block_ids & _uncovered_difficulty_owner_ids(work)
         )
         is_non_story = getattr(
             work.document,
@@ -798,7 +810,7 @@ class ChapterProcessingSequence:
         return None
 
     def _section_ids_with_text(self, book_id: str) -> tuple[str, ...]:
-        """Book chapters that contain textual blocks, in reading order."""
+        """Book chapters that contain textual blocks, in reading or LPT order."""
         with self._unit_of_work.transaction() as transaction:
             document = transaction.documents.get(book_id)
             if document is None:
@@ -808,11 +820,18 @@ class ChapterProcessingSequence:
                     f"у книги {book_id} нет активного запуска обработки: "
                     f"сначала завершите проверку глоссария"
                 )
-        return tuple(
-            section.id
+        sections_with_text = tuple(
+            (section, blocks)
             for section in document.ordered_sections
-            if textual_blocks(section)
+            if (blocks := textual_blocks(section))
         )
+        if getattr(self._process_chapter, "_max_concurrent_units", 1) > 1:
+            ordered = sorted(
+                sections_with_text,
+                key=lambda item: (-sum(len(block.text) for block in item[1]), item[0].order),
+            )
+            return tuple(section.id for section, _ in ordered)
+        return tuple(section.id for section, _ in sections_with_text)
 
     def _complete_processing(
         self,
@@ -832,6 +851,27 @@ class ChapterProcessingSequence:
                 task_types=(TaskType.PROCESS_TRANSLATION_UNIT, TaskType.CHAPTER_CORRECTION,
                             TaskType.REGENERATE_BLOCK),
             )
+
+
+def _uncovered_difficulty_owner_ids(work: _ChapterWork) -> frozenset[str]:
+    """Block IDs owning difficulties not yet fully covered by before-you-read evidence."""
+    plan = work.analysis.content_plan
+    if plan is None or not plan.difficulties:
+        return frozenset()
+    covered_points = (
+        set()
+        if work.section.is_notes_only
+        else {(e.difficulty_id, e.point_id) for e in plan.before_you_read_evidence}
+    )
+    return frozenset(
+        difficulty.owner_block_id
+        for difficulty in plan.difficulties
+        if not difficulty.required_points
+        or any(
+            (difficulty.id, point.id) not in covered_points
+            for point in difficulty.required_points
+        )
+    )
 
 
 def _section_of(

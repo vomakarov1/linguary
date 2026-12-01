@@ -41,7 +41,12 @@ from linguary.adapters.llm.schemas import (
     NarrativeAnalysisWithNameAssessmentSchema,
     PedagogicalAnalysisSchema,
     PedagogicalAnalysisA2Schema,
+    CompactPronunciationCandidateSchema,
     PronunciationCandidateSchema,
+    TranslationWithCompactPronunciationSchema,
+    TranslationV2WithCompactPronunciationSchema,
+    TranslationV3WithCompactPronunciationSchema,
+    TranslationV4WithCompactPronunciationSchema,
     TranslationWithPronunciationSchema,
     TranslationV2WithPronunciationSchema,
     TranslationV3WithPronunciationSchema,
@@ -152,11 +157,21 @@ def schema_for(
             return ChapterCorrectionReviewSchema
         return ChapterCorrectionSchema if contract_version == 1 else ChapterCorrectionV2Schema
     if pronunciation_candidates_version is not None:
-        if (type(pronunciation_candidates_version) is not int or pronunciation_candidates_version != 1
-                or kind != LLMResponseKind.TRANSLATION_RESULT):
+        if (
+            type(pronunciation_candidates_version) is not int
+            or pronunciation_candidates_version not in {1, 2}
+            or kind != LLMResponseKind.TRANSLATION_RESULT
+        ):
             raise LLMResponseFormatError('неизвестный режим кандидатов произношения')
         schema_for(kind, contract_version=contract_version,
                    name_translation_policy_version=name_translation_policy_version)
+        if pronunciation_candidates_version == 2:
+            return {
+                1: TranslationWithCompactPronunciationSchema,
+                2: TranslationV2WithCompactPronunciationSchema,
+                3: TranslationV3WithCompactPronunciationSchema,
+                4: TranslationV4WithCompactPronunciationSchema,
+            }[contract_version]
         return {1: TranslationWithPronunciationSchema, 2: TranslationV2WithPronunciationSchema,
                 3: TranslationV3WithPronunciationSchema, 4: TranslationV4WithPronunciationSchema}[contract_version]
     if name_translation_policy_version is not None and (
@@ -330,7 +345,7 @@ def parse_payload(
             ),
         ) from None
     candidate_items = ()
-    if pronunciation_candidates_version == 1:
+    if pronunciation_candidates_version in {1, 2}:
         if isinstance(raw_object, dict) and isinstance(raw_object.get('pronunciation_candidates'), list):
             candidate_items = raw_object.pop('pronunciation_candidates')
             schema = schema_for(kind, contract_version=contract_version,
@@ -413,18 +428,32 @@ def parse_payload(
                     violation=Violation('provider_truncated' if truncated else 'response_schema', kind.value, safe_message='Ответ не соответствует формату'),
                 ) from None
         result = replace(result, content_evidence=tuple(evs))
-    if pronunciation_candidates_version == 1:
+    if pronunciation_candidates_version in {1, 2} and isinstance(result, TranslationResultResponse):
+        candidate_schema = (
+            CompactPronunciationCandidateSchema
+            if pronunciation_candidates_version == 2
+            else PronunciationCandidateSchema
+        )
         candidates = []
         for item in candidate_items:
             try:
-                candidates.append(_pronunciation_candidate(PronunciationCandidateSchema.model_validate(item)))
+                candidates.append(_pronunciation_candidate(candidate_schema.model_validate(item)))
             except (ValidationError, LLMPayloadError, DomainError, ValueError):
                 continue
         result = replace(result, pronunciation_candidates=tuple(candidates))
     return result
 
 
-def _pronunciation_candidate(item: PronunciationCandidateSchema) -> PronunciationCandidateResponse:
+def _pronunciation_candidate(
+    item: PronunciationCandidateSchema | CompactPronunciationCandidateSchema,
+) -> PronunciationCandidateResponse:
+    if isinstance(item, CompactPronunciationCandidateSchema):
+        return PronunciationCandidateResponse(
+            anchor=PronunciationAnchorResponse(block_id=item.block_id, quote=item.quote),
+            form=item.quote,
+            context=PronunciationContextResponse(None, None, None, is_proper_name=False),
+            selection_reason="unpredictable_spelling",
+        )
     form = item.form if item.form is not None else item.anchor.quote
     return PronunciationCandidateResponse(
         anchor=PronunciationAnchorResponse(**item.anchor.model_dump()), form=form,

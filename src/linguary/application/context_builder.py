@@ -65,6 +65,7 @@ from linguary.application.prompts import (
     monolithic_v5_prompt,
     narrative_prompt,
     pedagogical_prompt,
+    pronunciation_candidates_compact_rule,
     pronunciation_candidates_rule,
     translation_prompt,
     translation_reliability_v2_core,
@@ -81,7 +82,7 @@ from linguary.application.llm_dto import (
 from linguary.application.ports.llm import LLMRequest, LLMResponseKind
 from linguary.application.translation_policy import LEGACY_TRANSLATION_POLICY, require_policy
 from linguary.application.verse import detect_verse_stanza_runs
-from linguary.domain.content_plan import ContentPlan, ContextFact, Difficulty, canonical_sha
+from linguary.domain.content_plan import ContentPlan, ContextFact, Difficulty, Scene, canonical_sha
 from linguary.domain import BeforeYouReadEntry
 from linguary.application.retry_policy import (
     ExpectedBlock,
@@ -778,11 +779,11 @@ class ContextBuilder:
         self._english_help = bool(self._prompt_templates.get("english_help"))
         raw_pronunciation_version = self._prompt_templates.get('pronunciation_candidates_version')
         if raw_pronunciation_version is not None and (
-                type(raw_pronunciation_version) is not int or raw_pronunciation_version != 1
+                type(raw_pronunciation_version) is not int or raw_pronunciation_version not in {1, 2}
                 or not self._prompt_templates.get('pronunciation_processing')):
             raise ContextBuildError('неизвестный режим кандидатов произношения')
         self._pronunciation_version: int | None = (
-            raw_pronunciation_version if isinstance(raw_pronunciation_version, int) else None
+            raw_pronunciation_version if type(raw_pronunciation_version) is int else None
         )
         if max_accumulated_candidates < 0:
             raise ContextBuildError(
@@ -842,8 +843,9 @@ class ContextBuilder:
             dynamic_notes.append('Это служебный раздел: верни scenes=[].')
         if fragment is not None and fragment_count > 1:
             dynamic_notes.append(
-                'Заполняй context_facts (speaker, pronoun_referent) равномерно с первого '
-                'до последнего диалогового блока текущего фрагмента, не пропуская начало нового фрагмента.'
+                'Заполняй context_facts (speaker, pronoun_referent) для неатрибутированных/местоименных '
+                'реплик и неоднозначных местоимений равномерно с первого до последнего диалогового '
+                'блока текущего фрагмента, не пропуская начало нового фрагмента.'
             )
         if fragment is not None and findings is not None:
             dynamic_notes.append(
@@ -1248,18 +1250,20 @@ class ContextBuilder:
                 source_dialect=self._pronunciation_variant,
             )
             if pronunciation_version is not None:
-                pron_rule = (
-                    self._prompt_templates.get("pronunciation_processing")
-                    or pronunciation_candidates_rule(self._reader_level)
+                pron_rule = self._prompt_templates.get("pronunciation_processing") or (
+                    pronunciation_candidates_compact_rule(self._reader_level)
+                    if pronunciation_version == 2
+                    else pronunciation_candidates_rule(self._reader_level)
                 )
                 instructions += "\n\n" + pron_rule
             if policy_version != LEGACY_TRANSLATION_POLICY:
                 instructions += "\n\n" + english_help_reliability_v2()
         else:
             if pronunciation_version is not None:
-                pron_rule = (
-                    self._prompt_templates.get("pronunciation_processing")
-                    or pronunciation_candidates_rule(self._reader_level)
+                pron_rule = self._prompt_templates.get("pronunciation_processing") or (
+                    pronunciation_candidates_compact_rule(self._reader_level)
+                    if pronunciation_version == 2
+                    else pronunciation_candidates_rule(self._reader_level)
                 )
                 instructions += "\n\n" + pron_rule
             if policy_version != LEGACY_TRANSLATION_POLICY:
@@ -2153,6 +2157,28 @@ def _scene_notes_budget(
     return budget
 
 
+def _format_alias_ranges(indices: Sequence[int]) -> str:
+    """Format sorted 1-based block indices as compact alias spans (e.g. `b1..b4, b7`)."""
+    spans: list[str] = []
+    run_start = run_end = indices[0]
+    for index in indices[1:]:
+        if index == run_end + 1:
+            run_end = index
+        else:
+            spans.append(
+                _alias(run_start)
+                if run_start == run_end
+                else f"{_alias(run_start)}..{_alias(run_end)}"
+            )
+            run_start = run_end = index
+    spans.append(
+        _alias(run_start)
+        if run_start == run_end
+        else f"{_alias(run_start)}..{_alias(run_end)}"
+    )
+    return ", ".join(spans)
+
+
 def _scene_context(
     analysis: ChapterAnalysis, section: DocumentSection, unit: TranslationUnit,
 ) -> str:
@@ -2160,13 +2186,29 @@ def _scene_context(
     if not analysis.scenes:
         return ""
     positions = {block.id: index for index, block in enumerate(section.ordered_blocks)}
-    targets = [positions[block_id] for block_id in unit.block_ids if block_id in positions]
-    descriptions = []
+    unit_positions = [
+        (alias_index, positions[block_id])
+        for alias_index, block_id in enumerate(unit.block_ids, start=1)
+        if block_id in positions
+    ]
+    overlapping: list[tuple[Scene, list[int]]] = []
     for scene in sorted(analysis.scenes, key=lambda scene: positions[scene.start_block_id]):
         start, end = positions[scene.start_block_id], positions[scene.end_block_id]
-        if not any(start <= position <= end for position in targets):
+        matched = [
+            alias_index
+            for alias_index, position in unit_positions
+            if start <= position <= end
+        ]
+        if not matched:
             continue
+        overlapping.append((scene, matched))
+    include_ranges = len(overlapping) >= 2
+    descriptions = []
+    for scene, matched in overlapping:
         lines = ["Текущая сцена главы:"]
+        if include_ranges:
+            label = "Блок сцены" if len(matched) == 1 else "Блоки сцены"
+            lines.append(f"{label}: {_format_alias_ranges(matched)}")
         if scene.location:
             lines.append(f"Место: {scene.location}")
         if scene.participants:
@@ -2789,9 +2831,10 @@ def _unit_blocks(
             if len(ordered_aliases) == 1
             else f"включая блоки READ_AS_IS ({context_only}), не возвращаемые в blocks"
         )
+        block_id_field = "block_id" if pronunciation_version == 2 else "anchor.block_id"
         lines.append(
             f"Кандидаты pronunciation_candidates отбирай по всем блокам группы ({group_span}), "
-            f"{block_phrase}: ссылайся на {context_only} в anchor.block_id."
+            f"{block_phrase}: ссылайся на {context_only} в {block_id_field}."
         )
     return "\n\n".join(lines)
 
@@ -3438,6 +3481,7 @@ def snapshot_prompt_templates(
     english_help=False,
     name_translation_policy=None,
     pronunciation_help_enabled=False,
+    pronunciation_candidates_version: int = 1,
     validators_version=3,
     analysis_contract_version: Any = _UNSET,
     prompt_pack_version: int | None = None,
@@ -3455,6 +3499,11 @@ def snapshot_prompt_templates(
         type(prompt_pack_version) is not int or prompt_pack_version != 2
     ):
         raise ContextBuildError('неизвестная версия пакета промптов')
+    if (
+        type(pronunciation_candidates_version) is not int
+        or pronunciation_candidates_version not in {1, 2}
+    ):
+        raise ContextBuildError('неизвестный режим кандидатов произношения')
     pronunciation_level = reader_level
     reader_level = reader_level or 'b2'
     policy = _name_policy(name_translation_policy)
@@ -3468,6 +3517,7 @@ def snapshot_prompt_templates(
         name_policy=policy,
         pronunciation_help_enabled=pronunciation_help_enabled,
         pronunciation_level=pronunciation_level,
+        pronunciation_candidates_version=pronunciation_candidates_version,
         analysis_contract_version=analysis_contract_version,
         extract_scene_visual_facts=extract_scene_visual_facts,
         source_dialect=source_dialect,

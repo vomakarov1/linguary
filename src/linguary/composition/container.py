@@ -839,6 +839,8 @@ def _processing_sequence(
             validator=_validator(settings, english_help=english_help),
             max_unit_source_chars=settings.llm.max_unit_source_chars,
             max_unit_blocks=settings.llm.max_unit_blocks,
+            scene_boundary_min_fill=settings.llm.scene_boundary_min_fill,
+            read_as_is_block_weight=settings.llm.read_as_is_block_weight,
             context_builder=_context_builder(
                 settings,
                 content_plan_profile=content_plan_profile,

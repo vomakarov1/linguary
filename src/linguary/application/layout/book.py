@@ -550,6 +550,12 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
     facts = _speaker_facts(inputs.analyses)
     inferred_by_block = _inferred_facts_by_block(facts)
     all_facts_by_block = _all_facts_by_block(facts)
+    has_speech_style = any(
+        difficulty.kind == "speech_style"
+        for analysis in inputs.analyses
+        if analysis.content_plan is not None
+        for difficulty in analysis.content_plan.difficulties
+    )
     speaker_index = (
         _speaker_index(
             inputs.concepts,
@@ -557,10 +563,16 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
             document.target_language,
             document,
         )
-        if inferred_by_block
+        if (inferred_by_block or has_speech_style or inputs.concepts or inputs.analyses)
         else None
     )
-    dropped_by_section = _repeated_speech_style_ids(document, inputs.analyses, facts)
+    dropped_by_section = _repeated_speech_style_ids(
+        document,
+        inputs.analyses,
+        facts,
+        concepts=inputs.concepts,
+        speaker_index=speaker_index,
+    )
     plans = _plans_by_section(inputs.analyses)
     pronunciations = project_pronunciations(tuple(document.blocks()), inputs.results)
     chapters: dict[str, ChapterLayout] = {}
@@ -583,7 +595,7 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
         staged_blocks: list[_StagedBlock] = []
         chapter_candidates: list[_StandaloneCandidate] = []
         chapter_seen_lemmas: set[str] = set()
-        last_announced_speaker: str | None = None
+        turn_tracker = SpeakerTurnTracker()
         # Pass 1: deduplicate notes/hints, collect base notes and chapter standalone IPA candidates.
         for block_index, block in enumerate(section.ordered_blocks):
             result = inputs.results.get(block.id)
@@ -662,10 +674,9 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                 if block_facts
                 else {}
             )
-            speakers, last_announced_speaker = _apply_consecutive_speaker_suppression(
+            speakers = turn_tracker.process_block(
                 block,
                 speakers,
-                last_announced_speaker,
                 block_all_facts=all_facts_by_block.get(block.id, ()),
                 concepts=inputs.concepts,
                 analyses=inputs.analyses,
@@ -807,6 +818,8 @@ class _SpeakerIndex:
     source_names_by_key: Mapping[str, tuple[str, ...]]
     section_orders: tuple[int, ...]
     cumulative_counts: tuple[Mapping[str, int], ...]
+    canonical_person_by_key: Mapping[str, str]
+    person_name_tokens: tuple[tuple[str, str, tuple[str, ...]], ...]
 
 
 def _all_facts_by_block(
@@ -1066,6 +1079,14 @@ def _speaker_index(
         lookup_key: tuple(sorted(names))
         for lookup_key, names in source_names_sets.items()
     }
+    canonical_person_by_key, person_name_tokens = _build_person_registry(
+        concepts,
+        ordered_analyses,
+        user_by_key=user_by_key,
+        candidate_by_key=candidate_by_key,
+        short_name_by_key=short_name_by_key,
+        source_names_by_key=source_names_by_key,
+    )
     return _SpeakerIndex(
         normalized,
         user_by_key,
@@ -1074,7 +1095,142 @@ def _speaker_index(
         source_names_by_key,
         tuple(section_orders),
         tuple(cumulative_counts),
+        canonical_person_by_key,
+        person_name_tokens,
     )
+
+
+def _build_person_registry(
+    concepts: Sequence[TermConcept],
+    ordered_analyses: Sequence[ChapterAnalysis],
+    *,
+    user_by_key: Mapping[str, str],
+    candidate_by_key: Mapping[str, str],
+    short_name_by_key: Mapping[str, _ShortNameSpec],
+    source_names_by_key: Mapping[str, tuple[str, ...]],
+) -> tuple[dict[str, str], tuple[tuple[str, str, tuple[str, ...]], ...]]:
+    """Build canonical PERSON alias map and `(canon_key, canonical_source, tokens)` tuples."""
+    raw_persons: list[str] = []
+    seen_raw: set[str] = set()
+    for concept in concepts:
+        if concept.type is ConceptType.PERSON and concept.canonical_source_text.strip():
+            raw = concept.canonical_source_text.strip()
+            if raw not in seen_raw:
+                seen_raw.add(raw)
+                raw_persons.append(raw)
+    for analysis in ordered_analyses:
+        for candidate in analysis.glossary_candidates:
+            if candidate.type is ConceptType.PERSON and candidate.source_text.strip():
+                raw = candidate.source_text.strip()
+                if raw not in seen_raw:
+                    seen_raw.add(raw)
+                    raw_persons.append(raw)
+
+    non_titled_owners: dict[str, set[str]] = {}
+    titled_owners: dict[str, set[str]] = {}
+    base_by_key: dict[str, str] = {}
+    for raw in raw_persons:
+        canonical = raw.partition("(")[0].strip() or raw
+        key = glossary_key(canonical)
+        if not key:
+            continue
+        base_by_key.setdefault(key, canonical)
+        words = _WORD_TOKEN_RE.findall(canonical)
+        if len(words) < 2:
+            continue
+        first_key = glossary_key(words[0])
+        is_titled = first_key in _SHORT_NAME_SKIP_PREFIXES or first_key in _RUSSIAN_TITLES
+        for word in words:
+            tok_key = glossary_key(word)
+            if (
+                len(tok_key) < 2
+                or tok_key in _SHORT_NAME_STOPWORDS
+                or tok_key in _RUSSIAN_TITLES
+            ):
+                continue
+            if is_titled:
+                titled_owners.setdefault(tok_key, set()).add(key)
+            else:
+                non_titled_owners.setdefault(tok_key, set()).add(key)
+
+    short_to_canon: dict[str, str] = {}
+    for spec in short_name_by_key.values():
+        canon_k = glossary_key(spec.canonical_en)
+        short_k = glossary_key(spec.short_en)
+        if canon_k and short_k:
+            short_to_canon.setdefault(short_k, canon_k)
+        short_ru_k = glossary_key(spec.short_ru)
+        if canon_k and short_ru_k:
+            short_to_canon.setdefault(short_ru_k, canon_k)
+
+    canonical_by_key: dict[str, str] = {}
+    canon_source_by_key: dict[str, str] = {}
+    tokens_by_canon: dict[str, set[str]] = {}
+
+    for raw in raw_persons:
+        canonical = raw.partition("(")[0].strip() or raw
+        base_key = glossary_key(canonical)
+        if not base_key:
+            continue
+        words = _WORD_TOKEN_RE.findall(canonical)
+        canon_key = base_key
+        if len(words) == 1:
+            if base_key in short_to_canon:
+                canon_key = short_to_canon[base_key]
+            elif (
+                len(non_titled_owners.get(base_key, ())) == 1
+                and len(titled_owners.get(base_key, ())) <= 1
+            ):
+                canon_key = next(iter(non_titled_owners[base_key]))
+            elif (
+                not non_titled_owners.get(base_key)
+                and len(titled_owners.get(base_key, ())) == 1
+            ):
+                canon_key = next(iter(titled_owners[base_key]))
+
+        canon_source_by_key.setdefault(canon_key, base_by_key.get(canon_key, canonical))
+        token_set = tokens_by_canon.setdefault(canon_key, set())
+        token_set.add(canonical)
+        token_set.add(canon_source_by_key[canon_key])
+        for variant in _name_variants(raw):
+            token_set.add(variant)
+            var_key = glossary_key(variant)
+            if var_key:
+                canonical_by_key.setdefault(var_key, canon_key)
+                token_set.update(source_names_by_key.get(var_key, ()))
+        canonical_by_key.setdefault(base_key, canon_key)
+        canonical_by_key.setdefault(canon_key, canon_key)
+        token_set.update(source_names_by_key.get(base_key, ()))
+        token_set.update(source_names_by_key.get(canon_key, ()))
+
+        spec = short_name_by_key.get(canon_key) or short_name_by_key.get(base_key)
+        if spec is not None:
+            token_set.add(spec.canonical_en)
+            token_set.add(spec.short_en)
+            for alias_text in (spec.canonical_en, spec.short_en, spec.short_ru):
+                alias_k = glossary_key(alias_text)
+                if alias_k:
+                    canonical_by_key.setdefault(alias_k, canon_key)
+
+        for lookup_k in (base_key, canon_key):
+            tr = user_by_key.get(lookup_k) or candidate_by_key.get(lookup_k)
+            if tr:
+                tr_key = glossary_key(tr)
+                if tr_key:
+                    canonical_by_key.setdefault(tr_key, canon_key)
+
+    for tok_key, owners in non_titled_owners.items():
+        if len(owners) == 1 and len(titled_owners.get(tok_key, ())) <= 1:
+            canonical_by_key.setdefault(tok_key, next(iter(owners)))
+    for tok_key, owners in titled_owners.items():
+        if len(owners) == 1 and not non_titled_owners.get(tok_key):
+            canonical_by_key.setdefault(tok_key, next(iter(owners)))
+
+    person_entries = tuple(
+        (canon_key, canon_source_by_key[canon_key], tuple(sorted(tokens)))
+        for canon_key, tokens in tokens_by_canon.items()
+    )
+    return canonical_by_key, person_entries
 
 
 def _register_candidate_short_names(
@@ -1322,55 +1478,146 @@ def _narrative_sentence_count(text: str) -> int:
     return count
 
 
-def _apply_consecutive_speaker_suppression(
-    block: DocumentBlock,
-    speakers: dict[tuple[int, int], str | tuple[str, ...]],
-    last_announced_speaker: str | None,
+def _explicit_speakers_in_text(
+    text: str,
     *,
-    block_all_facts: Sequence[ContextFact],
     concepts: Sequence[TermConcept],
     analyses: Sequence[ChapterAnalysis],
     language: str,
     document: CanonicalDocument,
     section_order: int,
     speaker_index: _SpeakerIndex | None,
-) -> tuple[dict[tuple[int, int], str | tuple[str, ...]], str | None]:
-    """Suppress repeated labels on consecutive short roll-call lines without blinking."""
-    if speakers:
-        unique_values = set(speakers.values())
-        sole = next(iter(unique_values)) if len(unique_values) == 1 else None
-        if isinstance(sole, str):
-            if sole == last_announced_speaker and _is_short_unattributed_dialogue(block.text):
-                return {}, last_announced_speaker
-            return speakers, sole
-        return speakers, None
+) -> set[str]:
+    """Extract uniquely named explicit speaker display names from a dialogue block's narrative."""
+    if speaker_index is None or not speaker_index.person_name_tokens:
+        return set()
+    narrative = _strip_quoted_speech(text).strip()
+    if not narrative:
+        lowered = text.casefold()
+        if not any(
+            marker in lowered
+            for marker in ("my name", "call me", "i'm", "i’m", "i am", "introduced")
+        ):
+            return set()
+    resolved: set[str] = set()
+    for _canon_key, canonical_source, tokens in speaker_index.person_name_tokens:
+        if not _part_explicitly_names_speaker(text, tokens, canonical_source):
+            continue
+        display = _speaker_name(
+            canonical_source,
+            concepts,
+            analyses,
+            language,
+            document=document,
+            section_order=section_order,
+            _index=speaker_index,
+        )
+        if display is not None:
+            resolved.add(display)
+    return resolved
 
-    if _block_has_dialogue(block.text):
-        if last_announced_speaker is not None and block_all_facts:
-            resolved_names = {
-                name
-                for fact in block_all_facts
-                if isinstance(fact.value, str)
-                and (
-                    name := _speaker_name(
-                        fact.value,
-                        concepts,
-                        analyses,
-                        language,
-                        document=document,
-                        section_order=section_order,
-                        _index=speaker_index,
+
+@dataclass(slots=True)
+class SpeakerTurnTracker:
+    """Track dialogue turns in a section to suppress same-speaker and alternating roll-call labels."""
+
+    last_speaker: str | None = None
+    pair: tuple[str, str] | None = None
+    pair_turns: int = 0
+
+    def reset(self) -> None:
+        self.last_speaker = None
+        self.pair = None
+        self.pair_turns = 0
+
+    def process_block(
+        self,
+        block: DocumentBlock,
+        speakers: dict[tuple[int, int], str | tuple[str, ...]],
+        *,
+        block_all_facts: Sequence[ContextFact],
+        concepts: Sequence[TermConcept],
+        analyses: Sequence[ChapterAnalysis],
+        language: str,
+        document: CanonicalDocument,
+        section_order: int,
+        speaker_index: _SpeakerIndex | None,
+    ) -> dict[tuple[int, int], str | tuple[str, ...]]:
+        """Suppress repeated labels on consecutive same-speaker or alternating 2-speaker short turns."""
+        if speakers:
+            unique_values = set(speakers.values())
+            sole = next(iter(unique_values)) if len(unique_values) == 1 else None
+            if not isinstance(sole, str):
+                self.reset()
+                return speakers
+            if not _is_short_unattributed_dialogue(block.text):
+                self.last_speaker = sole
+                self.pair = None
+                self.pair_turns = 0
+                return speakers
+            if sole == self.last_speaker:
+                self.pair = None
+                self.pair_turns = 1
+                return {}
+            if self.pair is not None and sole in self.pair:
+                self.pair_turns += 1
+                self.last_speaker = sole
+                if self.pair_turns >= 4:
+                    return {}
+                return speakers
+            if self.last_speaker is not None and self.pair_turns == 1:
+                self.pair = (self.last_speaker, sole)
+                self.pair_turns = 2
+                self.last_speaker = sole
+                return speakers
+            self.pair = None
+            self.pair_turns = 1
+            self.last_speaker = sole
+            return speakers
+
+        if _block_has_dialogue(block.text):
+            resolved_names: set[str] = set()
+            if block_all_facts:
+                resolved_names = {
+                    name
+                    for fact in block_all_facts
+                    if isinstance(fact.value, str)
+                    and (
+                        name := _speaker_name(
+                            fact.value,
+                            concepts,
+                            analyses,
+                            language,
+                            document=document,
+                            section_order=section_order,
+                            _index=speaker_index,
+                        )
                     )
+                    is not None
+                }
+            if not resolved_names:
+                resolved_names = _explicit_speakers_in_text(
+                    block.text,
+                    concepts=concepts,
+                    analyses=analyses,
+                    language=language,
+                    document=document,
+                    section_order=section_order,
+                    speaker_index=speaker_index,
                 )
-                is not None
-            }
-            if resolved_names == {last_announced_speaker}:
-                return speakers, last_announced_speaker
-        return speakers, None
+            if len(resolved_names) == 1:
+                only_speaker = next(iter(resolved_names))
+                if only_speaker == self.last_speaker or _strip_quoted_speech(block.text).strip():
+                    self.last_speaker = only_speaker
+                    self.pair = None
+                    self.pair_turns = 0
+                    return speakers
+            self.reset()
+            return speakers
 
-    if _narrative_sentence_count(block.text) > _SPEAKER_RESET_NARRATIVE_SENTENCES:
-        return speakers, None
-    return speakers, last_announced_speaker
+        if _narrative_sentence_count(block.text) > _SPEAKER_RESET_NARRATIVE_SENTENCES:
+            self.reset()
+        return speakers
 
 
 def _part_self_identifies_speaker(
@@ -2650,26 +2897,67 @@ def _difficulty_scene_key(
     return (section_id, None)
 
 
+def _canonical_speaker_key(value: str, speaker_index: _SpeakerIndex | None) -> str:
+    """Canonical PERSON key for `value`, merging short aliases into the concept key."""
+    raw_key = glossary_key(value)
+    if not raw_key or speaker_index is None:
+        return raw_key
+    mapped = speaker_index.canonical_person_by_key.get(raw_key)
+    if mapped is not None:
+        return mapped
+    for variant in _name_variants(value):
+        var_key = glossary_key(variant)
+        mapped = speaker_index.canonical_person_by_key.get(var_key)
+        if mapped is not None:
+            return mapped
+    return raw_key
+
+
+def _narrative_person_keys(text: str, speaker_index: _SpeakerIndex | None) -> set[str]:
+    """Canonical PERSON keys explicitly named in the narrative portion of `text`."""
+    if speaker_index is None or not speaker_index.person_name_tokens or not text:
+        return set()
+    matches: set[str] = set()
+    for canon_key, canonical_source, tokens in speaker_index.person_name_tokens:
+        if _part_explicitly_names_speaker(text, tokens, canonical_source):
+            matches.add(canon_key)
+    return matches
+
+
 def _repeated_speech_style_ids(
     document: CanonicalDocument,
     analyses: Sequence[ChapterAnalysis],
     facts: Sequence[ContextFact],
+    *,
+    concepts: Sequence[TermConcept] = (),
+    speaker_index: _SpeakerIndex | None = None,
 ) -> dict[str, frozenset[str]]:
     """Repeated speech-style difficulties of one speaker, by owning section.
 
-    The same source name is one speaker across chapters, whether the fact is
-    explicit or inferred. The earliest anchor wins, not the difficulty id.
-    The speaker's first 2 speech-style difficulties in their first scene/chapter
-    are always kept, and any later difficulty whose dialect anchors/lexemes do
-    not overlap already-shown ones is also kept up to `_SPEECH_STYLE_BOOK_CAP`.
+    The same canonical person is one speaker across chapters, whether the fact is
+    explicit, inferred, or recovered from block narrative. The earliest anchor wins,
+    not the difficulty id. The speaker's first 2 speech-style difficulties in their
+    first scene/chapter are always kept, and any later difficulty whose dialect
+    anchors/lexemes do not overlap already-shown ones is also kept up to
+    `_SPEECH_STYLE_BOOK_CAP`.
     """
+    if speaker_index is None and concepts:
+        speaker_index = _speaker_index(concepts, analyses, document.target_language, document)
     positions = _block_positions(document)
+    blocks_by_id: dict[str, DocumentBlock] = {}
+    prev_block_by_id: dict[str, DocumentBlock] = {}
+    for section in document.ordered_sections:
+        ordered_blocks = section.ordered_blocks
+        for idx, blk in enumerate(ordered_blocks):
+            blocks_by_id[blk.id] = blk
+            if idx > 0:
+                prev_block_by_id[blk.id] = ordered_blocks[idx - 1]
     anchors_by_speaker: dict[str, list[SourceAnchor]] = {}
     block_speakers: dict[str, set[str]] = {}
     for fact in facts:
         if fact.kind != "speaker" or not isinstance(fact.value, str):
             continue
-        key = glossary_key(fact.value)
+        key = _canonical_speaker_key(fact.value, speaker_index)
         if not key:
             continue
         speaker_anchors = anchors_by_speaker.setdefault(key, [])
@@ -2706,6 +2994,31 @@ def _repeated_speech_style_ids(
                         fallback_keys.update(speakers_in_block)
                 if len(fallback_keys) == 1:
                     matched_keys = list(fallback_keys)
+                elif not fallback_keys and speaker_index is not None:
+                    owner_block = blocks_by_id.get(difficulty.owner_block_id)
+                    if owner_block is None and difficulty.anchors:
+                        owner_block = blocks_by_id.get(difficulty.anchors[0].block_id)
+                    if owner_block is not None:
+                        narrative_keys = _narrative_person_keys(owner_block.text, speaker_index)
+                        if len(narrative_keys) == 1:
+                            matched_keys = list(narrative_keys)
+                        elif not narrative_keys:
+                            prev_block = prev_block_by_id.get(owner_block.id)
+                            if prev_block is not None:
+                                prev_pos = positions.get(prev_block.id)
+                                if prev_pos is not None:
+                                    prev_scene = _difficulty_scene_key(
+                                        analysis.section_id,
+                                        plan,
+                                        (prev_pos[0], prev_pos[1], 0, ""),
+                                        positions,
+                                    )
+                                    if prev_scene == scene_key:
+                                        prev_keys = _narrative_person_keys(
+                                            prev_block.text, speaker_index
+                                        )
+                                        if len(prev_keys) == 1:
+                                            matched_keys = list(prev_keys)
             for key in matched_keys:
                 grouped.setdefault(key, []).append(
                     (position, analysis.section_id, difficulty, scene_key)

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import threading
+import unicodedata
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace, asdict
@@ -57,6 +58,7 @@ from linguary.domain.book_conditions import WorkStateError
 from linguary.domain.content_plan import ContentEvidence
 from linguary.domain.inline_markup import strip_inline_italics
 from linguary.domain.llm_log import Violation
+from linguary.domain.pronunciation import canonicalize_pronunciation_apostrophes
 from linguary.domain import (
     LLMCallStage,
     BlockProcessingResult,
@@ -64,6 +66,7 @@ from linguary.domain import (
     BookStatus,
     CanonicalDocument,
     ChapterAnalysis,
+    ConceptType,
     DocumentSection,
     ErrorType,
     GlossarySnapshot,
@@ -80,6 +83,102 @@ from linguary.domain import (
 #: Pause between model call attempts: calculated by retry policy, observed
 #: by use case — the application layer does not own the event loop (ALG-05).
 type Sleep = Callable[[float], Awaitable[None]]
+
+_PROPER_NAME_CONCEPT_TYPES: frozenset[ConceptType] = frozenset(
+    {
+        ConceptType.PERSON,
+        ConceptType.PLACE,
+        ConceptType.ORGANIZATION,
+    }
+)
+
+_PROPER_NAME_TITLE_STOPLIST: frozenset[str] = frozenset(
+    {
+        "mr",
+        "mrs",
+        "ms",
+        "miss",
+        "dr",
+        "professor",
+        "uncle",
+        "aunt",
+        "sir",
+        "lord",
+        "lady",
+        "king",
+        "queen",
+        "prince",
+        "captain",
+        "colonel",
+        "lieutenant",
+        "sergeant",
+        "general",
+        "madam",
+        "father",
+        "mother",
+        "brother",
+        "sister",
+        "saint",
+        "st",
+    }
+)
+
+_PROPER_NAME_PUNCTUATION = ".,;:!?\"'()[]{}«»“”‘’—–-"
+
+
+def _normalize_proper_name_text(text: str) -> str:
+    return " ".join(
+        canonicalize_pronunciation_apostrophes(unicodedata.normalize("NFC", text)).split()
+    ).casefold()
+
+
+def _clean_proper_name_token(token: str) -> str:
+    cleaned = token.strip(_PROPER_NAME_PUNCTUATION)
+    if cleaned.endswith("'s") and len(cleaned) > 2:
+        cleaned = cleaned[:-2].strip(_PROPER_NAME_PUNCTUATION)
+    return cleaned
+
+
+def _glossary_proper_name_filters(
+    glossary: GlossarySnapshot | None,
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Collect proper-name single-word keys and multi-word phrases from a glossary snapshot."""
+    if glossary is None or not glossary.entries:
+        return frozenset(), frozenset()
+    proper_name_keys: set[str] = set()
+    proper_name_phrases: set[str] = set()
+    for entry in glossary.entries:
+        if entry.type not in _PROPER_NAME_CONCEPT_TYPES:
+            continue
+        for raw_term in (entry.source_text, *entry.aliases):
+            if not isinstance(raw_term, str):
+                continue
+            normalized = _normalize_proper_name_text(raw_term)
+            if not normalized:
+                continue
+            tokens = normalized.split()
+            if len(tokens) == 1:
+                token = _clean_proper_name_token(tokens[0])
+                if len(token) >= 2 and (
+                    entry.type is not ConceptType.PERSON
+                    or token not in _PROPER_NAME_TITLE_STOPLIST
+                ):
+                    proper_name_keys.add(token)
+                continue
+            if normalized.endswith("'s") and len(normalized) > 2:
+                phrase = normalized[:-2].strip()
+            elif normalized.endswith("'") and len(normalized) > 1:
+                phrase = normalized[:-1].strip()
+            else:
+                phrase = normalized
+            if len(phrase.split()) >= 2:
+                proper_name_phrases.add(phrase)
+            if entry.type is ConceptType.PERSON:
+                for raw_token in tokens:
+                    token = _clean_proper_name_token(raw_token)
+                    if len(token) >= 2 and token not in _PROPER_NAME_TITLE_STOPLIST:
+                        proper_name_keys.add(token)
+    return frozenset(proper_name_keys), frozenset(proper_name_phrases)
 
 
 class BlockProcessingError(ApplicationError):
@@ -804,7 +903,13 @@ class TranslationCall:
                 continue
             self._validated_response.set(response)
             results, pronunciation_skips, pronunciation_unavailable_reason = await self._with_pronunciations(
-                context, mapped, results, unit=unit, run_id=request.run_id)
+                context,
+                mapped,
+                results,
+                unit=unit,
+                run_id=request.run_id,
+                glossary=resolved_glossary,
+            )
             return TranslationCallResult(
                 results=results,
                 attempts=attempts,
@@ -813,7 +918,16 @@ class TranslationCall:
                 pronunciation_unavailable_reason=pronunciation_unavailable_reason,
             )
 
-    async def _with_pronunciations(self, context, mapped, results, *, unit, run_id):
+    async def _with_pronunciations(
+        self,
+        context,
+        mapped,
+        results,
+        *,
+        unit,
+        run_id,
+        glossary: GlossarySnapshot | None = None,
+    ):
         """Source access follows successful semantic validation, outside model repair."""
         if not self._pronunciation_enabled:
             return results, (), None
@@ -838,9 +952,16 @@ class TranslationCall:
         if reason is not None or self._pronunciation_source is None:
             selection = PronunciationSelection(unavailable=True)
         else:
-            selection = await verify_candidates(mapped.pronunciation_candidates,
-                source=self._pronunciation_source, texts=texts, variant=self._pronunciation_variant,
-                scope_id=run_id)
+            proper_name_keys, proper_name_phrases = _glossary_proper_name_filters(glossary)
+            selection = await verify_candidates(
+                mapped.pronunciation_candidates,
+                source=self._pronunciation_source,
+                texts=texts,
+                variant=self._pronunciation_variant,
+                scope_id=run_id,
+                proper_name_keys=proper_name_keys,
+                proper_name_phrases=proper_name_phrases,
+            )
         assistances = preserve_unavailable(selection, previous, texts=texts, variant=self._pronunciation_variant)
         return (tuple(replace(result, pronunciation_assistances=tuple(item for item in assistances
                     if item.anchor.block_id == result.block_id)) for result in results), selection.skipped, reason)

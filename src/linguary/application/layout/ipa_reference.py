@@ -4,7 +4,8 @@
 takes the longest reference sign at the current position, and skips one
 character when nothing matches. The result is those signs in reference
 order, without duplicates. A longer sign does not also list its parts
-unless those parts occur on their own.
+unless those parts occur on their own, except for the length mark `ː`,
+which is included whenever any long vowel occurs.
 
 Multi-character signs come first, before the single characters they contain.
 All examples are book-neutral common English words, and the table covers 100%
@@ -135,7 +136,9 @@ def ipa_key(ipas: Iterable[str]) -> tuple[IpaSymbol, ...]:
     Matching is greedy: at each position the longest reference sign wins.
     A character that starts no sign is skipped. One sign is returned once
     even when several transcriptions use it. Parts of a longer sign are
-    included only when the same characters also occur outside that sign.
+    included only when the same characters also occur outside that sign,
+    except for the length mark `ː`, which is added whenever any matched
+    symbol contains `ː`.
     """
     found: set[str] = set()
     for ipa in ipas:
@@ -147,6 +150,8 @@ def ipa_key(ipas: Iterable[str]) -> tuple[IpaSymbol, ...]:
                 continue
             found.add(matched.symbol)
             index += len(matched.symbol)
+    if any("ː" in sym for sym in found):
+        found.add("ː")
     return tuple(item for item in IPA_REFERENCE if item.symbol in found)
 
 

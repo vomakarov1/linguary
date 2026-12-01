@@ -97,6 +97,34 @@ _PERSON_NAME_STOPWORDS: frozenset[str] = frozenset(
 )
 _PERSON_TOKEN_RE = re.compile(r"^[a-z\u00c0-\u024fа-яё]+(?:['-][a-z\u00c0-\u024fа-яё]+)*$")
 _TRANSLATION_WORD_RE = re.compile(r"[a-z\u00c0-\u024fа-яё]+(?:-[a-z\u00c0-\u024fа-яё]+)*")
+_SINGULAR_PLURAL_MERGE_TYPES: frozenset[ConceptType] = frozenset(
+    {
+        ConceptType.TERM,
+        ConceptType.FICTIONAL_CONCEPT,
+        ConceptType.ORGANIZATION,
+    }
+)
+_NON_EQUIVALENT_PLURALS: frozenset[str] = frozenset(
+    {
+        "glasses",
+        "woods",
+        "grounds",
+        "arms",
+        "customs",
+        "goods",
+        "quarters",
+        "spirits",
+        "spectacles",
+        "commons",
+        "manners",
+        "scales",
+        "letters",
+        "papers",
+        "works",
+        "savings",
+        "minutes",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +207,11 @@ class GlossaryReviewItem:
     def concept_type(self) -> ConceptType:
         """Concept type taking user decision into account: user may override model type."""
         return self.decision.type if self.decision is not None else self.type
+
+    @property
+    def superseded_concept_ids(self) -> tuple[str, ...]:
+        """Identifiers of prior decisions superseded by this item's active decision."""
+        return tuple(concept.id for concept in self.superseded_decisions)
 
     @property
     def has_decision_conflict(self) -> bool:
@@ -322,7 +355,8 @@ def build_glossary_review(
     decided: dict[str, list[TermConcept]] = {}
     for concept in decisions:
         decided.setdefault(glossary_key(concept.canonical_source_text), []).append(concept)
-    merged_keys = _merge_person_alias_groups(grouped, decided)
+    person_merged_keys = _merge_person_alias_groups(grouped, decided)
+    singular_plural_merged_keys = _merge_singular_plural_groups(grouped, decided)
     items = (
         _review_item(
             group,
@@ -334,7 +368,16 @@ def build_glossary_review(
             total_chapters=total_chapters,
             name_translation_policy=name_translation_policy,
             conditions_id=conditions_id,
-            canonical_key=key if key in merged_keys else None,
+            canonical_key=(
+                key
+                if (key in person_merged_keys or key in singular_plural_merged_keys)
+                else None
+            ),
+            merge_kind=(
+                "person"
+                if key in person_merged_keys
+                else ("singular_plural" if key in singular_plural_merged_keys else None)
+            ),
         )
         for key, group in grouped.items()
     )
@@ -634,6 +677,81 @@ def _merge_person_alias_groups(
     return merged_canonical_keys
 
 
+def _singular_candidates(key: str) -> tuple[str, ...]:
+    """Candidate singular glossary keys for a plural English key."""
+    tokens = key.split()
+    if not tokens:
+        return ()
+    last = tokens[-1]
+    if len(last) < 4 or last in _NON_EQUIVALENT_PLURALS:
+        return ()
+    if not last.isascii() or not last.isalpha():
+        return ()
+    prefix = " ".join(tokens[:-1])
+
+    def _join(stem: str) -> str:
+        return f"{prefix} {stem}" if prefix else stem
+
+    candidates: list[str] = []
+    if last.endswith("ies") and len(last) > 4:
+        candidates.append(_join(last[:-3] + "y"))
+    if last.endswith("oes") and len(last) > 4:
+        candidates.append(_join(last[:-2]))
+    if last.endswith(("shes", "ches", "xes", "zes", "sses")) and len(last) > 4:
+        candidates.append(_join(last[:-2]))
+    if last.endswith("ves") and len(last) > 4:
+        candidates.append(_join(last[:-3] + "f"))
+        candidates.append(_join(last[:-3] + "fe"))
+    if last.endswith("s") and not last.endswith(("ss", "us", "is", "as", "os")):
+        candidates.append(_join(last[:-1]))
+    return tuple(dict.fromkeys(candidates))
+
+
+def _merge_singular_plural_groups(
+    grouped: dict[str, list[GlossaryCandidate]],
+    decided: dict[str, list[TermConcept]],
+) -> set[str]:
+    """Safely merge plural TERM/FICTIONAL_CONCEPT/ORGANIZATION groups into their singular counterpart."""
+    merged_canonical_keys: set[str] = set()
+    for plural_key in list(grouped):
+        if plural_key not in grouped:
+            continue
+        plural_type = _group_concept_type(
+            grouped[plural_key], decided.get(plural_key, ())
+        )
+        if plural_type not in _SINGULAR_PLURAL_MERGE_TYPES:
+            continue
+        singular_key = next(
+            (
+                candidate
+                for candidate in _singular_candidates(plural_key)
+                if candidate != plural_key and candidate in grouped
+            ),
+            None,
+        )
+        if singular_key is None:
+            continue
+        singular_type = _group_concept_type(
+            grouped[singular_key], decided.get(singular_key, ())
+        )
+        if singular_type not in _SINGULAR_PLURAL_MERGE_TYPES:
+            continue
+        # Protect legacy DBs where a manual TermConcept exists only on the plural key:
+        # absorbing it into an undecided singular group would diverge canonical_source_text.
+        if not decided.get(singular_key) and decided.get(plural_key):
+            continue
+        if not _can_merge_decisions([singular_key, plural_key], decided):
+            continue
+        _absorb_alias_keys(
+            singular_key,
+            [plural_key],
+            grouped,
+            decided,
+            merged_canonical_keys,
+        )
+    return merged_canonical_keys
+
+
 def glossary_snapshot(
     review: GlossaryReview,
     *,
@@ -752,6 +870,7 @@ def _review_item(
     name_translation_policy: NameTranslationPolicy | None = None,
     conditions_id: str | None = None,
     canonical_key: str | None = None,
+    merge_kind: str | None = None,
 ) -> GlossaryReviewItem:
     """Review item constructed from mentions of a source text across chapters.
 
@@ -842,6 +961,7 @@ def _review_item(
             group,
             primary_group=primary_group,
             canonical_key=canonical_key,
+            merge_kind=merge_kind,
         )
         eligible = False
     else:
@@ -858,6 +978,7 @@ def _review_item(
             group,
             primary_group=primary_group,
             canonical_key=canonical_key,
+            merge_kind=merge_kind,
             extra_proposals=observation_proposals,
         )
         model_flagged = model_flagged or any(
@@ -1039,12 +1160,24 @@ def _group_translations_conflict(
     *,
     primary_group: Sequence[GlossaryCandidate],
     canonical_key: str | None = None,
+    merge_kind: str | None = None,
     extra_proposals: Sequence[tuple[str, str]] = (),
 ) -> bool:
     if canonical_key is None:
         proposals = [candidate.suggested_translation for candidate in group]
         proposals.extend(proposal for _, proposal in extra_proposals)
         return translations_conflict(proposals)
+    if merge_kind == "singular_plural":
+        proposals_by_key: dict[str, list[str]] = {}
+        for candidate in group:
+            proposals_by_key.setdefault(glossary_key(candidate.source_text), []).append(
+                candidate.suggested_translation
+            )
+        for source_text, proposal in extra_proposals:
+            proposals_by_key.setdefault(glossary_key(source_text), []).append(proposal)
+        return any(
+            translations_conflict(proposals) for proposals in proposals_by_key.values()
+        )
     if translations_conflict(candidate.suggested_translation for candidate in primary_group):
         return True
     canonical_parsed = _parse_person_key(canonical_key)

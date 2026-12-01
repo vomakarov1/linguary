@@ -161,9 +161,10 @@ _MAX_FRAGMENT_FINDINGS_INSTRUCTIONS_BYTES = 4_000
 _MAX_LAST_SCENE_VISUAL_FACTS = 8
 _MAX_REPAIR_ASSISTANT_BYTES = 20_000
 _MAX_REPAIR_TOTAL_BYTES = 65_000
-DEFAULT_MAX_NARRATIVE_FRAGMENT_CHARS = 28_000
-DEFAULT_MAX_NARRATIVE_FRAGMENT_WEIGHT = 36_000
-DEFAULT_MAX_PEDAGOGICAL_FRAGMENT_WEIGHT = 32_000
+DEFAULT_MAX_NARRATIVE_FRAGMENT_CHARS = 32_000
+DEFAULT_MAX_NARRATIVE_FRAGMENT_WEIGHT = 48_000
+DEFAULT_MAX_PEDAGOGICAL_FRAGMENT_CHARS = 32_000
+DEFAULT_MAX_PEDAGOGICAL_FRAGMENT_WEIGHT = 48_000
 DEFAULT_MAX_PRIOR_GLOSSED_LEMMAS = 120
 _A2_RELATIVE_PROGRESS_MIN_STORY_WORDS = 15_000
 
@@ -542,7 +543,7 @@ class AnalyzeChapter:
         """Maximum blocks per pedagogical fragment scaled by output token budget."""
         if getattr(self._context_builder, "_english_help", False):
             return min(self._max_fragment_blocks, 32, max(24, self._max_output_tokens // 650))
-        return min(self._max_fragment_blocks, 65, max(45, self._max_output_tokens // 380))
+        return min(self._max_fragment_blocks, 100, max(45, self._max_output_tokens // 320))
 
     async def _run_staged_narrative_pass(
         self, command: AnalyzeChapterCommand, document: CanonicalDocument, section: DocumentSection,
@@ -799,15 +800,23 @@ class AnalyzeChapter:
         document: CanonicalDocument,
         section: DocumentSection,
     ) -> None:
-        seq_active, _parallel_batch, _seed_active = self._loaded_run_mode.get()
-        if not seq_active:
+        seq_active, _parallel_batch, seed_active = self._loaded_run_mode.get()
+        if seq_active:
+            target_section = self._previous_story_section(document, section)
+        elif seed_active:
+            seed_section = _first_content_section(document)
+            target_section = (
+                seed_section
+                if seed_section is not None and section.order > seed_section.order
+                else None
+            )
+        else:
             return
-        prev_story = self._previous_story_section(document, section)
-        if prev_story is None:
+        if target_section is None:
             return
-        key = (command.book_id, prev_story.id)
+        key = (command.book_id, target_section.id)
         poll_interval = 0.05
-        while self._is_section_analysis_pending(command.book_id, prev_story.id):
+        while self._is_section_analysis_pending(command.book_id, target_section.id):
             event = self._section_finished_events.get(key)
             if event is None:
                 event = asyncio.Event()
@@ -1075,7 +1084,7 @@ class AnalyzeChapter:
                     section_blocks,
                     max_blocks=self._narrative_max_fragment_blocks(),
                     max_chars=DEFAULT_MAX_NARRATIVE_FRAGMENT_CHARS,
-                    block_overhead=220,
+                    block_overhead=120,
                     max_weight=DEFAULT_MAX_NARRATIVE_FRAGMENT_WEIGHT,
                 )
             else:
@@ -1087,13 +1096,23 @@ class AnalyzeChapter:
                     max_weight=DEFAULT_MAX_FRAGMENT_WEIGHT,
                 )
         else:
-            fragments = plan_fragments(
-                section_blocks,
-                max_blocks=self._pedagogical_max_fragment_blocks(),
-                max_chars=DEFAULT_MAX_FRAGMENT_CHARS,
-                block_overhead=240,
-                max_weight=DEFAULT_MAX_PEDAGOGICAL_FRAGMENT_WEIGHT,
-            )
+            is_english_help = bool(getattr(self._context_builder, "_english_help", False))
+            if is_english_help:
+                fragments = plan_fragments(
+                    section_blocks,
+                    max_blocks=self._pedagogical_max_fragment_blocks(),
+                    max_chars=DEFAULT_MAX_FRAGMENT_CHARS,
+                    block_overhead=240,
+                    max_weight=32_000,
+                )
+            else:
+                fragments = plan_fragments(
+                    section_blocks,
+                    max_blocks=self._pedagogical_max_fragment_blocks(),
+                    max_chars=DEFAULT_MAX_PEDAGOGICAL_FRAGMENT_CHARS,
+                    block_overhead=120,
+                    max_weight=DEFAULT_MAX_PEDAGOGICAL_FRAGMENT_WEIGHT,
+                )
         saved_fragment_passes: tuple[AnalysisPassResult, ...] = ()
         with self._unit_of_work.transaction() as tx:
             list_passes = getattr(tx.analyses, 'list_passes_for_section', None)
@@ -2479,7 +2498,7 @@ class ChapterAnalysisSequence:
         section_id: str,
         conditions_id: str | None,
     ) -> None:
-        """Advance depth-2 sequential pipeline once a chapter's NARRATIVE pass is ready."""
+        """Advance staged pipeline once a chapter's NARRATIVE pass is ready."""
         if not self._is_staged_pipeline_capable():
             return
         with self._unit_of_work.transaction() as transaction:
@@ -2490,8 +2509,20 @@ class ChapterAnalysisSequence:
             is_book_paused = getattr(work_repo, "is_book_paused", None)
             if callable(is_book_paused) and is_book_paused(book_id):
                 return
-            if not self._is_sequential_active(transaction, book_id):
-                return
+            sequential_active = self._is_sequential_active(transaction, book_id)
+            seed_active = (not sequential_active) and self._is_seed_active(transaction, book_id)
+            if not sequential_active:
+                if not seed_active:
+                    return
+                document = transaction.documents.get(book_id)
+                if document is None:
+                    return
+                section = next(
+                    (s for s in document.ordered_sections if s.id == section_id),
+                    None,
+                )
+                if section is None or not _is_content_section(document, section):
+                    return
             current_conditions_id = self._current_conditions_id(transaction, book_id)
             if (
                 conditions_id is not None
@@ -2502,17 +2533,19 @@ class ChapterAnalysisSequence:
             effective_conditions_id = (
                 conditions_id if conditions_id is not None else current_conditions_id
             )
-            tasks_repo = getattr(transaction, "tasks", None)
-            if tasks_repo is None:
-                return
-            active_count = sum(
-                1
-                for task in tasks_repo.list_for_book(book_id)
-                if task.task_type is TaskType.ANALYZE_CHAPTER
-                and task.status in {TaskStatus.PENDING, TaskStatus.RUNNING}
-            )
+            active_count = 0
+            if sequential_active:
+                tasks_repo = getattr(transaction, "tasks", None)
+                if tasks_repo is None:
+                    return
+                active_count = sum(
+                    1
+                    for task in tasks_repo.list_for_book(book_id)
+                    if task.task_type is TaskType.ANALYZE_CHAPTER
+                    and task.status in {TaskStatus.PENDING, TaskStatus.RUNNING}
+                )
         self._session_narrative_ready.add((book_id, effective_conditions_id, section_id))
-        if active_count >= 2:
+        if sequential_active and active_count >= 2:
             return
         await self._enqueue_all(book_id, complete_if_empty=False)
 
@@ -2564,7 +2597,11 @@ class ChapterAnalysisSequence:
                 await self._start_processing(task.book_id)
             return
         if self._should_enqueue_remaining_wave(task.book_id, task.scope_id):
-            await self._enqueue_all(task.book_id)
+            await self._enqueue_all(
+                task.book_id,
+                finished_task_id=task.id,
+                complete_if_empty=False,
+            )
         if self._try_complete_analysis(task.book_id, finished_task_id=task.id):
             assert self._start_processing is not None
             await self._start_processing(task.book_id)
@@ -2644,8 +2681,9 @@ class ChapterAnalysisSequence:
             sequential_active = self._is_sequential_active(transaction, book_id)
             active_tasks: list[ProcessingTask] = []
             narrative_done_ids: set[str] = set()
+            seed_active = False
+            tasks_repo = getattr(transaction, "tasks", None)
             if sequential_active:
-                tasks_repo = getattr(transaction, "tasks", None)
                 if tasks_repo is not None:
                     active_tasks = [
                         task
@@ -2668,9 +2706,30 @@ class ChapterAnalysisSequence:
                     for ready_book_id, ready_cond_id, ready_sec_id in self._session_narrative_ready:
                         if ready_book_id == book_id and ready_cond_id == current_conditions_id:
                             narrative_done_ids.add(ready_sec_id)
-                seed_active = False
             else:
                 seed_active = self._is_seed_active(transaction, book_id)
+                if seed_active and self._is_staged_pipeline_capable():
+                    if tasks_repo is not None:
+                        active_tasks = [
+                            task
+                            for task in tasks_repo.list_for_book(book_id)
+                            if task.task_type is TaskType.ANALYZE_CHAPTER
+                            and task.id != finished_task_id
+                            and task.status in {TaskStatus.PENDING, TaskStatus.RUNNING}
+                        ]
+                    current_conditions_id = self._current_conditions_id(transaction, book_id)
+                    list_passes = getattr(transaction.analyses, "list_passes_for_book", None)
+                    if callable(list_passes):
+                        for saved_pass in list_passes(
+                            book_id,
+                            pass_kind=AnalysisPassKind.NARRATIVE,
+                            scope_key="",
+                        ):
+                            if saved_pass.conditions_id == current_conditions_id:
+                                narrative_done_ids.add(saved_pass.section_id)
+                    for ready_book_id, ready_cond_id, ready_sec_id in self._session_narrative_ready:
+                        if ready_book_id == book_id and ready_cond_id == current_conditions_id:
+                            narrative_done_ids.add(ready_sec_id)
         ordered = document.ordered_sections
         unanalyzed = [section for section in ordered if section.id not in analyzed]
         if sequential_active:
@@ -2702,14 +2761,24 @@ class ChapterAnalysisSequence:
                 None,
             )
             return [next_section.id] if next_section is not None else []
-        if not seed_active or len(unanalyzed) <= 1:
-            return [section.id for section in unanalyzed]
-        has_analyzed_content = any(
-            section.id in analyzed and _is_content_section(document, section)
+        if not seed_active:
+            return self._order_parallel_wave(document, unanalyzed)
+        active_scope_ids = {task.scope_id for task in active_tasks}
+        if len(unanalyzed) <= 1:
+            remaining = [
+                section for section in unanalyzed if section.id not in active_scope_ids
+            ]
+            return self._order_parallel_wave(document, remaining)
+        has_seeded_content = any(
+            (section.id in analyzed or section.id in narrative_done_ids)
+            and _is_content_section(document, section)
             for section in ordered
         )
-        if has_analyzed_content:
-            return [section.id for section in unanalyzed]
+        if has_seeded_content:
+            remaining = [
+                section for section in unanalyzed if section.id not in active_scope_ids
+            ]
+            return self._order_parallel_wave(document, remaining)
         first_content = next(
             (section for section in unanalyzed if _is_content_section(document, section)),
             None,
@@ -2732,6 +2801,29 @@ class ChapterAnalysisSequence:
                 section.order < first_content.order
                 and _is_non_story_section(document, section)
             )
+        ]
+
+    def _order_parallel_wave(
+        self, document: CanonicalDocument, sections: Sequence[DocumentSection]
+    ) -> list[str]:
+        """Orders a parallel wave using LPT for story sections while keeping non-story positions fixed."""
+        if (
+            len(sections) <= 1
+            or int(getattr(self._analyze_chapter, "_max_concurrency", 1) or 1) <= 1
+        ):
+            return [section.id for section in sections]
+        story_iter = iter(
+            sorted(
+                (section for section in sections if not _is_non_story_section(document, section)),
+                key=lambda section: (
+                    -sum(len(block.text) for block in textual_blocks(section)),
+                    section.order,
+                ),
+            )
+        )
+        return [
+            section.id if _is_non_story_section(document, section) else next(story_iter).id
+            for section in sections
         ]
 
     def _should_enqueue_remaining_wave(
