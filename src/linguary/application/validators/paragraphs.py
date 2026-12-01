@@ -21,7 +21,7 @@ from linguary.domain.llm_log import Violation
 
 _SPEECH_MARKERS = ('"', '“', '”', '«', '»', "'", '‘', '’', '—', '–')
 _DIALOGUE_DASHES = ('—', '–', '-')
-_POST_SPEECH_CLOSE_RE = re.compile(r"""[.!?…]["”’'](?=\s)""")
+_POST_SPEECH_CLOSE_RE = re.compile(r"""[.!?…–—]["”’'](?=\s)""")
 _COMMA_REMARK_CLOSE_RE = re.compile(r""",["”’'](?=\s+[^"“‘«\s])""")
 _LOWERCASE_REMARK_CLOSE_RE = re.compile(r"""[!?…]["”’'](?=\s+[a-z])""")
 _ENGLISH_ABBREV_END_RE = re.compile(
@@ -145,9 +145,12 @@ def _check_paragraphs(
                     and not translated_lines[0].lstrip().startswith(_DIALOGUE_DASHES)
                     and translated_lines[1].lstrip().startswith(_DIALOGUE_DASHES)
                 )
-                max_extra = post_count + 1 + (1 if leading_narrative else 0)
+                max_non_dash_extra = min(post_count, 3)
+                max_extra = (
+                    2 * post_count if has_resumed_quote else post_count + 1
+                ) + (1 if leading_narrative else 0)
                 if (
-                    len(non_dash_extra) + embedded_narrative <= min(post_count, 2)
+                    len(non_dash_extra) + embedded_narrative <= max_non_dash_extra
                     and len(extra_lines) <= max_extra
                     and all(line[0].isupper() for line in non_dash_extra)
                 ):

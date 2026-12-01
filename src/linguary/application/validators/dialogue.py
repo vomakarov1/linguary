@@ -20,6 +20,11 @@ from itertools import pairwise
 import re
 
 from linguary.application.llm_dto import BlockResultResponse, TranslationResultResponse
+from linguary.application.validators.paragraphs import (
+    _COMMA_REMARK_CLOSE_RE,
+    _ENGLISH_ABBREV_END_RE,
+    _LOWERCASE_REMARK_CLOSE_RE,
+)
 from linguary.application.validators.quotes import (
     _outer_unclosed_open,
     british_ends_with_closing_quote,
@@ -148,6 +153,9 @@ _SPOKEN_ATTRIBUTION_START = re.compile(
     rf"^{_PREFIX_WORDS}{_SPOKEN_VERB_ALT}\b",
     re.IGNORECASE,
 )
+_SPOKEN_VERB_RE = re.compile(rf"\b{_SPOKEN_VERB_ALT}\b", re.IGNORECASE)
+_ATTRIBUTION_TRANSITION = re.compile(r"([,!?.…])\s*[—–]\s+([А-ЯЁа-яё])")
+_DIRECT_RESUMED_OPEN_QUOTES = frozenset({"‘", "“", '"'})
 
 
 def dialogue_violation(
@@ -238,6 +246,21 @@ def _text_dialogue_violation(
             f"в переводе блока {block_id} самостоятельное авторское предложение после закрытой "
             "реплики отделено тире «— » на той же строке (читается как новая реплика): перенеси "
             "его на новую строку без тире либо встрой как слова автора со строчной буквы"
+        )
+    if strict_v3 and _has_newline_dash_after_lowercase_attribution(
+        text, source_text=source_text
+    ):
+        return (
+            f"в переводе блока {block_id} продолжение прямой речи того же говорящего после "
+            "строчной авторской ремарки перенесено на новую строку с «— »: пиши продолжение "
+            "речи в ту же строку через точку, пробел и тире «. — »"
+        )
+    if strict_v3 and _has_missing_resumed_speech_dash(
+        text, source_text=source_text
+    ):
+        return (
+            f"в переводе блока {block_id} после строчной авторской ремарки пропущено тире "
+            "«— » перед продолжением прямой речи: отделяй продолжение речи через «. — »"
         )
     if _has_guillemet_spoken_dialogue(text):
         return (
@@ -787,6 +810,176 @@ def _has_dash_before_post_quote_narration(
             tail
         ):
             return True
+    return False
+
+
+def _count_source_direct_resumed_after_remark(source_text: str) -> int:
+    """Count lowercase/comma attribution remarks in `source_text` ending right before an opening quote."""
+    count = 0
+    length = len(source_text)
+    for pattern in (_COMMA_REMARK_CLOSE_RE, _LOWERCASE_REMARK_CLOSE_RE):
+        for match in pattern.finditer(source_text):
+            after_pos = match.end()
+            if _outer_unclosed_open(source_text, after_pos) is not None:
+                continue
+            idx = after_pos
+            while idx < length:
+                ch = source_text[idx]
+                if ch == "\n" or ch in _DIRECT_RESUMED_OPEN_QUOTES or ch == "«":
+                    break
+                if ch == "'" and (idx == after_pos or source_text[idx - 1].isspace()):
+                    break
+                if ch in ".!?…":
+                    if ch == "." and idx + 1 < length and source_text[idx + 1] == ".":
+                        idx += 1
+                        continue
+                    if (
+                        ch == "."
+                        and _ENGLISH_ABBREV_END_RE.search(source_text[after_pos : idx + 1])
+                        is not None
+                    ):
+                        idx += 1
+                        continue
+                    if _outer_unclosed_open(source_text, idx + 1) is not None:
+                        break
+                    rest = source_text[idx + 1 :].lstrip()
+                    if rest and (
+                        rest[0] in _DIRECT_RESUMED_OPEN_QUOTES
+                        or (rest[0] == "'" and has_direct_speech_quotes(rest))
+                    ):
+                        count += 1
+                    break
+                idx += 1
+    return count
+
+
+def _count_russian_resumed_speech_after_lowercase_attribution(text: str) -> int:
+    """Count inline `[.!?…] — [А-ЯЁ]` resumed-speech transitions preceded by a lowercase attribution."""
+    resumed = 0
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        prev_end = 0
+        for match in _STRAY_INLINE_DASH.finditer(line):
+            if (
+                line[match.start()] == "."
+                and _ABBREVIATION_BEFORE_DASH.search(line[: match.start() + 1]) is not None
+            ):
+                continue
+            segment = line[prev_end : match.start() + 1]
+            if _LOWERCASE_AUTHOR_DASH.search(segment) is not None:
+                resumed += 1
+            prev_end = match.end()
+    return resumed
+
+
+def _has_newline_dash_after_lowercase_attribution(
+    text: str, *, source_text: str | None
+) -> bool:
+    """Under strict v3: rejects `\\n— ` after a lowercase attribution when source resumes speech directly."""
+    if source_text is None or "\n" in source_text:
+        return False
+    direct_resumed = _count_source_direct_resumed_after_remark(source_text)
+    if direct_resumed == 0:
+        return False
+    if _count_russian_resumed_speech_after_lowercase_attribution(text) >= direct_resumed:
+        return False
+    lines = [raw.strip() for raw in text.splitlines() if raw.strip()]
+    if len(lines) < 2:
+        return False
+    for prev_line, next_line in pairwise(lines):
+        if not prev_line.startswith(("—", "–")) or not next_line.startswith(("—", "–")):
+            continue
+        if prev_line[-1] not in ".!?…":
+            continue
+        state = "speech"
+        for match in _ATTRIBUTION_TRANSITION.finditer(prev_line):
+            punct, next_char = match.group(1), match.group(2)
+            if (
+                punct == "."
+                and _ABBREVIATION_BEFORE_DASH.search(prev_line[: match.start() + 1]) is not None
+            ):
+                continue
+            if state == "speech":
+                if next_char.islower():
+                    state = "attribution"
+            elif state == "attribution":
+                if (punct in ".!?…" and next_char.isupper()) or (
+                    punct == "," and next_char.islower()
+                ):
+                    state = "speech"
+        if state == "attribution":
+            return True
+    return False
+
+
+def _attribution_missing_resumed_dash(line: str, attr_start: int) -> bool:
+    """Whether a spoken attribution at `attr_start` ends with `[.!?…]` followed by bare uppercase Cyrillic."""
+    idx = attr_start
+    length = len(line)
+    while idx < length:
+        ch = line[idx]
+        if ch in (":", "«", "—", "–"):
+            return False
+        if ch in ".!?…":
+            if ch == "." and idx + 1 < length and line[idx + 1] == ".":
+                idx += 1
+                continue
+            if (
+                ch == "."
+                and _ABBREVIATION_BEFORE_DASH.search(line[: idx + 1]) is not None
+            ):
+                idx += 1
+                continue
+            remark = line[attr_start : idx + 1]
+            if _SPOKEN_VERB_RE.search(remark) is None:
+                return False
+            after = line[idx + 1 :]
+            if not after or not after[0].isspace():
+                return False
+            stripped_after = after.lstrip()
+            return bool(
+                stripped_after
+                and ("А" <= stripped_after[0] <= "Я" or stripped_after[0] == "Ё")
+            )
+        idx += 1
+    return False
+
+
+def _has_missing_resumed_speech_dash(
+    text: str, *, source_text: str | None
+) -> bool:
+    """Under strict v3: rejects missing `— ` before resumed speech after a spoken lowercase remark."""
+    if source_text is None or "\n" in source_text:
+        return False
+    direct_resumed = _count_source_direct_resumed_after_remark(source_text)
+    if direct_resumed == 0:
+        return False
+    if _count_russian_resumed_speech_after_lowercase_attribution(text) >= direct_resumed:
+        return False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or not line.startswith(("—", "–")):
+            continue
+        state = "speech"
+        for match in _ATTRIBUTION_TRANSITION.finditer(line):
+            punct, next_char = match.group(1), match.group(2)
+            if (
+                punct == "."
+                and _ABBREVIATION_BEFORE_DASH.search(line[: match.start() + 1]) is not None
+            ):
+                continue
+            if state == "speech":
+                if next_char.islower():
+                    state = "attribution"
+                    if _attribution_missing_resumed_dash(line, match.end() - 1):
+                        return True
+            elif state == "attribution":
+                if (punct in ".!?…" and next_char.isupper()) or (
+                    punct == "," and next_char.islower()
+                ):
+                    state = "speech"
     return False
 
 

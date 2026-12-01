@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import inspect
 import re
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
@@ -106,6 +107,13 @@ _EN_WORD = re.compile(r"[A-Za-z]+(?:['-][A-Za-z]+)*")
 _TO_LEMMA = re.compile(
     r"(?:^|\(\s*)to\s+([A-Za-z]+(?:['-][A-Za-z]+)*)(?=$|[\s,.;:!?()—–/-])",
     re.IGNORECASE,
+)
+
+#: Non-whitespace token containing a literal `\n`, `\r`, or `\t` escape sequence.
+_LITERAL_ESCAPE_TOKEN_RE = re.compile(r"\S*\\[nrt]\S*")
+_LITERAL_ESCAPE_EDGE_PUNCT = ".,;:!?()[]{}«»\"'“”‘’"
+_LITERAL_ESCAPE_SAFE_MESSAGE = (
+    "В ответе обнаружена буквальная escape-последовательность (\\n, \\r или \\t)"
 )
 
 
@@ -288,6 +296,35 @@ class TranslationResultValidator:
                     expectation=expected,
                     violation=_assistance_service_violation(),
                 )
+        source_texts = {item.block.id: item.block.text for item in unit.items}
+        for block in normalized_payload.blocks:
+            self._ensure_block(
+                _literal_escape_violation(
+                    block,
+                    source_text=source_texts.get(block.source_block_id, ""),
+                    notes=normalized_payload.notes_for(block.source_block_id),
+                ),
+                expected,
+                block_id=block.source_block_id,
+                rule_code="literal_escape_sequence",
+                safe_message=_LITERAL_ESCAPE_SAFE_MESSAGE,
+            )
+        if normalized_payload.fragment_assistances:
+            assist_escape = _fragment_assistance_literal_escape_violation(
+                normalized_payload,
+                source_texts=source_texts,
+            )
+            if assist_escape is not None:
+                raise ResultValidationError(
+                    assist_escape,
+                    expectation=expected,
+                    violation=Violation(
+                        "literal_escape_sequence",
+                        "translation_unit",
+                        scope="unit",
+                        safe_message=_LITERAL_ESCAPE_SAFE_MESSAGE,
+                    ),
+                )
         for block in text_payload.blocks:
             single = replace(text_payload, blocks=(block,))
             self._ensure_block(
@@ -312,7 +349,6 @@ class TranslationResultValidator:
                     rule_code="dialogue_punctuation",
                     safe_message="Нарушены правила оформления прямой речи",
                 )
-            source_texts = {item.block.id: item.block.text for item in unit.items}
             for block in text_payload.blocks:
                 single = replace(text_payload, blocks=(block,))
                 self._ensure_block(
@@ -641,6 +677,116 @@ def _unknown_glossary_hint_warnings(
                 if message not in warnings:
                     warnings.append(message)
     return tuple(warnings)
+
+
+def _escape_token_counts(text: str) -> Counter[str]:
+    """Counts normalized non-whitespace tokens containing literal `\\n`, `\\r`, or `\\t`."""
+    return Counter(
+        token.strip(_LITERAL_ESCAPE_EDGE_PUNCT) or token
+        for token in _LITERAL_ESCAPE_TOKEN_RE.findall(text)
+    )
+
+
+def _unexpected_literal_escape_token(
+    text: str, source_tokens: Counter[str]
+) -> str | None:
+    """Returns the first literal-escape token exceeding its count in `source_tokens`, or `None`."""
+    if "\\" not in text:
+        return None
+    found = _escape_token_counts(text)
+    if not found:
+        return None
+    for token, count in found.items():
+        if count > source_tokens.get(token, 0):
+            return token
+    return None
+
+
+def _literal_escape_violation(
+    block: BlockResultResponse,
+    *,
+    source_text: str,
+    notes: Sequence[LanguageNoteResponse] = (),
+) -> str | None:
+    """Blocking check for literal `\\n`, `\\r`, or `\\t` sequences leaked into block outputs."""
+    source_tokens = (
+        _escape_token_counts(source_text) if "\\" in source_text else Counter()
+    )
+    if block.translated_text is not None:
+        bad = _unexpected_literal_escape_token(block.translated_text, source_tokens)
+        if bad is not None:
+            return (
+                f"в переводе блока {block.source_block_id} обнаружена буквальная "
+                f"escape-последовательность {bad!r}: используй реальный перенос строки "
+                "или пробел, не печатай символы \\n, \\r, \\t"
+            )
+    for segment in block.segments:
+        bad = _unexpected_literal_escape_token(segment.translated_text, source_tokens)
+        if bad is not None:
+            return (
+                f"в переводе сегмента {segment.index} блока {block.source_block_id} "
+                f"обнаружена буквальная escape-последовательность {bad!r}: не печатай "
+                "символы \\n, \\r, \\t"
+            )
+    for hint in block.glossary_hints:
+        bad = _unexpected_literal_escape_token(hint.translation, source_tokens)
+        if bad is not None:
+            return (
+                f"в переводе словарной подсказки {hint.original!r} блока "
+                f"{block.source_block_id} обнаружена буквальная escape-последовательность "
+                f"{bad!r}: не печатай символы \\n, \\r, \\t"
+            )
+        if hint.note is not None:
+            bad = _unexpected_literal_escape_token(hint.note, source_tokens)
+            if bad is not None:
+                return (
+                    f"в пояснении словарной подсказки {hint.original!r} блока "
+                    f"{block.source_block_id} обнаружена буквальная escape-последовательность "
+                    f"{bad!r}: не печатай символы \\n, \\r, \\t"
+                )
+    for note in notes:
+        bad = _unexpected_literal_escape_token(note.note, source_tokens)
+        if bad is not None:
+            return (
+                f"в примечании блока {block.source_block_id} обнаружена буквальная "
+                f"escape-последовательность {bad!r}: не печатай символы \\n, \\r, \\t"
+            )
+        if note.translated_excerpt is not None:
+            bad = _unexpected_literal_escape_token(
+                note.translated_excerpt, source_tokens
+            )
+            if bad is not None:
+                return (
+                    f"в переведённом фрагменте примечания блока {block.source_block_id} "
+                    f"обнаружена буквальная escape-последовательность {bad!r}: не печатай "
+                    "символы \\n, \\r, \\t"
+                )
+    return None
+
+
+def _fragment_assistance_literal_escape_violation(
+    payload: TranslationResultResponse,
+    *,
+    source_texts: Mapping[str, str],
+) -> str | None:
+    """Blocking check for literal `\\n`, `\\r`, or `\\t` in `fragment_assistances[].text`."""
+    if not payload.fragment_assistances:
+        return None
+    source_tokens: Counter[str] = Counter()
+    for source_text in source_texts.values():
+        if "\\" in source_text:
+            source_tokens.update(_escape_token_counts(source_text))
+    for assistance in payload.fragment_assistances:
+        text = assistance.text
+        if not isinstance(text, str):
+            continue
+        bad = _unexpected_literal_escape_token(text, source_tokens)
+        if bad is not None:
+            return (
+                f"помощь к трудности {assistance.difficulty_id} содержит буквальную "
+                f"escape-последовательность {bad!r}: не печатай символы \\n, \\r, \\t"
+            )
+    return None
 
 
 def _inline_markup_violation(block: BlockResultResponse) -> str | None:
