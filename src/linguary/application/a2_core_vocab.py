@@ -594,7 +594,7 @@ academy actor actress album ambulance app artist astronaut auto
 banana bank bar battery biology blog bus
 cafe calendar camera camp captain center centre champion channel character chef
 chemistry chocolate cinema circus classic client clinic club coach cocoa code
-coffee comedy company computer concert contact continent control costume credit
+coffee comedy company computer concert contact continent control corridor costume credit
 culture
 design designer dessert detective dialogue diamond diet digital director doctor
 document dollar drama dragon
@@ -606,7 +606,7 @@ galaxy garage gas general genius geography global goblin golf gram group guide g
 hamburger helicopter hero history hobby hockey hospital hostel hotel
 idea ideal image individual industry info information interest international
 internet interview
-jacket jazz jeans journal journalist juice
+jacket jazz jeans journal journalist juice jupiter
 ketchup kilogram kilometer kilometre kiwi
 lamp leader lemon lemonade limit line lion liter litre local
 machine magic mango market mask master material math mathematics maths maximum
@@ -628,7 +628,7 @@ stadium stage standard star start station stop student studio style super
 supermarket surprise system
 tablet talent taxi team technical technology telephone telescope television tennis
 test text theater theatre ticket tiger title toast tomato ton tone topic total
-tour tourist traffic train trainer tram transport tunnel type
+tour tourist traffic train trainer tram transport troll tunnel turban type
 umbrella uniform unit university
 vacation video virus visa vision visit vitamin volleyball
 wifi
@@ -697,12 +697,12 @@ A2_CORE_VOCABULARY: frozenset[str] = (
 
 _A1_FUNCTION_AND_TIME: frozenset[str] = _words("""
 a an the this that these those
-i me my you your he him his she her it its we us our they them their
+i me my you your he him his she her it its we us our ourselves they them their
 who what where when why how
-all any many much more most no none some every
+all any many much more most no none nothing some every
 one two three four five six seven eight nine ten eleven twelve hundred thousand million
 first second third
-about after and at because before between but by for from if in into near next not
+about after against among and at because before between but by for from if in into near next not
 of off on or out over so than to under up with without
 never yes ok okay hello hi bye goodbye please sorry thanks thank welcome
 can will
@@ -713,26 +713,26 @@ day week month year hour minute time summer winter spring autumn
 """)
 
 _A1_VERBS: frozenset[str] = _words("""
-answer arrive ask be begin believe bring build buy
-call carry celebrate change check choose clean close come cook copy cost cry cut
+agree answer arrive ask be begin believe bring build buy
+call carry celebrate change check choose clean close come cook copy cost cover cry cut
 dance decide die do draw drink drive
 eat end enjoy enter explain
 fall feel film find finish fly follow forget
 get give go grow
-happen hate have hear help hold hope
-jump
+happen hate have hear help hide hold hope
+imagine jump
 keep kill know
 laugh learn leave let like listen live look lose love
 make mean meet move
 name need
 open order
-paint park pass pay phone plan play practice practise prefer prepare push put
+paint park pass pay phone plan play practice practise prefer prepare promise push put
 rain read remember repeat reply rest return ride run
-say see sell send show sing sit sleep smile snow speak spell spend stand start stay stop study swim
-take talk teach telephone tell text thank think travel try turn
+say see seem sell send show sign sing sit sleep smile snow speak spell spend stand start stay stop study swim
+take talk teach telephone tell text thank think touch travel try turn
 understand use
 visit
-wait wake walk want wash watch wear win wish work write
+wait wake walk want wash watch wear win wish work worry write
 """)
 
 _A1_NOUNS: frozenset[str] = _words("""
@@ -740,7 +740,7 @@ air airport animal apple arm
 baby back bacon bag ball bathroom beach bed bedroom beer bicycle bike bird birthday boat book
 bookshop bookstore box boy bread breakfast brother bus butter
 cake car cat chair cheese chicken child church city classroom clothes cloud coat
-color colour country cow cup
+color colour country course cow cup
 dad daddy darkness daughter desk dinner dog door dress drink duck
 ear earth egg eye
 face family farm father fire fish floor flower food foot forest friend fruit
@@ -753,14 +753,14 @@ lake lamp leg letter life light lunch
 map market meat milk mistake money moon mother mountain mouth mum mummy man mouse
 name newspaper nose number
 office oil
-page paper parent party pen pencil person pet picture pig plant plate price
+page paper parent party pen pencil person pet picture piece pig plant plate price
 question
 rain ring roof room
-salt sand school sea seat sheep shirt shoe shop sister sky snow soap sock song sound soup
+salt sand school sea seat sheep shirt shoe shop silver sister sky snow soap sock song sound soup
 star story street sugar sun
 table tea teacher thing ticket time tooth town train tree
 uncle
-vacation village voice
+vacation view village voice
 wall water weather wife window wine woman word worker world
 """)
 
@@ -768,9 +768,9 @@ _A1_ADJECTIVES_AND_ADVERBS: frozenset[str] = _words("""
 afraid angry
 bad beautiful big black blue boring brown busy
 cheap clean clear cold cool
-dark dead dear different difficult dirty dry
-early easy empty expensive
-famous fast fat favorite favourite fine free fresh friendly full funny
+dangerous dark dead dear different difficult dirty dry
+early easy empty excited expensive
+famous fast fat favorite favourite fine forward free fresh friendly full funny
 glad good gray great green grey
 happy hard healthy heavy high hot hungry
 ill important interesting
@@ -787,7 +787,7 @@ tall terrible thick thin thirsty tired true
 ugly unusual useful
 violet warm weak wet white whole wide wild wrong
 yellow young
-again ago almost already also always angrily away
+again ago ahead almost already also always angrily away
 carefully down easily enough even ever far happily here just later loudly much
 nearly now often only perhaps probably quickly quietly quite really
 slowly sometimes soon still suddenly then there together too usually very well yet
@@ -798,7 +798,7 @@ actor actress album ambulance app artist astronaut auto
 banana bank bar battery biology blog burger bus
 cafe calendar camera camp captain center centre champion channel chef chemistry
 chocolate cinema circus classic client clinic club coach cocoa coffee comedy
-computer concert contact continent control costume credit culture
+computer concert contact continent control corridor costume credit culture
 design designer dessert detective dialogue diamond diet digital director doctor
 document dollar drama dragon
 economy effect electric electronic elephant email energy engineer euro exam express extra
@@ -806,7 +806,7 @@ factory fantasy fashion festival film final fitness flag flash focus football fo
 galaxy garage gas genius geography global golf gram group guitar gym
 hamburger helicopter hero history hobby hockey hospital hostel hotel
 idea ideal image individual industry info information internet interview
-jazz jeans journal journalist juice
+jazz jeans journal journalist juice jupiter
 ketchup kilogram kilometer kilometre kiwi
 lemon lemonade limit lion liter litre
 machine magic mango market math mathematics maths maximum medal media medical medicine
@@ -824,7 +824,7 @@ site situation sofa soup special sport stadium stage standard station student st
 super supermarket surprise system
 tablet talent taxi team technical technology telephone telescope television tennis test text
 theater theatre ticket tiger title tomato ton tone topic total tour tourist traffic train
-trainer tram transport tunnel tv
+trainer tram transport troll tunnel turban tv
 uniform university
 video virus visa vision vitamin volleyball
 wifi
@@ -852,6 +852,7 @@ _A1_IRREGULAR_TO_BASE: dict[str, str] = {
     "began": "begin",
     "begun": "begin",
     "brought": "bring",
+    "built": "build",
     "bought": "buy",
     "chose": "choose",
     "chosen": "choose",
@@ -930,6 +931,7 @@ _A1_IRREGULAR_TO_BASE: dict[str, str] = {
     "mice": "mouse",
     "better": "good",
     "best": "good",
+    "higher": "high",
     "worse": "bad",
     "worst": "bad",
 }

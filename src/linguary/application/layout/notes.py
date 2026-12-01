@@ -314,6 +314,9 @@ _PERSONAL_OBJECT_WORDS = frozenset(
 )
 _THING_OBJECT_WORDS = frozenset({"it", "them", "this", "that", "something", "sth"})
 _PLACEHOLDER_SLOTS = _OBJECT_SLOTS | frozenset({_ONE_SLOT, _REFLEXIVE_SLOT})
+_INDIRECT_OBJECT_PRONOUNS = frozenset(
+    {"me", "you", "him", "her", "it", "us", "them"}
+)
 _OBJECT_DETERMINER_FILLERS = frozenset(
     {
         "a",
@@ -334,6 +337,127 @@ _OBJECT_DETERMINER_FILLERS = frozenset(
         "any",
         "no",
         "own",
+        "much",
+        "more",
+        "little",
+        "less",
+        "many",
+        "enough",
+        "good",
+        "bad",
+        "better",
+        "worse",
+        "extra",
+    }
+)
+_NON_VERB_ED_WORDS = frozenset(
+    {
+        # Compound nouns ending in -shed / -bed
+        "broomshed",
+        "woodshed",
+        "watershed",
+        "bloodshed",
+        "toolshed",
+        "cowshed",
+        "boatshed",
+        "flowerbed",
+        "riverbed",
+        "seedbed",
+        "sunbed",
+        "deathbed",
+        "hotbed",
+        "seabed",
+        "streambed",
+        "sickbed",
+        "daybed",
+        "flatbed",
+        "roadbed",
+        # Non-verbs and irregular past forms ending in -red / -ped / -ed
+        "hundred",
+        "kindred",
+        "hatred",
+        "sacred",
+        "biped",
+        "moped",
+        "infrared",
+        "wicked",
+        "naked",
+        "ragged",
+        "rugged",
+        "crooked",
+        "jagged",
+        "beloved",
+        "wretched",
+        "dogged",
+        "legged",
+        "winged",
+        "horned",
+        "bearded",
+        "haired",
+        "eyed",
+        "handed",
+        "hearted",
+        "minded",
+        "headed",
+        "faced",
+        "footed",
+        "sided",
+        "moustached",
+        "mustached",
+        "spectacled",
+        "talented",
+        "gifted",
+        "skilled",
+        "ashamed",
+        "shed",
+        "bed",
+        "red",
+        "fed",
+        "led",
+        "fled",
+        "bled",
+        "bred",
+        "sped",
+        "wed",
+        "sled",
+        "shred",
+        "tread",
+    }
+)
+_ALWAYS_CAPITALIZED_IPA_WORDS = frozenset(
+    {
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+        "christmas",
+        "easter",
+        "english",
+        "british",
+        "irish",
+        "scottish",
+        "welsh",
+        "gaelic",
+        "french",
+        "german",
+        "latin",
+        "greek",
+        "i",
     }
 )
 _DOUBLED_CONSONANTS = frozenset("bdgmnprt")
@@ -490,6 +614,195 @@ _RU_IRREGULAR = {
     "пошло": "пойти",
     "пошли": "пойти",
 }
+_RU_PARTICLES = frozenset({"не", "ни"})
+_RU_COMMON_ADVERBS = frozenset(
+    {
+        "очень",
+        "сразу",
+        "вдруг",
+        "едва",
+        "чуть",
+        "почти",
+        "совсем",
+        "вновь",
+        "опять",
+        "снова",
+        "всегда",
+        "иногда",
+        "никогда",
+        "часто",
+        "редко",
+        "вперед",
+        "назад",
+        "вверх",
+        "вниз",
+        "прочь",
+        "домой",
+        "наружу",
+        "внутрь",
+        "рядом",
+        "вместе",
+        "наотрез",
+        "вслух",
+        "шепотом",
+        "молча",
+        "украдкой",
+        "исподлобья",
+        "исподтишка",
+        "стремглав",
+        "кубарем",
+        "наспех",
+        "назло",
+        "напрочь",
+        "попросту",
+        "слишком",
+        "уже",
+        "еще",
+        "все",
+        "тут",
+        "там",
+        "здесь",
+        "теперь",
+        "потом",
+        "затем",
+    }
+)
+_RU_NON_ADVERB_O_E_NOUNS = frozenset(
+    {
+        "окно",
+        "слово",
+        "дело",
+        "место",
+        "небо",
+        "море",
+        "поле",
+        "лицо",
+        "тело",
+        "утро",
+        "лето",
+        "сердце",
+        "солнце",
+        "дерево",
+        "зеркало",
+        "письмо",
+        "кольцо",
+        "крыло",
+        "кресло",
+        "масло",
+        "платье",
+        "стекло",
+        "число",
+        "ведро",
+        "село",
+        "мясо",
+        "вино",
+        "кино",
+        "пальто",
+        "радио",
+        "метро",
+        "фото",
+        "жилье",
+        "ружье",
+        "белье",
+        "копье",
+        "зверье",
+        "перо",
+        "ребро",
+        "бедро",
+        "ядро",
+        "древо",
+        "чудо",
+        "золото",
+        "серебро",
+        "железо",
+        "молоко",
+        "яблоко",
+        "облако",
+        "колено",
+        "плечо",
+        "веко",
+        "горло",
+        "брюхо",
+        "пузо",
+        "рыло",
+        "жало",
+        "шило",
+        "мыло",
+        "сало",
+        "тесто",
+        "гнездо",
+        "судно",
+        "добро",
+    }
+)
+_RU_NON_VERB_PAST = frozenset(
+    {
+        "метел",
+        "петел",
+        "весел",
+        "орел",
+        "котел",
+        "козел",
+        "осел",
+        "факел",
+        "ангел",
+        "дятел",
+        "пепел",
+        "предел",
+        "отдел",
+        "раздел",
+        "прицел",
+        "стул",
+        "караул",
+        "канал",
+        "финал",
+        "метал",
+        "металл",
+        "пенал",
+        "бокал",
+        "кинжал",
+        "причал",
+        "провал",
+        "обвал",
+        "завал",
+        "журнал",
+        "сигнал",
+        "подвал",
+        "вокзал",
+        "кристалл",
+        "портал",
+        "квартал",
+        "генерал",
+        "адмирал",
+        "минерал",
+        "скал",
+        "шкал",
+        "зал",
+        "вал",
+        "бал",
+        "пол",
+        "стол",
+        "ствол",
+        "узел",
+        "чехол",
+        "купол",
+        "символ",
+        "идол",
+        "титул",
+        "мускул",
+        "капсул",
+        "формул",
+        "смысл",
+        "замысел",
+        "умысел",
+        "вымысел",
+        "глагол",
+        "посол",
+        "укол",
+        "раскол",
+        "протокол",
+    }
+)
 _RU_PAST = (
     ("нулись", "нуться"),
     ("нулась", "нуться"),
@@ -2008,10 +2321,17 @@ def _assistance_draft(
 
 def _pronunciation_draft(item: PronunciationOccurrence) -> _Draft:
     """A pronunciation that did not match a glossary hint."""
+    term = item.quote
+    if (
+        term[:1].isupper()
+        and not term.isupper()
+        and term.casefold() not in _ALWAYS_CAPITALIZED_IPA_WORDS
+    ):
+        term = term.casefold()
     return _Draft(
         label_ids=(),
         kind_ids=(),
-        term=item.quote,
+        term=term,
         ipa=item.ipa,
         variant=item.variant,
         body=(),
@@ -2354,6 +2674,10 @@ def _match_phrase(
             found = _match_fixed(tokens, index + skip, pattern)
             if found is not None:
                 return found
+    if index < len(tokens) and tokens[index][0] in _INDIRECT_OBJECT_PRONOUNS:
+        found = _match_fixed(tokens, index + 1, pattern)
+        if found is not None:
+            return found
     return _match_shifted_object(tokens, index, pattern)
 
 
@@ -2660,7 +2984,7 @@ def _to_infinitive_term(original: str) -> str | None:
 
 def _regular_ed_stem(word: str) -> str | None:
     """Dictionary stem of a regular English past form, without `to`."""
-    if len(word) <= 3 or not word.endswith("ed"):
+    if len(word) <= 3 or not word.endswith("ed") or word.casefold() in _NON_VERB_ED_WORDS:
         return None
     if word.endswith("ied") and len(word) > 4:
         return word[:-3] + "y"
@@ -2779,10 +3103,26 @@ def _has_russian_infinitive(text: str) -> bool:
     )
 
 
+def _is_ru_verb_modifier(folded: str) -> bool:
+    """Whether `folded` (lowercase, `ё` -> `е`) can precede a clause-head verb."""
+    if folded in _RU_PARTICLES or folded in _RU_COMMON_ADVERBS:
+        return True
+    if folded.endswith(("ски", "ком", "ьем")):
+        return len(folded) >= 5
+    if folded.endswith(("о", "е")) and len(folded) >= 4:
+        if folded in _RU_NON_ADVERB_O_E_NOUNS:
+            return False
+        if folded.endswith(("ое", "ее", "ние", "тие", "ство", "ище")):
+            return False
+        return True
+    return False
+
+
 def _russian_past_to_infinitive(text: str) -> str:
-    """Past-tense Russian verbs in a gloss become infinitives. Other words stay."""
+    """Past-tense Russian verbs in a clause head become infinitives. Other words stay."""
     converted_in_clause = False
-    after_preposition = False
+    clause_blocked = False
+    leading_modifiers = 0
     pieces: list[str] = []
     cursor = 0
     for match in _RU_TOKEN.finditer(text):
@@ -2791,27 +3131,34 @@ def _russian_past_to_infinitive(text: str) -> str:
         cursor = match.end()
         if token in {",", ";"}:
             converted_in_clause = False
-            after_preposition = False
+            clause_blocked = False
+            leading_modifiers = 0
             pieces.append(token)
             continue
         folded = token.casefold().replace("ё", "е")
         if folded in _RU_CONJUNCTIONS:
             converted_in_clause = False
-            after_preposition = False
+            clause_blocked = False
+            leading_modifiers = 0
+            pieces.append(token)
+            continue
+        if converted_in_clause or clause_blocked:
             pieces.append(token)
             continue
         if folded in _RU_PREPOSITIONS:
-            after_preposition = True
-            pieces.append(token)
-            continue
-        if converted_in_clause or after_preposition:
-            after_preposition = False
+            clause_blocked = True
             pieces.append(token)
             continue
         replaced = _russian_token(token)
         if replaced != token:
             converted_in_clause = True
-        pieces.append(replaced)
+            pieces.append(replaced)
+            continue
+        if leading_modifiers < 2 and _is_ru_verb_modifier(folded):
+            leading_modifiers += 1
+        else:
+            clause_blocked = True
+        pieces.append(token)
     pieces.append(text[cursor:])
     return "".join(pieces)
 
@@ -2830,6 +3177,8 @@ def _russian_token(word: str) -> str:
 
 def _regular_ru_past(word: str) -> str | None:
     """Infinitive of a regular past form, or None when `word` is not one."""
+    if word in _RU_NON_VERB_PAST:
+        return None
     for ending, suffix in _RU_PAST:
         if not word.endswith(ending) or len(word) == len(ending):
             continue
@@ -2930,36 +3279,46 @@ def _strip_duplicate_kind_prefixes(
     """Remove leading `KIND_LABELS` prefix duplicated inside note body (`Речь персонажа: ...`)."""
     if not body or not labels:
         return body
-    stems = tuple(
+    base_stems = tuple(
         dict.fromkeys(
             label.strip().rstrip(".:").casefold()
             for label in labels
             if label and label.strip()
         )
     )
-    if not stems:
+    if not base_stems:
         return body
+    match_stems: list[str] = []
+    for stem in base_stems:
+        if stem == "ложный друг":
+            match_stems.append("ложный друг переводчика")
+        match_stems.append(stem)
+    stems = tuple(dict.fromkeys(match_stems))
     cleaned_pieces: list[str] = []
     for index, raw in enumerate(body):
         text = raw
-        if index == 0:
+        if index in (0, 1):
             changed = True
             while changed:
                 changed = False
                 stripped = text.lstrip()
                 folded = stripped.casefold()
                 for stem in stems:
-                    for sep in (":", "."):
-                        prefix = f"{stem}{sep}"
-                        if folded.startswith(prefix):
-                            rest = stripped[len(prefix) :].lstrip()
-                            if rest:
-                                if "а" <= rest[0] <= "я" or rest[0] == "ё":
-                                    rest = rest[0].upper() + rest[1:]
-                                text = rest
-                                changed = True
-                                break
-                    if changed:
+                    if not folded.startswith(stem):
+                        continue
+                    after = stripped[len(stem) :]
+                    rest: str | None = None
+                    if after.startswith((":", ".")):
+                        rest = after[1:].lstrip()
+                    else:
+                        after_ws = after.lstrip()
+                        if after_ws.startswith(_DASHES):
+                            rest = after_ws[1:].lstrip()
+                    if rest:
+                        if "а" <= rest[0] <= "я" or rest[0] == "ё":
+                            rest = rest[0].upper() + rest[1:]
+                        text = rest
+                        changed = True
                         break
         cleaned_pieces.append(text)
     return tuple(cleaned_pieces)
