@@ -466,9 +466,6 @@ _NON_COMPOUND_TITLE_PREFIXES: frozenset[str] = frozenset(
     }
 )
 _COMPOUND_LEFT_CAP_RE = re.compile(r"(?<![A-Za-z'-])([A-Z][A-Za-z'-]+)\s+$")
-_COMPOUND_LEADING_ARTICLE_RE = re.compile(
-    r"(?<![A-Za-z])(?:the|an?)\s+$", re.IGNORECASE
-)
 _COMPOUND_RIGHT_OF_RE = re.compile(r"\s+of\s+([A-Z][A-Za-z'-]+)")
 _COMPOUND_RIGHT_TITLE_CONT_RE = re.compile(r"(?:['’]s)?\s+([A-Z][A-Za-z'-]+)")
 _SENTENCE_START_PUNCT = frozenset(".!?…\n\"'“‘«—–(")
@@ -526,8 +523,7 @@ def _is_compound_homonym_occurrence(
     left_at_sentence_start = (
         not prefix_stripped or prefix_stripped[-1] in _SENTENCE_START_PUNCT
     )
-    left_preceded_by_article = _COMPOUND_LEADING_ARTICLE_RE.search(prefix) is not None
-    if left_at_sentence_start and not left_preceded_by_article:
+    if left_at_sentence_start:
         return False
 
     expanded_left = f"{left_word} {matched}".strip()

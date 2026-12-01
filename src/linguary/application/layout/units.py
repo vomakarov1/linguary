@@ -627,16 +627,16 @@ def _normalize_display_note(note: LayoutNote, target_language: str | None) -> La
         normalized_body_list = [
             _normalize_english_apostrophes(
                 _normalize_outer_note_quotes(
-                    _normalize_display_translation(
-                        _ASCII_ELLIPSIS.sub("…", paragraph),
-                        target_language,
-                    )
+                    _normalize_display_translation(paragraph, target_language)
                 )
             )
             for paragraph in note.body
         ]
     else:
-        normalized_body_list = list(note.body)
+        normalized_body_list = [
+            _normalize_english_apostrophes(paragraph.replace("\u00ad", ""))
+            for paragraph in note.body
+        ]
     if normalized_term is not None and is_russian_body and len(normalized_body_list) >= 2:
         normalized_body_list[0] = _strip_gloss_trailing_period(normalized_body_list[0])
     normalized_body = tuple(normalized_body_list)
