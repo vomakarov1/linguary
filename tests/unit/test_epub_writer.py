@@ -2454,6 +2454,7 @@ def test_opf_record_link_languages_xml_lang_landmarks_and_semantic_sources(tmp_p
     landmark_types = {a.get(epub_type): a.get("href") for a in landmark_links}
     assert landmark_types == {
         "cover": "cover.xhtml",
+        "frontmatter": "linguary/legend.xhtml",
         "bodymatter": "ch1.xhtml",
         "backmatter": "linguary/who-is-who.xhtml",
     }

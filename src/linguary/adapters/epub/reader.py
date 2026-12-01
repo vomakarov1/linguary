@@ -1037,6 +1037,9 @@ def _is_container(element: etree._Element) -> bool:
     return next(element.iterdescendants(*_STRUCTURAL_QUALIFIED_NAMES), None) is not None
 
 
+_INSET_BLOCK_CLASSES = frozenset({"block", "blockquote", "letter", "epigraph"})
+
+
 def _inherited_context(
     element: etree._Element, context: _BlockContext
 ) -> _BlockContext:
@@ -1044,6 +1047,12 @@ def _inherited_context(
     tag = local_name(element)
     if tag == "blockquote":
         return _BlockContext(parent_id=context.parent_id, inherited_type=BlockType.QUOTE)
+    if tag == "div":
+        classes = frozenset((element.get("class") or "").lower().split())
+        if classes & _INSET_BLOCK_CLASSES:
+            return _BlockContext(
+                parent_id=context.parent_id, inherited_type=BlockType.QUOTE
+            )
     if tag == "li":
         return _BlockContext(
             parent_id=context.parent_id, inherited_type=BlockType.LIST_ITEM

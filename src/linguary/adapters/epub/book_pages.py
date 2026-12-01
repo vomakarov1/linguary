@@ -97,6 +97,7 @@ def legend_document(
     english_help: bool = False,
     has_translation: bool = True,
     has_standalone_ipa: bool = False,
+    has_speakers: bool = False,
 ) -> etree._Element:
     """One paragraph per legend sentence. The key phrase is a link only when given."""
     root = _xhtml_document(title=LEGEND_TITLE, language=language, stylesheet=stylesheet)
@@ -114,10 +115,15 @@ def legend_document(
                 language=language,
                 source_language=source_language,
                 has_standalone_ipa=has_standalone_ipa,
+                has_speakers=has_speakers,
             )
         else:
             _append_english_legend_example(
-                section, language=language, source_language=source_language
+                section,
+                language=language,
+                source_language=source_language,
+                has_standalone_ipa=has_standalone_ipa,
+                has_speakers=has_speakers,
             )
     return root
 
@@ -128,6 +134,7 @@ def _append_english_help_legend_example(
     language: str,
     source_language: str,
     has_standalone_ipa: bool = False,
+    has_speakers: bool = False,
 ) -> None:
     """Append an original-only English-help mini-example (no translation line)."""
     _sub(section, "h2").text = "Пример"
@@ -192,29 +199,54 @@ def _append_english_help_legend_example(
         ipa_term.tail = " "
         _sub(ipa_item, "span", {"class": "lg-ipa"}).text = "/mɪˈstɪərɪəs/"
 
+    if has_speakers:
+        speaker_item = _sub(notes, "li", {"class": "lg-note-plain"})
+        _sub(speaker_item, "p").text = "Говорит Анна"
+
 
 def _append_english_legend_example(
     section: etree._Element,
     *,
     language: str,
     source_language: str,
+    has_standalone_ipa: bool = False,
+    has_speakers: bool = False,
 ) -> None:
     """Append a compact, book-neutral reading-unit mini-example to the legend."""
     _sub(section, "h2").text = "Пример"
     unit = _sub(section, "div", {"class": "lg-unit lg-end"})
-    source = _sub(unit, "p", {"class": "lg-src", "lang": source_language})
+    source = _sub(
+        unit,
+        "p",
+        {"class": "lg-src", "lang": source_language, _XML_LANG: source_language},
+    )
     source.text = "She looked up with a faint"
     ref1 = _sub(source, "span", {"class": "lg-example-ref"})
     _sub(ref1, "sup").text = "1"
-    ref1.tail = " smile and couldn’t help laughing"
+    if has_standalone_ipa:
+        ref1.tail = ", mysterious"
+        ref_ipa = _sub(source, "span", {"class": "lg-example-ref lg-example-ref-ipa"})
+        _sub(ref_ipa, "sup").text = "a"
+        ref_ipa.tail = " smile and couldn’t help laughing"
+    else:
+        ref1.tail = " smile and couldn’t help laughing"
     ref2 = _sub(source, "span", {"class": "lg-example-ref"})
     _sub(ref2, "sup").text = "2"
     ref2.tail = "."
 
-    tr = _sub(unit, "p", {"class": "lg-tr", "lang": language})
-    tr.text = "Она подняла взгляд со слабой улыбкой и не смогла удержаться от смеха."
+    tr = _sub(unit, "p", {"class": "lg-tr", "lang": language, _XML_LANG: language})
+    if has_standalone_ipa:
+        tr.text = (
+            "Она подняла взгляд со слабой, загадочной улыбкой и не смогла удержаться от смеха."
+        )
+    else:
+        tr.text = "Она подняла взгляд со слабой улыбкой и не смогла удержаться от смеха."
 
-    notes = _sub(unit, "ol", {"class": "lg-notes", "lang": language})
+    notes = _sub(
+        unit,
+        "ol",
+        {"class": "lg-notes", "lang": language, _XML_LANG: language},
+    )
     item1 = _sub(notes, "li", {"id": "lg-legend-ex1"})
     num1 = _sub(item1, "span", {"class": "lg-num"})
     num1.text = "1"
@@ -231,6 +263,26 @@ def _append_english_legend_example(
     _sub(item2, "p").text = (
         "Конструкция «couldn’t help + -ing» означает «не могла удержаться от того, чтобы…»."
     )
+
+    if has_standalone_ipa:
+        group_item = _sub(notes, "li", {"class": "lg-note-plain lg-ipa-group"})
+        kind = _sub(group_item, "span", {"class": "lg-kind"})
+        kind.text = "Произношение:"
+        kind.tail = " "
+        ipa_item = _sub(
+            group_item, "span", {"class": "lg-ipa-item", "id": "lg-legend-ex-ipa"}
+        )
+        ipa_num = _sub(ipa_item, "span", {"class": "lg-num"})
+        ipa_num.text = "a"
+        ipa_num.tail = " "
+        ipa_term = _sub(ipa_item, "span", {"class": "lg-term", "lang": source_language})
+        ipa_term.text = "mysterious"
+        ipa_term.tail = " "
+        _sub(ipa_item, "span", {"class": "lg-ipa"}).text = "/mɪˈstɪərɪəs/"
+
+    if has_speakers:
+        speaker_item = _sub(notes, "li", {"class": "lg-note-plain"})
+        _sub(speaker_item, "p").text = "Говорит Анна"
 
 
 def ipa_key_document(

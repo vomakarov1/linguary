@@ -123,7 +123,11 @@ async def _assert_small_book(tmp_path, monkeypatch, variant):
         assert verify_exported_epub(target) == ()
         parser = etree.XMLParser(resolve_entities=False, load_dtd=False, no_network=True)
         with zipfile.ZipFile(target) as archive:
-            roots = [etree.fromstring(archive.read(name), parser=parser) for name in archive.namelist() if name.endswith('.xhtml')]
+            roots = [
+                etree.fromstring(archive.read(name), parser=parser)
+                for name in archive.namelist()
+                if name.endswith('.xhtml') and not name.endswith('linguary/legend.xhtml')
+            ]
             provenance, = [json.loads(archive.read(name)) for name in archive.namelist() if name.endswith('pronunciation-sources.json')]
         references = [node for root in roots for node in root.iter() if 'lg-ref' in (node.get('class') or '').split()]
         notes = [node for root in roots for node in root.iter() if 'lg-ipa' in (node.get('class') or '').split()]

@@ -274,9 +274,30 @@ def test_wp5_legend_includes_neutral_english_example_when_translation_or_notes_p
     terms = [node for node in elements(units[0], "span") if node.get("class") == "lg-term"]
     assert len(src) == 1 and src[0].get("lang") == "en"
     assert len(tr) == 1 and tr[0].get("lang") == "ru"
-    assert len(terms) == 1
-    assert len(elements(units[0], "li")) == 2
+    # Default `_export` has `has_standalone_ipa=True`, so the example adds `mysterious` + `Произношение:`.
+    assert len(terms) == 2
+    assert len(elements(units[0], "li")) == 3
     assert verify_exported_epub(path, expected_spine=spine_hrefs(path)) == ()
+
+    # Without standalone IPA, the example keeps only the two regular note items.
+    no_ipa_path = _export(
+        tmp_path,
+        "legend-example-no-ipa",
+        has_translation=True,
+        has_notes=True,
+        has_standalone_ipa=False,
+    )
+    no_ipa_root = _document(no_ipa_path, "legend.xhtml")
+    no_ipa_units = [
+        node for node in elements(no_ipa_root, "div") if "lg-unit" in (node.get("class") or "").split()
+    ]
+    assert len(no_ipa_units) == 1
+    no_ipa_terms = [
+        node for node in elements(no_ipa_units[0], "span") if node.get("class") == "lg-term"
+    ]
+    assert len(no_ipa_terms) == 1
+    assert len(elements(no_ipa_units[0], "li")) == 2
+    assert verify_exported_epub(no_ipa_path, expected_spine=spine_hrefs(no_ipa_path)) == ()
 
 
 def test_ipa_key_omits_standalone_note_when_no_standalone_ipa(tmp_path: Path) -> None:
