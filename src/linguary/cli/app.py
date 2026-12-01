@@ -32,7 +32,12 @@ from linguary.adapters.epub.inline import read_source_language_tag
 from linguary.application.book_conditions import ConditionsError
 from linguary.application.book_overview import book_overview
 from linguary.application.errors import ApplicationError
-from linguary.application.use_cases.approve_glossary import StartProcessingCommand
+from linguary.application.use_cases.approve_glossary import (
+    GlossaryDecision,
+    GlossaryDecisionCommand,
+    GlossaryNoteCommand,
+    StartProcessingCommand,
+)
 from linguary.application.use_cases.export_book import ExportBookCommand, ExportMode
 from linguary.application.use_cases.pause_book import PauseBookCommand, ResumeBookCommand
 from linguary.application.use_cases.register_book import RegisterBookCommand
@@ -43,7 +48,14 @@ from linguary.application.use_cases.resolve_correction_candidate import (
 from linguary.application.use_cases.restart_translation import RestartTranslationCommand
 from linguary.application.use_cases.retry_task import RetryTaskCommand
 from linguary.composition import build_application, drain_tasks, run_worker
-from linguary.domain import BookStatus, DomainError, TaskStatus, TaskType, detect_english_variant
+from linguary.domain import (
+    BookStatus,
+    ConceptType,
+    DomainError,
+    TaskStatus,
+    TaskType,
+    detect_english_variant,
+)
 from linguary.domain.book_conditions import WorkStateError
 from linguary.domain.illustrations import (
     IllustrationError,
@@ -286,6 +298,60 @@ def _parser() -> argparse.ArgumentParser:
     glossary_accept_all.add_argument("book_id")
     glossary_accept_all.add_argument("--json", dest="json_output", action="store_true")
     glossary_accept_all.set_defaults(handler=_glossary_accept_all)
+
+    glossary_decide = glossary_actions.add_parser(
+        "decide",
+        parents=[common_parent],
+        help="record a decision (accept, correct, lock, skip) for a glossary item",
+    )
+    glossary_decide.add_argument("book_id")
+    glossary_decide.add_argument("concept_id", nargs="?", default=None)
+    glossary_decide.add_argument(
+        "--source",
+        dest="source_text",
+        default=None,
+        help="glossary item source text (alternative to concept_id)",
+    )
+    glossary_decide.add_argument(
+        "--action",
+        choices=[action.value for action in GlossaryDecision],
+        required=True,
+        help="decision action: accept, correct, lock, or skip",
+    )
+    glossary_decide.add_argument(
+        "--translation",
+        default=None,
+        help="corrected translation (required with --action correct)",
+    )
+    glossary_decide.add_argument(
+        "--type",
+        dest="concept_type",
+        choices=[ct.value for ct in ConceptType],
+        default=None,
+        help="corrected concept type (optional with --action correct)",
+    )
+    glossary_decide.add_argument(
+        "--note",
+        default=None,
+        help="translation guideline note (pass empty string to clear)",
+    )
+    glossary_decide.add_argument("--json", dest="json_output", action="store_true")
+    glossary_decide.set_defaults(handler=_glossary_decide)
+
+    glossary_note = glossary_actions.add_parser(
+        "note",
+        parents=[common_parent],
+        help="set or clear the translation note for a glossary item",
+    )
+    glossary_note.add_argument("book_id")
+    glossary_note.add_argument("concept_id")
+    glossary_note.add_argument(
+        "--note",
+        required=True,
+        help="translation guideline note (pass empty string to clear)",
+    )
+    glossary_note.add_argument("--json", dest="json_output", action="store_true")
+    glossary_note.set_defaults(handler=_glossary_note)
 
     corrections = subparsers.add_parser(
         "corrections", parents=[common_parent], help="inspect and resolve chapter correction candidates"
@@ -1005,6 +1071,126 @@ def _glossary_accept_all(args: argparse.Namespace) -> int:
         print(f"Book: {args.book_id}")
         print(f"Accepted: {len(accepted)}")
         print(f"Remaining pending: {remaining_pending}")
+        return 0
+    finally:
+        asyncio.run(application.aclose())
+
+
+def _concept_translation(concept: Any) -> str:
+    """Primary translation variant text of a persisted glossary concept."""
+    variants = getattr(concept, "variants", ())
+    if variants:
+        return variants[0].text
+    return ""
+
+
+def _glossary_decide(args: argparse.Namespace) -> int:
+    """Record a single user decision for a glossary item."""
+    has_concept_id = bool(args.concept_id and args.concept_id.strip())
+    has_source = bool(args.source_text and args.source_text.strip())
+    if not has_concept_id and not has_source:
+        message = "укажите concept_id или --source для команды glossary decide"
+        if args.json_output:
+            print(
+                json.dumps(
+                    {"detail": {"reason_code": "invalid_arguments", "message": message}},
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(message, file=sys.stderr)
+        return 2
+    application = _application(args)
+    try:
+        command = GlossaryDecisionCommand(
+            book_id=args.book_id,
+            decision=GlossaryDecision(args.action),
+            source_text=args.source_text,
+            translation=args.translation,
+            concept_id=args.concept_id,
+            note=args.note,
+            type=ConceptType(args.concept_type) if args.concept_type is not None else None,
+        )
+        concept = application.approve_glossary(command)
+        review = application.approve_glossary.review(args.book_id)
+        pending_remaining = len(review.awaiting_decision)
+        book_status = review.book_status.value if review.book_status is not None else None
+        translation = _concept_translation(concept)
+        if args.json_output:
+            print(
+                json.dumps(
+                    {
+                        "book_id": args.book_id,
+                        "concept_id": concept.id,
+                        "source_text": concept.canonical_source_text,
+                        "type": concept.type.value,
+                        "status": concept.status.value,
+                        "translation": translation,
+                        "note": concept.note,
+                        "pending_remaining": pending_remaining,
+                        "book_status": book_status,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+        print(f"Book: {args.book_id}")
+        print(f"Concept: {concept.id}")
+        print(f"Source: {concept.canonical_source_text}")
+        print(f"Type: {concept.type.value}")
+        print(f"Status: {concept.status.value}")
+        print(f"Translation: {translation}")
+        if concept.note:
+            print(f"Note: {concept.note}")
+        print(f"Pending remaining: {pending_remaining}")
+        if book_status is not None:
+            print(f"Book status: {book_status}")
+        return 0
+    finally:
+        asyncio.run(application.aclose())
+
+
+def _glossary_note(args: argparse.Namespace) -> int:
+    """Set or clear the translation guideline note for a glossary item."""
+    application = _application(args)
+    try:
+        concept = application.approve_glossary.set_note(
+            GlossaryNoteCommand(
+                book_id=args.book_id,
+                concept_id=args.concept_id,
+                note=args.note,
+            )
+        )
+        review = application.approve_glossary.review(args.book_id)
+        book_status = review.book_status.value if review.book_status is not None else None
+        translation = _concept_translation(concept)
+        if args.json_output:
+            print(
+                json.dumps(
+                    {
+                        "book_id": args.book_id,
+                        "concept_id": concept.id,
+                        "source_text": concept.canonical_source_text,
+                        "type": concept.type.value,
+                        "status": concept.status.value,
+                        "translation": translation,
+                        "note": concept.note,
+                        "book_status": book_status,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+        print(f"Book: {args.book_id}")
+        print(f"Concept: {concept.id}")
+        print(f"Source: {concept.canonical_source_text}")
+        print(f"Type: {concept.type.value}")
+        print(f"Status: {concept.status.value}")
+        print(f"Translation: {translation}")
+        print(f"Note: {concept.note}")
+        if book_status is not None:
+            print(f"Book status: {book_status}")
         return 0
     finally:
         asyncio.run(application.aclose())

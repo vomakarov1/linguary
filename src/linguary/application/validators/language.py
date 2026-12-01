@@ -371,6 +371,181 @@ def _person_alias_expected_translation(
     return " / ".join(dict.fromkeys(parts)) if parts else expected_translation
 
 
+_NON_COMPOUND_TITLE_PREFIXES: frozenset[str] = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "in",
+        "on",
+        "at",
+        "of",
+        "to",
+        "for",
+        "with",
+        "from",
+        "by",
+        "into",
+        "over",
+        "under",
+        "through",
+        "and",
+        "but",
+        "or",
+        "nor",
+        "not",
+        "no",
+        "yes",
+        "well",
+        "oh",
+        "ah",
+        "he",
+        "she",
+        "they",
+        "we",
+        "it",
+        "this",
+        "that",
+        "these",
+        "those",
+        "my",
+        "your",
+        "his",
+        "her",
+        "our",
+        "their",
+        "is",
+        "are",
+        "was",
+        "were",
+        "do",
+        "does",
+        "did",
+        "can",
+        "could",
+        "will",
+        "would",
+        "shall",
+        "should",
+        "may",
+        "might",
+        "must",
+        "have",
+        "has",
+        "had",
+        "who",
+        "what",
+        "where",
+        "when",
+        "why",
+        "how",
+        "which",
+        "if",
+        "as",
+        "so",
+        "then",
+        "now",
+        "soon",
+        "here",
+        "there",
+        "while",
+        "once",
+        "still",
+        "even",
+        "only",
+        "just",
+        "never",
+        "always",
+        "every",
+        "each",
+        "some",
+        "any",
+        "all",
+        "both",
+        "such",
+    }
+)
+_COMPOUND_LEFT_CAP_RE = re.compile(r"(?<![A-Za-z'-])([A-Z][A-Za-z'-]+)\s+$")
+_COMPOUND_LEADING_ARTICLE_RE = re.compile(
+    r"(?<![A-Za-z])(?:the|an?)\s+$", re.IGNORECASE
+)
+_COMPOUND_RIGHT_OF_RE = re.compile(r"\s+of\s+([A-Z][A-Za-z'-]+)")
+_COMPOUND_RIGHT_TITLE_CONT_RE = re.compile(r"(?:['’]s)?\s+([A-Z][A-Za-z'-]+)")
+_SENTENCE_START_PUNCT = frozenset(".!?…\n\"'“‘«—–(")
+
+
+def _is_compound_homonym_occurrence(
+    source_text: str,
+    span: tuple[int, int],
+    entry: GlossarySnapshotEntry,
+    *,
+    source_term: str | None = None,
+) -> bool:
+    r"""Whether a single-word non-PERSON span is embedded in a distinct compound proper name/title.
+
+    Heuristically filters false positives like `in the Black Forest`, `Keeper of Keys`,
+    and `A Dragon Keeper's Guide` while keeping true standalone occurrences and
+    sentence-start capitalized words (e.g. `Then Forest grew dark`, `Was Keeper ready?`,
+    `the Gryffindor Keeper`). Note: `\s+of\s+[A-Z]` is an intentional heuristic
+    trade-off restricted to single-word non-PERSON entries whose expanded phrase is not
+    already listed in `entry.source_text` or `entry.aliases`.
+    """
+    if entry.type is ConceptType.PERSON:
+        return False
+    start, end = span
+    matched = source_text[start:end]
+    term = (source_term if source_term is not None else matched).strip()
+    if not term or len(_TERM_WORD.findall(term)) != 1 or not matched[:1].isupper():
+        return False
+
+    known_terms = {
+        entry.source_text.strip().casefold(),
+        *(
+            alias.strip().casefold()
+            for alias in (getattr(entry, "aliases", ()) or ())
+            if alias.strip()
+        ),
+    }
+
+    after = source_text[end:]
+    right_of = _COMPOUND_RIGHT_OF_RE.match(after)
+    if right_of is not None:
+        expanded_right = f"{matched}{right_of.group(0)}".strip()
+        if expanded_right.casefold() not in known_terms:
+            return True
+
+    before = source_text[:start]
+    left_match = _COMPOUND_LEFT_CAP_RE.search(before)
+    if left_match is None:
+        return False
+    left_word = left_match.group(1)
+    if left_word.casefold() in _NON_COMPOUND_TITLE_PREFIXES:
+        return False
+    prefix = before[: left_match.start()]
+    prefix_stripped = prefix.rstrip()
+    left_at_sentence_start = (
+        not prefix_stripped or prefix_stripped[-1] in _SENTENCE_START_PUNCT
+    )
+    left_preceded_by_article = _COMPOUND_LEADING_ARTICLE_RE.search(prefix) is not None
+    if left_at_sentence_start and not left_preceded_by_article:
+        return False
+
+    expanded_left = f"{left_word} {matched}".strip()
+    if expanded_left.casefold() in known_terms:
+        return False
+
+    if entry.type in (ConceptType.PLACE, ConceptType.ORGANIZATION):
+        return True
+
+    right_cont = _COMPOUND_RIGHT_TITLE_CONT_RE.match(after)
+    if (
+        right_cont is not None
+        and right_cont.group(1).casefold() not in _NON_COMPOUND_TITLE_PREFIXES
+    ):
+        return True
+    return False
+
+
 def _glossary_mismatch_warnings(
     *,
     block_id: str,
@@ -420,6 +595,12 @@ def _glossary_mismatch_warnings(
             if not any(
                 covered_start <= span[0] and span[1] <= covered_end
                 for covered_start, covered_end in covered_spans
+            )
+            and not _is_compound_homonym_occurrence(
+                source_text,
+                span,
+                entry,
+                source_term=source_term,
             )
         ]
         if not uncovered:
@@ -528,6 +709,8 @@ def _word_stem_pattern(word: str) -> str:
     elif len(stem) >= 4 and stem[-1] in "аяоеыиуюьй":
         stem = stem[:-1]
 
+    if len(stem) >= 5 and stem.endswith(("ник", "ниц")):
+        return f"{_escape_yo(stem[:-1])}[кц][а-яё]*"
     if len(stem) >= 4 and stem[-2] in "оеё" and stem[-1] in "кцлрнмс":
         prefix = _escape_yo(stem[:-2])
         vowel = "[её]?" if stem[-2] in "её" else f"{re.escape(stem[-2])}?"
