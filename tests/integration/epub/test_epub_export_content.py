@@ -1028,8 +1028,13 @@ def pronunciation_export(tmp_path):
 
 
 def pronunciation_nodes(path, tag, css_class):
-    return [(name, node) for name, root in documents_of(path).items() for node in elements(root, tag)
-            if css_class in node.get('class', '').split()]
+    return [
+        (name, node)
+        for name, root in documents_of(path).items()
+        if not name.endswith("linguary/legend.xhtml")
+        for node in elements(root, tag)
+        if css_class in node.get("class", "").split()
+    ]
 
 
 def test_pronunciation_epub_primary_and_repeat_links(tmp_path):
@@ -1104,7 +1109,7 @@ def test_pronunciation_epub_guide_and_offline_reading(tmp_path, monkeypatch):
     assert len(notes) == 1
     text = ''.join(''.join(root.itertext()) for root in documents_of(run.path).values())
     assert 'IPA — международная фонетическая транскрипция' not in text
-    assert 'основное' not in text and 'вторичное' not in text and 'долгот' not in text
+    assert 'основное' not in text and 'вторичное' not in text and 'долгот' in text
     assert all('UK' not in (node.tail or '') for _, node in notes)
     assert all(not a.get('href', '').startswith(('http:', 'https:'))
                for root in documents_of(run.path).values() for a in elements(root, 'a'))

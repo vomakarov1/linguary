@@ -212,11 +212,11 @@ def test_longest_onset_suffix_empty_string_returns_zero() -> None:
         pytest.param("/hˈændsʌm/", "uk", "handsome", "/ˈhænsəm/", id="uk-errata-handsome"),
         # US entries must not be overwritten by UK errata.
         pytest.param("/ˈtɹaʊzɝz/", "us", "trousers", "/ˈtraʊzɝz/", id="us-trousers-unchanged"),
-        # Valid RP variants must be preserved.
-        pytest.param("/ɒlðˈəʊ/", "uk", "although", "/ɒlˈðəʊ/", id="uk-rp-although"),
+        # Valid RP variants and audit errata.
+        pytest.param("/ɒlðˈəʊ/", "uk", "although", "/ɔːlˈðəʊ/", id="uk-rp-although"),
         pytest.param("/vˈɒlts/", "uk", "vaults", "/vɒlts/", id="uk-rp-vaults"),
-        pytest.param("/fˈɒlt/", "uk", "fault", "/fɒlt/", id="uk-rp-fault"),
-        pytest.param("/pˈɔːtɹeɪt/", "uk", "portrait", "/ˈpɔːtreɪt/", id="uk-rp-portrait"),
+        pytest.param("/fˈɒlt/", "uk", "fault", "/fɔːlt/", id="uk-rp-fault"),
+        pytest.param("/pˈɔːtɹeɪt/", "uk", "portrait", "/ˈpɔːtrət/", id="uk-rp-portrait"),
     ],
 )
 def test_normalize_display_ipa_uk_errata_and_weak_stress(
@@ -369,3 +369,119 @@ def test_ipa_sanity_issues() -> None:
         assert ipa_sanity_issues(valid_uk, variant="uk") == ()
     for _, variant, _, expected in _RUN1_ESPEAK_CASES:
         assert ipa_sanity_issues(expected, variant=variant) == ()
+
+
+_AUDIT_UK_ERRATA_CASES: tuple[tuple[str, str, str], ...] = (
+    ("/mˈʌstæʃt/", "moustached", "/məˈstɑːʃt/"),
+    ("/mˈʌstæʃt/", "mustached", "/məˈstɑːʃt/"),
+    ("/ɒlðˈəʊ/", "although", "/ɔːlˈðəʊ/"),
+    ("/pˈɔːtɹeɪt/", "portrait", "/ˈpɔːtrət/"),
+    ("/pˈɔːtɹeɪts/", "portraits", "/ˈpɔːtrəts/"),
+    ("/tɹˈʌbəlsʌm/", "troublesome", "/ˈtrʌbəlsəm/"),
+    ("/kʌɹˈeɪdʒəs/", "courageous", "/kəˈreɪdʒəs/"),
+    ("/fˈɒlt/", "fault", "/fɔːlt/"),
+    ("/fˈɒlts/", "faults", "/fɔːlts/"),
+    ("/sˈʌməsɒlt/", "somersault", "/ˈsʌməsɔːlt/"),
+    ("/sˈʌməsɒlts/", "somersaults", "/ˈsʌməsɔːlts/"),
+    ("/tˈɔːwəd/", "toward", "/təˈwɔːd/"),
+    ("/tˈɔːwədz/", "towards", "/təˈwɔːdz/"),
+    ("/ˈælkɛmɪst/", "alchemist", "/ˈælkəmɪst/"),
+    ("/ˈælkɛmɪsts/", "alchemists", "/ˈælkəmɪsts/"),
+    ("/fjˈʊɹɪəs/", "furious", "/ˈfjʊəriəs/"),
+    ("/fjˈʊɹɪəsli/", "furiously", "/ˈfjʊəriəsli/"),
+)
+
+
+@pytest.mark.parametrize(
+    ("raw_ipa", "form", "expected"),
+    _AUDIT_UK_ERRATA_CASES,
+    ids=[form for _, form, _ in _AUDIT_UK_ERRATA_CASES],
+)
+def test_uk_display_errata_audit_fixes(raw_ipa: str, form: str, expected: str) -> None:
+    normalized = normalize_display_ipa(raw_ipa, variant="uk", form=form)
+    assert normalized == expected
+    assert ipa_sanity_issues(normalized, variant="uk") == ()
+
+
+def test_uk_display_errata_audit_fixes_do_not_affect_us() -> None:
+    assert normalize_display_ipa("/ˈpɔɹtɹət/", variant="us", form="portrait") == "/ˈpɔrtrət/"
+    assert normalize_display_ipa("/ɔlˈðoʊ/", variant="us", form="although") == "/ɔlˈðoʊ/"
+
+
+@pytest.mark.parametrize(
+    "forms",
+    [
+        ("tight", "tightened", "tightly", "tightens"),
+        ("comfortable", "uncomfortable"),
+        ("moustache", "moustached"),
+        ("anxious", "anxiously"),
+        ("curious", "curiously"),
+        ("furious", "furiously"),
+        ("calmly", "calming"),
+        ("realise", "realised"),
+        ("wriggles", "wriggled"),
+        ("wrestle", "wrestling"),
+        ("introduce", "introduced"),
+        ("whistle", "whistling"),
+        ("echoes", "echoed"),
+        ("breathe", "breathed"),
+        ("examine", "examined"),
+        ("receive", "received"),
+        ("wrapped", "unwrapped"),
+        ("certainly", "uncertainly"),
+        ("fastenings", "fastened"),
+        ("hurried", "hurriedly"),
+        ("interfere", "interfering"),
+    ],
+    ids=lambda forms: "-".join(forms),
+)
+def test_pronunciation_lemma_key_audit_pairs_and_regressions_unify(forms: tuple[str, ...]) -> None:
+    keys = {pronunciation_lemma_key(form) for form in forms}
+    assert len(keys) == 1, f"Expected unified lemma key for {forms}, got {keys}"
+
+
+@pytest.mark.parametrize(
+    ("form", "expected"),
+    [
+        ("stopping", "stop"),
+        ("running", "run"),
+        ("watched", "watch"),
+        ("reached", "reach"),
+        ("touched", "touch"),
+        ("heated", "heat"),
+        ("shouted", "shout"),
+        ("repeated", "repeat"),
+        ("floated", "float"),
+        ("treated", "treat"),
+        ("caused", "caus"),
+        ("uncles", "uncle"),
+        ("underneath", "underneath"),
+        ("underground", "underground"),
+        ("widen", "wide"),
+        ("loosen", "loose"),
+        ("flatten", "flat"),
+        ("only", "only"),
+        ("early", "early"),
+        ("family", "family"),
+        ("angrily", "angry"),
+        ("shoes", "shoe"),
+        ("canoes", "canoe"),
+        ("hesitated", "hesitate"),
+        ("distributed", "distribute"),
+    ],
+)
+def test_pronunciation_lemma_key_audit_pairs_and_regressions(form: str, expected: str) -> None:
+    assert pronunciation_lemma_key(form) == expected
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        ("live", "lively"),
+        ("bath", "bathe"),
+        ("breath", "breathe"),
+        ("anxious", "anxiety"),
+    ],
+)
+def test_pronunciation_lemma_key_contrastive_pairs_stay_distinct(left: str, right: str) -> None:
+    assert pronunciation_lemma_key(left) != pronunciation_lemma_key(right)
