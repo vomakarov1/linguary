@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 from uuid import uuid4
 
@@ -16,7 +17,6 @@ from linguary.application.ports.persistence import UnitOfWork
 from linguary.domain import ProcessingTask, TaskStatus, TaskType
 from linguary.domain.content_plan import canonical_sha
 from linguary.domain.illustrations import (
-    ILLUSTRATION_POLICY_VERSION,
     IllustrationConflictError,
     IllustrationGenerationState,
     IllustrationLimitError,
@@ -80,7 +80,7 @@ def dispatch_scope_task(
       returns it idempotently without superseding.
     - Otherwise supersedes any previous non-terminal/failed task for the scope via
       `task.supersede()` (clearing `last_error=None`) and enqueues a fresh `PENDING` task
-      with `operation_id=f"{generation_id}:a{next_activation}"` and `policy_version='illustration-v1'`.
+      with the next activation number and the generation's saved policy version.
     """
     existing: ProcessingTask | None = None
     if scope.task_id is not None:
@@ -117,6 +117,10 @@ def dispatch_scope_task(
     if existing is not None and existing.status is not TaskStatus.SUPERSEDED:
         tx.tasks.save(existing.supersede())
 
+    policy_version = tx.illustrations.get_generation_policy_version(resolved_book_id, generation_id)
+    if policy_version is None:
+        raise ValueError(f"не удалось определить версию политики поколения {generation_id}")
+
     new_task = ProcessingTask(
         id=id_factory(),
         book_id=resolved_book_id,
@@ -124,7 +128,7 @@ def dispatch_scope_task(
         scope_id=scope.id,
         status=TaskStatus.PENDING,
         operation_id=f"{generation_id}:a{next_activation}",
-        policy_version=ILLUSTRATION_POLICY_VERSION,
+        policy_version=policy_version,
     )
     tx.tasks.add(new_task)
     tx.illustrations.set_scope_task(scope.id, new_task.id)
@@ -259,6 +263,8 @@ class IllustrationService:
         """Persist book illustration settings without enqueueing tasks or calling any LLM."""
         with self._uow.transaction() as tx:
             before = tx.illustrations.get_head(book_id)
+            if before.settings_revision is not None:
+                settings = replace(settings, policy=before.effective_settings.policy)
             saved = tx.illustrations.save_settings(
                 book_id,
                 expected_revision=expected_revision,

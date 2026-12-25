@@ -23,10 +23,15 @@ from linguary.adapters.llm.correction_payloads import (
 from linguary.adapters.llm.illustration_payloads import (
     IllustrationAliasSchema,
     IllustrationCandidatesSchema,
+    IllustrationCandidatesV2Schema,
     IllustrationDesignSchema,
+    IllustrationDesignV2Schema,
     IllustrationExtractSchema,
+    IllustrationExtractV2Schema,
     IllustrationFactScopeSchema,
+    IllustrationFactScopeV2Schema,
     IllustrationPromptSchema,
+    IllustrationPromptV2Schema,
     IllustrationSelectionSchema,
 )
 from linguary.adapters.llm.quality_payloads import QualityReviewSchema
@@ -118,6 +123,13 @@ _ILLUSTRATION_SCHEMAS: Mapping[LLMResponseKind, type[BaseModel]] = {
     LLMResponseKind.ILLUSTRATION_SELECTION: IllustrationSelectionSchema,
     LLMResponseKind.ILLUSTRATION_PROMPT: IllustrationPromptSchema,
 }
+_ILLUSTRATION_V2_SCHEMAS: Mapping[LLMResponseKind, type[BaseModel]] = {
+    LLMResponseKind.ILLUSTRATION_EXTRACT: IllustrationExtractV2Schema,
+    LLMResponseKind.ILLUSTRATION_DESIGN: IllustrationDesignV2Schema,
+    LLMResponseKind.ILLUSTRATION_CANDIDATES: IllustrationCandidatesV2Schema,
+    LLMResponseKind.ILLUSTRATION_FACT_SCOPE: IllustrationFactScopeV2Schema,
+    LLMResponseKind.ILLUSTRATION_PROMPT: IllustrationPromptV2Schema,
+}
 _ILLUSTRATION_KINDS = frozenset(_ILLUSTRATION_SCHEMAS)
 
 #: Response schema for each request kind.
@@ -140,13 +152,15 @@ def schema_for(
     """Structured response schema for request kind."""
     if kind in _ILLUSTRATION_KINDS:
         if (
-            type(contract_version) is not int
-            or contract_version != 1
-            or name_translation_policy_version is not None
-            or pronunciation_candidates_version is not None
+            type(contract_version) is int
+            and name_translation_policy_version is None
+            and pronunciation_candidates_version is None
         ):
-            raise LLMResponseFormatError("неизвестная версия контракта подготовки иллюстраций")
-        return _ILLUSTRATION_SCHEMAS[kind]
+            if contract_version == 1:
+                return _ILLUSTRATION_SCHEMAS[kind]
+            if contract_version == 2 and kind in _ILLUSTRATION_V2_SCHEMAS:
+                return _ILLUSTRATION_V2_SCHEMAS[kind]
+        raise LLMResponseFormatError("неизвестная версия контракта подготовки иллюстраций")
     if kind in {LLMResponseKind.CHAPTER_CORRECTION, LLMResponseKind.CHAPTER_CORRECTION_REVIEW}:
         if (type(contract_version) is not int or contract_version not in {1, 2}
                 or name_translation_policy_version is not None or pronunciation_candidates_version is not None):
@@ -469,12 +483,17 @@ def _to_dto(validated: BaseModel) -> LLMPayload:
         validated,
         (
             IllustrationExtractSchema,
+            IllustrationExtractV2Schema,
             IllustrationAliasSchema,
             IllustrationDesignSchema,
+            IllustrationDesignV2Schema,
             IllustrationFactScopeSchema,
+            IllustrationFactScopeV2Schema,
             IllustrationCandidatesSchema,
+            IllustrationCandidatesV2Schema,
             IllustrationSelectionSchema,
             IllustrationPromptSchema,
+            IllustrationPromptV2Schema,
         ),
     ):
         return validated.to_dto()

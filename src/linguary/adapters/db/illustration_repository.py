@@ -24,6 +24,7 @@ from linguary.adapters.db.models import AnalysisPassResultRow, BookRow, SectionR
 from linguary.domain.analysis import AnalysisPassResult
 from linguary.domain.book_conditions import thaw
 from linguary.domain.illustrations import (
+    LEGACY_ILLUSTRATION_POLICY_VERSION,
     ChapterHeaderRow,
     IllustrationAttempt,
     IllustrationAttemptState,
@@ -917,6 +918,34 @@ class SqlAlchemyIllustrationRepository:
             section_total,
         )
 
+    @staticmethod
+    def _stored_policy_version():
+        return func.coalesce(
+            func.json_extract(IllustrationSettingsRow.payload_json, "$.policy.policy_version"),
+            LEGACY_ILLUSTRATION_POLICY_VERSION,
+        )
+
+    def get_generation_policy_version(self, book_id: str, generation_id: str) -> str | None:
+        return self._session.scalar(
+            select(self._stored_policy_version())
+            .select_from(IllustrationGenerationRow)
+            .join(IllustrationSettingsRow, IllustrationSettingsRow.id == IllustrationGenerationRow.settings_id)
+            .where(IllustrationGenerationRow.book_id == book_id, IllustrationGenerationRow.id == generation_id)
+        )
+
+    def _active_policy_version(self, book_id: str):
+        # The generation owns its settings revision even when the head settings change.
+        active = (
+            select(self._stored_policy_version())
+            .select_from(IllustrationHeadRow)
+            .join(IllustrationGenerationRow, IllustrationGenerationRow.id == IllustrationHeadRow.active_generation_id)
+            .join(IllustrationSettingsRow, IllustrationSettingsRow.id == IllustrationGenerationRow.settings_id)
+            .where(IllustrationHeadRow.book_id == book_id)
+            .correlate(None)
+            .scalar_subquery()
+        )
+        return func.coalesce(active, LEGACY_ILLUSTRATION_POLICY_VERSION)
+
     def find_reusable_scope(
         self,
         book_id: str,
@@ -930,8 +959,10 @@ class SqlAlchemyIllustrationRepository:
                 IllustrationGenerationRow,
                 IllustrationGenerationRow.id == IllustrationScopeRow.generation_id,
             )
+            .join(IllustrationSettingsRow, IllustrationSettingsRow.id == IllustrationGenerationRow.settings_id)
             .where(
                 IllustrationGenerationRow.book_id == book_id,
+                self._stored_policy_version() == self._active_policy_version(book_id),
                 IllustrationScopeRow.stage == stage.value,
                 IllustrationScopeRow.input_sha256 == input_sha256,
                 IllustrationScopeRow.state == IllustrationScopeState.ACCEPTED.value,
@@ -949,8 +980,10 @@ class SqlAlchemyIllustrationRepository:
     ) -> str | None:
         return self._session.scalar(
             select(IllustrationGenerationRow.id)
+            .join(IllustrationSettingsRow, IllustrationSettingsRow.id == IllustrationGenerationRow.settings_id)
             .where(
                 IllustrationGenerationRow.book_id == book_id,
+                self._stored_policy_version() == self._active_policy_version(book_id),
                 IllustrationGenerationRow.registry_sha256 == registry_sha256,
             )
             .order_by(IllustrationGenerationRow.generation_number.desc())

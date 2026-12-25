@@ -15,7 +15,9 @@ from linguary.domain.errors import DomainError
 
 ILLUSTRATION_STYLE_MONOCHROME_INK = "monochrome_ink"
 ILLUSTRATION_SUPPORTED_STYLES = frozenset({ILLUSTRATION_STYLE_MONOCHROME_INK})
-ILLUSTRATION_POLICY_VERSION = "illustration-v1"
+LEGACY_ILLUSTRATION_POLICY_VERSION = "illustration-v1"
+ILLUSTRATION_CHARACTER_ANCHORS_POLICY = "illustration-character-anchors-v1"
+ILLUSTRATION_POLICY_VERSION = LEGACY_ILLUSTRATION_POLICY_VERSION
 ILLUSTRATION_MODEL_MAX_LENGTH = 200
 ILLUSTRATION_MIN_PER_CHAPTER = 1
 ILLUSTRATION_MAX_PER_CHAPTER = 3
@@ -83,7 +85,7 @@ class IllustrationRegistryKind(StrEnum):
 
 
 class IllustrationReasonCode(StrEnum):
-    """Closed set of 28 safe illustration reason codes."""
+    """Closed set of safe illustration reason codes."""
 
     BOOK_NOT_FOUND = "book_not_found"
     SECTION_NOT_FOUND = "section_not_found"
@@ -99,6 +101,9 @@ class IllustrationReasonCode(StrEnum):
     NON_CONTENT_SECTION = "non_content_section"
     NO_CONTENT = "no_content"
     SETTINGS_CHANGED = "settings_changed"
+    POLICY_VERSION_UNSUPPORTED = "policy_version_unsupported"
+    APPEARANCE_UNRESOLVED = "appearance_unresolved"
+    PARTICIPANT_UNRESOLVED = "participant_unresolved"
     CHANNEL_DISABLED = "channel_disabled"
     BOOK_PAUSED = "book_paused"
     ROUTE_UNAVAILABLE = "route_unavailable"
@@ -297,10 +302,9 @@ class IllustrationPolicy:
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any] | None) -> IllustrationPolicy:
-        if not payload:
-            return DEFAULT_ILLUSTRATION_POLICY
+        payload = payload or {}
         return cls(
-            policy_version=str(payload.get("policy_version", ILLUSTRATION_POLICY_VERSION)),
+            policy_version=str(payload.get("policy_version", LEGACY_ILLUSTRATION_POLICY_VERSION)),
             max_request_bytes=payload.get("max_request_bytes", 24576),
             repair_reserve_bytes=payload.get("repair_reserve_bytes", 1200),
             max_completion_tokens=payload.get("max_completion_tokens", 16384),
@@ -382,11 +386,7 @@ class IllustrationSettings:
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> IllustrationSettings:
         policy_raw = payload.get("policy")
-        policy = (
-            IllustrationPolicy.from_payload(policy_raw)
-            if isinstance(policy_raw, Mapping)
-            else DEFAULT_ILLUSTRATION_POLICY
-        )
+        policy = IllustrationPolicy.from_payload(policy_raw if isinstance(policy_raw, Mapping) else None)
         return cls(
             enabled=payload.get("enabled", False),
             max_per_chapter=payload.get("max_per_chapter", ILLUSTRATION_MAX_PER_CHAPTER),
@@ -654,12 +654,14 @@ __all__ = [
     "DEFAULT_ILLUSTRATION_POLICY",
     "DEFAULT_ILLUSTRATION_SETTINGS",
     "DETERMINISTIC_NON_RETRYABLE_REASONS",
+    "ILLUSTRATION_CHARACTER_ANCHORS_POLICY",
     "ILLUSTRATION_MAX_PER_CHAPTER",
     "ILLUSTRATION_MIN_PER_CHAPTER",
     "ILLUSTRATION_MODEL_MAX_LENGTH",
     "ILLUSTRATION_POLICY_VERSION",
     "ILLUSTRATION_STYLE_MONOCHROME_INK",
     "ILLUSTRATION_SUPPORTED_STYLES",
+    "LEGACY_ILLUSTRATION_POLICY_VERSION",
     "TIMELESS_POSITION_KEY",
     "ChapterHeaderRow",
     "IllustrationAttempt",

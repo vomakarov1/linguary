@@ -311,7 +311,10 @@ def test_dispatch_scope_task_uses_list_for_scope_and_supports_legacy_fake_fallba
     scope = SimpleNamespace(id="scope-1", task_id=prior.id)
     tx = SimpleNamespace(
         tasks=_ScopedTasksRepo(),
-        illustrations=SimpleNamespace(set_scope_task=lambda sid, tid: bound.append((sid, tid))),
+        illustrations=SimpleNamespace(
+            set_scope_task=lambda sid, tid: bound.append((sid, tid)),
+            get_generation_policy_version=lambda book_id, generation_id: prior.policy_version,
+        ),
     )
     dispatched = dispatch_scope_task(
         tx,  # type: ignore[arg-type]
@@ -347,7 +350,10 @@ def test_dispatch_scope_task_uses_list_for_scope_and_supports_legacy_fake_fallba
 
     legacy_tx = SimpleNamespace(
         tasks=_LegacyFakeTasksRepo(),
-        illustrations=SimpleNamespace(set_scope_task=lambda sid, tid: None),
+        illustrations=SimpleNamespace(
+            set_scope_task=lambda sid, tid: None,
+            get_generation_policy_version=lambda book_id, generation_id: prior.policy_version,
+        ),
     )
     legacy_scope = SimpleNamespace(id="scope-1", task_id=None)
     fallback_task = dispatch_scope_task(

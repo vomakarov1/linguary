@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -28,6 +29,7 @@ from linguary.domain import (
 )
 from linguary.domain.content_plan import canonical_sha
 from linguary.domain.illustrations import (
+    ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
     IllustrationGenerationState,
     IllustrationReasonCode,
     IllustrationRegistryKind,
@@ -351,6 +353,36 @@ def test_api01_inline_registry_pagination_and_kind_filter(
     assert reg.pagination.limit == 1
     assert len(reg.items) == 1
     assert reg.items[0].item_key == "f-2"
+
+
+def test_web_save_preserves_persisted_policy(application: Application, client: TestClient) -> None:
+    _seed_book(application)
+    settings = IllustrationSettings(enabled=True, model_reference="model-ref", model_prompts="model-prompt")
+    payload = {"enabled": True, "model_reference": settings.model_reference, "model_prompts": settings.model_prompts}
+    policy = replace(settings.policy, policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY)
+    with application.unit_of_work.transaction() as tx:
+        revision = tx.illustrations.save_settings(
+            "book-1", expected_revision=0, settings=replace(settings, policy=policy),
+        )
+        active, _ = tx.illustrations.create_or_get_generation(
+            "book-1", settings_id=revision.id, request_key="policy-save",
+            source_sha256="a" * 64, source_authority={}, requested_sections=(),
+        )
+
+    unchanged = client.post("/books/book-1/illustrations/settings", json={
+        **payload, "expected_revision": 1, "max_per_chapter": settings.max_per_chapter,
+    })
+    assert unchanged.status_code == 200
+    assert unchanged.json()["settings_revision"] == 1
+    assert unchanged.json()["active_generation_id"] == active.id
+
+    changed = client.post("/books/book-1/illustrations/settings", json={
+        **payload, "expected_revision": 1, "max_per_chapter": 1,
+    })
+    assert changed.status_code == 200
+    assert changed.json()["settings_revision"] == 2
+    with application.unit_of_work.transaction() as tx:
+        assert tx.illustrations.get_head("book-1").effective_settings.policy == policy
 
 
 def test_settings_idempotent_replay_and_bool_int_rejection_for_revision_and_max_per_chapter(
@@ -807,7 +839,7 @@ def test_registry_read_only_json_endpoint_paginated_and_scoped(
     assert empty.json()["items"] == []
 
 
-def test_all_12_states_28_reasons_and_4_registry_kinds_have_russian_labels() -> None:
+def test_all_12_states_31_reasons_and_4_registry_kinds_have_russian_labels() -> None:
     expected_states = {
         "disabled",
         "not_started",
@@ -828,7 +860,7 @@ def test_all_12_states_28_reasons_and_4_registry_kinds_have_russian_labels() -> 
 
     expected_reasons = {member.value for member in IllustrationReasonCode}
     assert set(ILLUSTRATION_REASON_LABELS.keys()) == expected_reasons
-    assert len(ILLUSTRATION_REASON_LABELS) == 28
+    assert len(ILLUSTRATION_REASON_LABELS) == 31
     assert all(val.strip() for val in ILLUSTRATION_REASON_LABELS.values())
 
     expected_kinds = {member.value for member in IllustrationRegistryKind}

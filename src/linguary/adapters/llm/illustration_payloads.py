@@ -8,25 +8,39 @@ produces valid OpenAI strict structured output schemas.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from linguary.application.illustration_dto import (
+    AgeBand,
+    FormFamily,
     IllustrationAliasDecisionDTO,
     IllustrationAliasResponse,
     IllustrationCandidateEventDTO,
+    IllustrationCandidateEventV2DTO,
     IllustrationCandidatesResponse,
+    IllustrationCandidatesV2Response,
     IllustrationDesignResponse,
     IllustrationDesignTraitDTO,
+    IllustrationDesignV2Response,
     IllustrationExtractResponse,
+    IllustrationExtractV2Response,
     IllustrationFactDTO,
     IllustrationFactScopeResponse,
+    IllustrationFactScopeV2Response,
+    IllustrationFactV2DTO,
+    IllustrationFormEvidenceDTO,
     IllustrationMentionDTO,
+    IllustrationMentionV2DTO,
     IllustrationPromptResponse,
+    IllustrationPromptV2Response,
     IllustrationQuoteAnchorDTO,
     IllustrationSelectionReasonDTO,
     IllustrationSelectionResponse,
+    IllustrationVisualPartDTO,
+    TextEvidenceDTO,
+    VisualSlot,
 )
 
 _MAX_STR = 4000
@@ -395,14 +409,206 @@ class IllustrationPromptSchema(_VersionedIllustrationBase):
         )
 
 
+_ID = Annotated[str, Field(min_length=1, max_length=200)]
+_NAME = Annotated[str, Field(min_length=1, max_length=400)]
+_TEXT = Annotated[str, Field(min_length=1, max_length=_MAX_STR)]
+_COMPOSITION = Annotated[str, Field(max_length=_MAX_COMPACT_DESC, pattern=r"\S")]
+
+
+class _IllustrationV2Base(_IllustrationStrictBase):
+    contract_version: Literal[2]
+
+    @field_validator("contract_version", mode="before")
+    @classmethod
+    def _require_integer_version(cls, value: object) -> object:
+        if type(value) is not int:
+            raise ValueError("contract_version должен быть целым числом")
+        return value
+
+
+class _TextEvidenceSchema(IllustrationQuoteAnchorSchema):
+    evidence_text: str = Field(min_length=1, max_length=_MAX_QUOTE)
+    evidence_occurrence: int = Field(ge=1)
+
+    def to_dto(self) -> TextEvidenceDTO:
+        return TextEvidenceDTO(self.block_id, self.quote, self.evidence_text, self.evidence_occurrence)
+
+
+class _FormEvidenceSchema(_IllustrationStrictBase):
+    family: FormFamily | None
+    form_class_en: _ID
+    age_band: AgeBand | None
+    evidence: _TextEvidenceSchema
+
+    def to_dto(self) -> IllustrationFormEvidenceDTO:
+        return IllustrationFormEvidenceDTO(
+            self.family, self.form_class_en, self.age_band, self.evidence.to_dto(),
+        )
+
+
+class _MentionV2Schema(_IllustrationStrictBase):
+    mention_id: _ID
+    name: _NAME
+    entity_kind: Literal["person", "location"]
+    alias_of_hint: _NAME | None
+    evidence: _TextEvidenceSchema
+    form: _FormEvidenceSchema | None
+
+    def to_dto(self) -> IllustrationMentionV2DTO:
+        return IllustrationMentionV2DTO(
+            self.mention_id, self.name, self.entity_kind, self.alias_of_hint,
+            self.evidence.to_dto(), self.form.to_dto() if self.form is not None else None,
+        )
+
+
+class _SlottedSchema(_IllustrationStrictBase):
+    slots: list[VisualSlot] = Field(max_length=2)
+
+    @field_validator("slots")
+    @classmethod
+    def _atomic_slots(cls, slots: list[VisualSlot]) -> list[VisualSlot]:
+        if len(slots) == 2 and set(slots) != {"upper", "lower"}:
+            raise ValueError("два слота допустимы только для цельной одежды")
+        return slots
+
+
+class _FactV2Schema(_SlottedSchema):
+    fact_id: _ID
+    subject_mention_id: _ID
+    temporal_scope: Literal["permanent", "episodic", "state_change"]
+    description_ru: _TEXT
+    description_en: _TEXT
+    operation: Literal["set", "clear"]
+    evidence: _TextEvidenceSchema
+
+    @model_validator(mode="after")
+    def _clear_requires_slots(self) -> _FactV2Schema:
+        if self.operation == "clear" and not self.slots:
+            raise ValueError("отсутствие признака должно указывать слот")
+        return self
+
+    def to_dto(self) -> IllustrationFactV2DTO:
+        return IllustrationFactV2DTO(
+            self.fact_id, self.subject_mention_id, self.temporal_scope, self.description_ru,
+            self.description_en, tuple(self.slots), self.operation, self.evidence.to_dto(),
+        )
+
+
+class IllustrationExtractV2Schema(_IllustrationV2Base):
+    mentions: list[_MentionV2Schema] = Field(max_length=_MAX_LIST)
+    facts: list[_FactV2Schema] = Field(max_length=_MAX_LIST)
+    covered_source_unit_ids: list[_ID] = Field(max_length=_MAX_COVERED_IDS)
+    complete: bool
+
+    def to_dto(self) -> IllustrationExtractV2Response:
+        return IllustrationExtractV2Response(
+            tuple(item.to_dto() for item in self.mentions),
+            tuple(item.to_dto() for item in self.facts),
+            tuple(self.covered_source_unit_ids), self.complete,
+        )
+
+
+class _VisualPartSchema(_SlottedSchema):
+    slots: list[VisualSlot] = Field(min_length=1, max_length=2)
+    description_en: str = Field(max_length=120, pattern=r"\S")
+    origin: Literal["source_fact", "design_assumption"]
+    fact_ids: list[_ID] = Field(max_length=_MAX_LIST)
+    assumption_ru: _COMPOSITION | None
+
+    @model_validator(mode="after")
+    def _check_origin(self) -> _VisualPartSchema:
+        if self.origin == "source_fact":
+            if not self.fact_ids or self.assumption_ru is not None:
+                raise ValueError("подтверждённый признак должен ссылаться на факты")
+        elif self.fact_ids or self.assumption_ru is None:
+            raise ValueError("для допущения требуется пояснение без ссылок на факты")
+        return self
+
+    def to_dto(self) -> IllustrationVisualPartDTO:
+        return IllustrationVisualPartDTO(
+            tuple(self.slots), self.description_en, self.origin, tuple(self.fact_ids), self.assumption_ru,
+        )
+
+
+class IllustrationDesignV2Schema(_IllustrationV2Base):
+    form_key: _ID
+    parts: list[_VisualPartSchema] = Field(min_length=1, max_length=12)
+
+    def to_dto(self) -> IllustrationDesignV2Response:
+        return IllustrationDesignV2Response(self.form_key, tuple(part.to_dto() for part in self.parts))
+
+
+class _CandidateEventV2Schema(_IllustrationStrictBase):
+    event_id: _ID
+    title_ru: _NAME
+    event_ru: _TEXT
+    significance_ru: _TEXT
+    event_kind: _ID
+    action: _TextEvidenceSchema
+    participants: list[_TextEvidenceSchema] = Field(max_length=_MAX_LIST)
+    location_names: list[_NAME] = Field(max_length=_MAX_LIST)
+    insert_after_block_id: _ID | None
+
+    def to_dto(self) -> IllustrationCandidateEventV2DTO:
+        return IllustrationCandidateEventV2DTO(
+            self.event_id, self.title_ru, self.event_ru, self.significance_ru, self.event_kind,
+            self.action.to_dto(), tuple(item.to_dto() for item in self.participants),
+            tuple(self.location_names), self.insert_after_block_id,
+        )
+
+
+class IllustrationCandidatesV2Schema(_IllustrationV2Base):
+    scene_id: _ID
+    events: list[_CandidateEventV2Schema] = Field(max_length=_MAX_LIST)
+    zero_reason_ru: _TEXT | None
+    covered_source_unit_ids: list[_ID] = Field(max_length=_MAX_COVERED_IDS)
+    complete: bool
+
+    def to_dto(self) -> IllustrationCandidatesV2Response:
+        return IllustrationCandidatesV2Response(
+            self.scene_id, tuple(item.to_dto() for item in self.events), self.zero_reason_ru,
+            tuple(self.covered_source_unit_ids), self.complete,
+        )
+
+
+class IllustrationFactScopeV2Schema(_IllustrationV2Base):
+    event_id: _ID
+    applicable_fact_ids: list[_ID] = Field(max_length=_MAX_LIST)
+    excluded_fact_ids: list[_ID] = Field(max_length=_MAX_COVERED_IDS)
+    complete: bool
+
+    def to_dto(self) -> IllustrationFactScopeV2Response:
+        return IllustrationFactScopeV2Response(
+            self.event_id, tuple(self.applicable_fact_ids), tuple(self.excluded_fact_ids), self.complete,
+        )
+
+
+class IllustrationPromptV2Schema(_IllustrationV2Base):
+    action_en: _COMPOSITION
+    staging_en: _COMPOSITION
+    setting_en: _COMPOSITION
+    camera_en: _COMPOSITION
+    lighting_en: _COMPOSITION
+
+    def to_dto(self) -> IllustrationPromptV2Response:
+        return IllustrationPromptV2Response(
+            self.action_en, self.staging_en, self.setting_en, self.camera_en, self.lighting_en,
+        )
+
+
 ILLUSTRATION_SCHEMA_CLASSES: tuple[type[BaseModel], ...] = (
     IllustrationExtractSchema,
+    IllustrationExtractV2Schema,
     IllustrationAliasSchema,
     IllustrationDesignSchema,
+    IllustrationDesignV2Schema,
     IllustrationFactScopeSchema,
+    IllustrationFactScopeV2Schema,
     IllustrationCandidatesSchema,
+    IllustrationCandidatesV2Schema,
     IllustrationSelectionSchema,
     IllustrationPromptSchema,
+    IllustrationPromptV2Schema,
 )
 
 __all__ = [
@@ -411,13 +617,18 @@ __all__ = [
     "IllustrationAliasSchema",
     "IllustrationCandidateEventSchema",
     "IllustrationCandidatesSchema",
+    "IllustrationCandidatesV2Schema",
     "IllustrationDesignSchema",
     "IllustrationDesignTraitSchema",
+    "IllustrationDesignV2Schema",
     "IllustrationExtractSchema",
+    "IllustrationExtractV2Schema",
     "IllustrationFactSchema",
     "IllustrationFactScopeSchema",
+    "IllustrationFactScopeV2Schema",
     "IllustrationMentionSchema",
     "IllustrationPromptSchema",
+    "IllustrationPromptV2Schema",
     "IllustrationQuoteAnchorSchema",
     "IllustrationSelectionReasonSchema",
     "IllustrationSelectionSchema",

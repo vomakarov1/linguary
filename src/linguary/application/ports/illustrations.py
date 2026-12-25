@@ -152,6 +152,8 @@ class IllustrationRepository(Protocol):
         limit: int,
     ) -> tuple[tuple[ChapterHeaderRow, ...], int]: ...
 
+    def get_generation_policy_version(self, book_id: str, generation_id: str) -> str | None: ...
+
     def find_reusable_scope(
         self,
         book_id: str,
