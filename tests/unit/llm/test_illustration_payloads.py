@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
@@ -38,6 +38,7 @@ from linguary.comparison.llm import BudgetGuard, ObservationLedger, ObservedLLMC
 from linguary.comparison.protocol import CostBounds, RouteMetadata
 from linguary.composition.migrations import apply_migrations
 from linguary.domain import BookMetadata, BookStatus, ErrorType, LLMCallStage
+from linguary.domain.illustrations import IllustrationPolicy
 from linguary.domain.llm_log import CallContext
 
 _ALL_ILLUSTRATION_KINDS = (
@@ -205,7 +206,7 @@ def test_schema_for_illustration_kinds_rejects_invalid_versions_with_format_erro
     for kind in _ALL_ILLUSTRATION_KINDS:
         assert schema_for(kind, contract_version=1) is not None
         for kwargs in (
-            {"contract_version": 2},
+            {"contract_version": 3},
             {"contract_version": True},
             {"contract_version": 1, "name_translation_policy_version": 1},
             {"contract_version": 1, "pronunciation_candidates_version": 1},
@@ -679,3 +680,129 @@ def test_illustration_prompt_used_fact_ids_cap_128_and_required_in_strict_schema
     with pytest.raises(LLMResponseFormatError):
         parse_payload(LLMResponseKind.ILLUSTRATION_PROMPT, json.dumps(missing_used))
 
+
+
+_EVIDENCE = {"block_id": "b1", "quote": "  A cat waited.  ", "evidence_text": "cat", "evidence_occurrence": 1}
+_V2_REPLIES = (
+    (LLMResponseKind.ILLUSTRATION_EXTRACT, {
+        "mentions": [{
+            "mention_id": "m1", "name": "the cat", "entity_kind": "person", "alias_of_hint": None,
+            "evidence": _EVIDENCE,
+            "form": {"family": "nonhuman", "form_class_en": "cat", "age_band": None, "evidence": _EVIDENCE},
+        }],
+        "facts": [{
+            "fact_id": "f1", "subject_mention_id": "m1", "temporal_scope": "state_change",
+            "description_ru": "Сняла головной убор", "description_en": "No headwear",
+            "slots": ["headwear"], "operation": "clear", "evidence": {
+                **_EVIDENCE, "block_id": "b2", "quote": "She took off her cap.",
+                "evidence_text": "took off her cap",
+            },
+        }],
+        "covered_source_unit_ids": ["b1", "b2"], "complete": True,
+    }, {"back_applicable": True}),
+    (LLMResponseKind.ILLUSTRATION_DESIGN, {
+        "form_key": "form-1",
+        "parts": [{
+            "slots": ["hair"], "description_en": "Short hair", "origin": "design_assumption",
+            "fact_ids": [], "assumption_ru": "Длина волос не уточняется",
+        }],
+    }, {"entity_id": "e1"}),
+    (LLMResponseKind.ILLUSTRATION_CANDIDATES, {
+        "scene_id": "sc1",
+        "events": [{
+            "event_id": "ev1", "title_ru": "Ожидание", "event_ru": "Кошка ждёт",
+            "significance_ru": "Ключевой кадр", "event_kind": "waiting",
+            "action": {**_EVIDENCE, "evidence_text": "waited"},
+            "participants": [_EVIDENCE], "location_names": [], "insert_after_block_id": "b1",
+        }],
+        "covered_source_unit_ids": ["b1"], "zero_reason_ru": None, "complete": True,
+    }, {"participant_names": ["the cat"]}),
+    (LLMResponseKind.ILLUSTRATION_FACT_SCOPE, {
+        "event_id": "ev1", "applicable_fact_ids": ["f1"], "excluded_fact_ids": [], "complete": True,
+    }, {"compact_description_en": "A cat waiting"}),
+    (LLMResponseKind.ILLUSTRATION_PROMPT, {
+        "action_en": "Waits", "staging_en": "At the centre", "setting_en": "A quiet hall",
+        "camera_en": "Low angle", "lighting_en": "Soft light",
+    }, {"used_design_keys": []}),
+)
+
+
+@pytest.mark.parametrize(("kind", "body", "legacy_fields"), _V2_REPLIES)
+async def test_v2_wire_and_fake_round_trip(kind, body, legacy_fields) -> None:
+    raw = {"contract_version": 2, **body}
+    policy = IllustrationPolicy()
+    request = LLMRequest(
+        kind=kind, instructions="Describe the supplied scene.", input_text=json.dumps(_EVIDENCE),
+        contract_version=2, max_request_bytes=policy.max_request_bytes,
+        repair_turns=((None, "Use only the supplied evidence."),),
+    )
+    settings = LLMSettings(
+        provider="openai_compatible", base_url="https://api.openai.com/v1",
+        model="gpt-5-mini", api_key="test-key",
+    )
+    fake = FakeLLMClient.always(FakeReply.of_payload(raw))
+    result = await fake.generate(request)
+    assert json.loads(json.dumps(asdict(result.payload))) == raw
+
+    def respond(http_request: httpx.Request) -> httpx.Response:
+        schema = json.loads(http_request.content)["response_format"]["json_schema"]["schema"]
+        assert schema["properties"]["contract_version"]["const"] == 2
+        assert len(http_request.content) <= policy.max_request_bytes
+        return httpx.Response(200, json={
+            "model": "gpt-5-mini",
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(raw)}}],
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = OpenAICompatibleLLMClient(
+            settings=settings, http_client=http, allow_explicit_prompt_cache=False,
+        )
+        assert (await client.generate(request)).payload == result.payload
+
+    for version in (None, 1, True, 2.0, "2"):
+        invalid = body if version is None else {**body, "contract_version": version}
+        with pytest.raises(LLMResponseFormatError):
+            parse_payload(kind, json.dumps(invalid), contract_version=2)
+
+    with pytest.raises(LLMResponseFormatError):
+        parse_payload(kind, json.dumps({**raw, **legacy_fields}), contract_version=2)
+    with pytest.raises(LLMResponseFormatError):
+        parse_payload(kind, json.dumps(_valid_json_for(kind)), contract_version=2)
+    with pytest.raises(LLMResponseFormatError):
+        parse_payload(kind, json.dumps(raw))
+
+
+@pytest.mark.parametrize("kind", [LLMResponseKind.ILLUSTRATION_ALIAS, LLMResponseKind.ILLUSTRATION_SELECTION])
+def test_alias_and_selection_remain_v1(kind: LLMResponseKind) -> None:
+    with pytest.raises(LLMResponseFormatError):
+        schema_for(kind, contract_version=2)
+
+
+def test_legacy_policy_fallback_is_intact() -> None:
+    assert IllustrationPolicy().policy_version == "illustration-v1"
+    for payload in (None, {}, {"max_repair_turns": 1}):
+        assert IllustrationPolicy.from_payload(payload).policy_version == "illustration-v1"
+
+
+def test_v2_rejects_bad_nested_evidence_and_unattributed_parts() -> None:
+    extract_kind, extract, _ = _V2_REPLIES[0]
+    mention = extract["mentions"][0]
+    for evidence in (
+        {**_EVIDENCE, "evidence_occurrence": 0},
+        {**_EVIDENCE, "evidence_occurrence": True},
+        {**_EVIDENCE, "unexpected": "field"},
+    ):
+        raw = {**extract, "contract_version": 2, "mentions": [{**mention, "evidence": evidence}]}
+        with pytest.raises(LLMResponseFormatError):
+            parse_payload(extract_kind, json.dumps(raw), contract_version=2)
+
+    design_kind, design, _ = _V2_REPLIES[1]
+    part = design["parts"][0]
+    for invalid in (
+        {**part, "origin": "source_fact", "assumption_ru": None},
+        {**part, "slots": ["hair", "surface"]},
+        {**part, "description_en": "x" * 121},
+    ):
+        raw = {**design, "contract_version": 2, "parts": [invalid]}
+        with pytest.raises(LLMResponseFormatError):
+            parse_payload(design_kind, json.dumps(raw), contract_version=2)

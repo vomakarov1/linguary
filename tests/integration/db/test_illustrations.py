@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -32,8 +33,10 @@ from linguary.domain import (
     TaskStatus,
     TaskType,
 )
+from linguary.application.illustrations import dispatch_scope_task
 from linguary.domain.content_plan import canonical_sha
 from linguary.domain.illustrations import (
+    ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
     IllustrationAttemptState,
     IllustrationConflictError,
     IllustrationGenerationState,
@@ -494,6 +497,62 @@ def test_cross_book_reuse_isolated(unit_of_work: SqlAlchemyUnitOfWork) -> None:
         ) is None
         assert tx.illustrations.find_reusable_registry("book-1", registry_sha256=shared_registry) == gen1.id
         assert tx.illustrations.find_reusable_registry("book-2", registry_sha256=shared_registry) is None
+
+
+def test_generation_policy_isolates_cache_and_task_identity(unit_of_work: SqlAlchemyUnitOfWork) -> None:
+    book_id = "book-1"
+    _seed_book(unit_of_work, book_id)
+    v1, old, _ = _seed_generation(unit_of_work, book_id=book_id)
+    fingerprint = "1" * 64
+    spec = IllustrationScopeSpec(
+        stage=IllustrationScopeStage.EXTRACT, scope_key="extract", input_sha256=fingerprint,
+        state=IllustrationScopeState.ACCEPTED, payload={"mentions": []}, output_sha256=fingerprint,
+    )
+    with unit_of_work.transaction() as tx:
+        (prior,) = tx.illustrations.upsert_scopes(old.id, [spec])
+        tx.illustrations.seal_registry(book_id, old.id, registry_sha256=fingerprint)
+        revision = tx.illustrations.save_settings(
+            book_id, expected_revision=v1.revision,
+            settings=replace(v1.settings, policy=replace(
+                v1.settings.policy, policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
+            )),
+        )
+        current, _ = tx.illustrations.create_or_get_generation(
+            book_id, settings_id=revision.id, request_key="new-policy",
+            source_sha256=old.source_sha256, source_authority={}, requested_sections=(),
+        )
+        assert tx.illustrations.find_reusable_scope(
+            book_id, stage=spec.stage, input_sha256=fingerprint,
+        ) is None
+        assert tx.illustrations.find_reusable_registry(book_id, registry_sha256=fingerprint) is None
+        assert tx.illustrations.get_scope(prior.id).payload == prior.payload
+
+        (scope,) = tx.illustrations.upsert_scopes(current.id, [
+            replace(spec, state=IllustrationScopeState.PENDING, payload=None, output_sha256=None),
+        ])
+        task = dispatch_scope_task(
+            tx, scope, generation_id=current.id, task_type=TaskType.PREPARE_ILLUSTRATION_REFERENCE,
+            id_factory=lambda: "new-policy-task", book_id=book_id,
+        )
+        assert tx.tasks.get(task.id).policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+        tx.illustrations.accept_scope(
+            scope.id, expected_input_sha256=fingerprint, payload={"mentions": []},
+            output_sha256=fingerprint, summary={},
+        )
+        tx.illustrations.seal_registry(book_id, current.id, registry_sha256=fingerprint)
+        assert tx.illustrations.find_reusable_scope(
+            book_id, stage=spec.stage, input_sha256=fingerprint,
+        ).id == scope.id
+        assert tx.illustrations.find_reusable_registry(book_id, registry_sha256=fingerprint) == current.id
+
+        tx.illustrations.create_or_get_generation(
+            book_id, settings_id=v1.id, request_key=old.request_key,
+            source_sha256=old.source_sha256, source_authority={}, requested_sections=(),
+        )
+        assert tx.illustrations.find_reusable_scope(
+            book_id, stage=spec.stage, input_sha256=fingerprint,
+        ).id == prior.id
+        assert tx.illustrations.find_reusable_registry(book_id, registry_sha256=fingerprint) == old.id
 
 
 def test_back_applicable_registry_query_includes_permanent_non_spoiler_facts(

@@ -375,7 +375,7 @@ ILLUSTRATION_STATE_LABELS: Mapping[str, str] = {
     "revoked": "Отозвано",
 }
 
-#: All 28 closed Russian labels for illustration reason codes.
+#: Russian labels for illustration reason codes.
 ILLUSTRATION_REASON_LABELS: Mapping[str, str] = {
     "book_not_found": "Книга не найдена",
     "section_not_found": "Глава не найдена",
@@ -391,6 +391,9 @@ ILLUSTRATION_REASON_LABELS: Mapping[str, str] = {
     "non_content_section": "Выбранный раздел не содержит основного текста",
     "no_content": "В книге нет содержательных глав для иллюстраций",
     "settings_changed": "Настройки подготовки иллюстраций изменились",
+    "policy_version_unsupported": "Версия подготовки иллюстраций устарела. Создайте новое поколение",
+    "appearance_unresolved": "Не удалось определить облик персонажа в этой сцене",
+    "participant_unresolved": "Не удалось определить участника сцены",
     "channel_disabled": "Канал подготовки иллюстраций выключен",
     "book_paused": "Обработка книги поставлена на паузу",
     "route_unavailable": "Выбранная модель или ключ провайдера недоступны",

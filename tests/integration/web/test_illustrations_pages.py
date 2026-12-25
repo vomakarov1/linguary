@@ -180,7 +180,7 @@ def test_illustrations_disabled_and_not_started(tmp_path: Path) -> None:
         asyncio.run(app.aclose())
 
 
-def test_illustrations_all_12_states_including_revoked_28_reasons_and_4_registry_kinds_have_russian_labels() -> None:
+def test_illustrations_all_12_states_including_revoked_31_reasons_and_4_registry_kinds_have_russian_labels() -> None:
     expected_states = {
         "disabled",
         "not_started",
@@ -197,7 +197,7 @@ def test_illustrations_all_12_states_including_revoked_28_reasons_and_4_registry
     }
     assert set(ILLUSTRATION_STATE_LABELS.keys()) == expected_states
     assert len(ILLUSTRATION_STATE_LABELS) == 12
-    assert len(ILLUSTRATION_REASON_LABELS) == 28
+    assert len(ILLUSTRATION_REASON_LABELS) == 31
     assert set(ILLUSTRATION_REASON_LABELS.keys()) == {rc.value for rc in IllustrationReasonCode}
     assert len(ILLUSTRATION_REGISTRY_KIND_LABELS) == 4
     assert set(ILLUSTRATION_REGISTRY_KIND_LABELS.keys()) == {

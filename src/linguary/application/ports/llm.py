@@ -35,10 +35,15 @@ from linguary.application.correction_dto import ChapterCorrectionResponse, Chapt
 from linguary.application.illustration_dto import (
     IllustrationAliasResponse,
     IllustrationCandidatesResponse,
+    IllustrationCandidatesV2Response,
     IllustrationDesignResponse,
+    IllustrationDesignV2Response,
     IllustrationExtractResponse,
+    IllustrationExtractV2Response,
     IllustrationFactScopeResponse,
+    IllustrationFactScopeV2Response,
     IllustrationPromptResponse,
+    IllustrationPromptV2Response,
     IllustrationSelectionResponse,
 )
 from linguary.application.llm_dto import (
@@ -59,12 +64,17 @@ type LLMPayload = (
     | ChapterCorrectionResponse
     | ChapterCorrectionReviewResponse
     | IllustrationExtractResponse
+    | IllustrationExtractV2Response
     | IllustrationAliasResponse
     | IllustrationDesignResponse
+    | IllustrationDesignV2Response
     | IllustrationFactScopeResponse
+    | IllustrationFactScopeV2Response
     | IllustrationCandidatesResponse
+    | IllustrationCandidatesV2Response
     | IllustrationSelectionResponse
     | IllustrationPromptResponse
+    | IllustrationPromptV2Response
 )
 
 
