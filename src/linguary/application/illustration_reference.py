@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
@@ -940,14 +941,27 @@ def _card_inputs(
     entity: Mapping[str, Any], facts: Sequence[dict[str, Any]], style: str,
 ) -> list[tuple[str, dict[str, Any], dict[str, str]]]:
     forms: dict[str, dict[str, Any]] = {}
+    keys_at_position: dict[str, set[str]] = defaultdict(set)
     for form in sorted(entity["forms"], key=lambda form: form["known_at_position_key"]):
         if form["family"] is not None:
             forms.setdefault(form["form_key"], form)
+            keys_at_position[form["known_at_position_key"]].add(form["form_key"])
+
+    positions = list(keys_at_position)
     names = [entity["canonical_name"], *entity["aliases"]]
     permanent_by_form: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for fact in facts:
-        if fact["form_key"] in forms and fact["temporal_scope"] == "permanent":
-            permanent_by_form[fact["form_key"]].append(fact)
+        if fact["temporal_scope"] != "permanent":
+            continue
+        form_key = fact["form_key"]
+        if form_key is None and positions:
+            # Before the first confirmation, facts can inform that first form only.
+            index = max(0, bisect_right(positions, fact["position_key"]) - 1)
+            candidates = keys_at_position[positions[index]]
+            if len(candidates) == 1:
+                form_key, = candidates
+        if form_key in forms:
+            permanent_by_form[form_key].append(fact)
     inputs: list[tuple[str, dict[str, Any], dict[str, str]]] = []
     for form_key, form in sorted(forms.items()):
         cutoff = form["known_at_position_key"]
@@ -1370,9 +1384,13 @@ class IllustrationReference:
 
             is_composite = bool(scope.summary.get("is_composite", False))
             depth = int(scope.summary.get("depth", 0))
+            reserve_for_repair = is_composite or (
+                scope.stage is IllustrationScopeStage.DESIGN
+                and policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+            )
             size_cap = (
                 policy.initial_target_bytes
-                if (repair_summary is None and is_composite)
+                if repair_summary is None and reserve_for_repair
                 else policy.max_request_bytes
             )
             if wire.size_bytes > size_cap:
@@ -3007,6 +3025,18 @@ class IllustrationReference:
                         output_sha256=reusable.output_sha256,
                         summary={**draft.summary, "reused_from_scope_id": reusable.id},
                     )
+                elif anchored:
+                    probe = IllustrationContext.build_for_kind(
+                        kind=LLMResponseKind.ILLUSTRATION_DESIGN,
+                        stage=IllustrationScopeStage.DESIGN,
+                        input_payload=draft.summary["request_input"],
+                        book_id=snapshot.book_id, conditions_id=snapshot.conditions_id, policy=policy,
+                    )
+                    if sizer.measure(probe).size_bytes > policy.initial_target_bytes:
+                        design_specs[index] = replace(
+                            draft, state=IllustrationScopeState.FAILED,
+                            reason_code=IllustrationReasonCode.ATOMIC_INPUT_TOO_LARGE.value,
+                        )
 
             created = tx.illustrations.upsert_scopes(generation.id, design_specs)
             dispatched = False
@@ -3024,6 +3054,8 @@ class IllustrationReference:
             if dispatched:
                 return True
             design_scopes = list(created)
+            if anchored and any(scope.state is IllustrationScopeState.FAILED for scope in design_scopes):
+                finalize_generation_state_in_tx(tx, generation.book_id, generation.id)
 
         if design_scopes and any(s.state is not IllustrationScopeState.ACCEPTED for s in design_scopes):
             return False
