@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -492,7 +492,7 @@ class SqlAlchemyIllustrationRepository:
         book_id: str,
         generation_id: str,
         *,
-        reason_code: str,
+        reason_code: str | None,
     ) -> bool:
         row = self._require_generation(book_id, generation_id)
         if row.state == IllustrationGenerationState.REVOKED.value:
@@ -519,6 +519,38 @@ class SqlAlchemyIllustrationRepository:
             head.active_generation_id = None
         self._session.flush()
         return True
+
+    def stop_generation_work(self, generation_id: str, *, reason_code: str) -> None:
+        gen = self._session.get_one(IllustrationGenerationRow, generation_id)
+        now = _now()
+        scope_ids = select(IllustrationScopeRow.id).where(
+            IllustrationScopeRow.generation_id == generation_id
+        )
+        for before, after in (
+            (IllustrationAttemptState.RESERVED, IllustrationAttemptState.CANCELLED),
+            (IllustrationAttemptState.SENT, IllustrationAttemptState.STALE),
+        ):
+            self._session.execute(
+                update(IllustrationAttemptRow)
+                .where(
+                    IllustrationAttemptRow.scope_id.in_(scope_ids),
+                    IllustrationAttemptRow.state == before.value,
+                )
+                .values(state=after.value, outcome_json={"reason_code": reason_code}, updated_at=now)
+            )
+        gen.calls_reserved = 0
+
+        self._session.execute(
+            update(IllustrationScopeRow)
+            .where(
+                IllustrationScopeRow.generation_id == generation_id,
+                IllustrationScopeRow.state.in_(
+                    (IllustrationScopeState.PENDING.value, IllustrationScopeState.RUNNING.value)
+                ),
+            )
+            .values(state=IllustrationScopeState.FAILED.value, reason_code=reason_code, updated_at=now)
+        )
+        self._session.flush()
 
     def upsert_scopes(
         self,
@@ -1251,6 +1283,8 @@ class SqlAlchemyIllustrationRepository:
                 IllustrationReasonCode.STALE_ATTEMPT,
                 f"попытка {attempt_id} не найдена",
             )
+        if (attempt_row.outcome_json or {}).get("reason_code") == IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value:
+            return _to_attempt(attempt_row)
         target = IllustrationAttemptState(state)
         if attempt_row.state == IllustrationAttemptState.RESERVED.value and target not in {
             IllustrationAttemptState.RESERVED,
@@ -1381,7 +1415,11 @@ class SqlAlchemyIllustrationRepository:
                 f"область {scope_id} не найдена",
             )
         gen_row = self._session.get(IllustrationGenerationRow, scope_row.generation_id)
-        if gen_row is None or gen_row.state == IllustrationGenerationState.REVOKED.value:
+        if (
+            gen_row is None
+            or gen_row.state == IllustrationGenerationState.REVOKED.value
+            or gen_row.reason_code == IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value
+        ):
             raise IllustrationOwnershipError(
                 IllustrationReasonCode.STALE_ATTEMPT,
                 "поколение отозвано",
@@ -1476,6 +1514,10 @@ class SqlAlchemyIllustrationRepository:
             raise IllustrationOwnershipError(
                 IllustrationReasonCode.STALE_ATTEMPT,
                 "поколение отозвано",
+            )
+        if gen_row.reason_code == IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value:
+            raise IllustrationOwnershipError(
+                IllustrationReasonCode.STALE_ATTEMPT, "поколение остановлено"
             )
         if scope_row.state in {
             IllustrationScopeState.ACCEPTED.value,

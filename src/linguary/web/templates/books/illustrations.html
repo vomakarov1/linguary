@@ -232,6 +232,7 @@
     {% if "new_generation" in data.allowed_actions %}
     <form method="post" action="/books/{{ book_id | urlencode }}/illustrations/prepare" class="illustration-action-form">
       <input type="hidden" name="expected_revision" value="{{ data.settings_revision }}">
+      <input type="hidden" name="expected_generation_id" value="{{ data.active_generation_id }}">
       <input type="hidden" name="force_new_generation" value="true">
       <input type="hidden" name="return_offset" value="{{ data.pagination.offset }}">
       <input type="hidden" name="return_limit" value="{{ data.pagination.limit }}">

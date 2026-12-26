@@ -15,7 +15,7 @@ import pytest
 from linguary.adapters.config import AppSettings, LLMSettings, StorageSettings
 from linguary.adapters.llm.openai_compatible import OpenAICompatibleLLMClient
 from linguary.application.illustration_dto import (
-    IllustrationExtractResponse,
+    IllustrationExtractV2Response,
 )
 from linguary.application.ports.llm import LLMRequest, LLMResponse, LLMResponseKind
 from linguary.application.ports.persistence import BookRecord
@@ -101,7 +101,7 @@ def test_synthetic_regression_suite_with_adversarial_replies(tmp_path: Path) -> 
                     )
                     if self._reply_mode == "incomplete":
                         return LLMResponse(
-                            payload=IllustrationExtractResponse(
+                            payload=IllustrationExtractV2Response(
                                 mentions=(),
                                 facts=(),
                                 covered_source_unit_ids=unit_ids,
@@ -112,7 +112,7 @@ def test_synthetic_regression_suite_with_adversarial_replies(tmp_path: Path) -> 
                             usage=TokenUsage(prompt_tokens=10, completion_tokens=10),
                         )
                     return LLMResponse(
-                        payload=IllustrationExtractResponse(
+                        payload=IllustrationExtractV2Response(
                             mentions=(),
                             facts=(),
                             covered_source_unit_ids=unit_ids,

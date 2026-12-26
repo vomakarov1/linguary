@@ -63,6 +63,7 @@ from linguary.application.illustrations import (
     dispatch_scope_task,
     finalize_generation_state_in_tx,
     revoke_active_in_transaction,
+    stop_unsupported_generation_in_tx,
 )
 from linguary.application.llm_rejections import finalize_response, record_rejection
 from linguary.application.ports.illustrations import IllustrationRuntimePort
@@ -93,6 +94,7 @@ from linguary.domain.illustration_appearance import (
 )
 from linguary.domain.illustrations import (
     ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
+    ILLUSTRATION_POLICY_VERSION,
     ILLUSTRATION_STYLE_MONOCHROME_INK,
     IllustrationAttemptState,
     IllustrationError,
@@ -851,6 +853,8 @@ class IllustrationChapter:
         id_factory: Callable[[], str] | None = None,
     ) -> bool:
         """Plan `CHAPTER` scopes and start candidate extraction for requested chapters."""
+        if stop_unsupported_generation_in_tx(tx, generation):
+            return False
         factory = id_factory or self._id_factory
         if generation.registry_sha256 is None:
             return False
@@ -2193,6 +2197,8 @@ class IllustrationChapter:
                             reason_code=IllustrationReasonCode.STALE_ATTEMPT.value,
                         )
                     return
+                if stop_unsupported_generation_in_tx(tx, gen):
+                    return
                 revision = tx.illustrations.get_settings(book_id, gen.settings_id)
                 if (
                     revision is None
@@ -2356,6 +2362,8 @@ class IllustrationChapter:
                         )
                     except IllustrationOwnershipError:
                         pass
+                    return
+                if stop_unsupported_generation_in_tx(tx, gen):
                     return
                 try:
                     tx.illustrations.mark_attempt_sent(
@@ -2533,6 +2541,8 @@ class IllustrationChapter:
                     stale_reason = IllustrationReasonCode.SETTINGS_CHANGED.value
                 elif cur_rev is None or not cur_rev.settings.enabled:
                     stale_reason = IllustrationReasonCode.CHANNEL_DISABLED.value
+                elif cur_rev.settings.policy.policy_version != ILLUSTRATION_POLICY_VERSION:
+                    stale_reason = IllustrationReasonCode.STALE_ATTEMPT.value
                 else:
                     cur_snap = self._source.snapshot(tx, book_id)
                     if (

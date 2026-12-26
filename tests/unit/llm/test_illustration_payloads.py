@@ -779,7 +779,7 @@ def test_alias_and_selection_remain_v1(kind: LLMResponseKind) -> None:
 
 
 def test_legacy_policy_fallback_is_intact() -> None:
-    assert IllustrationPolicy().policy_version == "illustration-v1"
+    assert IllustrationPolicy().policy_version == "illustration-character-anchors-v1"
     for payload in (None, {}, {"max_repair_turns": 1}):
         assert IllustrationPolicy.from_payload(payload).policy_version == "illustration-v1"
 

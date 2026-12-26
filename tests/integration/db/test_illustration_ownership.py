@@ -14,8 +14,8 @@ from linguary.adapters.config import AppSettings, CheckSettings, LLMSettings, St
 from linguary.application.analysis_pass_cache import encode_pass
 from linguary.application.context_builder import ContextBuilder
 from linguary.application.illustration_dto import (
-    IllustrationDesignResponse,
-    IllustrationExtractResponse,
+    IllustrationCandidatesV2Response,
+    IllustrationExtractV2Response,
 )
 from linguary.application.illustration_source import _pass_model_dependencies
 from linguary.application.illustrations import revoke_active_in_transaction
@@ -238,18 +238,14 @@ async def test_task_runner_retry_end_to_end_preserves_failed_task_dispatches_a2_
             # First activation uses 3 calls (ordinals 1..3 -> FAILED); second activation uses ordinals 4, 5 (fail) and 6 (succeed)!
             raise LLMResponseFormatError(f"bad format on call {call_no}")
         if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
-            return IllustrationExtractResponse(
+            return IllustrationExtractV2Response(
                 mentions=(),
                 facts=(),
                 covered_source_unit_ids=(data["units"][0]["source_unit_id"],),
                 complete=True,
             )
-        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            return IllustrationDesignResponse(entity_id=data["entity_id"], traits=())
         # For chapter stage after registry seals, return empty candidates cleanly.
-        from linguary.application.illustration_dto import IllustrationCandidatesResponse
-
-        return IllustrationCandidatesResponse(
+        return IllustrationCandidatesV2Response(
             scene_id=data["scene_id"],
             events=(),
             zero_reason_ru="Тихая сцена.",
@@ -353,15 +349,13 @@ async def test_multi_call_scope_activation_ownership(tmp_path: Path) -> None:
         if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
             if call_no == 1:
                 raise LLMResponseFormatError("first attempt invalid")
-            return IllustrationExtractResponse(
+            return IllustrationExtractV2Response(
                 mentions=(),
                 facts=(),
                 covered_source_unit_ids=(data["units"][0]["source_unit_id"],),
                 complete=True,
             )
-        from linguary.application.illustration_dto import IllustrationCandidatesResponse
-
-        return IllustrationCandidatesResponse(
+        return IllustrationCandidatesV2Response(
             scene_id=data["scene_id"],
             events=(),
             zero_reason_ru="Тихо.",
@@ -395,7 +389,7 @@ async def test_late_answer_cannot_replace_current_and_exits_running_state(tmp_pa
         started.set()
         await release.wait()
         data = json.loads(req.input_text)
-        return IllustrationExtractResponse(
+        return IllustrationExtractV2Response(
             mentions=(),
             facts=(),
             covered_source_unit_ids=(data["units"][0]["source_unit_id"],),
@@ -446,7 +440,7 @@ async def test_disable_and_source_change_during_call_exits_running_state(tmp_pat
         started.set()
         await release.wait()
         data = json.loads(req.input_text)
-        return IllustrationExtractResponse(
+        return IllustrationExtractV2Response(
             mentions=(),
             facts=(),
             covered_source_unit_ids=(data["units"][0]["source_unit_id"],),
@@ -491,7 +485,7 @@ async def test_revoke_supersedes_pending_running_and_failed_tasks_and_worker_kee
         started.set()
         await release.wait()
         data = json.loads(req.input_text)
-        return IllustrationExtractResponse(
+        return IllustrationExtractV2Response(
             mentions=(),
             facts=(),
             covered_source_unit_ids=(data["units"][0]["source_unit_id"],),
@@ -537,7 +531,7 @@ async def test_disable_mid_call_and_split_or_fail_rejected_on_revoked_or_stale(
         started.set()
         await release.wait()
         data = json.loads(req.input_text)
-        return IllustrationExtractResponse(
+        return IllustrationExtractV2Response(
             mentions=(),
             facts=(),
             covered_source_unit_ids=(data["units"][0]["source_unit_id"],),

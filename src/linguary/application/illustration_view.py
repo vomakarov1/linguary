@@ -18,6 +18,7 @@ from linguary.domain import (
 )
 from linguary.domain.illustrations import (
     DEFAULT_ILLUSTRATION_POLICY,
+    ILLUSTRATION_POLICY_VERSION,
     IllustrationGeneration,
     IllustrationGenerationState,
     IllustrationNotFoundError,
@@ -28,6 +29,7 @@ from linguary.domain.illustrations import (
     IllustrationScopeState,
     IllustrationSettings,
     RegistryItem,
+    can_replace_illustration_generation,
     derive_chapter_state,
     executable_scopes,
 )
@@ -441,10 +443,11 @@ def _registry_progress_for(
             facts=fact_count,
         )
     failed = next((s for s in active_ref if s.state is IllustrationScopeState.FAILED), None)
-    if failed is not None:
+    stopped = generation.reason_code == IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value
+    if stopped or failed is not None:
         return IllustrationRegistryProgressView(
             state="failed",
-            reason_code=failed.reason_code,
+            reason_code=generation.reason_code if stopped else failed.reason_code if failed else None,
             completed_scopes=completed,
             total_scopes=total,
             entities=entity_count,
@@ -762,6 +765,15 @@ def build_illustration_view(
 
         is_current = viewed_generation is not None and not is_history and deps_compatible
 
+        stopped = (
+            viewed_generation is not None
+            and viewed_generation.reason_code == IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value
+        )
+        stopped_sections = (
+            set(viewed_generation.requested_sections)
+            if stopped and viewed_generation is not None
+            else set()
+        )
         # Paginated chapter headers (no payloads fetched for non-selected chapters).
         header_rows, total_headers = tx.illustrations.get_chapter_header_page(
             book_id,
@@ -779,8 +791,12 @@ def build_illustration_view(
                 section_id=row.section_id,
                 order=row.order,
                 title=row.title,
-                state=row.state,
-                reason_code=row.reason_code,
+                state="failed" if row.state == "not_started" and row.section_id in stopped_sections else row.state,
+                reason_code=(
+                    IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value
+                    if row.state == "not_started" and row.section_id in stopped_sections
+                    else row.reason_code
+                ),
                 moment_count=row.moment_count,
                 source_block_id=(
                     _first_textual_block_id(doc_sections_by_id.get(row.section_id))
@@ -854,6 +870,9 @@ def build_illustration_view(
                         if found_meta.get("skip_reason") is not None
                         else None
                     )
+                elif section_id in stopped_sections:
+                    sec_state = "failed"
+                    sec_reason = IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value
                 elif section_id in set(viewed_generation.requested_sections):
                     sec_state = (
                         "waiting_source"
@@ -895,8 +914,11 @@ def build_illustration_view(
                 selected_chapter = IllustrationSelectedChapterView(
                     section_id=section_id,
                     title=doc_sec.title,
-                    state="not_started",
-                    reason_code=None,
+                    state="failed" if section_id in stopped_sections else "not_started",
+                    reason_code=(
+                        IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value
+                        if section_id in stopped_sections else None
+                    ),
                     zero_reason_ru=None,
                     moments=(),
                 )
@@ -951,6 +973,9 @@ def build_illustration_view(
                 if viewed_generation is not None and viewed_generation.reason_code
                 else IllustrationReasonCode.SETTINGS_CHANGED.value
             )
+        elif stopped:
+            state = "failed"
+            reason_code = IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value
         elif viewed_generation is not None and not deps_compatible:
             state = "stale"
             reason_code = stale_reason
@@ -997,9 +1022,14 @@ def build_illustration_view(
             reason_code = source_reason_code or viewed_generation.reason_code
 
         # Exact allowed_actions matrix per DTO-01.
+        legacy_generation = (
+            viewed_generation is not None
+            and is_current
+            and effective_settings.policy.policy_version != ILLUSTRATION_POLICY_VERSION
+        )
         actions: list[str] = ["save_settings"]
         if not is_history and effective_settings.enabled:
-            if source_compatible and state != "needs_analysis":
+            if source_compatible and state != "needs_analysis" and not legacy_generation:
                 if viewed_generation is None:
                     actions.append("prepare")
                 elif state == "stale":
@@ -1012,13 +1042,20 @@ def build_illustration_view(
             if viewed_generation is not None and is_current:
                 max_calls = effective_settings.policy.max_calls_per_generation
                 has_retryable = any(s.is_retryable_failure for s in exec_scopes)
-                if has_retryable and (viewed_generation.calls_reserved + viewed_generation.calls_sent) < max_calls:
+                if (
+                    not legacy_generation
+                    and not stopped
+                    and has_retryable
+                    and (viewed_generation.calls_reserved + viewed_generation.calls_sent) < max_calls
+                ):
                     actions.append("retry")
-                if reason_code in {
-                    IllustrationReasonCode.CALL_LIMIT_EXHAUSTED.value,
-                    IllustrationReasonCode.SCOPE_LIMIT_EXHAUSTED.value,
-                }:
-                    actions.append("new_generation")
+            if (
+                viewed_generation is not None
+                and (is_current or stopped)
+                and source_compatible
+                and can_replace_illustration_generation(viewed_generation, scopes)
+            ):
+                actions.append("new_generation")
         actions.append("refresh")
 
         max_calls_hint = effective_settings.policy.max_calls_per_generation

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -17,7 +17,6 @@ from linguary.adapters.db.unit_of_work import SqlAlchemyUnitOfWork
 from linguary.adapters.llm import LoggingLLMClient
 from linguary.adapters.validation import Py3LangidDetector
 from linguary.application.analysis_pass_cache import encode_pass
-from linguary.composition.book_runtime import conditions_payload
 from linguary.application.context_builder import ContextBuilder
 from linguary.application.diagnostics import Diagnostics, DiagnosticsPolicy
 from linguary.application.illustration_chapter import IllustrationChapter
@@ -25,18 +24,18 @@ from linguary.application.illustration_coordinator import IllustrationCoordinato
 from linguary.application.illustration_dto import (
     IllustrationAliasDecisionDTO,
     IllustrationAliasResponse,
-    IllustrationCandidateEventDTO,
-    IllustrationCandidatesResponse,
-    IllustrationDesignResponse,
-    IllustrationDesignTraitDTO,
-    IllustrationExtractResponse,
-    IllustrationFactDTO,
-    IllustrationFactScopeResponse,
-    IllustrationMentionDTO,
-    IllustrationPromptResponse,
-    IllustrationQuoteAnchorDTO,
+    IllustrationCandidateEventV2DTO,
+    IllustrationCandidatesV2Response,
+    IllustrationDesignV2Response,
+    IllustrationExtractV2Response,
+    IllustrationFactV2DTO,
+    IllustrationFormEvidenceDTO,
+    IllustrationMentionV2DTO,
+    IllustrationPromptV2Response,
     IllustrationSelectionReasonDTO,
     IllustrationSelectionResponse,
+    IllustrationVisualPartDTO,
+    TextEvidenceDTO,
 )
 from linguary.application.illustration_reference import IllustrationReference
 from linguary.application.illustration_source import (
@@ -58,6 +57,7 @@ from linguary.application.ports.llm import (
 )
 from linguary.application.ports.persistence import BookRecord
 from linguary.application.token_budget import narrative_max_fragment_blocks_for
+from linguary.composition.book_runtime import conditions_payload
 from linguary.composition.illustration_runtime import IllustrationWireSizer
 from linguary.composition.migrations import apply_migrations
 from linguary.domain import (
@@ -75,7 +75,7 @@ from linguary.domain import (
     TaskType,
     TokenUsage,
 )
-from linguary.domain.book_conditions import BookConditions
+from linguary.domain.book_conditions import BookConditions, thaw
 from linguary.domain.content_plan import canonical_sha
 from linguary.domain.name_translation import NameTranslationPolicy, NameTranslationStrategy
 from linguary.domain.illustrations import (
@@ -133,6 +133,12 @@ class _LoggedStubRuntime(IllustrationRuntimePort):
 
         class _Inner:
             async def generate(self, request: LLMRequest[Any]) -> LLMResponse[Any]:
+                expected_contract = (
+                    1
+                    if request.kind in {LLMResponseKind.ILLUSTRATION_ALIAS, LLMResponseKind.ILLUSTRATION_SELECTION}
+                    else 2
+                )
+                assert request.contract_version == expected_contract
                 parent.calls += 1
                 result = parent._handler(request, parent.calls)
                 if isinstance(result, Exception):
@@ -182,7 +188,7 @@ def _setup_two_chapter_app(
             section_id="sec-0",
             type=BlockType.PARAGRAPH,
             order=i,
-            text=f"Alice walks through courtyard scene {i}.",
+            text=f"Alice, a young woman, walks through courtyard scene {i}.",
             source_reference=SourceReference("Text/ch1.xhtml", f"p[{i}]"),
             support_status=SupportStatus.SUPPORTED,
         )
@@ -194,7 +200,7 @@ def _setup_two_chapter_app(
             section_id="sec-1",
             type=BlockType.PARAGRAPH,
             order=0,
-            text="Alice reaches the calm river bank.",
+            text="Alice, a young woman, reaches the calm river bank.",
             source_reference=SourceReference("Text/ch2.xhtml", "p[0]"),
             support_status=SupportStatus.SUPPORTED,
         ),
@@ -406,20 +412,26 @@ async def _drain(
                 await chapter.run_task(task)
 
 
+def _evidence(block: Mapping[str, str], excerpt: str) -> TextEvidenceDTO:
+    return TextEvidenceDTO(block["block_id"], block["text"], excerpt, 1)
+
+
 def _ok_extract_and_design(req: LLMRequest[Any]) -> Any | None:
     data = json.loads(req.input_text)
     if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
         units = data["units"]
-        first_blk = units[0]["blocks"][0]["block_id"]
-        return IllustrationExtractResponse(
+        first_block = units[0]["blocks"][0]
+        return IllustrationExtractV2Response(
             mentions=(
-                IllustrationMentionDTO(
+                IllustrationMentionV2DTO(
                     mention_id="m1",
                     name="Alice",
                     entity_kind="person",
                     alias_of_hint=None,
-                    quote_block_id=first_blk,
-                    quote="Alice",
+                    evidence=_evidence(first_block, "Alice"),
+                    form=IllustrationFormEvidenceDTO(
+                        "human", "woman", "adult", _evidence(first_block, "a young woman"),
+                    ),
                 ),
             ),
             facts=(),
@@ -438,13 +450,14 @@ def _ok_extract_and_design(req: LLMRequest[Any]) -> Any | None:
             )
         )
     if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-        return IllustrationDesignResponse(
-            entity_id=data["entity_id"],
-            traits=(
-                IllustrationDesignTraitDTO(
-                    trait="palette_value",
-                    description_ru="Контрастная штриховка тушью",
-                    description_en="high-contrast black ink hatching",
+        return IllustrationDesignV2Response(
+            form_key=data["form_key"],
+            parts=(
+                IllustrationVisualPartDTO(
+                    slots=("surface",),
+                    description_en="High-contrast ink hatching",
+                    origin="design_assumption",
+                    fact_ids=(),
                     assumption_ru="Монохромный стиль",
                 ),
             ),
@@ -471,9 +484,9 @@ async def test_wp2_failed_candidate_marks_chapter_and_generation_failed_and_retr
             return base
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            if data["section_id"] == "sec-0" and fail_sec0["active"]:
+            if data["blocks"][0]["block_id"] == "sec0-b0" and fail_sec0["active"]:
                 raise LLMProviderError("провайдер отверг запрос: 404 - No endpoints found")
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(),
                 zero_reason_ru="Нет яркого кадра.",
@@ -557,7 +570,7 @@ async def test_wp2_parallel_pending_scope_holds_chapter_queued_until_last_finish
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             if data["blocks"][0]["block_id"] == "sec0-b0":
                 raise LLMProviderError("провайдер отверг запрос: 404 - No endpoints found")
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(),
                 zero_reason_ru="Нет кадра.",
@@ -631,9 +644,9 @@ async def test_wp2_prepare_cached_second_chapter_when_first_failed_returns_to_fa
             return base
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            if data["section_id"] == "sec-0":
+            if data["blocks"][0]["block_id"] == "sec0-b0":
                 raise LLMProviderError("провайдер отверг запрос: 404 - No endpoints found")
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(),
                 zero_reason_ru="Нет кадра.",
@@ -748,13 +761,13 @@ async def test_wp6_diagnostics_rejected_accepted_stale_and_no_overwrite_after_tr
     def _handler_reject_then_transport(req: LLMRequest[Any], call_no: int) -> Any:
         if call_no == 1:
             return (
-                IllustrationExtractResponse(
+                IllustrationExtractV2Response(
                     mentions=(),
                     facts=(),
                     covered_source_unit_ids=(),
                     complete=True,
                 ),
-                '{"mentions":[],"facts":[],"covered_source_unit_ids":[],"complete":true}',
+                '{"contract_version":2,"mentions":[],"facts":[],"covered_source_unit_ids":[],"complete":true}',
             )
         raise LLMTransportError("connection dropped before response")
 
@@ -808,7 +821,7 @@ async def test_wp6_diagnostics_rejected_accepted_stale_and_no_overwrite_after_tr
             return base
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(),
                 zero_reason_ru="Нет событий.",
@@ -860,7 +873,7 @@ async def test_wp6_diagnostics_rejected_accepted_stale_and_no_overwrite_after_tr
 # ── WP4 End-to-End Integration Scenario ─────────────────────────────────────
 
 
-async def test_wp4_end_to_end_state_change_locations_depicted_filter_and_punctuation(
+async def test_wp4_end_to_end_state_change_locations_anchored_participants_and_punctuation(
     tmp_path: Path,
 ) -> None:
     tmp_path.mkdir(parents=True, exist_ok=True)
@@ -878,7 +891,10 @@ async def test_wp4_end_to_end_state_change_locations_depicted_filter_and_punctua
             section_id=sec_id,
             type=BlockType.PARAGRAPH,
             order=0,
-            text="A tabby cat sat stiffly on the brick wall along Privet Drive.",
+            text=(
+                "A tabby cat sat stiffly on the brick wall along Privet Drive. "
+                "Earlier, Harry had touched the scar on his forehead."
+            ),
             source_reference=SourceReference("Text/ch1.xhtml", "p[0]"),
             support_status=SupportStatus.SUPPORTED,
         ),
@@ -887,7 +903,10 @@ async def test_wp4_end_to_end_state_change_locations_depicted_filter_and_punctua
             section_id=sec_id,
             type=BlockType.PARAGRAPH,
             order=1,
-            text="The tabby cat sprang down and became Professor McGonagall outside number four, Privet Drive.",
+            text=(
+                "The tabby cat sprang down and became Professor McGonagall, "
+                "a woman in a wool cloak, outside number four, Privet Drive."
+            ),
             source_reference=SourceReference("Text/ch1.xhtml", "p[1]"),
             support_status=SupportStatus.SUPPORTED,
         ),
@@ -1021,100 +1040,114 @@ async def test_wp4_end_to_end_state_change_locations_depicted_filter_and_punctua
             )
         )
 
-    candidates_inputs: list[dict[str, Any]] = []
+    candidate_repairs: list[bool] = []
     prompt_inputs: list[dict[str, Any]] = []
 
     def _handler(req: LLMRequest[Any], _n: int) -> Any:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
             units = data["units"]
-            return IllustrationExtractResponse(
+            by_id = {block["block_id"]: block for unit in units for block in unit["blocks"]}
+            first, second, third = (by_id[block.id] for block in blocks)
+            return IllustrationExtractV2Response(
                 mentions=(
-                    IllustrationMentionDTO(
+                    IllustrationMentionV2DTO(
                         mention_id="m-cat",
                         name="tabby cat",
                         entity_kind="person",
                         alias_of_hint="Professor McGonagall",
-                        quote_block_id="b-0",
-                        quote="A tabby cat sat stiffly",
+                        evidence=_evidence(first, "tabby cat"),
+                        form=IllustrationFormEvidenceDTO("nonhuman", "cat", None, _evidence(first, "A tabby cat")),
                     ),
-                    IllustrationMentionDTO(
+                    IllustrationMentionV2DTO(
                         mention_id="m-mc",
                         name="Professor McGonagall",
                         entity_kind="person",
                         alias_of_hint="tabby cat",
-                        quote_block_id="b-1",
-                        quote="became Professor McGonagall",
+                        evidence=_evidence(second, "Professor McGonagall"),
+                        form=IllustrationFormEvidenceDTO("human", "woman", "adult", _evidence(second, "a woman")),
                     ),
-                    IllustrationMentionDTO(
+                    IllustrationMentionV2DTO(
+                        mention_id="m-mc-standing",
+                        name="Professor McGonagall",
+                        entity_kind="person",
+                        alias_of_hint=None,
+                        evidence=_evidence(third, "Professor McGonagall"),
+                        form=None,
+                    ),
+                    IllustrationMentionV2DTO(
                         mention_id="m-harry",
                         name="Harry",
                         entity_kind="person",
                         alias_of_hint=None,
-                        quote_block_id="b-2",
-                        quote="Harry was nowhere",
+                        evidence=_evidence(first, "Harry"),
+                        form=None,
                     ),
-                    IllustrationMentionDTO(
+                    IllustrationMentionV2DTO(
+                        mention_id="m-harry-absent",
+                        name="Harry",
+                        entity_kind="person",
+                        alias_of_hint=None,
+                        evidence=_evidence(third, "Harry"),
+                        form=None,
+                    ),
+                    IllustrationMentionV2DTO(
                         mention_id="m-street",
                         name="Privet Drive",
                         entity_kind="location",
                         alias_of_hint=None,
-                        quote_block_id="b-0",
-                        quote="along Privet Drive.",
+                        evidence=_evidence(first, "Privet Drive"),
+                        form=None,
                     ),
-                    IllustrationMentionDTO(
+                    IllustrationMentionV2DTO(
                         mention_id="m-house",
                         name="number four, Privet Drive",
                         entity_kind="location",
                         alias_of_hint=None,
-                        quote_block_id="b-1",
-                        quote="outside number four, Privet Drive.",
+                        evidence=_evidence(second, "number four, Privet Drive"),
+                        form=None,
                     ),
                 ),
                 facts=(
-                    IllustrationFactDTO(
+                    IllustrationFactV2DTO(
                         fact_id="f-cat-form",
                         subject_mention_id="m-cat",
                         temporal_scope="episodic",
-                        back_applicable=False,
-                        reveals_future_spoiler=False,
-                        description_ru="Полосатая кошка на кирпичной стене.",
-                        description_en="Tabby cat on a brick wall.",
-                        quote_block_id="b-0",
-                        quote="A tabby cat sat stiffly on the brick wall",
+                        description_ru="Полосатая шерсть",
+                        description_en="Striped fur",
+                        slots=("surface",),
+                        operation="set",
+                        evidence=_evidence(first, "tabby cat"),
                     ),
-                    IllustrationFactDTO(
+                    IllustrationFactV2DTO(
                         fact_id="f-transform",
                         subject_mention_id="m-mc",
                         temporal_scope="state_change",
-                        back_applicable=False,
-                        reveals_future_spoiler=False,
-                        description_ru="Строгая женщина в шерстяном плаще.",
-                        description_en="Severe woman in a wool cloak.",
-                        quote_block_id="b-1",
-                        quote="became Professor McGonagall",
+                        description_ru="Шерстяной плащ",
+                        description_en="Wool cloak",
+                        slots=("upper",),
+                        operation="set",
+                        evidence=_evidence(second, "wool cloak"),
                     ),
-                    IllustrationFactDTO(
+                    IllustrationFactV2DTO(
                         fact_id="f-harry-scar",
                         subject_mention_id="m-harry",
                         temporal_scope="permanent",
-                        back_applicable=True,
-                        reveals_future_spoiler=False,
-                        description_ru="Мальчик со шрамом.",
-                        description_en="Boy with a lightning scar.",
-                        quote_block_id="b-2",
-                        quote="Harry was nowhere to be seen",
+                        description_ru="Шрам на лбу",
+                        description_en="Scar on forehead",
+                        slots=("mark",),
+                        operation="set",
+                        evidence=_evidence(first, "scar on his forehead"),
                     ),
-                    IllustrationFactDTO(
+                    IllustrationFactV2DTO(
                         fact_id="f-street-wall",
                         subject_mention_id="m-street",
                         temporal_scope="permanent",
-                        back_applicable=True,
-                        reveals_future_spoiler=False,
-                        description_ru="Тихая пригородная улица с кирпичной стеной.",
-                        description_en="Quiet suburban street with a brick garden wall.",
-                        quote_block_id="b-0",
-                        quote="brick wall along Privet Drive",
+                        description_ru="Кирпичная стена",
+                        description_en="Brick garden wall",
+                        slots=("surface",),
+                        operation="set",
+                        evidence=_evidence(first, "brick wall along Privet Drive"),
                     ),
                 ),
                 covered_source_unit_ids=tuple(u["source_unit_id"] for u in units),
@@ -1124,7 +1157,7 @@ async def test_wp4_end_to_end_state_change_locations_depicted_filter_and_punctua
             decisions = []
             for p in data["pairs"]:
                 names = {p["left"]["name"], p["right"]["name"]}
-                if names == {"tabby cat", "Professor McGonagall"}:
+                if names in ({"tabby cat", "Professor McGonagall"}, {"Professor McGonagall"}, {"Harry"}):
                     verdict = "same_entity"
                 else:
                     verdict = "different"
@@ -1135,56 +1168,40 @@ async def test_wp4_end_to_end_state_change_locations_depicted_filter_and_punctua
                 )
             return IllustrationAliasResponse(decisions=tuple(decisions))
         if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            if data["entity_kind"] == "person":
-                return IllustrationDesignResponse(
-                    entity_id=data["entity_id"],
-                    traits=(
-                        IllustrationDesignTraitDTO(
-                            trait="build",
-                            description_ru="build: Небольшой кошачий силуэт.",
-                            description_en="build: Small tabby cat silhouette.",
-                            assumption_ru="Из ранней формы",
-                        ),
-                        IllustrationDesignTraitDTO(
-                            trait="palette_value",
-                            description_ru="palette_value: Чёткая контрастная тушь.",
-                            description_en="palette_value: Crisp high-contrast ink linework.",
-                            assumption_ru="",
-                        ),
-                    ),
+            part = (
+                IllustrationVisualPartDTO(
+                    ("silhouette",), "Small feline silhouette", "design_assumption", (), "Деталь силуэта",
                 )
-            return IllustrationDesignResponse(
-                entity_id=data["entity_id"],
-                traits=(
-                    IllustrationDesignTraitDTO(
-                        trait="palette_value",
-                        description_ru="palette_value: Контрастная ночная штриховка.",
-                        description_en="palette_value: High-contrast nocturnal ink hatching.",
-                        assumption_ru="",
-                    ),
-                ),
+                if data["family"] == "nonhuman"
+                else IllustrationVisualPartDTO(
+                    ("face",), "Angular facial contours", "design_assumption", (), "Деталь лица",
+                )
             )
+            return IllustrationDesignV2Response(form_key=data["form_key"], parts=(part,))
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            candidates_inputs.append(data)
-            return IllustrationCandidatesResponse(
+            candidate_repairs.append(bool(req.repair_turns))
+            block = next(b for b in data["blocks"] if b["block_id"] == "b-2")
+            participants = (_evidence(block, "Professor McGonagall"),)
+            if not req.repair_turns:
+                participants += (_evidence(block, "Harry"),)
+            else:
+                assert "нужна точная опора участника до конца действия" in req.repair_turns[0][1]
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(
-                    IllustrationCandidateEventDTO(
+                    IllustrationCandidateEventV2DTO(
                         event_id="ev-street",
                         title_ru="Профессор на Тисовой улице",
-                        event_ru="Профессор Макгонагалл строго стоит на Тисовой улице; Гарри рядом нет.",
+                        event_ru="Профессор Макгонагалл строго стоит на Тисовой улице.",
                         significance_ru="Ключевая встреча на улице",
                         event_kind="encounter",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(
-                                block_id="b-2", quote="Professor McGonagall stood sternly"
-                            ),
-                        ),
-                        # Absent Harry erroneously listed -> must be filtered out by depicted_entity_ids!
-                        participant_names=("Professor McGonagall", "Harry"),
+                        action=_evidence(block, "Professor McGonagall stood sternly on Privet Drive"),
+                        participants=participants,
                         location_names=("Privet Drive",),
+                        insert_after_block_id=block["block_id"],
                     ),
                 ),
+                zero_reason_ru=None,
                 covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]),
                 complete=True,
             )
@@ -1196,39 +1213,14 @@ async def test_wp4_end_to_end_state_change_locations_depicted_filter_and_punctua
                     IllustrationSelectionReasonDTO(candidate_id=cid, reason_ru="Ключевой кадр"),
                 ),
             )
-        if req.kind is LLMResponseKind.ILLUSTRATION_FACT_SCOPE:
-            facts = data["facts"]
-            if data["entity_name"] == "Professor McGonagall":
-                keep = [f for f in facts if f["temporal_scope"] == "state_change"]
-                excl = [f["fact_id"] for f in facts if f["temporal_scope"] != "state_change"]
-                return IllustrationFactScopeResponse(
-                    event_id=data["event_id"],
-                    applicable_fact_ids=tuple(f["fact_id"] for f in keep),
-                    excluded_fact_ids=tuple(excl),
-                    compact_description_ru="Строгая женщина в шерстяном плаще.",
-                    compact_description_en="Severe woman in a wool cloak.",
-                    complete=True,
-                )
-            return IllustrationFactScopeResponse(
-                event_id=data["event_id"],
-                applicable_fact_ids=tuple(f["fact_id"] for f in facts),
-                excluded_fact_ids=(),
-                compact_description_ru="; ".join(f["description_ru"] for f in facts),
-                compact_description_en="; ".join(f["description_en"] for f in facts),
-                complete=True,
-            )
         if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
             prompt_inputs.append(data)
-            mc = next(c for c in data["characters"] if c["name_ru"] == "Professor McGonagall")
-            street = data["locations"][0]
-            mc_palette = f"{mc['entity_id']}:palette_value"
-            return IllustrationPromptResponse(
-                moment_id=data["moment_id"],
-                scene_composition_en="Professor McGonagall stands sternly on the quiet suburban street..",
-                depicted_entity_ids=(mc["entity_id"], street["entity_id"]),
-                used_fact_ids=tuple(mc["fact_ids"]) + tuple(street["fact_ids"]),
-                used_design_keys=(mc_palette,),
-                assumptions_ru=(),
+            return IllustrationPromptV2Response(
+                action_en="Subject 1 stands sternly..",
+                staging_en="Subject 1 stands alone in the foreground",
+                setting_en="A quiet stretch of Privet Drive",
+                camera_en="Street-level view",
+                lighting_en="Soft evening shadows",
             )
         raise AssertionError(f"unexpected {req.kind}")
 
@@ -1275,44 +1267,40 @@ async def test_wp4_end_to_end_state_change_locations_depicted_filter_and_punctua
     assert view0.active_generation_id is not None
     await _drain(uow, book_id, reference, chapter)
 
-    assert len(candidates_inputs) == 1
-    assert "Professor McGonagall" in candidates_inputs[0]["known_characters"]
-    assert "Privet Drive" in candidates_inputs[0]["known_locations"]
-    assert "number four, Privet Drive" in candidates_inputs[0]["known_locations"]
+    assert candidate_repairs == [False, True]
+    with uow.read_transaction() as tx:
+        candidate_scope, = tx.illustrations.list_scopes(
+            view0.active_generation_id, stage=IllustrationScopeStage.CANDIDATES,
+        )
+        planned_input = candidate_scope.summary["request_input"]
+        assert "Professor McGonagall" in planned_input["known_characters"]
+        assert set(planned_input["known_locations"]) == {"Privet Drive", "number four, Privet Drive"}
+        assert candidate_scope.payload is not None
+        card, = candidate_scope.payload["cards"]
+        assert tuple(card["location_names"]) == ("Privet Drive",)
+        assert tuple(card["participant_names"]) == ("Professor McGonagall",)
 
-    # Anatomical `build` trait ("Small tabby cat silhouette") was suppressed by state_change before PROMPT!
-    assert len(prompt_inputs) == 1
-    mc_entity_ids = {
-        c["entity_id"]
-        for c in prompt_inputs[0]["characters"]
-        if c["name_ru"] == "Professor McGonagall"
+    prompt_input, = prompt_inputs
+    assert prompt_input["action_evidence"] == ["Professor McGonagall stood sternly on Privet Drive"]
+    assert prompt_input["participants"] == {
+        "Subject 1": {
+            "source_name": "Professor McGonagall",
+            "appearance_en": "Angular facial contours, Wool cloak.",
+        }
     }
-    assert len(mc_entity_ids) == 1
-    mc_design_traits = [
-        t["trait"]
-        for t in prompt_inputs[0]["available_design_traits"]
-        if t["entity_id"] in mc_entity_ids
-    ]
-    assert "build" not in mc_design_traits
-    assert "palette_value" in mc_design_traits
 
     final_view = service.get(book_id, section_id=sec_id)
     assert final_view.state == "ready"
     assert final_view.selected_chapter is not None
-    assert len(final_view.selected_chapter.moments) == 1
-    moment = final_view.selected_chapter.moments[0]
+    moment, = final_view.selected_chapter.moments
 
-    # Locations non-empty and bound to Privet Drive
-    assert [loc.name_ru for loc in moment.location_descriptions] == ["Privet Drive"]
-    # Absent Harry filtered out from BOTH character_descriptions and prompt_en
     assert [c.name_ru for c in moment.character_descriptions] == ["Professor McGonagall"]
+    assert "A quiet stretch of Privet Drive." in moment.prompt_en
+    assert "Subject 1: Angular facial contours, Wool cloak." in moment.prompt_en
     assert "Harry" not in moment.prompt_en
     assert "scar" not in moment.prompt_en.casefold()
-    # Old tabby cat silhouette suppressed and trait prefix stripped
-    assert "tabby cat" not in moment.prompt_en.casefold()
-    assert "palette_value:" not in moment.prompt_en.casefold()
-    assert "Crisp high-contrast ink linework" in moment.prompt_en
-    # Clean punctuation
+    assert "Small feline silhouette" not in moment.prompt_en
+    assert "Striped fur" not in moment.prompt_en
     assert ".;" not in moment.prompt_en
     assert ".." not in moment.prompt_en
 
@@ -1334,7 +1322,7 @@ async def test_failed_per_section_extract_blocks_prepare_for_other_section(tmp_p
         if base is not None:
             return base
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(),
                 zero_reason_ru="Нет яркого кадра.",
@@ -1568,14 +1556,14 @@ async def test_wp2_end_to_end_anonymous_blocking_canonical_priority_aliases_and_
             )
 
     alias_pairs_seen: list[tuple[str, str]] = []
-    candidates_inputs: dict[str, dict[str, Any]] = {}
+    candidates_wire_inputs: dict[str, dict[str, Any]] = {}
     prompt_inputs: dict[str, dict[str, Any]] = {}
 
     def _handler(req: LLMRequest[Any], _call_no: int) -> Any:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
-            mentions: list[IllustrationMentionDTO] = []
-            facts: list[IllustrationFactDTO] = []
+            mentions: list[IllustrationMentionV2DTO] = []
+            facts: list[IllustrationFactV2DTO] = []
             covered: list[str] = []
             for u in data["units"]:
                 covered.append(u["source_unit_id"])
@@ -1584,80 +1572,81 @@ async def test_wp2_end_to_end_anonymous_blocking_canonical_priority_aliases_and_
                     if bid == "b-0":
                         mentions.extend(
                             [
-                                IllustrationMentionDTO(
+                                IllustrationMentionV2DTO(
                                     mention_id="m-boy",
                                     name="the boy",
                                     entity_kind="person",
                                     alias_of_hint=None,
-                                    quote_block_id=bid,
-                                    quote="The boy",
+                                    evidence=_evidence(blk, "The boy"),
+                                    form=IllustrationFormEvidenceDTO(
+                                        "human", "boy", "child", _evidence(blk, "The boy")
+                                    ),
                                 ),
-                                IllustrationMentionDTO(
+                                IllustrationMentionV2DTO(
                                     mention_id="m-nick-0",
                                     name="Nick",
                                     entity_kind="person",
                                     alias_of_hint=None,
-                                    quote_block_id=bid,
-                                    quote="Nick wiped chocolate",
+                                    evidence=_evidence(blk, "Nick"),
+                                    form=None,
                                 ),
                             ]
                         )
                         facts.append(
-                            IllustrationFactDTO(
+                            IllustrationFactV2DTO(
                                 fact_id="f-choc",
                                 subject_mention_id="m-nick-0",
                                 temporal_scope="permanent",
-                                back_applicable=True,
-                                reveals_future_spoiler=False,
                                 description_ru="След шоколада на подбородке",
                                 description_en="Chocolate smudge on chin",
-                                quote_block_id=bid,
-                                quote="chocolate from his chin",
+                                slots=("mark",),
+                                operation="set",
+                                evidence=_evidence(blk, "chocolate from his chin"),
                             )
                         )
                     elif bid == "b-1":
                         mentions.extend(
                             [
-                                IllustrationMentionDTO(
+                                IllustrationMentionV2DTO(
                                     mention_id="m-nick-1",
                                     name="Nick",
                                     entity_kind="person",
                                     alias_of_hint=None,
-                                    quote_block_id=bid,
-                                    quote="Nick looked",
+                                    evidence=_evidence(blk, "Nick"),
+                                    form=None,
                                 ),
-                                IllustrationMentionDTO(
+                                IllustrationMentionV2DTO(
                                     mention_id="m-chocboy",
                                     name="Chocolate Boy",
                                     entity_kind="person",
                                     alias_of_hint="Nick",
-                                    quote_block_id=bid,
-                                    quote="Chocolate Boy",
+                                    evidence=_evidence(blk, "Chocolate Boy"),
+                                    form=None,
                                 ),
                             ]
                         )
                     elif bid == "b-2":
                         mentions.extend(
                             [
-                                IllustrationMentionDTO(
+                                IllustrationMentionV2DTO(
                                     mention_id="m-nick-2",
                                     name="Nick",
                                     entity_kind="person",
                                     alias_of_hint=None,
-                                    quote_block_id=bid,
-                                    quote="Nick walked",
+                                    evidence=_evidence(blk, "Nick"),
+                                    form=None,
                                 ),
-                                IllustrationMentionDTO(
+                                IllustrationMentionV2DTO(
                                     mention_id="m-mcgill",
                                     name="The McGill",
                                     entity_kind="person",
                                     alias_of_hint=None,
-                                    quote_block_id=bid,
-                                    quote="The McGill",
+                                    evidence=_evidence(blk, "The McGill"),
+                                    form=None,
                                 ),
                             ]
                         )
-            return IllustrationExtractResponse(
+            return IllustrationExtractV2Response(
                 mentions=tuple(mentions),
                 facts=tuple(facts),
                 covered_source_unit_ids=tuple(covered),
@@ -1678,55 +1667,74 @@ async def test_wp2_end_to_end_anonymous_blocking_canonical_priority_aliases_and_
                 )
             return IllustrationAliasResponse(decisions=tuple(decisions))
         if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            return IllustrationDesignResponse(
-                entity_id=data["entity_id"],
-                traits=(
-                    IllustrationDesignTraitDTO(
-                        trait="palette_value",
-                        description_ru="Чёткий тушевой контур.",
-                        description_en="Crisp ink outline.",
-                        assumption_ru="",
-                    ),
-                ),
+            parts = [
+                IllustrationVisualPartDTO(
+                    tuple(f["slots"]),
+                    f["description_en"],
+                    "source_fact",
+                    (f["fact_id"],),
+                    None,
+                )
+                for f in data["facts"]
+                if f["operation"] == "set" and f.get("description_en")
+            ]
+            if all("silhouette" not in f["slots"] for f in data["facts"]):
+                parts.append(
+                    IllustrationVisualPartDTO(
+                        ("silhouette",),
+                        "Small slender boy",
+                        "design_assumption",
+                        (),
+                        "Уточнено для цельного силуэта.",
+                    )
+                )
+            return IllustrationDesignV2Response(
+                form_key=data["form_key"],
+                parts=tuple(parts),
             )
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            sec_id = data["section_id"]
-            candidates_inputs[sec_id] = data
-            if sec_id == "sec-0":
-                return IllustrationCandidatesResponse(
+            blocks = data["blocks"]
+            b1 = next((b for b in blocks if b["block_id"] == "b-1"), None)
+            if b1 is not None:
+                candidates_wire_inputs["sec-0"] = data
+                return IllustrationCandidatesV2Response(
                     scene_id=data["scene_id"],
                     events=(
-                        IllustrationCandidateEventDTO(
+                        IllustrationCandidateEventV2DTO(
                             event_id="ev-ch1",
                             title_ru="Ник в лесу",
                             event_ru="Ник оглядывается в лесу.",
                             significance_ru="Начало пути",
                             event_kind="encounter",
-                            quote_anchors=(
-                                IllustrationQuoteAnchorDTO(block_id="b-1", quote="Nick looked around"),
-                            ),
-                            participant_names=("Nick",),
+                            action=_evidence(b1, "Nick looked around"),
+                            participants=(_evidence(b1, "Nick"),),
+                            location_names=(),
+                            insert_after_block_id="b-1",
                         ),
                     ),
-                    covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]),
+                    zero_reason_ru=None,
+                    covered_source_unit_ids=tuple(b["source_unit_id"] for b in blocks),
                     complete=True,
                 )
-            return IllustrationCandidatesResponse(
+            b2 = blocks[0]
+            candidates_wire_inputs["sec-1"] = data
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(
-                    IllustrationCandidateEventDTO(
+                    IllustrationCandidateEventV2DTO(
                         event_id="ev-ch2",
                         title_ru="Ник в гавани",
                         event_ru="Ник проходит мимо туманной гавани.",
                         significance_ru="Встреча в гавани",
                         event_kind="encounter",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(block_id="b-2", quote="Nick walked past"),
-                        ),
-                        participant_names=("Nick",),
+                        action=_evidence(b2, "Nick walked past"),
+                        participants=(_evidence(b2, "Nick"),),
+                        location_names=(),
+                        insert_after_block_id="b-2",
                     ),
                 ),
-                covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]),
+                zero_reason_ru=None,
+                covered_source_unit_ids=tuple(b["source_unit_id"] for b in blocks),
                 complete=True,
             )
         if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
@@ -1737,27 +1745,17 @@ async def test_wp2_end_to_end_anonymous_blocking_canonical_priority_aliases_and_
                     IllustrationSelectionReasonDTO(candidate_id=cid, reason_ru="Ключевой кадр"),
                 ),
             )
-        if req.kind is LLMResponseKind.ILLUSTRATION_FACT_SCOPE:
-            facts = data["facts"]
-            return IllustrationFactScopeResponse(
-                event_id=data["event_id"],
-                applicable_fact_ids=tuple(f["fact_id"] for f in facts),
-                excluded_fact_ids=(),
-                compact_description_ru="Мальчик со следом шоколада на подбородке.",
-                compact_description_en="Boy with a chocolate smudge on his chin.",
-                complete=True,
-            )
         if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
-            sec_key = "sec-0" if "sec-0" in data["moment_id"] else "sec-1"
+            sec_key = "sec-0" if "Nick looked around" in data["action_evidence"][0] else "sec-1"
             prompt_inputs[sec_key] = data
-            nick_c = data["characters"][0]
-            return IllustrationPromptResponse(
-                moment_id=data["moment_id"],
-                scene_composition_en="Nick stands attentively in crisp ink linework.",
-                depicted_entity_ids=(nick_c["entity_id"],),
-                used_fact_ids=tuple(nick_c["fact_ids"]),
-                used_design_keys=(),
-                assumptions_ru=(),
+            return IllustrationPromptV2Response(
+                action_en="Subject 1 steps forward attentively.",
+                staging_en="Figure in the foreground.",
+                setting_en=(
+                    "Quiet forest clearing." if sec_key == "sec-0" else "Misty wooden harbor pier."
+                ),
+                camera_en="Medium shot.",
+                lighting_en="Crisp ink linework and soft shadows.",
             )
         raise AssertionError(f"unexpected {req.kind}")
 
@@ -1810,7 +1808,21 @@ async def test_wp2_end_to_end_anonymous_blocking_canonical_priority_aliases_and_
         {ln, rn} == {"the boy", "Nick"} for ln, rn in alias_pairs_seen
     )
 
-    # 2. Clean known_characters + separate known_entity_aliases + non-spoiler glossary_terms_ru in ch1 vs ch2!
+    # 2. v2 CANDIDATES wire omits entity/glossary lists while scope summaries retain clean non-spoiler context!
+    for wire in candidates_wire_inputs.values():
+        assert {
+            "known_characters",
+            "known_entity_aliases",
+            "glossary_terms_ru",
+        }.isdisjoint(wire)
+    with uow.read_transaction() as tx:
+        candidates_inputs = {
+            scope.section_id: thaw(scope.summary["request_input"])
+            for scope in tx.illustrations.list_scopes(
+                view0.active_generation_id, stage=IllustrationScopeStage.CANDIDATES
+            )
+            if scope.section_id is not None
+        }
     assert candidates_inputs["sec-0"]["known_characters"] == ["Nick"]
     assert candidates_inputs["sec-0"]["known_entity_aliases"] == {
         "Nick": ["the boy", "Chocolate Boy"]
@@ -1825,15 +1837,14 @@ async def test_wp2_end_to_end_anonymous_blocking_canonical_priority_aliases_and_
         "The McGill": "Макгилл",
     }
 
-    # 3. Localized name_ru ("Ник") with English name_en ("Nick"), NEVER reverted to "Chocolate Boy" in ch2!
+    # 3. Localized name_ru ("Ник") with grounded English source_name ("Nick"), NEVER reverted to "Chocolate Boy" in ch2!
     ch2_view = service.get(book_id, section_id="sec-1")
     assert ch2_view.state == "ready" and ch2_view.selected_chapter is not None
     ch2_moment = ch2_view.selected_chapter.moments[0]
     ch2_char = ch2_moment.character_descriptions[0]
     assert ch2_char.name_ru == "Ник"
-    assert prompt_inputs["sec-1"]["characters"][0]["name_ru"] == "Ник"
-    assert prompt_inputs["sec-1"]["characters"][0]["name_en"] == "Nick"
-    assert "Nick" in ch2_moment.prompt_en
+    assert prompt_inputs["sec-1"]["participants"]["Subject 1"]["source_name"] == "Nick"
+    assert "Chocolate smudge on chin" in ch2_moment.prompt_en
     assert "Chocolate Boy" not in ch2_moment.prompt_en
 
 

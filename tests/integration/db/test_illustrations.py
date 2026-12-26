@@ -505,13 +505,21 @@ def test_generation_policy_isolates_cache_and_task_identity(
 ) -> None:
     book_id = "book-1"
     _seed_book(unit_of_work, book_id)
-    v1, old, _ = _seed_generation(unit_of_work, book_id=book_id)
     fingerprint = "1" * 64
     spec = IllustrationScopeSpec(
         stage=stage, scope_key=stage.value, input_sha256=fingerprint,
         state=IllustrationScopeState.ACCEPTED, payload={"mentions": []}, output_sha256=fingerprint,
     )
     with unit_of_work.transaction() as tx:
+        legacy = IllustrationSettings(enabled=True, model_reference="model", model_prompts="model")
+        v1 = tx.illustrations.save_settings(
+            book_id, expected_revision=0,
+            settings=replace(legacy, policy=replace(legacy.policy, policy_version="illustration-v1")),
+        )
+        old, _ = tx.illustrations.create_or_get_generation(
+            book_id, settings_id=v1.id, request_key="old-policy",
+            source_sha256="0" * 64, source_authority={}, requested_sections=(),
+        )
         (prior,) = tx.illustrations.upsert_scopes(old.id, [spec])
         tx.illustrations.seal_registry(book_id, old.id, registry_sha256=fingerprint)
         revision = tx.illustrations.save_settings(

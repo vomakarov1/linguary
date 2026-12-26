@@ -17,7 +17,9 @@ from linguary.application.ports.persistence import UnitOfWork
 from linguary.domain import ProcessingTask, TaskStatus, TaskType
 from linguary.domain.content_plan import canonical_sha
 from linguary.domain.illustrations import (
+    ILLUSTRATION_POLICY_VERSION,
     IllustrationConflictError,
+    IllustrationGeneration,
     IllustrationGenerationState,
     IllustrationLimitError,
     IllustrationNotFoundError,
@@ -29,6 +31,7 @@ from linguary.domain.illustrations import (
     IllustrationSettings,
     IllustrationSettingsRevision,
     IllustrationValidationError,
+    can_replace_illustration_generation,
     executable_scopes,
 )
 
@@ -43,12 +46,6 @@ _REFERENCE_STAGE_SET = frozenset(
         IllustrationScopeStage.EXTRACT,
         IllustrationScopeStage.ALIAS,
         IllustrationScopeStage.DESIGN,
-    }
-)
-_LIMIT_EXHAUSTED_REASONS = frozenset(
-    {
-        IllustrationReasonCode.CALL_LIMIT_EXHAUSTED.value,
-        IllustrationReasonCode.SCOPE_LIMIT_EXHAUSTED.value,
     }
 )
 
@@ -171,6 +168,8 @@ def finalize_generation_state_in_tx(
     Returns `True` if the generation transitioned to `FAILED` or was already in `FAILED`.
     """
     gen = tx.illustrations.get_generation(book_id, generation_id)
+    if gen is not None and gen.reason_code == IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value:
+        return True
     if gen is None or gen.state in {
         IllustrationGenerationState.REVOKED,
         IllustrationGenerationState.READY,
@@ -203,11 +202,34 @@ def finalize_generation_state_in_tx(
     return gen.state is IllustrationGenerationState.FAILED
 
 
+def stop_unsupported_generation_in_tx(tx: UnitOfWork, gen: IllustrationGeneration) -> bool:
+    """Return whether the policy is unsupported, stopping active unfinished work in place."""
+    repo = tx.illustrations
+    if repo.get_generation_policy_version(gen.book_id, gen.id) == ILLUSTRATION_POLICY_VERSION:
+        return False
+    reason = IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value
+    if (
+        gen.state not in {
+            IllustrationGenerationState.READY,
+            IllustrationGenerationState.SKIPPED,
+            IllustrationGenerationState.REVOKED,
+        }
+        and gen.reason_code != reason
+        and repo.get_head(gen.book_id).active_generation_id == gen.id
+    ):
+        repo.stop_generation_work(gen.id, reason_code=reason)
+        repo.update_generation_state(
+            gen.book_id, gen.id, state=IllustrationGenerationState.FAILED, reason_code=reason
+        )
+        _supersede_generation_tasks(tx, gen.book_id, gen.id)
+    return True
+
+
 def revoke_active_in_transaction(
     tx: UnitOfWork,
     book_id: str,
     *,
-    reason_code: str,
+    reason_code: str | None,
 ) -> str | None:
     """Revoke the book's active illustration generation and supersede all its tasks."""
     illustrations_repo = getattr(tx, "illustrations", None)
@@ -218,15 +240,19 @@ def revoke_active_in_transaction(
     if active_id is None:
         return None
     illustrations_repo.revoke_generation(book_id, active_id, reason_code=reason_code)
-    prefix = f"{active_id}:"
+    _supersede_generation_tasks(tx, book_id, active_id)
+    return active_id
+
+
+def _supersede_generation_tasks(tx: UnitOfWork, book_id: str, generation_id: str) -> None:
+    prefix = f"{generation_id}:"
     for task in tx.tasks.list_for_book(book_id):
         if task.task_type not in ILLUSTRATION_TASK_TYPES:
             continue
-        if task.operation_id != active_id and not task.operation_id.startswith(prefix):
+        if task.operation_id != generation_id and not task.operation_id.startswith(prefix):
             continue
         if task.status in {TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.FAILED}:
             tx.tasks.save(task.supersede())
-    return active_id
 
 
 class IllustrationService:
@@ -299,6 +325,14 @@ class IllustrationService:
                 "force_new_generation должен быть логическим значением",
             )
 
+        if force_new_generation and (
+            not isinstance(expected_generation_id, str) or not expected_generation_id.strip()
+        ):
+            raise IllustrationValidationError(
+                IllustrationReasonCode.INVALID_REQUEST,
+                "для force_new_generation обязателен expected_generation_id",
+            )
+
         enqueued = False
         with self._uow.transaction() as tx:
             book = tx.books.get(book_id)
@@ -368,11 +402,7 @@ class IllustrationService:
                 if head.active_generation_id is not None
                 else None
             )
-            if active_gen is not None and expected_generation_id is not None and active_gen.id != expected_generation_id:
-                raise IllustrationConflictError(
-                    IllustrationReasonCode.GENERATION_CONFLICT,
-                    "конфликт активного поколения иллюстраций",
-                )
+            unsupported = active_gen is not None and stop_unsupported_generation_in_tx(tx, active_gen)
 
             target_sections = (
                 (section_id,) if section_id is not None else tuple(snapshot.content_section_ids)
@@ -383,25 +413,23 @@ class IllustrationService:
                 for k, v in (snapshot.source_authority or {}).items()
                 if k != "manifest_sha256"
             }
-            base_request_key = canonical_sha(
-                {
-                    "settings_id": head.settings_id,
-                    "source_digest": source_sha,
-                    "source_authority": base_authority,
-                }
+            need_new_generation = active_gen is None
+            is_stale = active_gen is not None and (
+                (snapshot.source_sha256 is not None and snapshot.source_sha256 != active_gen.source_sha256)
+                or (
+                    active_gen.manifest_sha256 is not None
+                    and snapshot.manifest_sha256 != active_gen.manifest_sha256
+                )
             )
 
-            need_new_generation = active_gen is None
-            request_key = base_request_key
-
-            if active_gen is not None:
-                is_stale = (
-                    (snapshot.source_sha256 is not None and snapshot.source_sha256 != active_gen.source_sha256)
-                    or (
-                        active_gen.manifest_sha256 is not None
-                        and snapshot.manifest_sha256 != active_gen.manifest_sha256
+            if active_gen is not None and unsupported:
+                if force_new_generation and not is_stale and active_gen.state is IllustrationGenerationState.SKIPPED:
+                    raise IllustrationConflictError(
+                        IllustrationReasonCode.GENERATION_CONFLICT,
+                        "активное поколение пока нельзя заменить",
                     )
-                )
+                need_new_generation = force_new_generation or is_stale
+            elif active_gen is not None:
                 if is_stale:
                     if expected_generation_id is not None and expected_generation_id != active_gen.id:
                         raise IllustrationConflictError(
@@ -414,23 +442,12 @@ class IllustrationService:
                     need_new_generation = True
                 elif force_new_generation:
                     scopes = tx.illustrations.list_scopes(active_gen.id)
-                    limit_reason: str | None = None
-                    if active_gen.reason_code in _LIMIT_EXHAUSTED_REASONS:
-                        limit_reason = active_gen.reason_code
-                    else:
-                        for sc in scopes:
-                            if (
-                                sc.state is IllustrationScopeState.FAILED
-                                and sc.reason_code in _LIMIT_EXHAUSTED_REASONS
-                            ):
-                                limit_reason = sc.reason_code
-                                break
-                    if limit_reason is None:
+                    if not can_replace_illustration_generation(active_gen, scopes):
                         raise IllustrationConflictError(
                             IllustrationReasonCode.GENERATION_CONFLICT,
-                            "force_new_generation разрешён только после исчерпания лимита вызовов или областей",
+                            "активное поколение пока нельзя заменить",
                         )
-                    revoke_active_in_transaction(tx, book_id, reason_code=limit_reason)
+                    revoke_active_in_transaction(tx, book_id, reason_code=active_gen.reason_code)
                     need_new_generation = True
                 else:
                     # Active compatible generation exists and not force_new_generation.
@@ -486,14 +503,32 @@ class IllustrationService:
             elif force_new_generation:
                 raise IllustrationConflictError(
                     IllustrationReasonCode.GENERATION_CONFLICT,
-                    "force_new_generation разрешён только для исчерпанного активного поколения",
+                    "для force_new_generation требуется активное поколение",
                 )
 
             if need_new_generation:
+                settings_id = head.settings_id
+                saved_settings = head.effective_settings
+                if saved_settings.policy.policy_version != ILLUSTRATION_POLICY_VERSION:
+                    saved = tx.illustrations.save_settings(
+                        book_id,
+                        expected_revision=expected_revision,
+                        settings=replace(
+                            saved_settings,
+                            policy=replace(saved_settings.policy, policy_version=ILLUSTRATION_POLICY_VERSION),
+                        ),
+                    )
+                    settings_id = saved.id
                 gen, _created = tx.illustrations.create_or_get_generation(
                     book_id,
-                    settings_id=head.settings_id,
-                    request_key=request_key,
+                    settings_id=settings_id,
+                    request_key=canonical_sha(
+                        {
+                            "settings_id": settings_id,
+                            "source_digest": source_sha,
+                            "source_authority": base_authority,
+                        }
+                    ),
                     source_sha256=source_sha,
                     source_authority=snapshot.source_authority or base_authority,
                     requested_sections=target_sections,
@@ -586,6 +621,12 @@ class IllustrationService:
                         IllustrationReasonCode.SECTION_NOT_FOUND,
                         f"глава {section_id} не найдена",
                     )
+
+            if tx.illustrations.get_generation_policy_version(book_id, gen.id) != ILLUSTRATION_POLICY_VERSION:
+                raise IllustrationConflictError(
+                    IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED,
+                    "версия подготовки иллюстраций устарела; создайте новое поколение",
+                )
 
             if self._source_snapshot_fn is not None:
                 snapshot = self._source_snapshot_fn(tx, book_id)
