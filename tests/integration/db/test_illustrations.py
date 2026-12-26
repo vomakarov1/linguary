@@ -499,13 +499,16 @@ def test_cross_book_reuse_isolated(unit_of_work: SqlAlchemyUnitOfWork) -> None:
         assert tx.illustrations.find_reusable_registry("book-2", registry_sha256=shared_registry) is None
 
 
-def test_generation_policy_isolates_cache_and_task_identity(unit_of_work: SqlAlchemyUnitOfWork) -> None:
+@pytest.mark.parametrize("stage", [IllustrationScopeStage.EXTRACT, IllustrationScopeStage.DESIGN])
+def test_generation_policy_isolates_cache_and_task_identity(
+    unit_of_work: SqlAlchemyUnitOfWork, stage: IllustrationScopeStage,
+) -> None:
     book_id = "book-1"
     _seed_book(unit_of_work, book_id)
     v1, old, _ = _seed_generation(unit_of_work, book_id=book_id)
     fingerprint = "1" * 64
     spec = IllustrationScopeSpec(
-        stage=IllustrationScopeStage.EXTRACT, scope_key="extract", input_sha256=fingerprint,
+        stage=stage, scope_key=stage.value, input_sha256=fingerprint,
         state=IllustrationScopeState.ACCEPTED, payload={"mentions": []}, output_sha256=fingerprint,
     )
     with unit_of_work.transaction() as tx:

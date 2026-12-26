@@ -10,10 +10,11 @@ from dataclasses import dataclass, replace
 from typing import Any, Literal, TypeVar
 
 from linguary.application.context_builder import _analysis_visible_origins
-from linguary.application.prompts.illustrations import _STAGE_INSTRUCTIONS
 from linguary.application.illustration_dto import (
     IllustrationCandidatesResponse,
     IllustrationExtractResponse,
+    IllustrationExtractV2Response,
+    TextEvidenceDTO,
 )
 from linguary.application.illustration_source import IllustrationSourceSnapshot
 from linguary.application.ports.illustrations import RequestWireSizer
@@ -27,11 +28,13 @@ from linguary.application.ports.llm import (
     LLMResponseKind,
     LLMTransportError,
 )
+from linguary.application.prompts.illustrations import _STAGE_INSTRUCTIONS, _V2_REFERENCE_INSTRUCTIONS
 from linguary.domain import AnalysisPassKind, TermStatus, glossary_key
 from linguary.domain.book_conditions import thaw
 from linguary.domain.content_plan import SourceAnchor, canonical_sha
 from linguary.domain.document import DocumentBlock
 from linguary.domain.illustrations import (
+    ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
     TIMELESS_POSITION_KEY,
     IllustrationPolicy,
     IllustrationRegistryKind,
@@ -249,6 +252,7 @@ class QuoteResolutionResult:
     status: Literal["resolved", "ambiguous", "missing"]
     anchor: SourceAnchor | None = None
     position_key: str | None = None
+    known_at_position_key: str | None = None
 
 
 def _all_occurrences(haystack: str, needle: str) -> list[int]:
@@ -883,6 +887,23 @@ def decode_wire_id_aliases(
     single_scene_id: str | None = None,
 ) -> Any:
     """Deterministically expand short wire ID aliases back into canonical IDs on response DTOs."""
+    if isinstance(response, IllustrationExtractV2Response) and alias_to_canonical:
+        def decode(evidence: TextEvidenceDTO) -> TextEvidenceDTO:
+            return replace(evidence, block_id=alias_to_canonical.get(evidence.block_id, evidence.block_id))
+
+        return replace(
+            response,
+            mentions=tuple(
+                replace(
+                    mention, evidence=decode(mention.evidence),
+                    form=replace(mention.form, evidence=decode(mention.form.evidence)) if mention.form else None,
+                )
+                for mention in response.mentions
+            ),
+            facts=tuple(replace(fact, evidence=decode(fact.evidence)) for fact in response.facts),
+            covered_source_unit_ids=tuple(alias_to_canonical.get(uid, uid) for uid in response.covered_source_unit_ids),
+        )
+
     if isinstance(response, IllustrationExtractResponse):
         if not alias_to_canonical:
             return response
@@ -980,7 +1001,11 @@ class IllustrationContext:
         ordered_block_ids: tuple[str, ...] = (),
     ) -> LLMRequest[Any]:
         wire_payload, _, canonical_to_alias = encode_wire_id_aliases(stage, input_payload)
-        instructions = _STAGE_INSTRUCTIONS[stage]
+        v2_instructions = (
+            _V2_REFERENCE_INSTRUCTIONS.get(stage)
+            if policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY else None
+        )
+        instructions = v2_instructions or _STAGE_INSTRUCTIONS[stage]
         input_text = compact_json(wire_payload)
         repair_turns: tuple[tuple[str | None, str], ...] = ()
         if repair_summary is not None:
@@ -1021,7 +1046,7 @@ class IllustrationContext:
             input_text=input_text,
             book_id=book_id,
             stage=call_stage,
-            contract_version=1,
+            contract_version=2 if v2_instructions else 1,
             repair_turns=repair_turns,
             call_context=context,
             scope_id=scope_id,

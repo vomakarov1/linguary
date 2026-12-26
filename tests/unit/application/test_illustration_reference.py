@@ -31,10 +31,17 @@ from linguary.application.illustration_dto import (
     IllustrationAliasDecisionDTO,
     IllustrationAliasResponse,
     IllustrationDesignResponse,
+    IllustrationDesignV2Response,
     IllustrationDesignTraitDTO,
     IllustrationExtractResponse,
+    IllustrationExtractV2Response,
     IllustrationFactDTO,
     IllustrationMentionDTO,
+    IllustrationFactV2DTO,
+    IllustrationFormEvidenceDTO,
+    IllustrationMentionV2DTO,
+    IllustrationVisualPartDTO,
+    TextEvidenceDTO,
 )
 from linguary.application.illustration_reference import (
     IllustrationReference,
@@ -43,6 +50,7 @@ from linguary.application.illustration_reference import (
     resolve_appearance_with_design_fallback,
     resolve_verdict_graph_clusters,
 )
+from linguary.application.illustrations import IllustrationService
 from linguary.application.illustration_source import (
     IllustrationSource,
     _pass_model_dependencies,
@@ -78,6 +86,7 @@ from linguary.domain import (
 from linguary.domain.book_conditions import BookConditions
 from linguary.domain.content_plan import canonical_sha
 from linguary.domain.illustrations import (
+    ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
     TIMELESS_POSITION_KEY,
     IllustrationGenerationState,
     IllustrationPolicy,
@@ -89,6 +98,7 @@ from linguary.domain.illustrations import (
     IllustrationValidationError,
     format_position_key,
 )
+from linguary.domain.llm_log import LLMCallStage
 from linguary.domain.name_translation import NameTranslationPolicy, NameTranslationStrategy
 
 
@@ -3171,3 +3181,249 @@ async def test_suggested_glossary_localizes_entity_without_design_explosion_and_
 
 
 
+
+
+async def test_v2_reference_counts_text_occurrences_and_designs_anonymous_forms(tmp_path: Path) -> None:
+    book_text = "Mara was short. Mara looked tall. Mara the keeper, a tall woman without a hat, watched Mara leave. Mara's silver hair shone. Later Mara became a cat."
+    block_id = "11111111-2222-4333-8444-555555555555"
+    design_inputs: list[dict[str, Any]] = []
+    reject_cat_card = True
+
+    def handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            assert req.contract_version == 2
+            unit = data["units"][0]
+            wire_id = unit["blocks"][0]["block_id"]
+            assert wire_id != block_id
+
+            def evidence(text: str, occurrence: int = 1) -> TextEvidenceDTO:
+                return TextEvidenceDTO(wire_id, book_text, text, occurrence)
+
+            human = IllustrationFormEvidenceDTO(
+                "human", "woman", "adult", evidence("a tall woman without a hat"),
+            )
+            cat = IllustrationFormEvidenceDTO("nonhuman", "cat", None, evidence("became a cat"))
+            return IllustrationExtractV2Response(
+                mentions=(
+                    IllustrationMentionV2DTO(
+                        "m1", "Mara" if req.repair_turns else "Future Name", "person", None,
+                        evidence("Mara the keeper"), human,
+                    ),
+                    IllustrationMentionV2DTO(
+                        "m2", "Mara", "person", None, evidence("Mara", 3),
+                        IllustrationFormEvidenceDTO("human", "lady", "adult", human.evidence),
+                    ),
+                    IllustrationMentionV2DTO("m3", "Mara", "person", None, evidence("Mara", 2), None),
+                    IllustrationMentionV2DTO("m4", "Mara", "person", None, evidence("Mara", 6), cat),
+                    IllustrationMentionV2DTO("m5", "Mara", "person", None, evidence("Mara"), None),
+                ),
+                facts=(
+                    IllustrationFactV2DTO("old-stature", "m5", "permanent", "Низкая", "Short stature",
+                                          ("silhouette",), "set", evidence("was short")),
+                    IllustrationFactV2DTO("Mara-tall", "m3", "permanent", "Высокая", "Tall stature",
+                                          ("silhouette",), "set", evidence("looked tall")),
+                    IllustrationFactV2DTO("no-hat", "m1", "permanent", "Без шляпы", "No hat",
+                                          ("headwear",), "clear", evidence("without a hat")),
+                    IllustrationFactV2DTO("f2", "m1", "permanent", "Седая", "Pale hair",
+                                          ("hair",), "set", evidence("silver hair")),
+                ),
+                covered_source_unit_ids=(unit["source_unit_id"],),
+                complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            assert req.contract_version == 1
+            return IllustrationAliasResponse(decisions=tuple(
+                IllustrationAliasDecisionDTO(pair["pair_id"], "same_entity", ())
+                for pair in data["pairs"]
+            ))
+        assert req.kind is LLMResponseKind.ILLUSTRATION_DESIGN
+        assert req.contract_version == 2
+        assert "Mara" not in req.input_text and "The Keeper's Story" not in req.input_text
+        assert "Pale hair" not in req.input_text and "silver hair" not in req.input_text
+        policy = IllustrationPolicy()
+        cap = policy.max_request_bytes if req.repair_turns else policy.initial_target_bytes
+        assert _real_sizer().measure(req).size_bytes <= cap
+        design_inputs.append(data)
+        human = data["family"] == "human"
+        assumption = IllustrationVisualPartDTO(
+            ("face" if human else "silhouette",),
+            "Even facial contours" if human else ("Mara with green fur" if reject_cat_card else "Small feline silhouette"),
+            "design_assumption", (), "Деталь для силуэта",
+        )
+        parts = [assumption]
+        if human:
+            attempts = sum(item["family"] == "human" for item in design_inputs)
+            stature, = (
+                fact for fact in data["facts"] if fact.get("description_en") == "Tall stature"
+            )
+            parts.append(IllustrationVisualPartDTO(
+                ("silhouette",), "Short stature" if attempts == 1 else "Tall stature",
+                "source_fact", (stature["fact_id"],), None,
+            ))
+            if attempts == 2:
+                parts.append(IllustrationVisualPartDTO(
+                    ("headwear",), "Wide hat", "design_assumption", (), "Деталь головного убора",
+                ))
+        return IllustrationDesignV2Response(data["form_key"], tuple(parts))
+
+
+    harness = _seed_book_with_narrative(
+        tmp_path, sections_blocks=[("sec-1", "The Keeper's Story", [(block_id, book_text)])],
+        handler=handler, policy=IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY),
+    )
+    ref, generation_id = _create_and_plan(harness)
+    await _drain_ref_tasks(harness, ref)
+    with harness.uow.read_transaction() as tx:
+        failed, = tx.illustrations.list_scopes(generation_id, state=IllustrationScopeState.FAILED)
+        assert failed.stage is IllustrationScopeStage.DESIGN
+        assert failed.reason_code == IllustrationReasonCode.MODEL_OUTPUT_INVALID.value
+        generation = tx.illustrations.get_generation(harness.book_id, generation_id)
+        assert generation is not None and generation.calls_reserved == 0
+    assert [data["family"] for data in design_inputs].count("nonhuman") == 3
+
+    reject_cat_card = False
+    service = IllustrationService(harness.uow, provider_ready_fn=lambda: True, source_snapshot_fn=harness.source.snapshot)
+    await service.retry(harness.book_id, expected_revision=1, expected_generation_id=generation_id)
+    await _drain_ref_tasks(harness, ref)
+    assert [data["family"] for data in design_inputs].count("human") == 3
+    extract_requests = [r for r in harness.client.requests if r.kind is LLMResponseKind.ILLUSTRATION_EXTRACT]
+    assert len(extract_requests) == 2 and extract_requests[1].repair_turns
+
+    assert {data["family"] for data in design_inputs} == {"human", "nonhuman"}
+    assert "Tall stature" in str(next(data for data in design_inputs if data["family"] == "human"))
+    assert "Tall stature" not in str(next(data for data in design_inputs if data["family"] == "nonhuman"))
+    assert all("Short stature" not in str(data) for data in design_inputs)
+
+    with harness.uow.read_transaction() as tx:
+        entities, _ = tx.illustrations.query_registry_items(generation_id, kind=IllustrationRegistryKind.ENTITY)
+        assert len(entities) == 1
+        assert entities[0].raw_payload()["mention_count"] == 4
+        cards, _ = tx.illustrations.query_registry_items(generation_id, kind=IllustrationRegistryKind.DESIGN)
+        assert {card.item_key for card in cards} == {
+            f"card:{entities[0].entity_id}:{data['form_key']}" for data in design_inputs
+        }
+        assert all(card.raw_payload()["schema_version"] == 2 for card in cards)
+        facts, _ = tx.illustrations.query_registry_items(generation_id, kind=IllustrationRegistryKind.FACT)
+        human_card = next(card.raw_payload() for card in cards if card.raw_payload()["family"] == "human")
+        assert human_card["visual_anchor_en"] == "Tall stature, Even facial contours."
+        assert human_card["parts"][0]["fact_ids"] == [
+            next(fact.item_key for fact in facts if fact.raw_payload()["description_en"] == "Tall stature")
+        ]
+        late_fact = next(fact for fact in facts if fact.raw_payload()["description_en"] == "Pale hair")
+        assert late_fact.position_key == format_position_key(0, 0, book_text.index("silver hair") + len("silver hair"))
+        assert late_fact.raw_payload()["block_id"] == block_id
+
+
+@pytest.mark.parametrize(
+    ("form_block_id", "proof", "form_class", "repair_detail"),
+    [
+        ("foreign-block", "a woman", "woman", "недопустимый блок облика"),
+        ("b-1", "a tall woman", "woman", "не найдена опора облика"),
+        ("b-1", "a woman", "женщина", "общий класс на английском"),
+    ],
+)
+async def test_v2_extract_rejects_invalid_form(
+    tmp_path: Path, form_block_id: str, proof: str, form_class: str, repair_detail: str,
+) -> None:
+    text = "Mara, a woman, stood at the door."
+
+    def handler(req: LLMRequest[Any], attempt: int) -> IllustrationExtractV2Response:
+        assert req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT
+        if attempt > 1:
+            assert repair_detail in req.repair_turns[0][1]
+        units = json.loads(req.input_text)["units"]
+        return IllustrationExtractV2Response(
+            mentions=(IllustrationMentionV2DTO(
+                "m", "Mara", "person", None, TextEvidenceDTO("b-1", text, "Mara", 1),
+                IllustrationFormEvidenceDTO(
+                    "human", form_class, "adult", TextEvidenceDTO(form_block_id, text, proof, 1),
+                ),
+            ),),
+            facts=(), covered_source_unit_ids=tuple(unit["source_unit_id"] for unit in units), complete=True,
+        )
+
+    harness = _seed_book_with_narrative(
+        tmp_path, sections_blocks=[("sec-1", "Chapter 1", [("b-1", text)])],
+        handler=handler, policy=IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY),
+    )
+    ref, generation_id = _create_and_plan(harness)
+    await _drain_ref_tasks(harness, ref)
+
+    assert len(harness.client.requests) == 3
+    with harness.uow.read_transaction() as tx:
+        scope, = tx.illustrations.list_scopes(generation_id)
+        assert scope.state is IllustrationScopeState.FAILED
+        assert scope.reason_code == IllustrationReasonCode.MODEL_OUTPUT_INVALID.value
+        generation = tx.illustrations.get_generation(harness.book_id, generation_id)
+        assert generation is not None and generation.calls_reserved == 0
+
+
+@pytest.mark.parametrize("tight_budget", [False, True], ids=["eligibility", "repair-reserve"])
+async def test_v2_design_planning(tmp_path: Path, tight_budget: bool) -> None:
+    text = "Mara, a woman, stood. Ivo, a man, watched. A manor loomed. Mara sat. The manor darkened."
+
+    def evidence(excerpt: str, occurrence: int = 1) -> TextEvidenceDTO:
+        return TextEvidenceDTO("b-1", text, excerpt, occurrence)
+
+    def handler(req: LLMRequest[Any], _attempt: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            return IllustrationExtractV2Response(
+                mentions=(
+                    IllustrationMentionV2DTO("m1", "Mara", "person", None, evidence("Mara"),
+                                            IllustrationFormEvidenceDTO("human", "woman", "adult", evidence("a woman"))),
+                    IllustrationMentionV2DTO("m2", "Mara", "person", None, evidence("Mara", 2), None),
+                    IllustrationMentionV2DTO("i1", "Ivo", "person", None, evidence("Ivo"),
+                                            IllustrationFormEvidenceDTO("human", "man", "adult", evidence("a man"))),
+                    IllustrationMentionV2DTO("i2", "Ivo", "person", None, evidence("Ivo"), None),
+                    IllustrationMentionV2DTO("l1", "manor", "location", None, evidence("manor"),
+                                            IllustrationFormEvidenceDTO("nonhuman", "manor", None, evidence("A manor"))),
+                    IllustrationMentionV2DTO("l2", "manor", "location", None, evidence("manor", 2), None),
+                ),
+                facts=(), covered_source_unit_ids=tuple(u["source_unit_id"] for u in data["units"]), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return IllustrationAliasResponse(decisions=tuple(
+                IllustrationAliasDecisionDTO(pair["pair_id"], "same_entity", ()) for pair in data["pairs"]
+            ))
+        assert req.kind is LLMResponseKind.ILLUSTRATION_DESIGN
+        return IllustrationDesignV2Response(
+            data["form_key"],
+            (IllustrationVisualPartDTO(("silhouette",), "Lean build", "design_assumption", (), "Деталь силуэта"),),
+        )
+
+    policy = (
+        IllustrationPolicy(
+            policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
+            max_request_bytes=5600, repair_reserve_bytes=3400,
+        )
+        if tight_budget else IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY)
+    )
+    harness = _seed_book_with_narrative(
+        tmp_path, sections_blocks=[("sec-1", "Chapter 1", [("b-1", text)])],
+        handler=handler, policy=policy,
+    )
+    ref, generation_id = _create_and_plan(harness)
+    await _drain_ref_tasks(harness, ref)
+    with harness.uow.read_transaction() as tx:
+        entities, _ = tx.illustrations.query_registry_items(generation_id, kind=IllustrationRegistryKind.ENTITY)
+        by_name = {item.raw_payload()["canonical_name"]: item.raw_payload() for item in entities}
+        assert {name: entity["mention_count"] for name, entity in by_name.items()} == {"Mara": 2, "Ivo": 1, "manor": 2}
+        scope, = tx.illustrations.list_scopes(generation_id, stage=IllustrationScopeStage.DESIGN)
+        assert scope.summary["entity_id"] == by_name["Mara"]["entity_id"]
+        if tight_budget:
+            revision = tx.illustrations.get_head(harness.book_id).settings_revision
+            assert revision is not None
+            request = IllustrationContext.build(scope, harness.source.snapshot(tx, harness.book_id), revision.settings)
+            size = harness.runtime.sizer_for(revision, LLMCallStage.ILLUSTRATION_REFERENCE).measure(request).size_bytes
+            assert policy.initial_target_bytes < size <= policy.max_request_bytes
+            assert scope.state is IllustrationScopeState.FAILED
+            assert scope.reason_code == IllustrationReasonCode.ATOMIC_INPUT_TOO_LARGE.value
+            assert scope.task_id is None and scope.attempt_id is None
+            generation = tx.illustrations.get_generation(harness.book_id, generation_id)
+            assert generation is not None and generation.state is IllustrationGenerationState.FAILED
+            assert generation.calls_reserved == 0
+            assert all(request.kind is not LLMResponseKind.ILLUSTRATION_DESIGN for request in harness.client.requests)
+        else:
+            assert scope.state is IllustrationScopeState.ACCEPTED
