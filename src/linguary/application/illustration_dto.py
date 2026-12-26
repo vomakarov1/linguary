@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from linguary.domain.illustration_appearance import AgeBand, FormFamily, VisualSlot
+
 
 @dataclass(frozen=True, slots=True)
 class IllustrationMentionDTO:
@@ -131,14 +133,6 @@ class IllustrationPromptResponse:
     assumptions_ru: tuple[str, ...] = ()
     depicted_entity_ids: tuple[str, ...] | None = None
     contract_version: int = 1
-
-
-type VisualSlot = Literal[
-    "silhouette", "hair", "face", "upper", "lower", "footwear",
-    "headwear", "accessory", "mark", "surface",
-]
-type FormFamily = Literal["human", "nonhuman"]
-type AgeBand = Literal["infant", "child", "adolescent", "adult"]
 
 
 @dataclass(frozen=True, slots=True)

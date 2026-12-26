@@ -12,6 +12,7 @@ from typing import Any, Literal, TypeVar
 from linguary.application.context_builder import _analysis_visible_origins
 from linguary.application.illustration_dto import (
     IllustrationCandidatesResponse,
+    IllustrationCandidatesV2Response,
     IllustrationExtractResponse,
     IllustrationExtractV2Response,
     TextEvidenceDTO,
@@ -28,7 +29,7 @@ from linguary.application.ports.llm import (
     LLMResponseKind,
     LLMTransportError,
 )
-from linguary.application.prompts.illustrations import _STAGE_INSTRUCTIONS, _V2_REFERENCE_INSTRUCTIONS
+from linguary.application.prompts.illustrations import _STAGE_INSTRUCTIONS, _V2_STAGE_INSTRUCTIONS
 from linguary.domain import AnalysisPassKind, TermStatus, glossary_key
 from linguary.domain.book_conditions import thaw
 from linguary.domain.content_plan import SourceAnchor, canonical_sha
@@ -928,7 +929,7 @@ def decode_wire_id_aliases(
             ),
         )
 
-    if isinstance(response, IllustrationCandidatesResponse):
+    if isinstance(response, (IllustrationCandidatesResponse, IllustrationCandidatesV2Response)):
         decoded_scene_id = alias_to_canonical.get(response.scene_id)
         if decoded_scene_id is None:
             if single_scene_id is not None and response.scene_id == "s1":
@@ -937,26 +938,25 @@ def decode_wire_id_aliases(
                 decoded_scene_id = response.scene_id
         if not alias_to_canonical and decoded_scene_id == response.scene_id:
             return response
+        def decode_block(block_id: str) -> str:
+            return alias_to_canonical.get(block_id, block_id)
+
+        events = []
+        for event in response.events:
+            insert_after = decode_block(event.insert_after_block_id) if event.insert_after_block_id else None
+            if isinstance(response, IllustrationCandidatesV2Response):
+                events.append(replace(
+                    event, insert_after_block_id=insert_after,
+                    action=replace(event.action, block_id=decode_block(event.action.block_id)),
+                    participants=tuple(replace(p, block_id=decode_block(p.block_id)) for p in event.participants),
+                ))
+            else:
+                events.append(replace(
+                    event, insert_after_block_id=insert_after,
+                    quote_anchors=tuple(replace(a, block_id=decode_block(a.block_id)) for a in event.quote_anchors),
+                ))
         return replace(
-            response,
-            scene_id=decoded_scene_id,
-            events=tuple(
-                replace(
-                    ev,
-                    quote_anchors=tuple(
-                        replace(a, block_id=alias_to_canonical.get(a.block_id, a.block_id))
-                        for a in ev.quote_anchors
-                    ),
-                    insert_after_block_id=(
-                        alias_to_canonical.get(
-                            ev.insert_after_block_id, ev.insert_after_block_id
-                        )
-                        if ev.insert_after_block_id is not None
-                        else None
-                    ),
-                )
-                for ev in response.events
-            ),
+            response, scene_id=decoded_scene_id, events=tuple(events),
             covered_source_unit_ids=tuple(
                 alias_to_canonical.get(uid, uid) for uid in response.covered_source_unit_ids
             ),
@@ -1000,11 +1000,23 @@ class IllustrationContext:
         assigned_model: str | None = None,
         ordered_block_ids: tuple[str, ...] = (),
     ) -> LLMRequest[Any]:
-        wire_payload, _, canonical_to_alias = encode_wire_id_aliases(stage, input_payload)
         v2_instructions = (
-            _V2_REFERENCE_INSTRUCTIONS.get(stage)
+            _V2_STAGE_INSTRUCTIONS.get(stage)
             if policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY else None
         )
+        if v2_instructions and stage is IllustrationScopeStage.CANDIDATES:
+            input_payload = {
+                k: input_payload[k] for k in ("scene_id", "max_candidates", "blocks")
+            }
+        if v2_instructions and stage is IllustrationScopeStage.PROMPT:
+            input_payload = {
+                "action_evidence": input_payload["anchor_quotes"],
+                "participants": {
+                    f"Subject {index}": {"source_name": app["name_en"], "appearance_en": app["description_en"]}
+                    for index, app in enumerate(input_payload["characters"], start=1)
+                },
+            }
+        wire_payload, _, canonical_to_alias = encode_wire_id_aliases(stage, input_payload)
         instructions = v2_instructions or _STAGE_INSTRUCTIONS[stage]
         input_text = compact_json(wire_payload)
         repair_turns: tuple[tuple[str | None, str], ...] = ()

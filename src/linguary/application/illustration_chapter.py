@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from uuid import uuid4
 
@@ -26,6 +26,7 @@ from linguary.application.illustration_context import (
 from linguary.application.illustration_dto import (
     IllustrationFactScopeResponse,
     IllustrationPromptResponse,
+    IllustrationPromptV2Response,
 )
 from linguary.application.illustration_reference import (
     choose_canonical_name,
@@ -54,6 +55,7 @@ from linguary.application.illustration_validation import (
     find_monochrome_color_word,
     find_speech_bubble_term,
     has_cyrillic,
+    monochrome_fact_description,
     resolve_insert_after_block_id,
     validate_moment,
 )
@@ -83,7 +85,14 @@ from linguary.domain import (
 )
 from linguary.domain.book_conditions import thaw
 from linguary.domain.content_plan import SourceAnchor, canonical_sha
+from linguary.domain.illustration_appearance import (
+    CharacterCard,
+    FormEvidence,
+    VisualPart,
+    resolve_character_appearance,
+)
 from linguary.domain.illustrations import (
+    ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
     ILLUSTRATION_STYLE_MONOCHROME_INK,
     IllustrationAttemptState,
     IllustrationError,
@@ -105,6 +114,13 @@ from linguary.domain.illustrations import (
 )
 from linguary.domain.llm_log import LLMCallStage
 
+_OUTFIT_SLOTS = frozenset({"upper", "lower", "footwear", "headwear", "accessory"})
+_APPEARANCE_IN_COMPOSITION_RE = re.compile(
+    r"\b(?:wears?|wearing|dressed in|haired|eyed|fur[- ]covered"
+    r"|(?:has|with) (?:[\w-]+ ){1,3}(?:hair|eyes|fur|skin|beard|scar|freckles)"
+    r"|(?:is|appears as) (?:an? )?(?:child|adult|infant|teenager|man|woman|boy|girl|cat|dog))\b",
+    re.IGNORECASE,
+)
 _MAX_APPLICABLE_FACTS = 32
 _MAX_FAST_PATH_PERMANENT_FACTS = 4
 _MAX_FAST_PATH_DESC_EN = 400
@@ -364,6 +380,72 @@ def _load_all_registry_items(
     return tuple(items)
 
 
+def _resolve_anchored_appearance(
+    tx: UnitOfWork,
+    generation_id: str,
+    entity: Mapping[str, Any],
+    card: SelectedMomentCard,
+    scene_start: str,
+    registry: dict[str, dict[str, Any]],
+) -> IllustrationAppearance:
+    entity_id = str(entity["entity_id"])
+    position = card.event_position_key
+    forms = [
+        FormEvidence(f["form_key"], f["family"], f["age_band"], f["known_at_position_key"])
+        for f in entity["forms"]
+    ]
+    cards = [
+        CharacterCard(
+            FormEvidence(p["form_key"], p["family"], p["age_band"], p["design_cutoff_position_key"]),
+            tuple(VisualPart(
+                tuple(part["slots"]), part["description_en"], part["origin"],
+                tuple(part["fact_ids"]), part["assumption_ru"],
+            ) for part in p["parts"]),
+        )
+        for item in _load_all_registry_items(
+            tx, generation_id, kind=IllustrationRegistryKind.DESIGN,
+            entity_id=entity_id, max_position_key=position,
+        )
+        if (p := item.raw_payload()).get("schema_version") == 2
+    ]
+    facts = []
+    for item in _load_all_registry_items(
+        tx, generation_id, kind=IllustrationRegistryKind.FACT,
+        entity_id=entity_id, max_position_key=position,
+    ):
+        fact = item.raw_payload()
+        if fact.get("schema_version") != 2 or not fact["slots"]:
+            continue
+        temporal_scope = fact["temporal_scope"]
+        scene_only = temporal_scope == "episodic" or (
+            temporal_scope == "state_change" and _OUTFIT_SLOTS.intersection(fact["slots"])
+        )
+        if scene_only and item.position_key < scene_start:
+            continue
+        registry[item.item_key] = fact
+        facts.append((
+            item.position_key, fact["form_key"],
+            VisualPart(tuple(fact["slots"]), monochrome_fact_description(fact["description_en"]),
+                       "source_fact", (item.item_key,)),
+        ))
+    resolved = resolve_character_appearance(forms, cards, facts, event_position=position)
+    description = resolved.visual_anchor_en
+    if not description or has_cyrillic(description) or find_monochrome_color_word(
+        description, allowed_names=(), strict_palette=False,
+    ):
+        raise IllustrationValidationError(
+            IllustrationReasonCode.APPEARANCE_UNRESOLVED, "нет применимого монохромного описания",
+        )
+    name = _display_name_at_position(entity, position)
+    name_ru = _display_name_ru_at_position(entity, position, name)
+    return IllustrationAppearance(
+        entity_id, name_ru, name_ru, description,
+        tuple(dict.fromkeys(fid for part in resolved.parts for fid in part.fact_ids)),
+        dedupe_texts(part.assumption_ru for part in resolved.parts if part.assumption_ru),
+        entity["participant_name"],
+    )
+
+
 def _resolve_entity_name(
     name: str,
     *,
@@ -476,23 +558,7 @@ def resolve_moments_with_shortlist_fallback(
             if not r_ok:
                 rejected_ids.add(runner.candidate_id)
                 continue
-            promoted = SelectedMomentCard(
-                candidate_id=runner.candidate_id,
-                section_id=runner.section_id,
-                scene_id=runner.scene_id,
-                title_ru=runner.title_ru,
-                event_ru=runner.event_ru,
-                significance_ru=runner.significance_ru,
-                reason_ru=runner.significance_ru,
-                event_kind=runner.event_kind,
-                event_position_key=runner.event_position_key,
-                anchors=runner.anchors,
-                insert_after_block_id=runner.insert_after_block_id,
-                participant_names=runner.participant_names,
-                location_names=runner.location_names,
-                scene_start_block_id=runner.scene_start_block_id,
-                scene_end_block_id=runner.scene_end_block_id,
-            )
+            promoted = replace(runner, reason_ru=runner.significance_ru)
             accepted_cards.append(promoted)
             accepted_bound.append((promoted, r_chars, r_locs))
             available_shortlist.pop(idx)
@@ -666,7 +732,8 @@ def _build_prompt_scope_spec(
         if anchor_quotes is None
         else [str(q) for q in anchor_quotes if q is not None and str(q).strip()]
     )
-    cleaned_quotes = [q.strip()[:240] for q in raw_quotes if q.strip()][:3]
+    anchored = policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+    cleaned_quotes = raw_quotes if anchored else [q.strip()[:240] for q in raw_quotes if q.strip()][:3]
     if cleaned_quotes:
         request_input["anchor_quotes"] = cleaned_quotes
     if glossary_terms_ru:
@@ -1010,9 +1077,30 @@ class IllustrationChapter:
             tx, generation.id, kind=IllustrationRegistryKind.ENTITY
         )
         entities = [item.raw_payload() for item in entity_items]
-        bound_moments, zero_reason = resolve_moments_with_shortlist_fallback(
-            selected, entities=entities
-        )
+        policy = revision.settings.policy
+        anchored = policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+        if anchored:
+            by_occurrence: dict[str, list[Mapping[str, Any]]] = {}
+            for entity in entities:
+                for occurrence in entity.get("occurrences", ()):
+                    by_occurrence.setdefault(occurrence["occurrence_key"], []).append(entity)
+            bound_moments = []
+            for card in selected.winners:
+                participants: dict[str, Mapping[str, Any]] = {}
+                for key, name in zip(card.participant_occurrence_keys, card.participant_names, strict=True):
+                    owners = by_occurrence.get(key, ())
+                    if len(owners) != 1:
+                        tx.illustrations.fail_scope(
+                            chapter_scope.id, reason_code=IllustrationReasonCode.PARTICIPANT_UNRESOLVED.value,
+                        )
+                        finalize_generation_state_in_tx(tx, generation.book_id, generation.id)
+                        return False
+                    entity = owners[0]
+                    participants.setdefault(entity["entity_id"], {**entity, "participant_name": name})
+                bound_moments.append((card, tuple(participants.values()), ()))
+            zero_reason = selected.zero_reason_ru
+        else:
+            bound_moments, zero_reason = resolve_moments_with_shortlist_fallback(selected, entities=entities)
 
         if not bound_moments:
             plan = ChapterIllustrationPlan(
@@ -1027,8 +1115,7 @@ class IllustrationChapter:
             )
             return False
 
-        # Step 1: Chronological paginated FACT_SCOPE for every (moment, entity) pair that has registry facts.
-        policy = revision.settings.policy
+        # Step 1: Resolve appearances before requesting the composition.
         sizer = self._runtime.sizer_for(revision, LLMCallStage.ILLUSTRATION_CHAPTER)
         route_id = self._runtime.route_id()
         moment_priority_keys: set[str] = set()
@@ -1038,7 +1125,7 @@ class IllustrationChapter:
                     k = glossary_key(raw_name)
                     if k:
                         moment_priority_keys.add(k)
-        chapter_glossary_terms_ru = _collect_book_glossary_terms_ru(
+        chapter_glossary_terms_ru = {} if anchored else _collect_book_glossary_terms_ru(
             tx,
             generation.book_id,
             generation_id=generation.id,
@@ -1047,7 +1134,7 @@ class IllustrationChapter:
         )
         block_order_by_id = {b.id: idx for idx, b in enumerate(textual_blocks(section))}
 
-        fact_scopes_all = tx.illustrations.list_scopes(
+        fact_scopes_all = () if anchored else tx.illustrations.list_scopes(
             generation.id, stage=IllustrationScopeStage.FACT_SCOPE, section_id=section_id
         )
         fact_scopes_by_key = {s.scope_key: s for s in fact_scopes_all}
@@ -1070,7 +1157,7 @@ class IllustrationChapter:
         all_registry_facts: dict[str, dict[str, Any]] = {}
 
         for card, char_entities, loc_entities in bound_moments:
-            event_pos = max(a.position_key for a in card.anchors)
+            event_pos = card.event_position_key if anchored else max(a.position_key for a in card.anchors)
             start_idx = (
                 block_order_by_id.get(card.scene_start_block_id)
                 if card.scene_start_block_id
@@ -1087,6 +1174,24 @@ class IllustrationChapter:
             seen_design_keys: set[str] = set()
             base_fallback_eids: list[str] = []
             entity_names_all: list[str] = []
+
+            if anchored:
+                try:
+                    char_apps = [
+                        _resolve_anchored_appearance(
+                            tx, generation.id, entity, card, scene_start_pos, all_registry_facts,
+                        )
+                        for entity in char_entities
+                    ]
+                except IllustrationValidationError as err:
+                    tx.illustrations.fail_scope(chapter_scope.id, reason_code=err.reason_code)
+                    finalize_generation_state_in_tx(tx, generation.book_id, generation.id)
+                    return False
+                allowed_fids = list(dict.fromkeys(fid for app in char_apps for fid in app.fact_ids))
+                scoped_appearances_by_moment[card.candidate_id] = (
+                    char_apps, [], allowed_fids, [], [], [], [],
+                )
+                continue
 
             for kind_bucket, ent_list in (("person", char_entities), ("location", loc_entities)):
                 for ent in ent_list:
@@ -1748,11 +1853,11 @@ class IllustrationChapter:
             if existing_p is None:
                 scene_loc_ru = (
                     None
-                    if loc_apps
+                    if anchored or loc_apps
                     else _resolve_scene_location_ru(entry, section_id, card.scene_id)
                 )
                 raw_anchor_quotes = [
-                    a.quote.strip()[:240]
+                    a.quote if anchored else a.quote.strip()[:240]
                     for a in card.anchors
                     if a.quote and a.quote.strip()
                 ][:3]
@@ -1796,8 +1901,8 @@ class IllustrationChapter:
                         policy=policy,
                     )
 
-                bounded_anchor_quotes: list[str] = []
-                for q in raw_anchor_quotes:
+                bounded_anchor_quotes: list[str] = raw_anchor_quotes if anchored else []
+                for q in (() if anchored else raw_anchor_quotes):
                     cand_quotes = [*bounded_anchor_quotes, q]
                     if (
                         sizer.measure(_build_prompt_probe_payload(cand_quotes, {})).size_bytes
@@ -1808,7 +1913,7 @@ class IllustrationChapter:
                         break
 
                 bounded_prompt_glossary: dict[str, str] = {}
-                if chapter_glossary_terms_ru:
+                if not anchored and chapter_glossary_terms_ru:
                     bounded_prompt_glossary = fit_glossary_terms_to_wire_budget(
                         chapter_glossary_terms_ru,
                         build_request=lambda g, _q=bounded_anchor_quotes: _build_prompt_probe_payload(
@@ -1836,6 +1941,14 @@ class IllustrationChapter:
                     revision=revision,
                     route_id=route_id,
                 )
+                if anchored and sizer.measure(_build_prompt_probe_payload(bounded_anchor_quotes, {})).size_bytes > policy.initial_target_bytes:
+                    tx.illustrations.upsert_scopes(generation.id, [replace(
+                        draft, state=IllustrationScopeState.FAILED,
+                        reason_code=IllustrationReasonCode.ATOMIC_INPUT_TOO_LARGE.value,
+                    )])
+                    pending_prompts = True
+                    finalize_generation_state_in_tx(tx, generation.book_id, generation.id)
+                    continue
                 reusable = tx.illustrations.find_reusable_scope(
                     generation.book_id,
                     stage=IllustrationScopeStage.PROMPT,
@@ -1919,9 +2032,9 @@ class IllustrationChapter:
                 if isinstance(raw_fallback_eids, (list, tuple))
                 else ()
             )
-            if design_traits_by_key is None and (
+            if anchored or (design_traits_by_key is None and (
                 "characters" in existing_p.summary or "locations" in existing_p.summary
-            ):
+            )):
                 final_chars = tuple(
                     app
                     for app in (
@@ -1984,6 +2097,7 @@ class IllustrationChapter:
                 scene_end_block_id=card.scene_end_block_id,
                 registry=all_registry_facts,
                 event_position_key=card.event_position_key,
+                anchored_appearances=anchored,
             )
             validated_moments.append(moment)
 
@@ -2571,6 +2685,33 @@ class IllustrationChapter:
             )
 
         if scope.stage is IllustrationScopeStage.PROMPT:
+            if revision.settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY:
+                if not isinstance(payload, IllustrationPromptV2Response):
+                    return _ValidationOutcome(ok=False, repair_reason="ожидалась композиция v2")
+                fields = (payload.action_en, payload.staging_en, payload.setting_en, payload.camera_en, payload.lighting_en)
+                composition = " ".join(field.strip().rstrip(".") + "." for field in fields)
+                characters = scope.summary["characters"]
+                expected = {str(index) for index in range(1, len(characters) + 1)}
+                referenced = set(re.findall(r"\bsubjects?\s+(\d+)\b", composition, re.IGNORECASE))
+                if not referenced <= expected:
+                    return _ValidationOutcome(ok=False, repair_reason="используй только переданные метки участников")
+                if (
+                    any(not field.strip() for field in fields)
+                    or has_cyrillic(composition) or find_speech_bubble_term(composition)
+                    or find_monochrome_color_word(composition, allowed_names=(), strict_palette=False)
+                    or _APPEARANCE_IN_COMPOSITION_RE.search(composition)
+                ):
+                    return _ValidationOutcome(
+                        ok=False, repair_reason="нужна монохромная композиция на английском без описания внешности и надписей",
+                    )
+                return _ValidationOutcome(ok=True, payload={
+                    "schema_version": 2,
+                    "moment_id": scope.summary["moment_id"],
+                    "scene_composition_en": composition,
+                    "prompt_en": compose_monochrome_prompt(
+                        composition, characters, revision.settings.style, verbatim_appearances=True,
+                    ),
+                })
             if not isinstance(payload, IllustrationPromptResponse):
                 return _ValidationOutcome(ok=False, repair_reason="ожидался ответ композиции промта")
             expected_mid = str(scope.summary.get("moment_id", ""))
