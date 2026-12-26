@@ -6,11 +6,12 @@ import asyncio
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 from uuid import uuid4
 
 from linguary.application.context_builder import source_text_for_model, textual_blocks
+from linguary.application.illustration_anchors import canonical_occurrences, occurrence_key, resolve_text_evidence
 from linguary.application.illustration_context import (
     IllustrationContext,
     _collect_book_glossary_terms_ru,
@@ -31,7 +32,11 @@ from linguary.application.illustration_context import (
 from linguary.application.illustration_dto import (
     IllustrationAliasResponse,
     IllustrationDesignResponse,
+    IllustrationDesignV2Response,
     IllustrationExtractResponse,
+    IllustrationExtractV2Response,
+    IllustrationFactV2DTO,
+    IllustrationMentionV2DTO,
 )
 from linguary.application.illustration_source import (
     IllustrationSource,
@@ -69,6 +74,7 @@ from linguary.domain import (
 from linguary.domain.book_conditions import thaw
 from linguary.domain.content_plan import canonical_sha
 from linguary.domain.illustrations import (
+    ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
     ILLUSTRATION_STYLE_MONOCHROME_INK,
     TIMELESS_POSITION_KEY,
     IllustrationAttemptState,
@@ -196,6 +202,9 @@ _BLOCKING_STOPWORDS = frozenset(
         "здание",
         "место",
     }
+)
+_VISUAL_SLOT_ORDER = (
+    "silhouette", "hair", "face", "upper", "lower", "footwear", "headwear", "accessory", "mark", "surface",
 )
 _MAX_EXTRACT_TARGET_BYTES = 12_288
 _MAX_EXTRACT_BLOCKS_PER_PAGE = 16
@@ -645,6 +654,8 @@ def _build_extract_scope_spec(
     input_sha256 = canonical_sha(
         {
             "stage": IllustrationScopeStage.EXTRACT.value,
+            **({"contract_version": 2}
+               if revision.settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY else {}),
             "request_input": request_input,
             "model_reference": revision.settings.model_reference,
             "route_id": route_id,
@@ -919,13 +930,59 @@ def _build_bounded_design_input(
     )
 
 
+def _contains_entity_name(text: str, names: Sequence[str]) -> bool:
+    normalized = f" {normalize_name_token(text.replace('-', ' '))} "
+    normalized_names = (normalize_name_token(name.replace("-", " ")) for name in names)
+    return any(f" {name} " in normalized for name in normalized_names if name)
+
+
+def _card_inputs(
+    entity: Mapping[str, Any], facts: Sequence[dict[str, Any]], style: str,
+) -> list[tuple[str, dict[str, Any], dict[str, str]]]:
+    forms: dict[str, dict[str, Any]] = {}
+    for form in sorted(entity["forms"], key=lambda form: form["known_at_position_key"]):
+        if form["family"] is not None:
+            forms.setdefault(form["form_key"], form)
+    names = [entity["canonical_name"], *entity["aliases"]]
+    permanent_by_form: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for fact in facts:
+        if fact["form_key"] in forms and fact["temporal_scope"] == "permanent":
+            permanent_by_form[fact["form_key"]].append(fact)
+    inputs: list[tuple[str, dict[str, Any], dict[str, str]]] = []
+    for form_key, form in sorted(forms.items()):
+        cutoff = form["known_at_position_key"]
+        occupied: set[str] = set()
+        applicable: list[dict[str, Any]] = []
+        fact_aliases: dict[str, str] = {}
+        for fact in reversed(permanent_by_form.get(form_key, ())):
+            slots = fact["slots"]
+            if fact["position_key"] > cutoff or not slots or occupied.intersection(slots):
+                continue
+            occupied.update(slots)
+            alias = f"f{len(fact_aliases) + 1}"
+            fact_aliases[alias] = fact["fact_id"]
+            part = {"fact_id": alias, "slots": slots, "operation": fact["operation"]}
+            description = fact["description_en"]
+            if description and len(description) <= 120 and not _contains_entity_name(description, names):
+                part["description_en"] = description
+            applicable.append(part)
+        form_class = form["form_class_en"]
+        inputs.append((cutoff, {
+            "form_key": form_key, "family": form["family"],
+            "form_class_en": None if _contains_entity_name(form_class, names) else form_class,
+            "age_band": form["age_band"], "style": style, "facts": applicable,
+        }, fact_aliases))
+    return inputs
+
+
 def _build_design_scope_spec(
     *,
     entity: Mapping[str, Any],
     request_input: Mapping[str, Any],
     revision: IllustrationSettingsRevision,
     route_id: str,
-    reusable: IllustrationScope | None = None,
+    design_cutoff: str | None = None,
+    fact_aliases: Mapping[str, str] | None = None,
 ) -> IllustrationScopeSpec:
     entity_id = str(entity["entity_id"])
     entity_kind = str(entity["entity_kind"])
@@ -951,9 +1008,12 @@ def _build_design_scope_spec(
             if n is not None and str(n).strip()
         )
     )
+    form_key = request_input.get("form_key")
+    scope_key = f"card:{entity_id}:{form_key}" if form_key else f"design:{entity_id}"
     input_sha256 = canonical_sha(
         {
             "stage": IllustrationScopeStage.DESIGN.value,
+            **({"card_key": scope_key, "fact_aliases": fact_aliases, "cutoff": design_cutoff} if form_key else {}),
             "request_input": thaw(request_input),
             "model_reference": revision.settings.model_reference,
             "route_id": route_id,
@@ -969,21 +1029,12 @@ def _build_design_scope_spec(
         "entity_names": entity_names,
         "style": revision.settings.style,
         "allowed_traits": list(closed_traits_for_kind(entity_kind)),
+        **({"design_cutoff_position_key": design_cutoff, "fact_aliases": fact_aliases} if design_cutoff else {}),
         "request_input": thaw(request_input),
     }
-    if reusable is not None and reusable.payload is not None and reusable.output_sha256 is not None:
-        return IllustrationScopeSpec(
-            stage=IllustrationScopeStage.DESIGN,
-            scope_key=f"design:{entity_id}",
-            input_sha256=input_sha256,
-            summary={**summary, "reused_from_scope_id": reusable.id},
-            state=IllustrationScopeState.ACCEPTED,
-            payload=reusable.payload,
-            output_sha256=reusable.output_sha256,
-        )
     return IllustrationScopeSpec(
         stage=IllustrationScopeStage.DESIGN,
-        scope_key=f"design:{entity_id}",
+        scope_key=scope_key,
         input_sha256=input_sha256,
         summary=summary,
         state=IllustrationScopeState.PENDING,
@@ -1403,7 +1454,10 @@ class IllustrationReference:
                             payload_for_validation = decode_wire_id_aliases(
                                 payload_for_validation, alias_to_canonical
                             )
-                validation = self._validate_response(scope, payload_for_validation, block_lookup)
+                if getattr(payload_for_validation, "contract_version", 1) != request.contract_version:
+                    validation = _ValidationResult(ok=False, repair_reason="неверная версия контракта ответа")
+                else:
+                    validation = self._validate_response(scope, payload_for_validation, block_lookup)
             except Exception as err:
                 call_error = err
 
@@ -1763,7 +1817,7 @@ class IllustrationReference:
         block_lookup: Mapping[str, tuple[int, int, DocumentBlock]],
     ) -> _ValidationResult:
         if scope.stage is IllustrationScopeStage.EXTRACT:
-            if not isinstance(payload, IllustrationExtractResponse):
+            if not isinstance(payload, (IllustrationExtractResponse, IllustrationExtractV2Response)):
                 return _ValidationResult(ok=False, repair_reason="ожидался ответ извлечения")
             return self._validate_extract(scope, payload, block_lookup)
         if scope.stage is IllustrationScopeStage.ALIAS:
@@ -1771,6 +1825,8 @@ class IllustrationReference:
                 return _ValidationResult(ok=False, repair_reason="ожидался ответ сверки имён")
             return self._validate_alias(scope, payload)
         if scope.stage is IllustrationScopeStage.DESIGN:
+            if isinstance(payload, IllustrationDesignV2Response):
+                return self._validate_card(scope, payload)
             if not isinstance(payload, IllustrationDesignResponse):
                 return _ValidationResult(ok=False, repair_reason="ожидался ответ черт образа")
             return self._validate_design(scope, payload)
@@ -1779,7 +1835,7 @@ class IllustrationReference:
     def _validate_extract(
         self,
         scope: IllustrationScope,
-        dto: IllustrationExtractResponse,
+        dto: IllustrationExtractResponse | IllustrationExtractV2Response,
         block_lookup: Mapping[str, tuple[int, int, DocumentBlock]],
     ) -> _ValidationResult:
         if not dto.complete:
@@ -1808,42 +1864,68 @@ class IllustrationReference:
                     ok=False,
                     repair_reason=f"дублируется mention_id {m.mention_id}",
                 )
-            if m.quote_block_id not in allowed_blocks or m.quote_block_id not in block_lookup:
+            block_id = m.evidence.block_id if isinstance(m, IllustrationMentionV2DTO) else m.quote_block_id
+            if block_id not in allowed_blocks or block_id not in block_lookup:
                 return _ValidationResult(
                     ok=False,
-                    repair_reason=f"упоминание {m.mention_id} ссылается на недопустимый блок {m.quote_block_id}",
+                    repair_reason=f"упоминание {m.mention_id} ссылается на недопустимый блок {block_id}",
                 )
-            sec_order, blk_order, blk = block_lookup[m.quote_block_id]
-            res = resolve_quote_anchor(
-                blk, m.quote, section_order=sec_order, block_order=blk_order
-            )
+            sec_order, blk_order, blk = block_lookup[block_id]
+            if isinstance(m, IllustrationMentionV2DTO):
+                res = resolve_text_evidence(blk, m.evidence, section_order=sec_order, block_order=blk_order)
+            else:
+                res = resolve_quote_anchor(blk, m.quote, section_order=sec_order, block_order=blk_order)
             if res.status == "ambiguous":
                 return _ValidationResult(
                     ok=False,
-                    repair_reason=f"цитата для {m.mention_id} повторяется в блоке {m.quote_block_id}; дай более длинную уникальную подстроку",
+                    repair_reason=f"цитата для {m.mention_id} повторяется в блоке {block_id}; дай более длинную уникальную подстроку",
                 )
             if res.status != "resolved" or res.anchor is None or res.position_key is None:
                 return _ValidationResult(
                     ok=False,
-                    repair_reason=f"цитата для {m.mention_id} не найдена в блоке {m.quote_block_id}",
+                    repair_reason=f"цитата для {m.mention_id} не найдена в блоке {block_id}",
                 )
             mention_ids.add(m.mention_id)
             mention_key = f"{scope.scope_key}::{m.mention_id}"
-            resolved_mentions.append(
-                {
-                    "mention_id": m.mention_id,
-                    "mention_key": mention_key,
-                    "name": m.name.strip(),
-                    "entity_kind": m.entity_kind,
-                    "alias_of_hint": (m.alias_of_hint.strip() or None) if m.alias_of_hint else None,
-                    "block_id": res.anchor.block_id,
-                    "char_start": res.anchor.start,
-                    "char_end": res.anchor.end,
-                    "quote": res.anchor.quote,
-                    "position_key": res.position_key,
-                }
-            )
+            mention = {
+                "mention_id": m.mention_id,
+                "mention_key": mention_key,
+                "name": m.name.strip(),
+                "entity_kind": m.entity_kind,
+                "alias_of_hint": (m.alias_of_hint.strip() or None) if m.alias_of_hint else None,
+                "block_id": res.anchor.block_id,
+                "char_start": res.anchor.start,
+                "char_end": res.anchor.end,
+                "quote": res.anchor.quote,
+                "position_key": res.known_at_position_key or res.position_key,
+            }
+            if isinstance(m, IllustrationMentionV2DTO):
+                if not _contains_entity_name(m.evidence.evidence_text, (m.name,)):
+                    return _ValidationResult(ok=False, repair_reason=f"название {m.mention_id} должно быть в опорном фрагменте")
+                mention["occurrence_key"] = occurrence_key(res.anchor, m.entity_kind)
+                if m.form is not None:
+                    form_block = m.form.evidence.block_id
+                    if form_block not in allowed_blocks or form_block not in block_lookup:
+                        return _ValidationResult(ok=False, repair_reason=f"недопустимый блок облика {form_block}")
+                    section, order, block = block_lookup[form_block]
+                    proof = resolve_text_evidence(block, m.form.evidence, section_order=section, block_order=order)
+                    if proof.anchor is None or proof.known_at_position_key is None:
+                        return _ValidationResult(ok=False, repair_reason=f"не найдена опора облика {m.mention_id}")
+                    form_class = m.form.form_class_en.strip()
+                    if not form_class or has_cyrillic(form_class):
+                        return _ValidationResult(ok=False, repair_reason="для облика нужен общий класс на английском")
+                    form_identity = "human" if m.form.family == "human" else normalize_name_token(form_class)
+                    mention["form"] = {
+                        "form_key": canonical_sha((m.form.family, form_identity))[:16],
+                        "family": m.form.family,
+                        "form_class_en": form_class,
+                        "age_band": m.form.age_band,
+                        "known_at_position_key": max(mention["position_key"], proof.known_at_position_key),
+                        "source": asdict(proof.anchor),
+                    }
+            resolved_mentions.append(mention)
 
+        forms_by_mention_id = {m["mention_id"]: m["form"] for m in resolved_mentions if "form" in m}
         resolved_facts: list[dict[str, Any]] = []
         fact_ids: set[str] = set()
         for f in dto.facts:
@@ -1860,24 +1942,26 @@ class IllustrationReference:
                         f"{f.subject_mention_id}; укажи mention_id из массива mentions этого же ответа"
                     ),
                 )
-            if f.quote_block_id not in allowed_blocks or f.quote_block_id not in block_lookup:
+            block_id = f.evidence.block_id if isinstance(f, IllustrationFactV2DTO) else f.quote_block_id
+            if block_id not in allowed_blocks or block_id not in block_lookup:
                 return _ValidationResult(
                     ok=False,
-                    repair_reason=f"факт {f.fact_id} ссылается на недопустимый блок {f.quote_block_id}",
+                    repair_reason=f"факт {f.fact_id} ссылается на недопустимый блок {block_id}",
                 )
-            sec_order, blk_order, blk = block_lookup[f.quote_block_id]
-            res = resolve_quote_anchor(
-                blk, f.quote, section_order=sec_order, block_order=blk_order
-            )
+            sec_order, blk_order, blk = block_lookup[block_id]
+            if isinstance(f, IllustrationFactV2DTO):
+                res = resolve_text_evidence(blk, f.evidence, section_order=sec_order, block_order=blk_order)
+            else:
+                res = resolve_quote_anchor(blk, f.quote, section_order=sec_order, block_order=blk_order)
             if res.status == "ambiguous":
                 return _ValidationResult(
                     ok=False,
-                    repair_reason=f"цитата факта {f.fact_id} повторяется в блоке {f.quote_block_id}; дай более длинную уникальную подстроку",
+                    repair_reason=f"цитата факта {f.fact_id} повторяется в блоке {block_id}; дай более длинную уникальную подстроку",
                 )
             if res.status != "resolved" or res.anchor is None or res.position_key is None:
                 return _ValidationResult(
                     ok=False,
-                    repair_reason=f"цитата факта {f.fact_id} не найдена в блоке {f.quote_block_id}",
+                    repair_reason=f"цитата факта {f.fact_id} не найдена в блоке {block_id}",
                 )
             if has_cyrillic(f.description_en):
                 return _ValidationResult(
@@ -1886,19 +1970,17 @@ class IllustrationReference:
                 )
             fact_ids.add(f.fact_id)
             fact_key = f"{scope.scope_key}::{f.fact_id}"
-            is_back_applicable = (
-                f.temporal_scope == "permanent"
-                and f.back_applicable
-                and not f.reveals_future_spoiler
-            )
+            back_applicable = not isinstance(f, IllustrationFactV2DTO) and f.back_applicable
+            future_spoiler = not isinstance(f, IllustrationFactV2DTO) and f.reveals_future_spoiler
+            is_back_applicable = f.temporal_scope == "permanent" and back_applicable and not future_spoiler
             resolved_facts.append(
                 {
                     "fact_id": fact_key,
                     "local_fact_id": f.fact_id,
                     "subject_mention_key": f"{scope.scope_key}::{f.subject_mention_id}",
                     "temporal_scope": f.temporal_scope,
-                    "back_applicable": f.back_applicable,
-                    "reveals_future_spoiler": f.reveals_future_spoiler,
+                    "back_applicable": back_applicable,
+                    "reveals_future_spoiler": future_spoiler,
                     "is_back_applicable": is_back_applicable,
                     "description_ru": f.description_ru.strip(),
                     "description_en": f.description_en.strip(),
@@ -1906,14 +1988,19 @@ class IllustrationReference:
                     "char_start": res.anchor.start,
                     "char_end": res.anchor.end,
                     "quote": res.anchor.quote,
-                    "position_key": res.position_key,
+                    "position_key": res.known_at_position_key or res.position_key,
                 }
             )
+            if isinstance(f, IllustrationFactV2DTO):
+                resolved_facts[-1].update(
+                    slots=list(f.slots), operation=f.operation, known_at_position_key=res.known_at_position_key,
+                    form_key=forms_by_mention_id.get(f.subject_mention_id, {}).get("form_key"),
+                )
 
         return _ValidationResult(
             ok=True,
             payload={
-                "schema_version": 1,
+                "schema_version": dto.contract_version,
                 "covered_source_unit_ids": sorted(covered_units),
                 "mentions": resolved_mentions,
                 "facts": resolved_facts,
@@ -1963,6 +2050,62 @@ class IllustrationReference:
             ok=True,
             payload={"schema_version": 1, "decisions": decisions},
         )
+
+    def _validate_card(self, scope: IllustrationScope, dto: IllustrationDesignV2Response) -> _ValidationResult:
+        request = scope.summary["request_input"]
+        if dto.form_key != request["form_key"]:
+            return _ValidationResult(ok=False, repair_reason="повтори form_key из запроса")
+        facts = {fact["fact_id"]: fact for fact in request["facts"]}
+        reserved_slots = {slot for fact in facts.values() for slot in fact["slots"]}
+        required_facts = {
+            fact_id for fact_id, fact in facts.items()
+            if fact["operation"] == "set" and fact.get("description_en")
+        }
+        seen_facts: set[str] = set()
+        seen_slots: set[str] = set()
+        names = scope.summary["entity_names"]
+        for part in dto.parts:
+            description = part.description_en.strip()
+            if (not description or has_cyrillic(description) or _contains_entity_name(description, names)
+                    or _contains_entity_name(part.assumption_ru or "", names)):
+                return _ValidationResult(ok=False, repair_reason="используй визуальное описание на английском без имён")
+            if find_monochrome_color_word(description, allowed_names=(), strict_palette=False):
+                return _ValidationResult(ok=False, repair_reason="описывай светлоту, контраст и фактуру без названий цветов")
+            if seen_slots.intersection(part.slots):
+                return _ValidationResult(ok=False, repair_reason="части карточки пересекаются по слотам")
+            seen_slots.update(part.slots)
+            if part.origin == "design_assumption":
+                if reserved_slots.intersection(part.slots):
+                    return _ValidationResult(ok=False, repair_reason="допущение занимает слот подтверждённого факта")
+            else:
+                for fact_id in part.fact_ids:
+                    if fact_id not in required_facts or set(facts[fact_id]["slots"]) != set(part.slots):
+                        return _ValidationResult(ok=False, repair_reason="источник части должен подтверждать те же слоты")
+                    original = facts[fact_id]["description_en"]
+                    needs_palette_rewrite = find_monochrome_color_word(original, allowed_names=(), strict_palette=False)
+                    if not needs_palette_rewrite and description != original:
+                        return _ValidationResult(ok=False, repair_reason="копируй монохромное описание факта дословно")
+                    seen_facts.add(fact_id)
+        if not required_facts <= seen_facts:
+            return _ValidationResult(ok=False, repair_reason="включи все переданные описания исходных фактов")
+        parts = sorted(dto.parts, key=lambda part: min(_VISUAL_SLOT_ORDER.index(slot) for slot in part.slots))
+        anchor = ", ".join(part.description_en.strip() for part in parts)
+        if anchor and anchor[-1] not in ".!?":
+            anchor += "."
+        if not anchor or len(anchor) > 600:
+            return _ValidationResult(ok=False, repair_reason="полный якорь должен занимать от 1 до 600 символов")
+        fact_aliases = scope.summary["fact_aliases"]
+        return _ValidationResult(ok=True, payload={
+            "schema_version": 2, "entity_id": scope.summary["entity_id"], "form_key": dto.form_key,
+            "family": request["family"], "age_band": request["age_band"], "form_class_en": request["form_class_en"],
+            "design_cutoff_position_key": scope.summary["design_cutoff_position_key"],
+            "parts": [
+                asdict(replace(part, description_en=part.description_en.strip(),
+                               fact_ids=tuple(fact_aliases[fact_id] for fact_id in part.fact_ids)))
+                for part in parts
+            ],
+            "visual_anchor_en": anchor,
+        })
 
     def _validate_design(
         self,
@@ -2412,6 +2555,8 @@ class IllustrationReference:
         if not extract_leaves or any(s.state is not IllustrationScopeState.ACCEPTED for s in extract_leaves):
             return False
 
+        anchored = revision.settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+
         # Collect all extracted mentions and facts deterministically.
         mentions: list[dict[str, Any]] = []
         facts: list[dict[str, Any]] = []
@@ -2692,6 +2837,12 @@ class IllustrationReference:
                 "mention_count": len(members),
                 "first_position_key": str(first["position_key"]),
             }
+            if anchored:
+                occurrences = canonical_occurrences(members)
+                entity_payload.update(
+                    schema_version=2, occurrences=occurrences, mention_count=len(occurrences),
+                    forms=[m["form"] for m in members if "form" in m],
+                )
             if glossary_translation_ru:
                 entity_payload["glossary_translation_ru"] = glossary_translation_ru
             if alias_translations_ru:
@@ -2731,6 +2882,11 @@ class IllustrationReference:
                 "quote": str(f["quote"]),
                 "position_key": str(f["position_key"]),
             }
+            if anchored:
+                fact_payload.update(
+                    schema_version=2, slots=f["slots"], operation=f["operation"], form_key=f["form_key"],
+                    known_at_position_key=f["known_at_position_key"],
+                )
             facts_by_entity[eid].append(fact_payload)
             fact_items.append(
                 RegistryItem(
@@ -2752,20 +2908,25 @@ class IllustrationReference:
 
         # Stage 3: DESIGN for significant entities (recurring, multi-fact, permanent fact, or in glossary)
         design_scopes = [s for s in all_scopes if s.stage is IllustrationScopeStage.DESIGN]
-        design_entities = [
-            e
-            for e in entities
-            if closed_traits_for_kind(str(e["entity_kind"]))
-            and (
-                int(e["mention_count"]) >= 2
-                or len(facts_by_entity.get(str(e["entity_id"]), ())) >= 2
-                or any(
-                    str(f.get("temporal_scope", "")) == "permanent"
-                    for f in facts_by_entity.get(str(e["entity_id"]), ())
+        if anchored:
+            design_entities = [
+                e for e in entities if e["entity_kind"] == "person" and e["mention_count"] >= 2
+            ]
+        else:
+            design_entities = [
+                e
+                for e in entities
+                if closed_traits_for_kind(str(e["entity_kind"]))
+                and (
+                    int(e["mention_count"]) >= 2
+                    or len(facts_by_entity.get(str(e["entity_id"]), ())) >= 2
+                    or any(
+                        str(f.get("temporal_scope", "")) == "permanent"
+                        for f in facts_by_entity.get(str(e["entity_id"]), ())
+                    )
+                    or glossary_key(str(e.get("canonical_name") or "")) in approved_glossary_keys_frozen
                 )
-                or glossary_key(str(e.get("canonical_name") or "")) in approved_glossary_keys_frozen
-            )
-        ]
+            ]
         if design_entities and not design_scopes:
             policy = revision.settings.policy
             sizer = self._runtime.sizer_for(revision, LLMCallStage.ILLUSTRATION_REFERENCE)
@@ -2774,6 +2935,13 @@ class IllustrationReference:
             for ent in sorted(design_entities, key=lambda e: str(e["entity_id"])):
                 eid = str(ent["entity_id"])
                 ent_facts = facts_by_entity.get(eid, ())
+                if anchored:
+                    for cutoff, request_input, fact_aliases in _card_inputs(ent, ent_facts, revision.settings.style):
+                        design_specs.append(_build_design_scope_spec(
+                            entity=ent, request_input=request_input, revision=revision,
+                            route_id=route_id, design_cutoff=cutoff, fact_aliases=fact_aliases,
+                        ))
+                    continue
                 design_glossary: dict[str, str] = {}
                 if glossary_ru_by_key:
                     allowed_keys: set[str] = set()
@@ -2827,20 +2995,18 @@ class IllustrationReference:
                     revision=revision,
                     route_id=route_id,
                 )
-                reusable = tx.illustrations.find_reusable_scope(
-                    generation.book_id,
-                    stage=IllustrationScopeStage.DESIGN,
-                    input_sha256=draft.input_sha256,
-                )
-                if reusable is not None:
-                    draft = _build_design_scope_spec(
-                        entity=ent,
-                        request_input=req_in,
-                        revision=revision,
-                        route_id=route_id,
-                        reusable=reusable,
-                    )
                 design_specs.append(draft)
+
+            for index, draft in enumerate(design_specs):
+                reusable = tx.illustrations.find_reusable_scope(
+                    generation.book_id, stage=IllustrationScopeStage.DESIGN, input_sha256=draft.input_sha256,
+                )
+                if reusable is not None and reusable.payload is not None and reusable.output_sha256 is not None:
+                    design_specs[index] = replace(
+                        draft, state=IllustrationScopeState.ACCEPTED, payload=reusable.payload,
+                        output_sha256=reusable.output_sha256,
+                        summary={**draft.summary, "reused_from_scope_id": reusable.id},
+                    )
 
             created = tx.illustrations.upsert_scopes(generation.id, design_specs)
             dispatched = False
@@ -2867,6 +3033,13 @@ class IllustrationReference:
         for s in sorted(design_scopes, key=lambda sc: sc.scope_key):
             payload = s.payload or {}
             eid = str(payload.get("entity_id", ""))
+            if anchored:
+                design_items.append(RegistryItem(
+                    generation_id=generation.id, kind=IllustrationRegistryKind.DESIGN,
+                    item_key=s.scope_key, entity_id=eid, position_key=str(payload["design_cutoff_position_key"]),
+                    is_back_applicable=False, payload_sha256=canonical_sha(thaw(payload)), payload=payload,
+                ))
+                continue
             for trait_obj in payload.get("traits", ()):
                 trait_name = str(trait_obj["trait"])
                 item_key = f"{eid}:{trait_name}"
@@ -2915,7 +3088,7 @@ class IllustrationReference:
                 break
 
         registry_sha256 = canonical_sha(
-            {"kind": "illustration_registry_v1", "items": ordered_hashes}
+            {"kind": "illustration_registry_v2" if anchored else "illustration_registry_v1", "items": ordered_hashes}
         )
         sealed_gen = tx.illustrations.seal_registry(
             generation.book_id, generation.id, registry_sha256=registry_sha256
