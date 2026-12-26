@@ -206,6 +206,18 @@ def find_monochrome_color_word(
     return match.group(0) if match is not None else None
 
 
+def monochrome_fact_description(text: str) -> str:
+    """Omit unsupported hues while preserving the original fact and object names."""
+    if not find_monochrome_color_word(text):
+        return text
+    parts = re.split(f"({_MONOCHROME_OBJECT_PHRASES_RE.pattern})", text, flags=re.IGNORECASE)
+    rendered = "".join(
+        part if index % 2 else _MONOCHROME_CHROMATIC_EN_RE.sub("", part)
+        for index, part in enumerate(parts)
+    )
+    return " ".join(rendered.split())
+
+
 def _clause_tokens(text: str) -> list[str]:
     return [
         tok
@@ -398,6 +410,8 @@ def compose_monochrome_prompt(
     scene_composition_en: str,
     appearances: Sequence[IllustrationAppearance | Mapping[str, Any]],
     style_profile: str = ILLUSTRATION_STYLE_MONOCHROME_INK,
+    *,
+    verbatim_appearances: bool = False,
 ) -> str:
     """Deterministically compose the final English monochrome ink prompt.
 
@@ -420,7 +434,7 @@ def compose_monochrome_prompt(
         )
 
     appearance_lines: list[str] = []
-    for item in appearances:
+    for index, item in enumerate(appearances, start=1):
         if isinstance(item, IllustrationAppearance):
             raw_name = item.name_en if item.name_en is not None else item.name_ru
             desc_en = item.description_en
@@ -428,6 +442,13 @@ def compose_monochrome_prompt(
             raw_name = item.get("name_en") or item.get("name_ru", "")
             desc_en = str(item.get("description_en", "")).strip()
         name = str(raw_name).strip()
+        if verbatim_appearances:
+            if not desc_en.strip():
+                raise IllustrationValidationError(
+                    IllustrationReasonCode.MODEL_OUTPUT_INVALID, "пустое обязательное описание",
+                )
+            appearance_lines.append(f"Subject {index}: {desc_en}")
+            continue
         desc_clean = " ".join(desc_en.split()).strip()
         if not desc_clean:
             raise IllustrationValidationError(
@@ -457,7 +478,8 @@ def compose_monochrome_prompt(
 
     parts = [comp]
     if appearance_lines:
-        parts.append("Visual details: " + "; ".join(appearance_lines) + ".")
+        details = " ".join(appearance_lines) if verbatim_appearances else "; ".join(appearance_lines) + "."
+        parts.append("Visual details: " + details)
     parts.append(f"Style: {MONOCHROME_INK_DIRECTIVE}.")
     return " ".join(parts)
 
@@ -526,6 +548,7 @@ def validate_moment(
     scene_end_block_id: str,
     registry: Mapping[str, Mapping[str, Any]],
     event_position_key: str,
+    anchored_appearances: bool = False,
 ) -> ValidatedMoment:
     """Strictly validate an assembled chapter moment before atomic acceptance (`P3.T2`)."""
     parsed = moment if isinstance(moment, ValidatedMoment) else ValidatedMoment.from_dict(moment)
@@ -621,7 +644,11 @@ def validate_moment(
                 IllustrationReasonCode.MODEL_OUTPUT_INVALID,
                 f"у образа {app.entity_id} отсутствует description_en",
             )
-        if not _appearance_reflected_in_prompt(desc_clean, prompt_lower):
+        reflected = (
+            app.description_en in parsed.prompt_en if anchored_appearances
+            else _appearance_reflected_in_prompt(desc_clean, prompt_lower)
+        )
+        if not reflected:
             raise IllustrationValidationError(
                 IllustrationReasonCode.MODEL_OUTPUT_INVALID,
                 f"prompt_en не содержит текстовое описание образа {app.entity_id} (одних ID недостаточно)",
@@ -634,7 +661,7 @@ def validate_moment(
                     f"неизвестный fact_id {fid} в образе {app.entity_id}",
                 )
             fpos = str(fact.get("position_key", ""))
-            is_back = bool(fact.get("is_back_applicable", False))
+            is_back = not anchored_appearances and bool(fact.get("is_back_applicable", False))
             if fpos > event_position_key and not is_back:
                 raise IllustrationValidationError(
                     IllustrationReasonCode.MODEL_OUTPUT_INVALID,

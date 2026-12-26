@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from uuid import uuid4
 
 from linguary.application.context_builder import source_text_for_model, textual_blocks
+from linguary.application.illustration_anchors import occurrence_key, resolve_text_evidence
 from linguary.application.illustration_context import (
     IllustrationContext,
     _collect_book_glossary_terms_ru,
@@ -25,7 +26,9 @@ from linguary.application.illustration_context import (
     resolve_quote_anchor,
 )
 from linguary.application.illustration_dto import (
+    IllustrationCandidateEventV2DTO,
     IllustrationCandidatesResponse,
+    IllustrationCandidatesV2Response,
     IllustrationSelectionResponse,
 )
 from linguary.application.illustration_reference import (
@@ -63,6 +66,7 @@ from linguary.domain import (
 from linguary.domain.book_conditions import thaw
 from linguary.domain.content_plan import canonical_sha
 from linguary.domain.illustrations import (
+    ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
     IllustrationAttemptState,
     IllustrationError,
     IllustrationGeneration,
@@ -269,6 +273,7 @@ class SelectedMomentCard:
     location_names: tuple[str, ...]
     scene_start_block_id: str
     scene_end_block_id: str
+    participant_occurrence_keys: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -287,6 +292,8 @@ class SelectedMomentCard:
             "location_names": list(self.location_names),
             "scene_start_block_id": self.scene_start_block_id,
             "scene_end_block_id": self.scene_end_block_id,
+            **({"participant_occurrence_keys": list(self.participant_occurrence_keys)}
+               if self.participant_occurrence_keys else {}),
         }
 
     @classmethod
@@ -311,6 +318,7 @@ class SelectedMomentCard:
             location_names=tuple(str(n) for n in raw.get("location_names", ())),
             scene_start_block_id=str(raw.get("scene_start_block_id", "")),
             scene_end_block_id=str(raw.get("scene_end_block_id", "")),
+            participant_occurrence_keys=tuple(raw.get("participant_occurrence_keys", ())),
         )
 
 
@@ -453,24 +461,7 @@ def enforce_intra_chapter_diversity(
                 )
                 for existing in accepted
             ):
-                promoted = SelectedMomentCard(
-                    candidate_id=runner_up.candidate_id,
-                    section_id=runner_up.section_id,
-                    scene_id=runner_up.scene_id,
-                    title_ru=runner_up.title_ru,
-                    event_ru=runner_up.event_ru,
-                    significance_ru=runner_up.significance_ru,
-                    reason_ru=runner_up.significance_ru,
-                    event_kind=runner_up.event_kind,
-                    event_position_key=runner_up.event_position_key,
-                    anchors=runner_up.anchors,
-                    insert_after_block_id=runner_up.insert_after_block_id,
-                    participant_names=runner_up.participant_names,
-                    location_names=runner_up.location_names,
-                    scene_start_block_id=runner_up.scene_start_block_id,
-                    scene_end_block_id=runner_up.scene_end_block_id,
-                )
-                replacement = promoted
+                replacement = replace(runner_up, reason_ru=runner_up.significance_ru)
                 available_shortlist.pop(idx)
                 break
         if replacement is not None:
@@ -616,6 +607,7 @@ def _build_candidate_scope_spec(
     known_locations: Sequence[str] = (),
     known_entity_aliases: Mapping[str, Sequence[str]] | None = None,
     glossary_terms_ru: Mapping[str, str] | None = None,
+    registry_sha256: str | None = None,
     reusable: IllustrationScope | None = None,
 ) -> IllustrationScopeSpec:
     policy = revision.settings.policy
@@ -658,12 +650,14 @@ def _build_candidate_scope_spec(
             "route_id": route_id,
             "style": revision.settings.style,
             "policy": policy.to_payload(),
+            **({"registry_sha256": registry_sha256} if registry_sha256 is not None else {}),
         }
     )
     summary = {
         "depth": depth,
         "is_composite": len(blocks_chunk) > 1,
         "scene_id": str(scene_meta["scene_id"]),
+        **({"registry_sha256": registry_sha256} if registry_sha256 is not None else {}),
         "scene_start_block_id": str(scene_meta["scene_start_block_id"]),
         "scene_end_block_id": str(scene_meta["scene_end_block_id"]),
         "expected_source_unit_ids": expected_unit_ids,
@@ -893,6 +887,9 @@ class IllustrationSelection:
             return (), False
 
         policy = revision.settings.policy
+        registry_sha256 = (
+            generation.registry_sha256 if policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY else None
+        )
         sizer = self._runtime.sizer_for(revision, LLMCallStage.ILLUSTRATION_CHAPTER)
         route_id = self._runtime.route_id()
         preloaded_entities = _load_entity_payloads(tx, generation.id)
@@ -1025,6 +1022,7 @@ class IllustrationSelection:
                     known_locations=chunk_known_locs,
                     known_entity_aliases=chunk_known_aliases,
                     glossary_terms_ru=bounded_glossary_terms_ru,
+                    registry_sha256=registry_sha256,
                 )
                 reusable = tx.illustrations.find_reusable_scope(
                     generation.book_id,
@@ -1046,6 +1044,7 @@ class IllustrationSelection:
                         known_locations=chunk_known_locs,
                         known_entity_aliases=chunk_known_aliases,
                         glossary_terms_ru=bounded_glossary_terms_ru,
+                        registry_sha256=registry_sha256,
                         reusable=reusable,
                     )
                 specs.append(draft)
@@ -1121,6 +1120,7 @@ class IllustrationSelection:
         repairs_used = 0
         activation_calls_used = 0
         first_call = True
+        entities: list[dict[str, Any]] = []
         notify_after = False
 
         while True:
@@ -1249,6 +1249,9 @@ class IllustrationSelection:
                     )
 
                 block_lookup = self._load_section_blocks(tx, book_id, section_id, snapshot)
+                if (first_call and scope.stage is IllustrationScopeStage.CANDIDATES
+                        and policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY):
+                    entities = _load_entity_payloads(tx, generation_id)
                 gen_number = gen.generation_number
                 assigned_model = revision.settings.model_prompts
 
@@ -1358,7 +1361,10 @@ class IllustrationSelection:
                             alias_to_canonical,
                             single_scene_id=single_scene_id,
                         )
-                validation = self._validate_response(scope, payload_for_validation, block_lookup)
+                if getattr(payload_for_validation, "contract_version", 1) != request.contract_version:
+                    validation = _ValidationOutcome(ok=False, repair_reason="неверная версия контракта")
+                else:
+                    validation = self._validate_response(scope, payload_for_validation, block_lookup, entities)
             except Exception as err:
                 call_error = err
 
@@ -1676,11 +1682,12 @@ class IllustrationSelection:
         scope: IllustrationScope,
         payload: Any,
         block_lookup: Mapping[str, tuple[int, int, DocumentBlock]],
+        entities: Sequence[Mapping[str, Any]] = (),
     ) -> _ValidationOutcome:
         if scope.stage is IllustrationScopeStage.CANDIDATES:
-            if not isinstance(payload, IllustrationCandidatesResponse):
+            if not isinstance(payload, (IllustrationCandidatesResponse, IllustrationCandidatesV2Response)):
                 return _ValidationOutcome(ok=False, repair_reason="ожидался ответ кандидатов")
-            return self._validate_candidates(scope, payload, block_lookup)
+            return self._validate_candidates(scope, payload, block_lookup, entities)
         if scope.stage is IllustrationScopeStage.SELECTION:
             if not isinstance(payload, IllustrationSelectionResponse):
                 return _ValidationOutcome(ok=False, repair_reason="ожидался ответ отбора")
@@ -1690,8 +1697,9 @@ class IllustrationSelection:
     def _validate_candidates(
         self,
         scope: IllustrationScope,
-        dto: IllustrationCandidatesResponse,
+        dto: IllustrationCandidatesResponse | IllustrationCandidatesV2Response,
         block_lookup: Mapping[str, tuple[int, int, DocumentBlock]],
+        entities: Sequence[Mapping[str, Any]] = (),
     ) -> _ValidationOutcome:
         if not dto.complete:
             return _ValidationOutcome(ok=False, request_split=True)
@@ -1744,7 +1752,7 @@ class IllustrationSelection:
             return _ValidationOutcome(
                 ok=True,
                 payload={
-                    "schema_version": 1,
+                    "schema_version": dto.contract_version,
                     "scene_id": expected_scene_id,
                     "cards": [],
                     "zero_reason_ru": reason,
@@ -1761,6 +1769,13 @@ class IllustrationSelection:
         cards: list[dict[str, Any]] = []
         seen_local_ids: set[str] = set()
 
+        occurrences_by_block: dict[str, list[Mapping[str, Any]]] = {}
+        for entity in entities:
+            if entity["entity_kind"] == "person":
+                for occ in entity.get("occurrences", ()):
+                    if occ["block_id"] in allowed_blocks:
+                        occurrences_by_block.setdefault(occ["block_id"], []).append(occ)
+
         for ev in dto.events:
             if ev.event_id in seen_local_ids:
                 return _ValidationOutcome(
@@ -1771,23 +1786,30 @@ class IllustrationSelection:
                     ok=False,
                     repair_reason=f"для события {ev.event_id} требуется непустое significance_ru",
                 )
-            if not ev.quote_anchors:
+            anchored = isinstance(ev, IllustrationCandidateEventV2DTO)
+            quotes = (ev.action,) if anchored else ev.quote_anchors
+            if not quotes:
                 return _ValidationOutcome(
                     ok=False,
                     repair_reason=f"для события {ev.event_id} требуется хотя бы одна цитатная опора",
                 )
 
             resolved_anchors: list[SelectedAnchor] = []
-            for qa in ev.quote_anchors:
+            for qa in quotes:
                 if qa.block_id not in allowed_blocks or qa.block_id not in block_lookup:
                     return _ValidationOutcome(
                         ok=False,
                         repair_reason=f"опора события {ev.event_id} ссылается на недопустимый блок {qa.block_id}",
                     )
                 sec_order, blk_order, blk = block_lookup[qa.block_id]
-                res = resolve_quote_anchor(
-                    blk, qa.quote, section_order=sec_order, block_order=blk_order
-                )
+                if anchored:
+                    res = resolve_text_evidence(
+                        blk, ev.action, section_order=sec_order, block_order=blk_order,
+                    )
+                else:
+                    res = resolve_quote_anchor(
+                        blk, qa.quote, section_order=sec_order, block_order=blk_order,
+                    )
                 if res.status == "ambiguous":
                     return _ValidationOutcome(
                         ok=False,
@@ -1807,6 +1829,45 @@ class IllustrationSelection:
                         position_key=res.position_key,
                     )
                 )
+
+            event_pos = max(a.position_key for a in resolved_anchors)
+            participant_names: dict[str, str] = {}
+            if anchored:
+                assert res.known_at_position_key is not None
+                event_pos = res.known_at_position_key
+                participants = []
+                for evidence in ev.participants:
+                    if evidence.block_id not in allowed_blocks or evidence.block_id not in block_lookup:
+                        return _ValidationOutcome(ok=False, repair_reason="недопустимый блок участника")
+                    sec_order, blk_order, blk = block_lookup[evidence.block_id]
+                    hit = resolve_text_evidence(
+                        blk, evidence, section_order=sec_order, block_order=blk_order,
+                    )
+                    if (
+                        hit.anchor is None
+                        or hit.known_at_position_key is None
+                        or hit.known_at_position_key > event_pos
+                    ):
+                        return _ValidationOutcome(ok=False, repair_reason="нужна точная опора участника до конца действия")
+                    participants.append(hit)
+                participants.sort(key=lambda hit: hit.position_key or "")
+                for hit in participants:
+                    assert hit.anchor is not None
+                    anchor = hit.anchor
+                    key = occurrence_key(anchor, "person")
+                    section_order, block_order, _ = block_lookup[anchor.block_id]
+                    containing = [
+                        occ for occ in occurrences_by_block.get(anchor.block_id, ())
+                        if occ["char_start"] <= anchor.start and anchor.end <= occ["char_end"]
+                        and format_position_key(section_order, block_order, occ["char_end"]) <= event_pos
+                    ]
+                    matches = [occ for occ in containing if occ["occurrence_key"] == key] or containing
+                    if len(matches) != 1:
+                        return _ValidationOutcome(
+                            ok=False, reason_code=IllustrationReasonCode.PARTICIPANT_UNRESOLVED.value,
+                            repair_reason="укажи точное упоминание участника, которое однозначно относится к персонажу",
+                        )
+                    participant_names.setdefault(matches[0]["occurrence_key"], anchor.quote)
 
             seen_local_ids.add(ev.event_id)
             insert_after_candidate = (
@@ -1828,7 +1889,6 @@ class IllustrationSelection:
                             "должен быть текстовым блоком этой сцены не раньше последней цитатной опоры"
                         ),
                     )
-            event_pos = max(a.position_key for a in resolved_anchors)
             cand_hash = canonical_sha(
                 {
                     "section_id": section_id,
@@ -1837,6 +1897,7 @@ class IllustrationSelection:
                     "title": ev.title_ru.strip(),
                     "event": ev.event_ru.strip(),
                     "anchors": [a.to_dict() for a in resolved_anchors],
+                    **({"participants": list(participant_names)} if anchored else {}),
                 }
             )[:12]
             card = SelectedMomentCard(
@@ -1851,7 +1912,11 @@ class IllustrationSelection:
                 event_position_key=event_pos,
                 anchors=tuple(resolved_anchors),
                 insert_after_block_id=insert_after_candidate,
-                participant_names=tuple(n.strip() for n in ev.participant_names if n.strip()),
+                participant_names=(
+                    tuple(participant_names.values()) if anchored
+                    else tuple(n.strip() for n in ev.participant_names if n.strip())
+                ),
+                participant_occurrence_keys=tuple(participant_names),
                 location_names=tuple(n.strip() for n in ev.location_names if n.strip()),
                 scene_start_block_id=scene_start,
                 scene_end_block_id=scene_end,
@@ -1861,7 +1926,7 @@ class IllustrationSelection:
         return _ValidationOutcome(
             ok=True,
             payload={
-                "schema_version": 1,
+                "schema_version": dto.contract_version,
                 "scene_id": expected_scene_id,
                 "cards": cards,
                 "zero_reason_ru": None,
@@ -2099,25 +2164,7 @@ class IllustrationSelection:
             for cid in sel_ids:
                 card = by_id[cid]
                 reason_ru = str(sel_reasons.get(cid) or card.significance_ru).strip()
-                next_cards.append(
-                    SelectedMomentCard(
-                        candidate_id=card.candidate_id,
-                        section_id=card.section_id,
-                        scene_id=card.scene_id,
-                        title_ru=card.title_ru,
-                        event_ru=card.event_ru,
-                        significance_ru=card.significance_ru,
-                        reason_ru=reason_ru,
-                        event_kind=card.event_kind,
-                        event_position_key=card.event_position_key,
-                        anchors=card.anchors,
-                        insert_after_block_id=card.insert_after_block_id,
-                        participant_names=card.participant_names,
-                        location_names=card.location_names,
-                        scene_start_block_id=card.scene_start_block_id,
-                        scene_end_block_id=card.scene_end_block_id,
-                    )
-                )
+                next_cards.append(replace(card, reason_ru=reason_ru))
             for card in group_cards:
                 if card.candidate_id not in sel_set:
                     round_losers.append(card)
@@ -2404,7 +2451,9 @@ class IllustrationSelection:
         selected: SelectedMoments,
     ) -> None:
         payload = {
-            "schema_version": 1,
+            "schema_version": (
+                2 if revision.settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY else 1
+            ),
             "section_id": selected.section_id,
             "winners": [w.to_dict() for w in selected.winners],
             "shortlist": [s.to_dict() for s in selected.shortlist],
@@ -2495,6 +2544,7 @@ class IllustrationSelection:
                     known_locations=known_locations,
                     known_entity_aliases=known_entity_aliases,
                     glossary_terms_ru=glossary_terms_ru,
+                    registry_sha256=scope.summary.get("registry_sha256"),
                 )
                 for idx, half in enumerate((blocks[:mid], blocks[mid:]))
             ]

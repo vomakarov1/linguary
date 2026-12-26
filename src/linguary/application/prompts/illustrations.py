@@ -66,7 +66,7 @@ _STAGE_INSTRUCTIONS: Mapping[IllustrationScopeStage, str] = {
     ),
 }
 
-_V2_REFERENCE_INSTRUCTIONS: Mapping[IllustrationScopeStage, str] = {
+_V2_STAGE_INSTRUCTIONS: Mapping[IllustrationScopeStage, str] = {
     IllustrationScopeStage.EXTRACT: (
         "Извлеки визуальные упоминания персонажей и мест и подтверждённые ими факты. "
         "Используй только переданные блоки. У каждого evidence укажи block_id, дословную уникальную "
@@ -76,9 +76,24 @@ _V2_REFERENCE_INSTRUCTIONS: Mapping[IllustrationScopeStage, str] = {
         "Для подтверждённых обликов укажи отдельное evidence, family, общий класс формы без имени "
         "и явно известный age_band; при отсутствии доказательства верни form=null. "
         "Каждый факт ссылается на mention_id из ответа. Описывай только внешность без имён и сюжета. "
+        "Пиши description_en компактно и монохромно: сохраняй форму, фактуру и явно названную "
+        "светлоту, опускай оттенки. Доказательные цитаты копируй дословно. "
         "Укажи operation=clear для явно отсутствующей детали и перечисли затронутые slots. "
         "Одежда, закрывающая верх и низ, занимает пару upper, lower. "
         "При complete=true перечисли все source_unit_id, включая блоки без фактов."
+    ),
+    IllustrationScopeStage.CANDIDATES: (
+        "Выбери зрительно выразительные действия из blocks. Укажи action и всех видимых participants "
+        "как точные опоры: block_id, дословная уникальная quote, минимальный evidence_text в ней и "
+        "номер вхождения evidence_occurrence (с 1). Для участника приведи его обозначение из текста "
+        "не позже конца действия. Верни scene_id, не более max_candidates событий, при complete=true "
+        "перечисли все source_unit_id, включая блоки без событий."
+    ),
+    IllustrationScopeStage.PROMPT: (
+        "Пиши по-английски только действие, расположение участников, место, ракурс и освещение "
+        "по переданному фрагменту. Называй участников по меткам Subject 1, Subject 2 и так далее. "
+        "Приложение добавит их готовые описания: не описывай и не меняй внешность, вид, возраст "
+        "или одежду участников, не добавляй других персонажей. Соблюдай монохромность без надписей."
     ),
     IllustrationScopeStage.DESIGN: (
         "Создай компактную визуальную карточку переданного облика и повтори form_key. "

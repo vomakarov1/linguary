@@ -27,9 +27,12 @@ from linguary.application.illustration_context import (
     pack_items_by_wire_budget,
     resolve_quote_anchor,
 )
+from linguary.application.illustration_chapter import IllustrationChapter
 from linguary.application.illustration_dto import (
     IllustrationAliasDecisionDTO,
     IllustrationAliasResponse,
+    IllustrationCandidateEventV2DTO,
+    IllustrationCandidatesV2Response,
     IllustrationDesignResponse,
     IllustrationDesignV2Response,
     IllustrationDesignTraitDTO,
@@ -40,6 +43,9 @@ from linguary.application.illustration_dto import (
     IllustrationFactV2DTO,
     IllustrationFormEvidenceDTO,
     IllustrationMentionV2DTO,
+    IllustrationPromptV2Response,
+    IllustrationSelectionReasonDTO,
+    IllustrationSelectionResponse,
     IllustrationVisualPartDTO,
     TextEvidenceDTO,
 )
@@ -358,12 +364,15 @@ def _seed_book_with_narrative(
     )
 
 
-def _create_and_plan(harness: _Harness) -> tuple[IllustrationReference, str]:
+def _create_and_plan(
+    harness: _Harness, *, chapter: IllustrationChapter | None = None,
+) -> tuple[IllustrationReference, str]:
     ref = IllustrationReference(
         harness.uow,
         source=harness.source,
         runtime=harness.runtime,
         sleep_fn=_noop_sleep,
+        plan_chapter_scopes=chapter.plan_chapter_scopes if chapter is not None else None,
     )
     with harness.uow.transaction() as tx:
         head = tx.illustrations.get_head(harness.book_id)
@@ -395,15 +404,19 @@ async def _noop_sleep(_seconds: float) -> None:
     return None
 
 
-async def _drain_ref_tasks(harness: _Harness, ref: IllustrationReference) -> int:
+async def _drain_ref_tasks(
+    harness: _Harness, ref: IllustrationReference, *, chapter: IllustrationChapter | None = None,
+) -> int:
+    handlers = {TaskType.PREPARE_ILLUSTRATION_REFERENCE: ref.run_task}
+    if chapter is not None:
+        handlers[TaskType.PREPARE_CHAPTER_ILLUSTRATIONS] = chapter.run_task
     ran = 0
     while True:
         with harness.uow.transaction() as tx:
             pending = [
                 t
                 for t in tx.tasks.list_for_book(harness.book_id)
-                if t.task_type is TaskType.PREPARE_ILLUSTRATION_REFERENCE
-                and t.status is TaskStatus.PENDING
+                if t.task_type in handlers and t.status is TaskStatus.PENDING
             ]
         if not pending:
             break
@@ -411,7 +424,7 @@ async def _drain_ref_tasks(harness: _Harness, ref: IllustrationReference) -> int
             with harness.uow.transaction() as tx:
                 running = task.start()
                 tx.tasks.save(running)
-            await ref.run_task(running)
+            await handlers[task.task_type](running)
             ran += 1
     return ran
 
@@ -3237,6 +3250,27 @@ async def test_v2_reference_counts_text_occurrences_and_designs_anonymous_forms(
                 IllustrationAliasDecisionDTO(pair["pair_id"], "same_entity", ())
                 for pair in data["pairs"]
             ))
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            block, = data["blocks"]
+            return IllustrationCandidatesV2Response(
+                data["scene_id"], (
+                    IllustrationCandidateEventV2DTO(
+                        "transform", "Превращение", "Мара стала кошкой", "Смена облика", "action",
+                        TextEvidenceDTO(block["block_id"], book_text, "Mara became a cat", 1),
+                        (TextEvidenceDTO(block["block_id"], book_text, "Mara", 6),),
+                        (), block["block_id"],
+                    ),
+                ), None, (block["source_unit_id"],), True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse(
+                (cid,), (IllustrationSelectionReasonDTO(cid, "Смена облика"),),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
+            return IllustrationPromptV2Response(
+                "Subject 1 lands on the floor", "In the foreground", "Indoors", "Low angle", "Soft shadows",
+            )
         assert req.kind is LLMResponseKind.ILLUSTRATION_DESIGN
         assert req.contract_version == 2
         assert "Mara" not in req.input_text and "The Keeper's Story" not in req.input_text
@@ -3272,8 +3306,9 @@ async def test_v2_reference_counts_text_occurrences_and_designs_anonymous_forms(
         tmp_path, sections_blocks=[("sec-1", "The Keeper's Story", [(block_id, book_text)])],
         handler=handler, policy=IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY),
     )
-    ref, generation_id = _create_and_plan(harness)
-    await _drain_ref_tasks(harness, ref)
+    chapter = IllustrationChapter(harness.uow, source=harness.source, runtime=harness.runtime)
+    ref, generation_id = _create_and_plan(harness, chapter=chapter)
+    await _drain_ref_tasks(harness, ref, chapter=chapter)
     with harness.uow.read_transaction() as tx:
         failed, = tx.illustrations.list_scopes(generation_id, state=IllustrationScopeState.FAILED)
         assert failed.stage is IllustrationScopeStage.DESIGN
@@ -3285,7 +3320,7 @@ async def test_v2_reference_counts_text_occurrences_and_designs_anonymous_forms(
     reject_cat_card = False
     service = IllustrationService(harness.uow, provider_ready_fn=lambda: True, source_snapshot_fn=harness.source.snapshot)
     await service.retry(harness.book_id, expected_revision=1, expected_generation_id=generation_id)
-    await _drain_ref_tasks(harness, ref)
+    await _drain_ref_tasks(harness, ref, chapter=chapter)
     assert [data["family"] for data in design_inputs].count("human") == 3
     extract_requests = [r for r in harness.client.requests if r.kind is LLMResponseKind.ILLUSTRATION_EXTRACT]
     assert len(extract_requests) == 2 and extract_requests[1].repair_turns
@@ -3313,6 +3348,11 @@ async def test_v2_reference_counts_text_occurrences_and_designs_anonymous_forms(
         late_fact = next(fact for fact in facts if fact.raw_payload()["description_en"] == "Pale hair")
         assert late_fact.position_key == format_position_key(0, 0, book_text.index("silver hair") + len("silver hair"))
         assert late_fact.raw_payload()["block_id"] == block_id
+        chapter_scope, = tx.illustrations.list_scopes(generation_id, stage=IllustrationScopeStage.CHAPTER)
+        assert chapter_scope.state is IllustrationScopeState.ACCEPTED and chapter_scope.payload is not None
+        moment, = chapter_scope.payload["moments"]
+        assert "Subject 1: Small feline silhouette." in moment["prompt_en"]
+        assert "Even facial contours" not in moment["prompt_en"] and "Pale hair" not in moment["prompt_en"]
 
 
 @pytest.mark.parametrize(

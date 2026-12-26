@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -19,6 +19,7 @@ from linguary.adapters.config import (
 )
 from linguary.adapters.db.engine import create_database_engine
 from linguary.adapters.db.unit_of_work import SqlAlchemyUnitOfWork
+from linguary.adapters.llm.payloads import parse_payload
 from linguary.adapters.validation import Py3LangidDetector
 from linguary.application.analysis_pass_cache import (
     decode_illustration_pass,
@@ -33,12 +34,16 @@ from linguary.application.illustration_chapter import (
 )
 from linguary.application.illustration_dto import (
     IllustrationCandidateEventDTO,
+    IllustrationCandidateEventV2DTO,
     IllustrationCandidatesResponse,
+    IllustrationCandidatesV2Response,
     IllustrationFactScopeResponse,
     IllustrationPromptResponse,
+    IllustrationPromptV2Response,
     IllustrationQuoteAnchorDTO,
     IllustrationSelectionReasonDTO,
     IllustrationSelectionResponse,
+    TextEvidenceDTO,
 )
 from linguary.application.illustration_selection import (
     SelectedAnchor,
@@ -88,6 +93,7 @@ from linguary.domain import (
 from linguary.domain.book_conditions import BookConditions
 from linguary.domain.content_plan import SourceAnchor, canonical_sha
 from linguary.domain.illustrations import (
+    ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
     TIMELESS_POSITION_KEY,
     IllustrationGenerationState,
     IllustrationPolicy,
@@ -99,6 +105,7 @@ from linguary.domain.illustrations import (
     RegistryItem,
     format_position_key,
 )
+from linguary.domain.llm_log import LLMCallStage
 from linguary.domain.name_translation import NameTranslationPolicy, NameTranslationStrategy
 
 
@@ -3532,3 +3539,211 @@ def test_build_illustration_registry_view_hides_alias_decision_and_keeps_raw_que
         }
 
 
+
+
+@pytest.mark.parametrize(
+    ("case", "failure"),
+    [
+        ("success", None),
+        ("participant_repaired", None),
+        ("unknown", "participant_unresolved"),
+        ("missing_card", "appearance_unresolved"),
+        ("budget", "atomic_input_too_large"),
+        ("repair_exhausted", "model_output_invalid"),
+    ],
+)
+async def test_v2_chapter_grounds_participants_and_renders_their_resolved_parts(
+    tmp_path: Path, case: str, failure: str | None,
+) -> None:
+    passages = (
+        "Mara the keeper crossed the hall with Ivo. Later, she had a scar.",
+        "Mara took off her hat and put on a red checked coat. Mara waved to Ivo.",
+        "Mara became a cat. Mara leapt.",
+        "Mara returned to her human form. Mara bowed.",
+    )
+    block_ids = [f"00000000-0000-4000-8000-{i:012d}" for i in range(len(passages))]
+    names = ("Mara the keeper", "Mara", "Mara", "Mara")
+    actions = ("Mara the keeper crossed the hall with Ivo", "Mara waved to Ivo", "Mara leapt", "Mara bowed")
+    human_pos = format_position_key(0, 0, len(names[0]))
+    cat_pos = format_position_key(2, 0, len("Mara became a cat"))
+    return_pos = format_position_key(3, 0, len("Mara returned to her human form"))
+    occurrences = []
+    for i, name in enumerate(names):
+        start = passages[i].rindex(name)
+        end = start + len(name)
+        occurrences.append({
+            "occurrence_key": canonical_sha((block_ids[i], start, end, "person")),
+            "block_id": block_ids[i], "char_start": start, "char_end": end,
+        })
+    entity = _entity_item("mara", "Mara")
+    entity_payload = {
+        **entity.raw_payload(), "schema_version": 2, "occurrences": occurrences,
+        "mention_count": len(occurrences),
+        "forms": [
+            {"form_key": "human", "family": "human", "age_band": "adult",
+             "form_class_en": "woman", "known_at_position_key": human_pos},
+            {"form_key": "cat", "family": "nonhuman", "age_band": None,
+             "form_class_en": "cat", "known_at_position_key": cat_pos},
+            {"form_key": "human", "family": "human", "age_band": "adult",
+             "form_class_en": "woman", "known_at_position_key": return_pos},
+        ],
+    }
+
+    ivo = _entity_item("ivo", "Ivo")
+    ivo_occurrences = []
+    for idx, text in enumerate(passages[:2]):
+        start = text.index("Ivo")
+        ivo_occurrences.append({
+            "occurrence_key": canonical_sha((block_ids[idx], start, start + 3, "person")),
+            "block_id": block_ids[idx], "char_start": start, "char_end": start + 3,
+        })
+    ivo_pos = format_position_key(0, 0, passages[0].index("Ivo") + 3)
+    ivo_payload = {
+        **ivo.raw_payload(), "schema_version": 2, "occurrences": ivo_occurrences,
+        "forms": [{"form_key": "human", "family": "human", "age_band": "adult",
+                   "form_class_en": "man", "known_at_position_key": ivo_pos}],
+    }
+
+    def card(form: str, parts: tuple[tuple[str, str], ...], cutoff: str, *, owner: str = "mara") -> RegistryItem:
+        payload = {
+            "schema_version": 2, "entity_id": owner, "form_key": form,
+            "family": "human" if form == "human" else "nonhuman",
+            "age_band": "adult" if form == "human" else None,
+            "design_cutoff_position_key": cutoff,
+            "visual_anchor_en": ", ".join(desc for _, desc in parts) + ".",
+            "parts": [
+                {"slots": [slot], "description_en": desc, "origin": "design_assumption",
+                 "fact_ids": [], "assumption_ru": "Нейтральное допущение"}
+                for slot, desc in parts
+            ],
+        }
+        return RegistryItem(
+            generation_id="placeholder", kind=IllustrationRegistryKind.DESIGN,
+            item_key=f"card:{owner}:{form}", entity_id=owner, position_key=cutoff,
+            is_back_applicable=False, payload_sha256=canonical_sha(payload), payload=payload,
+        )
+
+    def fact(
+        fact_id: str, block: int, evidence: str, slot: str, operation: str, description: str,
+        temporal_scope: str = "permanent",
+    ) -> RegistryItem:
+        pos = passages[block].index(evidence) + len(evidence)
+        item = _fact_item(
+            fact_id, "mara", section_order=block, char_start=pos,
+            temporal_scope=temporal_scope, back_applicable=True,
+            desc_ru="Деталь", desc_en=description,
+        )
+        payload = {
+            **item.raw_payload(), "schema_version": 2, "slots": [slot], "operation": operation,
+            "known_at_position_key": item.position_key, "form_key": "human",
+        }
+        return replace(item, payload=payload, payload_sha256=canonical_sha(payload))
+
+    def reply(req: LLMRequest[Any]) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            block, = data["blocks"]
+            quote = block["text"]
+            i = passages.index(quote)
+            unknown = case == "unknown" or (case == "participant_repaired" and not i and not req.repair_turns)
+            evidence = TextEvidenceDTO(block["block_id"], quote, "the hall" if unknown else "Mara", 2 if i else 1)
+            # Reverse response order to check binding follows the source range order.
+            participants = (TextEvidenceDTO(block["block_id"], quote, "Ivo", 1), evidence) if i < 2 else (evidence,)
+            return IllustrationCandidatesV2Response(
+                data["scene_id"], (
+                    IllustrationCandidateEventV2DTO(
+                        "ev", "Действие", "Будущий неожиданный поворот", "Ключевой кадр", "action",
+                        TextEvidenceDTO(block["block_id"], quote, actions[i], 1),
+                        participants, ("Future Observatory",), block["block_id"],
+                    ),
+                ), None, (block["source_unit_id"],), True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=(cid,),
+                selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Ключевой кадр"),),
+            )
+        assert req.kind is LLMResponseKind.ILLUSTRATION_PROMPT
+        if case == "repair_exhausted":
+            return IllustrationPromptV2Response("Subject 3 enters", "Centered", "Indoors", "Wide view", "Soft shadows")
+        if not req.repair_turns:
+            return IllustrationPromptV2Response("Subject 1 has long hair", "Centered", "Indoors", "Wide view", "Soft shadows")
+        return IllustrationPromptV2Response("Subject 1 moves", "Centered", "Indoors", "Wide view", "Soft shadows")
+
+    def handler(req: LLMRequest[Any], _n: int) -> Any:
+        return parse_payload(req.kind, json.dumps(asdict(reply(req))), contract_version=req.contract_version)
+
+    extra_facts = [
+        fact(slot, 0, "Mara", slot, "set", "A finely stippled surface with subtle tonal variation. " * 9)
+        for slot in ("silhouette", "hair", "upper", "lower", "footwear")
+    ] if case == "budget" else []
+    human_card = [] if case == "missing_card" else [
+        card("human", (("headwear", "Wide hat"), ("face", "Even facial contours")), human_pos),
+    ]
+    policy = IllustrationPolicy(
+        policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
+        max_request_bytes=4450 if case == "budget" else IllustrationPolicy().max_request_bytes,
+    )
+    harness = _seed_book_with_registry(
+        tmp_path, sections_spec=[
+            (f"sec-{i}", f"Chapter {i}", i, [(block_id, text)])
+            for i, (block_id, text) in enumerate(zip(block_ids, passages, strict=True))
+        ][:1 if failure else len(passages)],
+        registry_items_spec=[
+            replace(entity, payload=entity_payload, payload_sha256=canonical_sha(entity_payload)),
+            replace(ivo, payload=ivo_payload, payload_sha256=canonical_sha(ivo_payload)),
+            *human_card, *extra_facts,
+            card("cat", (("silhouette", "Small feline silhouette"),), cat_pos),
+            card("human", (("silhouette", "Broad silhouette"),), ivo_pos, owner="ivo"),
+            fact("scar", 0, "had a scar", "mark", "set", "Jagged scar"),
+            fact("hat-off", 1, "took off her hat", "headwear", "clear", "No hat", "state_change"),
+            fact("coat", 1, "red checked coat", "upper", "set", "Red checked coat", "state_change"),
+        ],
+        handler=handler, policy=policy,
+    )
+    await _drain_chapter_tasks(harness)
+    requests = [r for r in harness.client.requests if r.kind is LLMResponseKind.ILLUSTRATION_PROMPT]
+    with harness.uow.read_transaction() as tx:
+        gen = tx.illustrations.get_generation(harness.book_id, harness.generation_id)
+        assert gen is not None and gen.calls_reserved == 0
+        rev = tx.illustrations.get_settings(harness.book_id, gen.settings_id)
+        assert rev is not None
+        sizer = harness.runtime.sizer_for(rev, LLMCallStage.ILLUSTRATION_CHAPTER)
+        assert all(
+            0 < sizer.measure(request).size_bytes
+            <= (policy.max_request_bytes if request.repair_turns else policy.initial_target_bytes)
+            for request in harness.client.requests
+        )
+        if failure:
+            assert gen.state is IllustrationGenerationState.FAILED
+            assert gen.reason_code == failure
+            if case == "repair_exhausted":
+                assert len(requests) == 3 and all(r.repair_turns for r in requests[1:])
+            else:
+                assert not requests and gen.calls_sent == (3 if case == "unknown" else 2)
+            return
+        assert gen.state is IllustrationGenerationState.READY, gen.reason_code
+        plans = [
+            tx.illustrations.list_scopes(
+                gen.id, stage=IllustrationScopeStage.CHAPTER, section_id=f"sec-{i}",
+            )[0].payload
+            for i in range(len(passages))
+        ]
+    assert all(plan is not None for plan in plans)
+    first, second, cat, returned = [plan["moments"][0]["prompt_en"] for plan in plans if plan is not None]
+    assert "Subject 1: Even facial contours, Wide hat. Subject 2: Broad silhouette." in first
+    assert "Jagged scar" not in first
+    assert "Subject 1: Even facial contours, checked coat, No hat, Jagged scar. Subject 2: Broad silhouette." in second
+    assert "Wide hat" not in second
+    assert "Small feline silhouette." in cat and "Even facial contours" not in cat and "Jagged scar" not in cat
+    assert "Even facial contours, Wide hat, Jagged scar." in returned
+    assert "Small feline silhouette" not in returned and "checked coat" not in returned
+    candidate_requests = [r for r in harness.client.requests if r.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES]
+    assert all(r.contract_version == 2 for r in [*candidate_requests, *requests])
+    assert sum(bool(r.repair_turns) for r in candidate_requests) == (case == "participant_repaired")
+    first_input = json.loads(requests[0].input_text)
+    assert first_input["action_evidence"] == [actions[0]]
+    assert [p["source_name"] for p in first_input["participants"].values()] == ["Mara", "Ivo"]
+    assert all("Будущий" not in r.input_text and "Future Observatory" not in r.input_text for r in requests)
+    assert len(requests) == 8 and all(r.repair_turns for r in requests[1::2])
