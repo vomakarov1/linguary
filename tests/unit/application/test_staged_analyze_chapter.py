@@ -6782,8 +6782,8 @@ async def test_stage3_pedagogical_total_story_words_book_progress_and_prior_glos
         assert result.analysis.is_complete
 
         ped_req = next(r for r in client.requests if r.stage is PEDAGOGICAL)
-        assert '74–80%' in ped_req.input_text
-        assert '1–10 слов' in ped_req.input_text
+        assert '68–76%' in ped_req.input_text
+        assert '1–12 слов' in ped_req.input_text
         assert 'Уже разобранная лексика прошлых глав' in ped_req.input_text
         assert 'cauldron' in ped_req.input_text and 'mutter' in ped_req.input_text
         # book_progress=0.50 reached _elementary_reply_mode and demoted the 9-word A1 reply to READ_AS_IS!

@@ -36,8 +36,9 @@ is written in the same language and is appended to this text.
 
 from __future__ import annotations
 
-import re
 import json
+import math
+import re
 from dataclasses import asdict, field
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -208,6 +209,8 @@ def chapter_note_limit(section: DocumentSection, per_chapter: int) -> int:
     Uses non-heading textual block count (falling back to total textual blocks when a section
     consists only of headings) so short chapters are capped and long chapters (> 35 body blocks)
     scale automatically from `per_chapter` up to 18 notes.
+    For short chapters (`4 <= effective_blocks <= 35` and `< 2_200` words), applies a
+    word-density cap `max(2, math.ceil(chapter_words / 250))`.
     """
     if per_chapter <= 0:
         return 0
@@ -216,7 +219,15 @@ def chapter_note_limit(section: DocumentSection, per_chapter: int) -> int:
         return 0
     body_blocks = sum(1 for block in blocks if block.type is not BlockType.HEADING)
     effective_blocks = body_blocks if body_blocks > 0 else len(blocks)
-    return scaled_chapter_note_limit(effective_blocks, per_chapter)
+    base_limit = scaled_chapter_note_limit(effective_blocks, per_chapter)
+    if per_chapter >= 6 and 4 <= effective_blocks <= 35:
+        chapter_words = sum(len(block.text.split()) for block in blocks)
+        chapter_chars = sum(len(block.text) for block in blocks)
+        effective_words = max(chapter_words, chapter_chars // 6)
+        if 80 <= effective_words < 2_200:
+            density_cap = max(2, math.ceil(effective_words / 250))
+            return min(base_limit, density_cap)
+    return base_limit
 
 
 class AliasedBlocksContext:
@@ -630,7 +641,7 @@ def _matches_initials_in_text(
     blocks_text: str,
     word_stems: set[str],
 ) -> bool:
-    """Link initial-based person names (`Mr H. Potter`) with full names (`Harry Potter`)."""
+    """Link initial-based person names (`Mr A. Pendelton`) with full names (`Arthur Pendelton`)."""
     if len(significant_words) < 2:
         return False
     surname = significant_words[-1]
@@ -638,7 +649,7 @@ def _matches_initials_in_text(
         return False
     given = significant_words[:-1]
 
-    # Direction 1: full-name term (Harry Potter) vs initial-form text (Mr H. Potter / H. Potter).
+    # Direction 1: full-name term (Arthur Pendelton) vs initial-form text (Mr A. Pendelton / A. Pendelton).
     if all(len(word) >= 2 and word[0].isalpha() for word in given):
         for match in _INITIAL_BEFORE_SURNAME.finditer(blocks_text):
             matched_surname = match.group("surname")
@@ -657,7 +668,7 @@ def _matches_initials_in_text(
             if initials and all(g.startswith(init) for g, init in zip(given, initials, strict=False)):
                 return True
 
-    # Direction 2: initial-form term (Mr H. Potter / H. Potter) vs full-name text (Harry Potter).
+    # Direction 2: initial-form term (Mr A. Pendelton / A. Pendelton) vs full-name text (Arthur Pendelton).
     if all(len(word) == 1 and word.isalpha() for word in given):
         for match in _FULL_NAME_CANDIDATE.finditer(blocks_text):
             matched_surname = match.group("surname")
@@ -3410,15 +3421,15 @@ def _a2_word_share_corridor(
     if total_story_words >= _A2_RELATIVE_PROGRESS_MIN_STORY_WORDS:
         progress = max(0.0, min(1.0, words / total_story_words))
         if progress < 0.25:
-            return (82, 88)
+            return (76, 84)
         if progress < 0.65:
-            return (74, 80)
-        return (64, 72)
+            return (68, 76)
+        return (58, 66)
     if words < 15_000:
-        return (82, 88)
+        return (76, 84)
     if words < 45_000:
-        return (74, 80)
-    return (64, 72)
+        return (68, 76)
+    return (58, 66)
 
 
 def _a2_progression_guidance(
@@ -3446,21 +3457,24 @@ def _a2_progression_guidance(
             else ("середина книги" if words < 45_000 else "финал книги")
         )
         position_note = f"{stage_label}, прочитано до этой главы: {words} слов"
-    reply_window = "1–10 слов" if progress >= 0.35 else "1–8 слов"
+    reply_window = "1–12 слов" if progress >= 0.35 else "1–10 слов"
     return (
         f"Ориентир адаптивной прогрессии A2 ({position_note}): "
         f"ориентировочный потолок для неадаптированной художественной прозы — обычно до ~{high}% "
         f"(типичный коридор {low}–{high}% слов главы в режиме TRANSLATE; по мере чтения книги доля перевода "
         "постепенно снижается). "
         "Простые реплики без диалекта (до 15 слов) и прозрачный нарратив (до 30 слов при ≤ 3 трудностях) "
-        "переводи в GLOSSARY_ONLY, чтобы читатель тренировал чтение. "
+        "переводи в GLOSSARY_ONLY, чтобы читатель тренировал чтение; основной прирост самостоятельного чтения "
+        "направляй в первую очередь в GLOSSARY_ONLY. "
+        "Анти-стена: избегай серий > 250 переведённых слов подряд без хотя бы 1 прозрачного блока "
+        "GLOSSARY_ONLY или READ_AS_IS, если в эпизоде есть простые предложения или реплики. "
         f"Не переводить (оставлять READ_AS_IS): элементарные короткие реплики и простые фразы A1 "
         f"({reply_window} в Present/Past Simple из базовой лексики без диалекта, придаточных и идиом). "
         "Не оставлять bare (READ_AS_IS / GLOSSARY_ONLY без разбора): фразовые глаголы B1 "
         "(round on, put off, make out, get away with, turn out, give in, come across), "
         "идиоматические формулы (There was nothing else for it, out of the question, in no time), "
         "пассивный залог (was reminded of, were told, had been stolen), Past Perfect (had + V3) "
-        "и газетный/вывесочный телеграфный синтаксис (GRINGOTTS BREAK-IN LATEST). "
+        "и газетный/вывесочный телеграфный синтаксис (BANK VAULT BREAK-IN LATEST). "
         "Предохранитель: это НЕ обязательный минимум — если книга или глава объективно простая "
         "(детская книга вроде Peppa Pig, graded reader, короткие базовые фразы A1/A2), "
         "переводи существенно меньше и не добавляй TRANSLATE к простым абзацам ради попадания в процент; "
