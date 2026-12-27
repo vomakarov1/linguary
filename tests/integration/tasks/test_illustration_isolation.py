@@ -550,7 +550,8 @@ def test_stopped_v1_policy_and_v2_cards_do_not_leak_into_primary_overview_or_exp
     db = tmp_path / "iso-v2.db"
     apply_migrations(db)
     uow = SqlAlchemyUnitOfWork.for_engine(create_database_engine(db))
-    sec_id, blk_id = _seed_basic_book(uow, "book-iso-v2")
+    sec_id, _ = _seed_basic_book(uow, "book-iso-v2")
+    blk_id = "book-iso-v2:b0"
 
     with uow.transaction() as tx:
         rev_v1 = tx.illustrations.save_settings(
@@ -630,7 +631,7 @@ def test_stopped_v1_policy_and_v2_cards_do_not_leak_into_primary_overview_or_exp
             section_id=sec_id,
             section_title="Chapter 1",
             block_id=blk_id,
-            quote="Alice stood",
+            quote="Alice opened",
             include_cat_card=False,
             include_chapter_scope=False,
         )

@@ -1747,17 +1747,21 @@ class SqlAlchemyIllustrationRepository:
                 return ()
             for i in range(0, len(unique_keys), chunk_size):
                 chunk = unique_keys[i : i + chunk_size]
-                conditions = [
-                    IllustrationRegistryItemRow.generation_id == generation_id,
-                    IllustrationRegistryItemRow.kind == kind_value,
-                    IllustrationRegistryItemRow.item_key.in_(chunk),
-                ]
-                if entity_id is not None:
-                    conditions.append(IllustrationRegistryItemRow.entity_id == entity_id)
+                # Filter optional `entity_id` in Python so unanalyzed SQLite always seeks
+                # the composite PK `(generation_id, kind, item_key)` instead of scanning all
+                # items for `entity_id` via `ix_illustration_registry_entity`.
                 rows = self._session.scalars(
-                    select(IllustrationRegistryItemRow).where(*conditions)
+                    select(IllustrationRegistryItemRow).where(
+                        IllustrationRegistryItemRow.generation_id == generation_id,
+                        IllustrationRegistryItemRow.kind == kind_value,
+                        IllustrationRegistryItemRow.item_key.in_(chunk),
+                    )
                 ).all()
-                results.extend(_to_registry_item(row) for row in rows)
+                results.extend(
+                    _to_registry_item(row)
+                    for row in rows
+                    if entity_id is None or row.entity_id == entity_id
+                )
             return tuple(results)
         if entity_ids is not None:
             unique_eids = list(dict.fromkeys(str(e) for e in entity_ids if e))

@@ -168,14 +168,18 @@ class SqlAlchemyDocumentRepository:
         chunk_size = 500
         for i in range(0, len(unique_ids), chunk_size):
             chunk = unique_ids[i : i + chunk_size]
+            # Filter `book_id` in Python so unanalyzed SQLite always seeks the `id` PK
+            # rather than scanning all blocks of the book via `ix_document_blocks_book_id_section_id`.
             rows = self._session.execute(
-                select(DocumentBlockRow.id, DocumentBlockRow.text).where(
-                    DocumentBlockRow.book_id == book_id,
-                    DocumentBlockRow.id.in_(chunk),
-                )
+                select(
+                    DocumentBlockRow.id,
+                    DocumentBlockRow.book_id,
+                    DocumentBlockRow.text,
+                ).where(DocumentBlockRow.id.in_(chunk))
             ).all()
-            for bid, text in rows:
-                result[str(bid)] = str(text)
+            for bid, row_book_id, text in rows:
+                if row_book_id == book_id:
+                    result[str(bid)] = str(text)
         return result
 
     def stored_resource_paths(self, book_id: str) -> Mapping[str, str]:
