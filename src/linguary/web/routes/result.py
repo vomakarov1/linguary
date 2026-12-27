@@ -18,6 +18,7 @@ from linguary.application.use_cases.resolve_correction_candidate import (
     ResolveCorrectionCommand, CorrectionCandidateNotFound, CorrectionCandidateConflict,
 )
 from linguary.application.retry_policy import ResultValidationError
+from linguary.composition.view_schemas import block_anchor
 from linguary.domain.book_conditions import WorkStateError
 from linguary.domain import ProcessingTask, TaskStatus, TaskType
 from linguary.web.dependencies import CurrentApplication
@@ -398,11 +399,6 @@ def _wants_result_block_fragment(request: Request) -> bool:
 def _wants_result_blocks_fragment(request: Request) -> bool:
     """Frontend request for one or more block fragments."""
     return request.headers.get("x-linguary-fragment", "").lower() == "result-blocks"
-
-
-def block_anchor(block_id: str) -> str:
-    """Block anchor must match the `id` in `partials/result_block.html`."""
-    return f"block-{block_id.replace(':', '-').replace('/', '-')}"
 
 
 _block_anchor = block_anchor

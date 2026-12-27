@@ -7,10 +7,11 @@ error. Export readiness is not required.
 
 from __future__ import annotations
 
+import logging
 import re
 from bisect import bisect_right
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from linguary.application.a2_core_vocab import is_core_a2_word, is_trivial_a1_hint
 from linguary.application.context_builder import textual_blocks
@@ -31,6 +32,7 @@ from linguary.application.layout.notes import (
     _note_only_dropped,
     _note_span_in_block,
     _preferred_hint_spans,
+    _strip_leading_headword,
     _trim_terminal_punctuation,
     collect_block_notes_and_standalone_candidates,
     finalize_block_notes_with_standalone,
@@ -71,8 +73,176 @@ from linguary.domain.pronunciation_normalize import (
     pronunciation_lemma_key,
 )
 
+_logger = logging.getLogger(__name__)
+
 MAX_STANDALONE_IPA_PER_CHAPTER = 15
 _STANDALONE_IPA_BUCKETS = 5
+_OPAQUE_A1_IPA_EXCEPTIONS: frozenset[str] = frozenset(
+    {
+        "thought",
+        "enough",
+        "laugh",
+        "laughed",
+        "laughing",
+        "heard",
+        "heart",
+        "clothes",
+        "answer",
+        "listen",
+        "whole",
+        "island",
+        "climb",
+        "comb",
+        "know",
+        "knew",
+        "knife",
+        "knee",
+        "knock",
+        "write",
+        "wrote",
+        "wrong",
+        "hour",
+        "honest",
+        "autumn",
+        "castle",
+        "sugar",
+        "sure",
+        "busy",
+        "business",
+        "half",
+        "walk",
+        "talk",
+        "calm",
+        "should",
+        "would",
+        "could",
+        "through",
+        "though",
+        "caught",
+        "taught",
+        "bought",
+        "brought",
+        "daughter",
+        "eye",
+        "eyes",
+        "build",
+        "built",
+        "buy",
+        "friend",
+        "people",
+        "woman",
+        "women",
+        "two",
+        "once",
+        "blood",
+        "flood",
+        "shoe",
+        "shoes",
+        "ache",
+        "stomach",
+        "choir",
+        "queue",
+        "sword",
+        "debt",
+        "doubt",
+        "receipt",
+        "subtle",
+        "ghost",
+        "guard",
+        "guess",
+        "guest",
+        "guide",
+        "guitar",
+        "biscuit",
+        "circuit",
+        "cupboard",
+        "wednesday",
+        "february",
+        "colonel",
+        "iron",
+    }
+)
+_BASIC_A1_IPA_STOPLIST: frozenset[str] = frozenset(
+    {
+        "above",
+        "across",
+        "along",
+        "another",
+        "anybody",
+        "anyone",
+        "anything",
+        "anywhere",
+        "around",
+        "as",
+        "behind",
+        "below",
+        "beside",
+        "between",
+        "both",
+        "cannot",
+        "during",
+        "each",
+        "either",
+        "everybody",
+        "everyone",
+        "everything",
+        "everywhere",
+        "herself",
+        "himself",
+        "inside",
+        "itself",
+        "myself",
+        "neither",
+        "nobody",
+        "nowhere",
+        "other",
+        "others",
+        "ourselves",
+        "outside",
+        "several",
+        "since",
+        "somebody",
+        "someone",
+        "something",
+        "somewhere",
+        "themselves",
+        "until",
+        "which",
+        "while",
+        "without",
+        "yourself",
+        "yourselves",
+    }
+)
+_A1_PRIMARY_TRANSLATION_ROOTS: Mapping[str, frozenset[str]] = {
+    "look": frozenset({"смотр", "посмотр", "гляд", "погляд", "взгляд"}),
+    "turn": frozenset({"повор", "поверн", "верт"}),
+    "work": frozenset({"работ"}),
+    "mean": frozenset({"знач", "означ"}),
+    "mind": frozenset({"разум"}),
+    "matter": frozenset({"матер"}),
+    "miss": frozenset({"скуч", "промах"}),
+    "run": frozenset({"беж", "бег", "пробеж", "побеж"}),
+    "leave": frozenset({"уход", "уйд", "уйт", "ушел", "ушл", "покид", "покин"}),
+    "stand": frozenset({"стоя", "постоя", "стоят"}),
+    "hold": frozenset({"держ", "удерж", "подерж"}),
+    "drop": frozenset({"урон", "роня", "капл", "капел"}),
+    "catch": frozenset({"лов", "пойм", "поим"}),
+    "strike": frozenset({"удар"}),
+    "call": frozenset({"зва", "зов", "звон", "позва", "позвон", "назв"}),
+}
+_A1_PRIMARY_EXACT_WORDS: Mapping[str, frozenset[str]] = {
+    "mind": frozenset({"ум", "ума", "уму", "умом", "уме"}),
+    "matter": frozenset({"дело", "дела", "делу", "делом", "деле"}),
+}
+_RU_WORD_RE = re.compile(r"[а-я]+")
+_VOCATIVE_TITLE_PREFIX = (
+    r"(?:(?:Mr|Mrs|Ms|Miss|Dr|Prof|Professor|Uncle|Aunt|Sir|Madam|Lord)\.?\s+)?"
+)
+_VOCATIVE_NAME_GROUP = rf"({_VOCATIVE_TITLE_PREFIX}[A-Z][a-z]+(?:[-’'][A-Za-z]+)?)"
+_TRAILING_VOCATIVE_RE = re.compile(rf",\s+{_VOCATIVE_NAME_GROUP}\s*[.!?…,;—–-]*$")
+_INLINE_TRAILING_VOCATIVE_RE = re.compile(rf",\s+{_VOCATIVE_NAME_GROUP}\s*[.!?…]")
+_LEADING_VOCATIVE_RE = re.compile(rf"^{_VOCATIVE_NAME_GROUP}\s*[,!]")
 _ROLL_CALL_MAX_WORDS = 12
 _SPEAKER_RESET_NARRATIVE_SENTENCES = 2
 
@@ -392,6 +562,7 @@ class _HintSeen:
     last_shown_chapter: int
     last_counted_block: int
     reintroductions: int = 0
+    seen_translations: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,6 +572,8 @@ class _StandaloneCandidate:
     occ: PronunciationOccurrence
     lemma: str
     score: int
+    is_read_as_is: bool = False
+    seen_in_prior_chapters: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -484,11 +657,33 @@ def build_layout_inputs(unit_of_work, book_id: str) -> LayoutInputs:
     return LayoutInputs(document, results, analyses, concepts, reader_level, english_help)
 
 
+def standalone_ipa_limit_for_section(word_count: int) -> int:
+    """Scale standalone IPA budget by chapter word count, bounded by `[2, MAX_STANDALONE_IPA_PER_CHAPTER]`."""
+    if word_count <= 0:
+        return 0
+    return min(MAX_STANDALONE_IPA_PER_CHAPTER, max(2, word_count // 180))
+
+
+def _occ_is_read_as_is(
+    block: DocumentBlock,
+    treatments: Sequence[BlockTreatment | None],
+    occ: PronunciationOccurrence,
+) -> bool:
+    """Whether `occ` falls inside a `READ_AS_IS` block or segment."""
+    spans = block.segment_spans
+    if len(treatments) == len(spans) and len(spans) > 1:
+        for span, mode in zip(spans, treatments, strict=True):
+            if span.start <= occ.start < span.end:
+                return mode is BlockTreatment.READ_AS_IS
+    return bool(treatments) and treatments[0] is BlockTreatment.READ_AS_IS
+
+
 def _select_chapter_standalone_ipa(
     candidates: Sequence[_StandaloneCandidate],
     *,
     total_blocks: int,
     limit: int = MAX_STANDALONE_IPA_PER_CHAPTER,
+    mixed_treatments: bool = False,
 ) -> set[tuple[str, int, int]]:
     """Select up to `limit` standalone IPA occurrences evenly across 5 chapter quintiles."""
     if limit <= 0 or not candidates:
@@ -507,15 +702,40 @@ def _select_chapter_standalone_ipa(
         )
         buckets[bucket].append(cand)
 
-    def _rank(cand: _StandaloneCandidate) -> tuple[int, int, int]:
-        return (-cand.score, cand.block_index, cand.occ.start)
+    def _effective_score(cand: _StandaloneCandidate) -> int:
+        eff = cand.score
+        if mixed_treatments and cand.is_read_as_is and cand.score >= 2:
+            eff += 2
+        if cand.seen_in_prior_chapters:
+            eff -= 2
+        return eff
+
+    def _rank(cand: _StandaloneCandidate) -> tuple[int, int, int, int]:
+        return (-_effective_score(cand), -cand.score, cand.block_index, cand.occ.start)
 
     base_quota = limit // _STANDALONE_IPA_BUCKETS
     chosen_keys: set[tuple[str, int, int]] = set()
     for bucket_items in buckets:
+        if base_quota <= 0 or not bucket_items:
+            continue
         bucket_items.sort(key=_rank)
-        for cand in bucket_items[:base_quota]:
-            chosen_keys.add((cand.block_id, cand.occ.start, cand.occ.end))
+        taken = 0
+        if mixed_treatments:
+            best_read = next(
+                (cand for cand in bucket_items if cand.is_read_as_is and cand.score >= 2),
+                None,
+            )
+            if best_read is not None:
+                chosen_keys.add((best_read.block_id, best_read.occ.start, best_read.occ.end))
+                taken = 1
+        for cand in bucket_items:
+            if taken >= base_quota:
+                break
+            key = (cand.block_id, cand.occ.start, cand.occ.end)
+            if key in chosen_keys:
+                continue
+            chosen_keys.add(key)
+            taken += 1
 
     if len(chosen_keys) < limit:
         remaining = [
@@ -574,11 +794,14 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
         speaker_index=speaker_index,
     )
     plans = _plans_by_section(inputs.analyses)
+    block_positions = _block_positions(document)
     pronunciations = project_pronunciations(tuple(document.blocks()), inputs.results)
     chapters: dict[str, ChapterLayout] = {}
     hint_history: dict[str, _HintSeen] = {}
     grammar_history: dict[str, _GrammarSeen] = {}
     seen_ipa_lemmas: set[str] = set()
+    prior_chapter_lemmas: set[str] = set()
+    critical_notes_suppressed = [0]
     block_seq = 0
     current_chapter_num = 0
     for section in document.ordered_sections:
@@ -595,11 +818,19 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
         staged_blocks: list[_StagedBlock] = []
         chapter_candidates: list[_StandaloneCandidate] = []
         chapter_seen_lemmas: set[str] = set()
+        has_read_as_is = False
+        has_non_read_as_is = False
         turn_tracker = SpeakerTurnTracker()
         # Pass 1: deduplicate notes/hints, collect base notes and chapter standalone IPA candidates.
         for block_index, block in enumerate(section.ordered_blocks):
             result = inputs.results.get(block.id)
             treatments = _treatments(block, result)
+            if result is not None:
+                for mode in treatments:
+                    if mode is BlockTreatment.READ_AS_IS:
+                        has_read_as_is = True
+                    elif mode is not None:
+                        has_non_read_as_is = True
             base_notes: tuple[LayoutNote, ...] = ()
             if result is not None:
                 suppressed_notes = _deduplicate_grammar_notes(
@@ -610,6 +841,7 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                     plan=plan,
                     hint_history=hint_history,
                     block_seq=block_seq,
+                    critical_suppressed_counter=critical_notes_suppressed,
                 )
                 suppressed_hints, stripped_hints = _deduplicate_glossary_hints(
                     block,
@@ -644,7 +876,16 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                         or lemma in chapter_seen_lemmas
                     ):
                         continue
-                    if is_trivial_a1_hint(occ.quote) or is_trivial_a1_hint(lemma):
+                    is_opaque_exception = (
+                        lemma in _OPAQUE_A1_IPA_EXCEPTIONS
+                        or occ.quote.strip().casefold() in _OPAQUE_A1_IPA_EXCEPTIONS
+                    )
+                    if not is_opaque_exception and (
+                        is_trivial_a1_hint(occ.quote)
+                        or is_trivial_a1_hint(lemma)
+                        or occ.quote.strip().casefold() in _BASIC_A1_IPA_STOPLIST
+                        or lemma in _BASIC_A1_IPA_STOPLIST
+                    ):
                         continue
                     chapter_seen_lemmas.add(lemma)
                     chapter_candidates.append(
@@ -654,6 +895,8 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                             occ=occ,
                             lemma=lemma,
                             score=phonetic_difficulty_score(occ.quote, occ.ipa),
+                            is_read_as_is=_occ_is_read_as_is(block, treatments, occ),
+                            seen_in_prior_chapters=lemma in prior_chapter_lemmas,
                         )
                     )
             block_seq += 1
@@ -670,14 +913,23 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                     document=document,
                     section_order=section.order,
                     _index=speaker_index,
+                    block_positions=block_positions,
                 )
                 if block_facts
                 else {}
             )
+            visible_all_facts = tuple(
+                fact
+                for fact in all_facts_by_block.get(block.id, ())
+                if not (
+                    fact.certainty in _UNIT_SPEAKER_CERTAINTY
+                    and _is_forward_only_speaker_fact(fact, block_positions)
+                )
+            )
             speakers = turn_tracker.process_block(
                 block,
                 speakers,
-                block_all_facts=all_facts_by_block.get(block.id, ()),
+                block_all_facts=visible_all_facts,
                 concepts=inputs.concepts,
                 analyses=inputs.analyses,
                 language=document.target_language,
@@ -698,9 +950,15 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
         chapter_candidates = [
             cand for cand in chapter_candidates if cand.lemma not in seen_ipa_lemmas
         ]
+        section_word_count = sum(
+            len(_WORD_TOKEN_RE.findall(block.text))
+            for block in textual_blocks(section)
+        )
         chosen_keys = _select_chapter_standalone_ipa(
             chapter_candidates,
             total_blocks=len(section.ordered_blocks),
+            limit=standalone_ipa_limit_for_section(section_word_count),
+            mixed_treatments=has_read_as_is and has_non_read_as_is,
         )
         selected_by_block: dict[str, list[PronunciationOccurrence]] = {}
         for cand in chapter_candidates:
@@ -732,6 +990,12 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
             who_is_who=(),  # Intentionally deferred: chapter cast cards are disabled until curated cast UX ships.
             review=(),  # Intentionally deferred: chapter review lists are disabled until spaced-repetition UX ships.
         )
+        if section_number is not None:
+            for block in textual_blocks(section):
+                for word in _WORD_TOKEN_RE.findall(block.text):
+                    lemma = pronunciation_lemma_key(word)
+                    if lemma:
+                        prior_chapter_lemmas.add(lemma)
     features = _features(
         document,
         chapters,
@@ -1051,8 +1315,12 @@ def _speaker_index(
             }
         )
         patterns = {
-            name: re.compile(
-                rf"(?<!\w){r'\s+'.join(re.escape(part) for part in name.split())}(?!\w)"
+            name: (
+                re.compile(rf"(?<!\w){re.escape(name)}(?!\w|['’]s\b)")
+                if len(name.split()) == 1
+                else re.compile(
+                    rf"(?<!\w){r'\s+'.join(re.escape(part) for part in name.split())}(?!\w)"
+                )
             )
             for name in needed_names
         }
@@ -1295,15 +1563,15 @@ def _register_candidate_short_names(
             if candidate.type is ConceptType.PERSON:
                 _record_person(candidate.source_text)
 
-    if not multi_word_persons or not single_word_sources:
+    if not multi_word_persons:
         return
 
     story_blocks: tuple[DocumentBlock, ...] | None = None
 
-    def _doc_count(name: str) -> int:
+    def _get_story_blocks() -> tuple[DocumentBlock, ...]:
         nonlocal story_blocks
         if document is None:
-            return 0
+            return ()
         if story_blocks is None:
             is_non_story = getattr(
                 document,
@@ -1317,16 +1585,39 @@ def _register_candidate_short_names(
                 for block in section.ordered_blocks
                 if block.text
             )
+        return story_blocks
+
+    def _doc_count(name: str) -> int:
+        blocks = _get_story_blocks()
+        if not blocks:
+            return 0
         pattern = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)")
-        return sum(len(pattern.findall(block.text)) for block in story_blocks)
+        return sum(len(pattern.findall(block.text)) for block in blocks)
+
+    def _doc_non_possessive_count(word: str) -> int:
+        blocks = _get_story_blocks()
+        if not blocks:
+            return 0
+        pattern = re.compile(rf"(?<!\w){re.escape(word)}(?!\w|['’]s\b)")
+        return sum(len(pattern.findall(block.text)) for block in blocks)
+
+    def _doc_phrase_count(words_seq: Sequence[str]) -> int:
+        blocks = _get_story_blocks()
+        if not blocks or not words_seq:
+            return 0
+        pattern = re.compile(
+            rf"(?<!\w){r'\s+'.join(re.escape(part) for part in words_seq)}(?!\w)"
+        )
+        return sum(len(pattern.findall(block.text)) for block in blocks)
 
     for canonical_key, (canonical_en, target_translation) in multi_word_persons.items():
         if canonical_key in short_name_by_key:
             continue
         target_key = glossary_key(target_translation)
+        en_words = _WORD_TOKEN_RE.findall(canonical_en)
         matches: list[tuple[str, str]] = []
         seen_tokens: set[str] = set()
-        for word in _WORD_TOKEN_RE.findall(canonical_en):
+        for word in en_words:
             tok_key = glossary_key(word)
             if not tok_key or tok_key in seen_tokens:
                 continue
@@ -1347,15 +1638,50 @@ def _register_candidate_short_names(
             if glossary_key(short_ru) == target_key:
                 continue
             matches.append((short_en, short_ru))
-        if not matches:
-            continue
-        if len(matches) == 1 or document is None:
-            short_en, short_ru = matches[0]
+        if matches:
+            if len(matches) == 1 or document is None:
+                short_en, short_ru = matches[0]
+            else:
+                short_en, short_ru = max(
+                    matches,
+                    key=lambda item: (_doc_count(item[0]), -matches.index(item)),
+                )
         else:
-            short_en, short_ru = max(
-                matches,
-                key=lambda item: (_doc_count(item[0]), -matches.index(item)),
-            )
+            # Synthesize a dominant first-name short form (e.g. `Thomas Blackwood` -> `Thomas` / `Томас`)
+            # when no single-word candidate exists, the first name is unique across all PERSON entries,
+            # and standalone non-possessive mentions dominate full-name mentions in story text.
+            if document is None or len(en_words) < 2:
+                continue
+            first_en = en_words[0]
+            first_en_key = glossary_key(first_en)
+            if (
+                not first_en_key
+                or first_en_key in single_word_sources
+                or not _is_valid_short_en(first_en, {canonical_key})
+                or non_titled_owners.get(first_en_key) != {canonical_key}
+                or bool(titled_owners.get(first_en_key))
+            ):
+                continue
+            target_base = target_translation.partition("(")[0].strip() or target_translation
+            ru_words = _WORD_TOKEN_RE.findall(target_base)
+            if len(ru_words) < 2:
+                continue
+            first_ru = ru_words[0]
+            first_ru_key = glossary_key(first_ru)
+            if (
+                len(first_ru) < 3
+                or not first_ru_key
+                or first_ru_key == target_key
+                or first_ru_key in _RUSSIAN_TITLES
+                or first_ru_key in _SHORT_NAME_SKIP_PREFIXES
+                or not _valid_target(first_ru)
+            ):
+                continue
+            canonical_count = _doc_phrase_count(en_words)
+            standalone_first = max(0, _doc_non_possessive_count(first_en) - canonical_count)
+            if standalone_first < 2 or standalone_first <= canonical_count:
+                continue
+            short_en, short_ru = first_en, first_ru
         spec = _ShortNameSpec(canonical_en, short_en, short_ru)
         for spec_key in (canonical_key, target_key):
             if spec_key:
@@ -1376,7 +1702,14 @@ def _resolve_short_speaker_name(
         spec = index.short_name_by_key.get(key)
         if spec is not None:
             counts = _counts_at(index, section_order)
-            if counts.get(spec.short_en, 0) > counts.get(spec.canonical_en, 0):
+            canonical_count = counts.get(spec.canonical_en, 0)
+            short_count = counts.get(spec.short_en, 0)
+            canonical_tokens = {
+                glossary_key(tok) for tok in _WORD_TOKEN_RE.findall(spec.canonical_en)
+            }
+            if len(canonical_tokens) > 1 and glossary_key(spec.short_en) in canonical_tokens:
+                short_count = max(0, short_count - canonical_count)
+            if short_count > canonical_count:
                 return spec.short_ru
     return found
 
@@ -1517,6 +1850,109 @@ def _explicit_speakers_in_text(
     return resolved
 
 
+def _extract_quoted_segments(text: str) -> list[str]:
+    """Extract interior text of top-level quoted dialogue segments from `text`."""
+    segments: list[str] = []
+    limit = len(text)
+    index = 0
+    while index < limit:
+        char = text[index]
+        if char in _OPEN_QUOTES:
+            close = _matching_close(text, index, limit)
+            if close is None:
+                segments.append(text[index + 1 :].strip())
+                break
+            segments.append(text[index + 1 : close].strip())
+            index = close + 1
+            continue
+        index += 1
+    if not segments:
+        stripped = text.lstrip()
+        if stripped and _is_dialogue_opener(stripped, 0, len(stripped)):
+            body = stripped.lstrip("—–-").strip()
+            body = body.split(" — ", 1)[0].strip()
+            if body:
+                segments.append(body)
+    return segments
+
+
+def _extract_vocative_names(text: str) -> tuple[str, ...]:
+    """Extract candidate addressee names from vocative positions inside dialogue."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for segment in _extract_quoted_segments(text):
+        if not segment:
+            continue
+        for pattern in (_TRAILING_VOCATIVE_RE, _INLINE_TRAILING_VOCATIVE_RE, _LEADING_VOCATIVE_RE):
+            for match in pattern.finditer(segment):
+                candidate = match.group(1).strip()
+                first_word = candidate.split()[0].rstrip(".").casefold()
+                if first_word in _SENTENCE_START_NON_NAMES:
+                    continue
+                key = glossary_key(candidate)
+                if key and key not in seen:
+                    seen.add(key)
+                    found.append(candidate)
+    return tuple(found)
+
+
+def _dialogue_addresses_speaker(
+    text: str,
+    *,
+    current_speaker: str,
+    target_speakers: set[str],
+    concepts: Sequence[TermConcept],
+    analyses: Sequence[ChapterAnalysis],
+    language: str,
+    document: CanonicalDocument,
+    section_order: int,
+    speaker_index: _SpeakerIndex | None,
+) -> bool:
+    """Whether dialogue in `text` directly addresses one of `target_speakers` (and not `current_speaker`)."""
+    if not target_speakers:
+        return False
+    vocatives = _extract_vocative_names(text)
+    if not vocatives:
+        return False
+    current_canon = _canonical_speaker_key(current_speaker, speaker_index)
+    target_canons = {
+        _canonical_speaker_key(name, speaker_index)
+        for name in target_speakers
+        if name
+    }
+    target_canons.discard("")
+    target_canons.discard(current_canon)
+    for voc_name in vocatives:
+        resolved = _speaker_name(
+            voc_name,
+            concepts,
+            analyses,
+            language,
+            document=document,
+            section_order=section_order,
+            _index=speaker_index,
+        )
+        if resolved is None and speaker_index is not None:
+            canon_key = speaker_index.canonical_person_by_key.get(glossary_key(voc_name))
+            if canon_key is not None:
+                resolved = _speaker_name(
+                    canon_key,
+                    concepts,
+                    analyses,
+                    language,
+                    document=document,
+                    section_order=section_order,
+                    _index=speaker_index,
+                )
+        if resolved is not None and resolved != current_speaker and resolved in target_speakers:
+            return True
+        if speaker_index is not None:
+            voc_canon = _canonical_speaker_key(voc_name, speaker_index)
+            if voc_canon and voc_canon != current_canon and voc_canon in target_canons:
+                return True
+    return False
+
+
 @dataclass(slots=True)
 class SpeakerTurnTracker:
     """Track dialogue turns in a section to suppress same-speaker and alternating roll-call labels."""
@@ -1550,11 +1986,30 @@ class SpeakerTurnTracker:
             if not isinstance(sole, str):
                 self.reset()
                 return speakers
+            vocative_matches_other = False
+            if self.pair is not None and sole in self.pair:
+                other_in_pair = self.pair[1] if self.pair[0] == sole else self.pair[0]
+                target_speakers = {
+                    name
+                    for name in (self.last_speaker, other_in_pair)
+                    if name is not None and name != sole
+                }
+                vocative_matches_other = _dialogue_addresses_speaker(
+                    block.text,
+                    current_speaker=sole,
+                    target_speakers=target_speakers,
+                    concepts=concepts,
+                    analyses=analyses,
+                    language=language,
+                    document=document,
+                    section_order=section_order,
+                    speaker_index=speaker_index,
+                )
             if not _is_short_unattributed_dialogue(block.text):
                 self.last_speaker = sole
                 self.pair = None
                 self.pair_turns = 0
-                return speakers
+                return {} if vocative_matches_other else speakers
             if sole == self.last_speaker:
                 self.pair = None
                 self.pair_turns = 1
@@ -1562,7 +2017,7 @@ class SpeakerTurnTracker:
             if self.pair is not None and sole in self.pair:
                 self.pair_turns += 1
                 self.last_speaker = sole
-                if self.pair_turns >= 4:
+                if self.pair_turns >= 4 or vocative_matches_other:
                     return {}
                 return speakers
             if self.last_speaker is not None and self.pair_turns == 1:
@@ -1908,6 +2363,26 @@ def _sort_joint_speakers(
     return sorted(entries, key=sort_key)
 
 
+def _is_forward_only_speaker_fact(
+    fact: ContextFact,
+    positions: Mapping[str, tuple[int, int]] | None,
+) -> bool:
+    """True when `fact.anchors` is non-empty and every anchor lies strictly after `subject_anchor`."""
+    if not positions or not fact.anchors:
+        return False
+    subject_pos = positions.get(fact.subject_anchor.block_id)
+    if subject_pos is None:
+        return False
+    anchor_positions = [
+        positions[anchor.block_id]
+        for anchor in fact.anchors
+        if anchor.block_id in positions
+    ]
+    if not anchor_positions:
+        return False
+    return min(anchor_positions) > subject_pos
+
+
 def _speakers_for_block(
     block: DocumentBlock,
     facts: Sequence[ContextFact],
@@ -1920,22 +2395,31 @@ def _speakers_for_block(
     document: CanonicalDocument | None = None,
     section_order: int | None = None,
     _index: _SpeakerIndex | None = None,
+    block_positions: Mapping[str, tuple[int, int]] | None = None,
 ) -> dict[tuple[int, int], str | tuple[str, ...]]:
     """Inferred subject anchors whose shown part opens the line or continues its quote.
 
     Parts follow `compose_parts`, including the single unit used when a whole-block
     translation replaces those parts. Secondary anchors are ignored. A part that
     starts as narrative, with a quote only later, is absent. Parts where the speaker
-    explicitly introduces themselves are skipped. Joint speaker facts sharing the
-    same `subject_anchor` become a deterministically ordered tuple of names; non-joint
-    facts keep the first resolved name on a repeated part without merging.
+    explicitly introduces themselves are skipped. Forward-only speaker facts whose
+    evidence anchors all appear strictly after `subject_anchor` are suppressed to
+    prevent spoilers. Joint speaker facts sharing the same `subject_anchor` become
+    a deterministically ordered tuple of names; non-joint facts keep the first
+    resolved name on a repeated part without merging.
     """
+    positions = (
+        block_positions
+        if block_positions is not None
+        else (_block_positions(document) if document is not None else None)
+    )
     block_facts = [
         fact
         for fact in facts
         if fact.certainty in _UNIT_SPEAKER_CERTAINTY
         and isinstance(fact.value, str)
         and fact.subject_anchor.block_id == block.id
+        and not _is_forward_only_speaker_fact(fact, positions)
     ]
     if not block_facts:
         return {}
@@ -2482,6 +2966,43 @@ def _hint_is_protected_a1(
     )
 
 
+def _hint_has_secondary_a1_meaning(hint: GlossaryHint) -> bool:
+    """True when a polysemous A1 word carries a non-primary contextual Russian gloss."""
+    key = vocabulary_dedup_key(hint.original)
+    if not key or " " in key:
+        return False
+    primary_roots = _A1_PRIMARY_TRANSLATION_ROOTS.get(key)
+    primary_exact = _A1_PRIMARY_EXACT_WORDS.get(key, frozenset())
+    if primary_roots is None and not primary_exact:
+        return False
+    cleaned = _strip_leading_headword(hint.translation, hint.original)
+    words = _RU_WORD_RE.findall(cleaned.casefold().replace("ё", "е"))
+    if not words:
+        return False
+    for word in words:
+        if word in primary_exact:
+            return False
+        if primary_roots is not None and any(word.startswith(root) for root in primary_roots):
+            return False
+    return True
+
+
+def _normalized_translation_senses(translation: str, original: str = "") -> frozenset[str]:
+    """Normalized Russian gloss clauses used to detect meaning shifts across occurrences."""
+    cleaned = _strip_leading_headword(translation, original) if original else translation.strip()
+    if not cleaned:
+        return frozenset()
+    senses: set[str] = set()
+    for part in re.split(r"[,;/]", cleaned):
+        base = re.sub(r"\([^)]*\)", " ", part)
+        norm = re.sub(r"\s+", " ", base.casefold().replace("ё", "е")).strip(" .!?;:«»\"'()—–-")
+        if not norm:
+            norm = re.sub(r"\s+", " ", part.casefold().replace("ё", "е")).strip(" .!?;:«»\"'()—–-")
+        if norm:
+            senses.add(norm)
+    return frozenset(senses)
+
+
 def _a1_pre_suppressed_indices(
     block: DocumentBlock,
     result: BlockProcessingResult,
@@ -2503,7 +3024,7 @@ def _a1_pre_suppressed_indices(
     for index, hint in enumerate(result.glossary_hints):
         protected = _hint_is_protected_a1(
             hint, result.block_id, evidences, known, dropped_difficulty_ids
-        )
+        ) or _hint_has_secondary_a1_meaning(hint)
         is_droppable = is_trivial_a1_hint(hint.original) and not protected
         if not is_droppable and chapter_num >= _LATE_CHAPTER_CORE_A2_START and not protected:
             key = vocabulary_dedup_key(hint.original)
@@ -2688,6 +3209,7 @@ def _deduplicate_glossary_hints(
         key = vocabulary_dedup_key(hint.original)
         if not key:
             continue
+        tr_senses = _normalized_translation_senses(hint.translation, hint.original)
         state = history.get(key)
         if state is None:
             history[key] = _HintSeen(
@@ -2695,6 +3217,7 @@ def _deduplicate_glossary_hints(
                 last_shown_block=block_seq,
                 last_shown_chapter=chapter_num,
                 last_counted_block=block_seq,
+                seen_translations=set(tr_senses),
             )
             continue
         if (
@@ -2707,6 +3230,7 @@ def _deduplicate_glossary_hints(
             state.last_shown_block = block_seq
             state.last_shown_chapter = chapter_num
             state.last_counted_block = block_seq
+            state.seen_translations.update(tr_senses)
             continue
         window_anchor = state.last_shown_block if hint_glossary_only else state.last_counted_block
         if (
@@ -2730,7 +3254,9 @@ def _deduplicate_glossary_hints(
         state.count += 1
         state.last_counted_block = block_seq
         if hint_glossary_only:
-            stripped.add(index)
+            if not tr_senses or bool(tr_senses & state.seen_translations):
+                stripped.add(index)
+            state.seen_translations.update(tr_senses)
             state.last_shown_block = block_seq
             state.last_shown_chapter = chapter_num
         else:
@@ -2751,9 +3277,15 @@ def _deduplicate_glossary_hints(
             continue
         _, _, rescue_index, rescue_key = min(bucket_rescue)
         suppressed.discard(rescue_index)
-        stripped.add(rescue_index)
+        rescued_hint = result.glossary_hints[rescue_index]
+        rescue_senses = _normalized_translation_senses(
+            rescued_hint.translation, rescued_hint.original
+        )
         state = history.get(rescue_key)
+        if state is None or not rescue_senses or bool(rescue_senses & state.seen_translations):
+            stripped.add(rescue_index)
         if state is not None:
+            state.seen_translations.update(rescue_senses)
             state.last_shown_block = block_seq
             state.last_shown_chapter = chapter_num
             state.last_counted_block = block_seq
@@ -2788,6 +3320,23 @@ def _linked_note_kinds(
     )
 
 
+def _note_is_critical(
+    note: LanguageNote,
+    evidences: Sequence[HelpEvidence],
+    known: Mapping[str, Difficulty],
+    dropped_difficulty_ids: frozenset[str],
+) -> bool:
+    if not known:
+        return False
+    ids = _ids_for(evidences, {_note_evidence_key(note)})
+    return any(
+        item_id in known
+        and item_id not in dropped_difficulty_ids
+        and known[item_id].priority == "critical"
+        for item_id in ids
+    )
+
+
 def _deduplicate_grammar_notes(
     result: BlockProcessingResult,
     *,
@@ -2797,6 +3346,7 @@ def _deduplicate_grammar_notes(
     plan: ContentPlan | None = None,
     hint_history: Mapping[str, _HintSeen] | None = None,
     block_seq: int | None = None,
+    critical_suppressed_counter: list[int] | None = None,
 ) -> frozenset[int]:
     """Suppress repeated grammar, cultural-reference, and unlinked short-term `LanguageNote`s."""
     if not result.language_notes:
@@ -2807,6 +3357,7 @@ def _deduplicate_grammar_notes(
     for index, note in enumerate(result.language_notes):
         if _note_only_dropped(note, evidences, dropped_difficulty_ids):
             continue
+        is_critical = _note_is_critical(note, evidences, known, dropped_difficulty_ids)
         matched = _grammar_note_rule(note)
         if matched is not None:
             key, cap, min_gap = matched
@@ -2836,8 +3387,21 @@ def _deduplicate_grammar_notes(
         if state is None:
             history[key] = _GrammarSeen(count=1, last_chapter=chapter_num)
             continue
-        if state.count >= cap or (chapter_num - state.last_chapter) < min_gap:
+        bypass_gap = is_critical and chapter_num > state.last_chapter and state.count < cap
+        if state.count >= cap or (not bypass_gap and (chapter_num - state.last_chapter) < min_gap):
             suppressed.add(index)
+            if is_critical:
+                if critical_suppressed_counter is not None:
+                    critical_suppressed_counter[0] += 1
+                _logger.warning(
+                    "critical_note_suppressed: note_id=%s block_id=%s key=%s chapter=%d count=%d cap=%d",
+                    note.id,
+                    result.block_id,
+                    key,
+                    chapter_num,
+                    state.count,
+                    cap,
+                )
             continue
         state.count += 1
         state.last_chapter = chapter_num

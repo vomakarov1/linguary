@@ -11,6 +11,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
+from linguary.application.analysis_merge import find_quote_span
 from linguary.application.explained_expressions import _same_word, expression_words
 from linguary.application.pronunciation_projection import PronunciationOccurrence
 from linguary.domain import (
@@ -2149,9 +2150,19 @@ def _hint_draft_with_span(
     )
     if long:
         term = None
-        parts = [cleaned_note]
+        parts = [_capitalize_first(kept_note or cleaned_note)]
     elif _note_quotes_translation(kept_note, translation):
-        parts = [kept_note]
+        if treatment is BlockTreatment.TRANSLATE and (
+            _note_mentions_original(kept_note, hint.original)
+            or any(
+                item_id in known and known[item_id].help_kind == "explanation"
+                for item_id in ids
+            )
+        ):
+            term = None
+            parts = [_capitalize_first(kept_note)]
+        else:
+            parts = [kept_note]
     else:
         parts = [translation]
         if kept_note:
@@ -2452,10 +2463,11 @@ def _word_bounded_span(text: str, quote: str, *, ignore_case: bool) -> tuple[int
 
 _ELLIPSIS_GAP = re.compile(r"\s*(?:…|\.{3})\s*")
 _GAP_BRIDGE = r"[,;:\"'‘’“”()]*\s+(?:[^\s.!?\r\n]+\s+){0,8}[\"'‘’“”(]*"
+_CROSS_SENTENCE_MAX_GAP_CHARS = 160
 
 
 def _gapped_span(text: str, quote: str) -> tuple[int, int] | None:
-    """Span of a gapped phrase like `what does … do` within one sentence."""
+    """Span of a gapped phrase like `what does … do`, with cross-sentence fallback in the same block."""
     if "…" not in quote and "..." not in quote:
         return None
     parts = [part.strip() for part in _ELLIPSIS_GAP.split(quote.strip()) if part.strip()]
@@ -2472,9 +2484,59 @@ def _gapped_span(text: str, quote: str) -> tuple[int, int] | None:
             pieces.append(f"{escaped}{right_b}")
     pattern = re.compile(_GAP_BRIDGE.join(pieces), re.IGNORECASE)
     match = pattern.search(text)
-    if match is None:
+    if match is not None:
+        return (match.start(), match.end())
+    return _cross_sentence_gapped_span(text, parts)
+
+
+def _cross_sentence_gapped_span(
+    text: str,
+    parts: Sequence[str],
+    *,
+    max_total_gap: int = _CROSS_SENTENCE_MAX_GAP_CHARS,
+) -> tuple[int, int] | None:
+    """Match gapped quote parts sequentially across sentence boundaries within the same block.
+
+    Requires at least 3 parts or at least one multi-word part so tiny 2-word pairs
+    like `not … to` never falsely bridge unrelated sentences.
+    """
+    if any(len(part) < 2 for part in parts):
         return None
-    return (match.start(), match.end())
+    if len(parts) < 3 and not any(len(part.split()) >= 2 for part in parts):
+        return None
+    search_from = 0
+    text_len = len(text)
+    while search_from < text_len:
+        first = find_quote_span(text[search_from:], parts[0], estimated_start=0)
+        if first is None:
+            return None
+        first_start = search_from + first[0]
+        first_end = search_from + first[1]
+        cursor = first_end
+        prev_end = first_end
+        total_gap = 0
+        matched = True
+        for part in parts[1:]:
+            found = find_quote_span(text[cursor:], part, estimated_start=0)
+            if found is None:
+                matched = False
+                break
+            abs_start = cursor + found[0]
+            abs_end = cursor + found[1]
+            gap = abs_start - prev_end
+            if gap < 0:
+                matched = False
+                break
+            total_gap += gap
+            if total_gap > max_total_gap:
+                matched = False
+                break
+            prev_end = abs_end
+            cursor = abs_end
+        if matched:
+            return (first_start, prev_end)
+        search_from = first_start + 1
+    return None
 
 
 def _verbal_infinitive_words(original: str) -> tuple[str, ...] | None:
@@ -3080,6 +3142,32 @@ def _headwords(original: str) -> tuple[str, ...]:
     unique = list(dict.fromkeys(head for head in heads if head))
     unique.sort(key=len, reverse=True)
     return tuple(unique)
+
+
+def _capitalize_first(text: str) -> str:
+    """Capitalize the first alphabetic character of `text` when it is lowercase."""
+    for idx, ch in enumerate(text):
+        if ch.isalpha():
+            if ch.islower():
+                return text[:idx] + ch.upper() + text[idx + 1 :]
+            return text
+    return text
+
+
+def _note_mentions_original(note: str, original: str) -> bool:
+    """Whether `note` already mentions `original` (or its infinitive headword)."""
+    if not note.strip() or not original.strip():
+        return False
+    norm_note = note.translate(_APOSTROPHE_CHARS).casefold()
+    for head in _headwords(original):
+        norm_head = head.translate(_APOSTROPHE_CHARS).casefold()
+        if not norm_head:
+            continue
+        left_b = r"(?<!\w)" if norm_head[0].isalnum() else ""
+        right_b = r"(?!\w)" if norm_head[-1].isalnum() else ""
+        if re.search(rf"{left_b}{re.escape(norm_head)}{right_b}", norm_note) is not None:
+            return True
+    return False
 
 
 def _note_quotes_translation(note: str, translation: str) -> bool:

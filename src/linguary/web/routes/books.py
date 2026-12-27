@@ -19,7 +19,7 @@ from uuid import uuid4
 from fastapi import APIRouter, File, Form, Query, Request, UploadFile, status
 from fastapi.responses import RedirectResponse
 
-from linguary.adapters.epub.inline import read_source_language_tag
+from linguary.composition.system_facade import read_source_language_tag
 from linguary.application.book_overview import (
     ProcessingPlanUnavailableError,
     book_overview,

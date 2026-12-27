@@ -17,9 +17,6 @@ from dataclasses import asdict, dataclass, field
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from linguary.adapters.config import AppSettings
-from linguary.adapters.config.settings import DEFAULT_TIMEOUT_SECONDS, proxy_secrets
-from linguary.adapters.validation import EpubCheckAvailability
 from linguary.application.book_overview import (
     BookOverview,
     BookProgress,
@@ -46,6 +43,10 @@ from linguary.application.layout.units import LayoutUnit, NumberedNote
 from linguary.application.ports.persistence import BookRecord
 from linguary.application.use_cases.approve_glossary import GlossaryDecision
 from linguary.application.use_cases.reset_processing import ResetProcessingResult
+from linguary.composition.view_schemas import (
+    EpubCheckConfigResponse,
+    LLMConfigResponse,
+)
 from linguary.domain import (
     BlockTreatment,
     BookImportWarning,
@@ -1072,77 +1073,6 @@ class BookResultResponse(BaseModel):
                 ResultChapterResponse.of_chapter(chapter, pronunciations=pronunciations)
                 for chapter in result.chapters
             ),
-        )
-
-
-class LLMConfigResponse(BaseModel):
-    """LLM configuration status (PRD § 21.6, § 23).
-
-    Provider key is omitted from response — only a flag indicating it is set.
-    """
-
-    is_ready: bool
-    provider: str
-    model: str | None = None
-    analysis_model: str | None = None
-    processing_model: str | None = None
-    correction_model: str | None = None
-    temperature: float | None = None
-    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
-    proxy_mode: Literal["auto", "direct", "custom"] = "auto"
-    has_proxy_url: bool = False
-    has_api_key: bool
-    base_url: str
-    max_attempts: int
-    requests_per_minute: int | None = None
-    hint: str | None = None
-
-    @classmethod
-    def of_settings(cls, settings: AppSettings) -> LLMConfigResponse:
-        """Assembles LLM state from local configuration."""
-        llm = settings.llm
-        def public_text(value: str) -> str:
-            key = (llm.api_key or "").strip()
-            return "" if (key and key in value) or any(secret in value for secret in proxy_secrets(llm.proxy_url)) else value
-        return cls(
-            is_ready=llm.is_ready,
-            provider=public_text(llm.provider),
-            model=public_text(llm.model) or None,
-            analysis_model=public_text(llm.analysis_model) or None,
-            processing_model=public_text(llm.processing_model) or None,
-            correction_model=public_text(llm.correction_model) or None,
-            temperature=llm.temperature,
-            timeout_seconds=llm.timeout_seconds,
-            proxy_mode=llm.proxy_mode,
-            has_proxy_url=bool(llm.proxy_url),
-            has_api_key=bool(llm.api_key and llm.api_key.strip()),
-            base_url=public_text(llm.base_url),
-            max_attempts=llm.max_attempts,
-            requests_per_minute=llm.requests_per_minute,
-            hint=None if llm.is_ready else labels.LLM_NOT_CONFIGURED_HINT,
-        )
-
-
-class EpubCheckConfigResponse(BaseModel):
-    """External EPUBCheck availability (PRD § 20, § 21.6)."""
-
-    available: bool
-    reason: str | None = None
-    java_path: str | None = None
-    jar_path: str | None = None
-    hint: str | None = None
-
-    @classmethod
-    def of_availability(
-        cls, availability: EpubCheckAvailability
-    ) -> EpubCheckConfigResponse:
-        """Assembles external validator state."""
-        return cls(
-            available=availability.available,
-            reason=availability.reason,
-            java_path=availability.java_path,
-            jar_path=availability.jar_path,
-            hint=None if availability.available else labels.EPUBCHECK_HINT,
         )
 
 

@@ -1561,7 +1561,8 @@ def test_start_processing_auto_promotes_exempt_key_entities_with_empty_note_and_
 
     assert entries["Alice"].status is TermStatus.APPROVED
     assert entries["Alice"].translation == "Элис"
-    assert entries["Alice"].note == ""
+    assert entries["Alice"].note == "мужской род"
+    assert entries["Alice"].note_verified is False
     assert entries["Bob"].status is TermStatus.SUGGESTED
     assert tuple(e.source_text for e in run.glossary_snapshot.mandatory_entries) == ("Alice",)
 

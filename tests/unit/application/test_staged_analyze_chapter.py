@@ -662,8 +662,9 @@ async def test_late_pedagogical_split_preserves_parent_note_budget(stored_book):
     # so two such notes are not asked to share one group.
     lead = 'Holmes opens the door. '
     noted = {0, 1, 2, 3, 9, 10, 13, 14}
+    filler = ('word ' * 900)[: 4500 - len(lead)]
     section = make_analysis_section(texts=tuple(
-        lead + 'x' * (4500 - len(lead) if index in noted else 0)
+        lead + (filler if index in noted else '')
         for index in range(18)
     ))
     with uow.transaction() as tx:
@@ -4379,7 +4380,7 @@ def test_prior_chapter_topics_bounds_window_and_cap_and_handles_parallel_seed_mo
 
 
 async def test_narrative_and_pedagogical_use_separate_fragment_budgets(stored_book, monkeypatch):
-    """Narrative scales by extract_scene_visual_facts (False: //400 cap 85 floor 35; True: //650 floor 20); pedagogical uses cap 65 floor 45."""
+    """Narrative scales by extract_scene_visual_facts (False: //230 cap 140 floor 35; True: //650 floor 20); pedagogical uses cap 150 floor 45."""
     _, uow, _ = stored_book
     blocks = tuple(_block(i, f'Sentence number {i} about Holmes.') for i in range(30))
     _store(uow, blocks)
@@ -4428,7 +4429,7 @@ async def test_narrative_and_pedagogical_use_separate_fragment_budgets(stored_bo
     assert all(size <= 20 for size in client_visual.narrative_sizes)
     assert client_visual.pedagogical_sizes == [30]
 
-    # 2. Default extract_scene_visual_facts=False uses larger cap: min(50, 85, max(35, 13_000 // 400)) == 35.
+    # 2. Default extract_scene_visual_facts=False uses larger cap: min(50, 140, max(35, 13_000 // 230)) == 50.
     sha_max_blocks.clear()
     with uow.transaction() as tx:
         tx.analyses.delete_passes_for_book(BOOK_ID)
@@ -4440,16 +4441,16 @@ async def test_narrative_and_pedagogical_use_separate_fragment_budgets(stored_bo
         max_fragment_blocks=50,
         max_output_tokens=13_000,
     )
-    assert ac_default._narrative_max_fragment_blocks() == 35
+    assert ac_default._narrative_max_fragment_blocks() == 50
     assert (
         scenario(
             uow, client_default, context=ctx, max_fragment_blocks=160, max_output_tokens=32_768
         )._narrative_max_fragment_blocks()
-        == 81
+        == 140
     )
     result_default = await ac_default(COMMAND)
     assert result_default.analysis.is_complete
-    assert sha_max_blocks == [35]
+    assert sha_max_blocks == [50]
     assert client_default.narrative_sizes == [30]
     assert client_default.pedagogical_sizes == [30]
 
@@ -5072,16 +5073,16 @@ async def test_staged_fragment_cache_preserves_v6_name_policy_and_enforces_fresh
 
 
 async def test_pedagogical_max_fragment_blocks_budget_and_balanced_split(stored_book, monkeypatch):
-    """Pedagogical caps max_blocks at <= 100 (floor 45) with block_overhead=120 and max_weight=48_000."""
+    """Pedagogical caps max_blocks at <= 150 (floor 45) with block_overhead=120 and max_weight=48_000."""
     _, uow, _ = stored_book
-    blocks_121 = tuple(
+    blocks_161 = tuple(
         _block(
             i,
             f'“Keep walking along the gray stone path,” Allie told Nick quietly [{i + 1}].',
         )
-        for i in range(121)
+        for i in range(161)
     )
-    _store(uow, blocks_121)
+    _store(uow, blocks_161)
 
     class AutoClient:
         def __init__(self):
@@ -5108,14 +5109,15 @@ async def test_pedagogical_max_fragment_blocks_budget_and_balanced_split(stored_
 
     client = AutoClient()
     ac_default = scenario(uow, client, context=ctx, max_fragment_blocks=160, max_output_tokens=32_768)
-    assert ac_default._pedagogical_max_fragment_blocks() == 100
-    assert scenario(uow, client, context=ctx, max_fragment_blocks=160, max_output_tokens=10_000)._pedagogical_max_fragment_blocks() == 45
+    assert ac_default._pedagogical_max_fragment_blocks() == 150
+    assert scenario(uow, client, context=ctx, max_fragment_blocks=160, max_output_tokens=10_000)._pedagogical_max_fragment_blocks() == 47
+    assert scenario(uow, client, context=ctx, max_fragment_blocks=160, max_output_tokens=8_000)._pedagogical_max_fragment_blocks() == 45
     assert scenario(uow, client, context=ctx, max_fragment_blocks=30, max_output_tokens=32_768)._pedagogical_max_fragment_blocks() == 30
 
     result = await ac_default(COMMAND)
     assert result.analysis.is_complete
-    assert ped_sha_max_blocks == [100]
-    assert client.pedagogical_sizes == [61, 60]
+    assert ped_sha_max_blocks == [150]
+    assert client.pedagogical_sizes == [81, 80]
 
     # 50 longer blocks (~470 chars each): 50 * (470 + 120) = 29_500 <= 48_000 and ~23.5K <= 32_000 chars fits in 1 fragment.
     blocks_50_long = tuple(
@@ -6781,8 +6783,8 @@ async def test_stage3_pedagogical_total_story_words_book_progress_and_prior_glos
         assert result.analysis.is_complete
 
         ped_req = next(r for r in client.requests if r.stage is PEDAGOGICAL)
-        assert '74–80%' in ped_req.input_text
-        assert '1–10 слов' in ped_req.input_text
+        assert '68–76%' in ped_req.input_text
+        assert '1–12 слов' in ped_req.input_text
         assert 'Уже разобранная лексика прошлых глав' in ped_req.input_text
         assert 'cauldron' in ped_req.input_text and 'mutter' in ped_req.input_text
         # book_progress=0.50 reached _elementary_reply_mode and demoted the 9-word A1 reply to READ_AS_IS!

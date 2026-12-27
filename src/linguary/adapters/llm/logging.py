@@ -16,6 +16,7 @@ from decimal import Decimal
 from hashlib import sha256
 from uuid import uuid4
 
+from linguary.adapters.config.settings import proxy_secrets
 from linguary.application.diagnostics import (
     bounded_body,
     diagnostics_for,
@@ -54,6 +55,7 @@ class LoggingLLMClient(LLMClient):
     debug_payloads: bool = False
     pricing: TokenPricing | None = None
     on_logged: LoggedObserver | None = None
+    secrets: tuple[str, ...] = ()
     _observation_failed: bool = field(default=False, init=False, repr=False)
 
     async def generate[PayloadT: LLMPayload](
@@ -88,7 +90,10 @@ class LoggingLLMClient(LLMClient):
             raise
         except LLMResponseFormatError as error:
             error.raw_content, error.body_meta = _bound_if_needed(
-                error.raw_content, error.body_meta, max_bytes=policy.max_body_bytes
+                error.raw_content,
+                error.body_meta,
+                max_bytes=policy.max_body_bytes,
+                secrets=self._secrets(),
             )
             await self._log(
                 request=request,
@@ -119,7 +124,10 @@ class LoggingLLMClient(LLMClient):
             raise
         call_id = self._new_id()
         bounded_text, resolved_body_meta = _bound_if_needed(
-            response.raw_content, response.body_meta, max_bytes=policy.max_body_bytes
+            response.raw_content,
+            response.body_meta,
+            max_bytes=policy.max_body_bytes,
+            secrets=self._secrets(),
         )
         persisted = await self._log(
             request=request,
@@ -172,11 +180,12 @@ class LoggingLLMClient(LLMClient):
             return False
         diagnostics = diagnostics_for(self.unit_of_work)
         policy = diagnostics.policy
+        secrets = self._secrets()
         if body_meta is not None:
             supplied_meta = body_meta
         else:
             response_text, bounded_meta = bounded_body(
-                response_text, max_bytes=policy.max_body_bytes
+                response_text, max_bytes=policy.max_body_bytes, secrets=secrets
             )
             supplied_meta = getattr(outcome, 'body_meta', None) or bounded_meta
         context = request.call_context
@@ -186,6 +195,10 @@ class LoggingLLMClient(LLMClient):
             'body_meta': supplied_meta,
             'context': None if context is None else context.to_dict(),
         }
+        if context is None:
+            metadata['instructions_sha256'] = sha256(
+                request.instructions.encode()
+            ).hexdigest()
         if isinstance(supplied_meta, Mapping) and supplied_meta.get('truncated'):
             metadata['response_truncated'] = True
             if 'original_bytes' in supplied_meta:
@@ -199,14 +212,26 @@ class LoggingLLMClient(LLMClient):
             if usage_details:
                 metadata['usage_details'] = usage_details
         if request.repair_instructions:
-            metadata['repair_instructions'] = list(request.repair_instructions)
-            if request.attempt > 1 and self.debug_payloads and policy.bodies_enabled:
-                raw_input = request.input_text + "\n\n" + "\n\n".join(request.repair_instructions)
-                bounded_input, input_meta = bounded_body(raw_input, max_bytes=policy.max_body_bytes)
-                metadata['input_text'] = bounded_input
-                if input_meta.get('truncated'):
-                    metadata['request_truncated'] = True
-                    metadata['request_original_bytes'] = input_meta['original_bytes']
+            metadata['repair_instructions'] = [
+                bounded_body(instr, max_bytes=policy.max_body_bytes, secrets=secrets)[0]
+                for instr in request.repair_instructions
+            ]
+        if self.debug_payloads and policy.bodies_enabled:
+            if request.repair_instructions:
+                raw_input = (
+                    request.input_text
+                    + "\n\n"
+                    + "\n\n".join(request.repair_instructions)
+                )
+            else:
+                raw_input = request.input_text
+            bounded_input, input_meta = bounded_body(
+                raw_input, max_bytes=policy.max_body_bytes, secrets=secrets
+            )
+            metadata['input_text'] = bounded_input
+            if input_meta.get('truncated'):
+                metadata['request_truncated'] = True
+                metadata['request_original_bytes'] = input_meta['original_bytes']
         entry = LLMCallLog(
             id=call_id or self._new_id(),
             book_id=request.book_id,
@@ -284,12 +309,69 @@ class LoggingLLMClient(LLMClient):
         """Current time in UTC."""
         return (self.clock or _utc_now)()
 
+    def _secrets(self) -> tuple[str, ...]:
+        """Collects API key and proxy secrets from explicit config and wrapped clients for redaction."""
+        collected: list[str] = []
+        for token in self.secrets:
+            if isinstance(token, str) and token:
+                collected.append(token)
+                stripped = token.strip()
+                if stripped and stripped != token:
+                    collected.append(stripped)
+        seen_ids: set[int] = set()
+        stack: list[object] = [self.inner]
+        while stack and len(seen_ids) < 64:
+            current = stack.pop()
+            if current is None:
+                continue
+            obj_id = id(current)
+            if obj_id in seen_ids:
+                continue
+            seen_ids.add(obj_id)
+            if callable(getattr(type(current), "__getattr__", None)):
+                continue
+            proxy_tokens = getattr(current, "_proxy_secrets", None)
+            if isinstance(proxy_tokens, (tuple, list, set, frozenset)):
+                collected.extend(
+                    token for token in proxy_tokens if isinstance(token, str) and token
+                )
+            collected.extend(settings_secrets(current))
+            for attr in ("inner", "_inner", "_parent", "_settings", "_client", "_default"):
+                child = getattr(current, attr, None)
+                if child is not None and id(child) not in seen_ids:
+                    stack.append(child)
+            for mapping_attr in ("_clients", "_stages"):
+                mapping = getattr(current, mapping_attr, None)
+                if isinstance(mapping, Mapping):
+                    for child in mapping.values():
+                        if child is not None and id(child) not in seen_ids:
+                            stack.append(child)
+        return tuple(dict.fromkeys(collected))
+
+
+def settings_secrets(settings: object) -> tuple[str, ...]:
+    """Extracts API key and proxy credential tokens from an LLM settings object."""
+    if settings is None or callable(getattr(type(settings), "__getattr__", None)):
+        return ()
+    collected: list[str] = []
+    api_key = getattr(settings, "api_key", None)
+    if isinstance(api_key, str) and api_key.strip():
+        collected.append(api_key)
+        stripped = api_key.strip()
+        if stripped != api_key:
+            collected.append(stripped)
+    proxy_url = getattr(settings, "proxy_url", None)
+    if isinstance(proxy_url, str) and proxy_url.strip():
+        collected.extend(proxy_secrets(proxy_url))
+    return tuple(dict.fromkeys(collected))
+
 
 def _bound_if_needed(
     raw_content: str | None,
     body_meta: dict[str, object] | None,
     *,
     max_bytes: int,
+    secrets: tuple[str, ...] = (),
 ) -> tuple[str | None, dict[str, object]]:
     """Skips redundant `bounded_body` when the adapter already bounded and scrubbed `raw_content`."""
     if (
@@ -298,7 +380,9 @@ def _bound_if_needed(
         and (raw_content is None or len(raw_content.encode("utf-8")) <= max_bytes)
     ):
         return raw_content, dict(body_meta)
-    bounded_text, bounded_meta = bounded_body(raw_content, max_bytes=max_bytes)
+    bounded_text, bounded_meta = bounded_body(
+        raw_content, max_bytes=max_bytes, secrets=secrets
+    )
     if body_meta is None:
         return bounded_text, bounded_meta
     return bounded_text, {
@@ -321,4 +405,4 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-__all__ = ["LoggingLLMClient"]
+__all__ = ["LoggingLLMClient", "settings_secrets"]

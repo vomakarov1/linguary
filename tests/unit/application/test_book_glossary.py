@@ -100,8 +100,15 @@ def test_fragment_conflict_survives_book_merge() -> None:
 
 
 def test_rare_model_doubt_stays_optional() -> None:
-    item = policy_review(observed_candidate(flagged=True), mentions=1)
-    assert not item.requires_review
+    # Named entities flagged by the model require review even when rare (WS-2.2);
+    # rare ConceptType.TERM with model doubt stays optional.
+    named_item = policy_review(observed_candidate(flagged=True), mentions=1)
+    assert named_item.requires_review
+
+    term_candidate = replace(observed_candidate(flagged=True), type=ConceptType.TERM)
+    term_item = policy_review(term_candidate, mentions=1)
+    assert not term_item.requires_review
+    assert term_item.model_doubts
 
 
 @pytest.mark.parametrize("status", [TermStatus.APPROVED, TermStatus.LOCKED])
@@ -809,10 +816,10 @@ def test_review_computes_mention_and_chapter_counts_unconditionally() -> None:
         pytest.param(ConceptType.FICTIONAL_CONCEPT, id="fictional-concept"),
     ],
 )
-def test_exempt_key_entities_auto_promoted_to_mandatory_without_note(
+def test_exempt_key_entities_auto_promoted_to_mandatory_with_unverified_note(
     concept_type: ConceptType,
 ) -> None:
-    """WP4: exempt_type_review key entities enter mandatory_entries as APPROVED with empty note."""
+    """WP4 + WS-2.1: exempt_type_review key entities enter mandatory_entries as APPROVED with note_verified=False."""
     from linguary.application.analysis_merge import (
         glossary_context_constraints,
         validate_fact_glossary,
@@ -845,10 +852,11 @@ def test_exempt_key_entities_auto_promoted_to_mandatory_without_note(
     (entry,) = snapshot.entries
     assert entry.status is TermStatus.APPROVED
     assert entry.translation == "Дурсль"
-    assert entry.note == ""
+    assert entry.note == "мужской род"
+    assert entry.note_verified is False
     assert snapshot.mandatory_entries == (entry,)
 
-    # Empty note prevents validate_fact_glossary deadlocks on unreviewed model gender notes.
+    # note_verified=False prevents validate_fact_glossary deadlocks on unreviewed model gender notes.
     plan = ContentPlan(
         version=3,
         profile="content-plan-v3",

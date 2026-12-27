@@ -673,7 +673,8 @@ def test_analysis_requires_natural_character_speech() -> None:
 
 
 def test_candidate_profile_and_fragment_byr_budgets():
-    section = make_analysis_section(section_id='section-1', title='Chapter', order=0, texts=FRAGMENTED_TEXTS)
+    texts = tuple(f"{line} " + ("word " * 140).strip() for line in FRAGMENTED_TEXTS)
+    section = make_analysis_section(section_id='section-1', title='Chapter', order=0, texts=texts)
     document = make_analysis_document((section,))
     builder = ContextBuilder(content_plan_profile='content-plan-v3', language_notes_per_chapter=3)
     fragments = plan_fragments(textual_blocks(section), max_blocks=1)
@@ -2044,9 +2045,9 @@ def test_a2_word_share_progression_in_input_text_and_sha() -> None:
     )
 
     expected_bands = (
-        (0, "82–88%"),
-        (20_000, "74–80%"),
-        (50_000, "64–72%"),
+        (0, "76–84%"),
+        (20_000, "68–76%"),
+        (50_000, "58–66%"),
     )
     all_bands = tuple(band for _, band in expected_bands)
     shas: list[str] = []
@@ -2100,8 +2101,8 @@ def test_a2_word_share_progression_in_input_text_and_sha() -> None:
         narrative_summary="Harry arrives at the hut.",
         cumulative_words_before=30_000,
     )
-    assert "82–88%" not in b2_ctx.request.input_text
-    assert "74–80%" not in b2_ctx.request.input_text
+    assert "76–84%" not in b2_ctx.request.input_text
+    assert "68–76%" not in b2_ctx.request.input_text
 
     # Prompt updates for false_friend, strict A2 reader_chapter_summary, contextual notes, and ты/вы pairs.
     a2_ped = frozen_a2_templates["pedagogical_analysis"]
@@ -3382,14 +3383,14 @@ def test_p5_t3_note_budget_split_a2_calibration_antispoiler_and_summary() -> Non
     assert scaled_chapter_note_limit(300, 6) == 18
     assert scaled_chapter_note_limit(300, 8) == 18
 
-    assert _a2_word_share_corridor(0) == (82, 88)
-    assert _a2_word_share_corridor(14_999) == (82, 88)
-    assert _a2_word_share_corridor(15_000) == (74, 80)
-    assert _a2_word_share_corridor(45_000) == (64, 72)
-    assert _a2_word_share_corridor(2_000, total_story_words=3_000) == (82, 88)
-    assert _a2_word_share_corridor(0, total_story_words=80_000) == (82, 88)
-    assert _a2_word_share_corridor(25_000, total_story_words=80_000) == (74, 80)
-    assert _a2_word_share_corridor(60_000, total_story_words=80_000) == (64, 72)
+    assert _a2_word_share_corridor(0) == (76, 84)
+    assert _a2_word_share_corridor(14_999) == (76, 84)
+    assert _a2_word_share_corridor(15_000) == (68, 76)
+    assert _a2_word_share_corridor(45_000) == (58, 66)
+    assert _a2_word_share_corridor(2_000, total_story_words=3_000) == (76, 84)
+    assert _a2_word_share_corridor(0, total_story_words=80_000) == (76, 84)
+    assert _a2_word_share_corridor(25_000, total_story_words=80_000) == (68, 76)
+    assert _a2_word_share_corridor(60_000, total_story_words=80_000) == (58, 66)
 
     section = make_analysis_section(
         section_id="sec-quota",
@@ -4004,7 +4005,7 @@ def test_stage3_a2_progression_guidance_bilateral_guardrail_and_relative_progres
     )
 
     # Short book (< 15,000 story words) never drops into finale band on chapter 3.
-    assert _a2_word_share_corridor(2_500, total_story_words=3_000) == (82, 88)
+    assert _a2_word_share_corridor(2_500, total_story_words=3_000) == (76, 84)
 
     early = _a2_progression_guidance(5_000, total_story_words=80_000)
     mid = _a2_progression_guidance(32_000, total_story_words=80_000)
@@ -4018,9 +4019,9 @@ def test_stage3_a2_progression_guidance_bilateral_guardrail_and_relative_progres
         assert "не добавляй TRANSLATE к простым абзацам ради попадания в процент" in text
         assert "не снимай TRANSLATE с трудных блоков ради процента" in text
 
-    assert "82–88%" in early and "1–8 слов" in early and "1–10 слов" not in early
-    assert "74–80%" in mid and "1–10 слов" in mid
-    assert "64–72%" in late and "1–10 слов" in late
+    assert "76–84%" in early and "1–10 слов" in early and "1–12 слов" not in early
+    assert "68–76%" in mid and "1–12 слов" in mid
+    assert "58–66%" in late and "1–12 слов" in late
 
 
 def test_stage3_analysis_note_groups_respect_max_unit_blocks_and_container_wiring() -> None:

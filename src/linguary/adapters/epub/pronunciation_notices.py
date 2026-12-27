@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from importlib import resources
 import json
+import re
 
 from linguary.adapters.pronunciation.source import SNAPSHOT, SOURCE_VERSION
 from linguary.application.ports.epub import EpubWriteRequest
@@ -19,6 +20,39 @@ _NOTICE_HASHES = {
 
 
 IPA_KEY_LINK_LABEL = 'Ключ к знакам'
+
+_EPUB_NOTICE_REWRITES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r'Сами\s+словоформы,\s+фонемы\s+и\s+ударения\s+в\s+исходных\s+файлах\s+'
+            r'не\s+исправлены\s+и\s+не\s+дополнены\.'
+        ),
+        'Исходные словарные файлы поставляются без изменений; при отображении в книге '
+        'выполняется техническая нормализация знаков IPA (display_ipa).',
+    ),
+    (
+        re.compile(
+            r'Полные\s+применимые\s+тексты\s+и\s+авторские\s+уведомления\s+находятся\s+'
+            r'в\s+`LICENSES\.txt`\s+рядом\s+с\s+этим\s+файлом\.\s+'
+            r'Оригинальные\s+словарные\s+исходники\s+поставляются\s+в\s+том\s+же\s+'
+            r'каталоге;\s+для\s+проверки'
+        ),
+        'Полные применимые тексты лицензий и авторские уведомления приведены ниже на '
+        'этой странице. Для проверки',
+    ),
+    (
+        re.compile(r'условия\s+GPL-3\.0,\s+приведённые\s+в\s+`LICENSES\.txt`\.'),
+        'условия GPL-3.0, приведённые ниже в этом разделе.',
+    ),
+)
+
+
+def format_epub_pronunciation_notices(raw_text: str) -> str:
+    """Adapt bundled pronunciation notices for the self-contained EPUB sources page."""
+    text = raw_text
+    for pattern, replacement in _EPUB_NOTICE_REWRITES:
+        text = pattern.sub(replacement, text)
+    return text
 
 
 def sources_ipa_key_href(href: str | None) -> str | None:
@@ -171,4 +205,7 @@ def pronunciation_notice_bundle(
             entries.setdefault((evidence.source_version, evidence.entry_id), entry)
     if not entries:
         return None
-    return PronunciationNoticeBundle(load_pronunciation_source_notices(), tuple(entries.values()))
+    return PronunciationNoticeBundle(
+        format_epub_pronunciation_notices(load_pronunciation_source_notices()),
+        tuple(entries.values()),
+    )

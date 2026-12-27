@@ -3951,10 +3951,13 @@ def test_standalone_ipa_lemma_dedup_a1_filter_and_chapter_budget() -> None:
     assert MAX_STANDALONE_IPA_PER_CHAPTER == 15
 
     words = [f"quux{chr(ord('a') + idx)}" for idx in range(18)]
+    neutral_pad = " " + " ".join(["quietly"] * 155)
     b_ch1_lemma = _block("one", 0, "He would whisper, whispered, whispering softly.")
     b_ch1_a1 = _block("one", 1, "The cat read a book.")
     b_ch1_attached = _block("one", 2, "The cat yawned loudly.")
-    b_ch1_budget = tuple(_block("one", 3 + i, f"Rare {w} appeared.") for i, w in enumerate(words))
+    b_ch1_budget = tuple(
+        _block("one", 3 + i, f"Rare {w} appeared{neutral_pad}.") for i, w in enumerate(words)
+    )
     b_ch2 = _block("two", 0, f"Another whisper and {words[16]} and {words[17]} arrived.")
 
     sec1 = _section("one", 0, "Chapter 1", (b_ch1_lemma, b_ch1_a1, b_ch1_attached, *b_ch1_budget))
@@ -4115,12 +4118,13 @@ def test_standalone_ipa_quintile_distribution_and_phonetic_difficulty_ranking() 
             ),
         )
 
+    neutral_pad = " " + " ".join(["calmly"] * 55)
     for block_idx in range(50):
         q = block_idx // 10
         offset = block_idx % 10
         if offset < 3:
             word, ipa = easy_pool[q * 3 + offset]
-            blk = _block("ch1", block_idx, f"Plain sentence with {word} inside.")
+            blk = _block("ch1", block_idx, f"Plain sentence with {word} inside{neutral_pad}.")
             results[blk.id] = BlockProcessingResult(
                 blk.id,
                 BlockTreatment.READ_AS_IS,
@@ -4129,14 +4133,14 @@ def test_standalone_ipa_quintile_distribution_and_phonetic_difficulty_ranking() 
         elif offset < 6:
             word, ipa = hard_pool[q * 3 + (offset - 3)]
             hard_by_quintile[q].add(word)
-            blk = _block("ch1", block_idx, f"Tricky sentence with {word} inside.")
+            blk = _block("ch1", block_idx, f"Tricky sentence with {word} inside{neutral_pad}.")
             results[blk.id] = BlockProcessingResult(
                 blk.id,
                 BlockTreatment.READ_AS_IS,
                 pronunciation_assistances=(_p(blk, word, ipa, f"hard-{block_idx}"),),
             )
         else:
-            blk = _block("ch1", block_idx, f"Filler sentence number {block_idx}.")
+            blk = _block("ch1", block_idx, f"Filler sentence number {block_idx}{neutral_pad}.")
             results[blk.id] = BlockProcessingResult(blk.id, BlockTreatment.READ_AS_IS)
         blocks.append(blk)
 

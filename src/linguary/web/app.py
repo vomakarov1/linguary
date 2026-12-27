@@ -32,7 +32,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from linguary.adapters.config import ServerSettings
+from linguary.composition.system_facade import ServerSettings
 from linguary.application.book_overview import (
     BookNotFoundError,
     ProcessingPlanUnavailableError,

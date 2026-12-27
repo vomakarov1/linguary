@@ -2026,7 +2026,8 @@ def test_pronunciation_sources_json_filters_to_layout_visible_ipa(tmp_path) -> N
         ("rendezvous", "ɹˈɒndeɪvuː"),
     ]
     assert len(rare_words) > MAX_STANDALONE_IPA_PER_CHAPTER
-    text = "The water met " + " ".join(w for w, _ in rare_words) + "."
+    neutral_pad = " " + " ".join(["plain"] * 2700)
+    text = "The water met " + " ".join(w for w, _ in rare_words) + neutral_pad + "."
     block = _block("sec-ch1", "b1", text, BlockType.PARAGRAPH, 0)
     section = DocumentSection(
         id="sec-ch1",

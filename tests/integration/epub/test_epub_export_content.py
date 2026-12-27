@@ -992,7 +992,14 @@ def test_fragment_assistance_follows_the_complete_split_original(tmp_path: Path)
     assert len(markers) == 1
     assert markers[0].get("href") == f"#{help_items[0].get('id')}"
     assert "Помощь пока не подготовлена." not in serialized
-    assert "↩" not in serialized
+    # WS-6.3: long untranslated unit receives .lg-unit-long and a valid backref link.
+    backrefs = [
+        link
+        for link in elements(root, "a")
+        if "lg-backref" in (link.get("class") or "").split()
+    ]
+    assert len(backrefs) == 1
+    assert backrefs[0].get("href") == f"#{markers[0].get('id')}"
 
 
 def pronunciation_book(tmp_path):

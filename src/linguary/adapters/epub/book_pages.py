@@ -13,6 +13,7 @@ from lxml import etree  # ty: ignore[missing-module-member]
 
 from linguary.adapters.epub.pronunciation_notices import (
     IPA_KEY_LINK_LABEL,
+    format_epub_pronunciation_notices,
     sources_ipa_key_href,
 )
 from linguary.adapters.epub.writer import _XHTML_NAMESPACE, _sub, _xhtml_document
@@ -30,6 +31,15 @@ LEGEND_TITLE = "Как устроена эта книга"
 IPA_KEY_TITLE = "Ключ к транскрипции"
 WHO_IS_WHO_TITLE = "Кто есть кто"
 _XML_LANG = "{http://www.w3.org/XML/1998/namespace}lang"
+_LEGEND_BACKREF_NOTE = (
+    "В длинных абзацах рядом с примечанием стоит стрелка ↩ — "
+    "она возвращает к отмеченному месту в тексте."
+)
+
+
+def _lang_attrs(lang: str) -> dict[str, str]:
+    """Return both `lang` and `xml:lang` attributes for EPUB 3 XHTML compatibility."""
+    return {"lang": lang, _XML_LANG: lang}
 _IPA_INTRO = (
     "Здесь только знаки, которые встречаются в этой книге. "
     "Русские соответствия приблизительны."
@@ -96,6 +106,7 @@ def legend_document(
     include_example: bool = False,
     english_help: bool = False,
     has_translation: bool = True,
+    has_notes: bool = False,
     has_standalone_ipa: bool = False,
     has_speakers: bool = False,
 ) -> etree._Element:
@@ -103,11 +114,15 @@ def legend_document(
     root = _xhtml_document(title=LEGEND_TITLE, language=language, stylesheet=stylesheet)
     body = root.find(f"{{{_XHTML_NAMESPACE}}}body")
     section = _sub(
-        body, "section", {"id": "legend", "class": "lg-sec lg-newpage", "lang": language}
+        body,
+        "section",
+        {"id": "legend", "class": "lg-sec lg-newpage", **_lang_attrs(language)},
     )
     _sub(section, "h1").text = LEGEND_TITLE
     for line in lines:
         _append_legend_line(section, line, ipa_key_href)
+    if has_notes and not any("↩" in line for line in lines):
+        _sub(section, "p").text = _LEGEND_BACKREF_NOTE
     if include_example and source_language == "en":
         if english_help and not has_translation:
             _append_english_help_legend_example(
@@ -194,7 +209,9 @@ def _append_english_help_legend_example(
         ipa_num = _sub(ipa_item, "span", {"class": "lg-num"})
         ipa_num.text = "a"
         ipa_num.tail = " "
-        ipa_term = _sub(ipa_item, "span", {"class": "lg-term", "lang": source_language})
+        ipa_term = _sub(
+            ipa_item, "span", {"class": "lg-term", **_lang_attrs(source_language)}
+        )
         ipa_term.text = "mysterious"
         ipa_term.tail = " "
         _sub(ipa_item, "span", {"class": "lg-ipa"}).text = "/mɪˈstɪərɪəs/"
@@ -251,7 +268,7 @@ def _append_english_legend_example(
     num1 = _sub(item1, "span", {"class": "lg-num"})
     num1.text = "1"
     num1.tail = " "
-    term1 = _sub(item1, "span", {"class": "lg-term", "lang": source_language})
+    term1 = _sub(item1, "span", {"class": "lg-term", **_lang_attrs(source_language)})
     term1.text = "faint"
     term1.tail = " — "
     _sub(item1, "p").text = "слабый, едва заметный"
@@ -275,7 +292,9 @@ def _append_english_legend_example(
         ipa_num = _sub(ipa_item, "span", {"class": "lg-num"})
         ipa_num.text = "a"
         ipa_num.tail = " "
-        ipa_term = _sub(ipa_item, "span", {"class": "lg-term", "lang": source_language})
+        ipa_term = _sub(
+            ipa_item, "span", {"class": "lg-term", **_lang_attrs(source_language)}
+        )
         ipa_term.text = "mysterious"
         ipa_term.tail = " "
         _sub(ipa_item, "span", {"class": "lg-ipa"}).text = "/mɪˈstɪərɪəs/"
@@ -299,7 +318,9 @@ def ipa_key_document(
     root = _xhtml_document(title=IPA_KEY_TITLE, language=language, stylesheet=stylesheet)
     body = root.find(f"{{{_XHTML_NAMESPACE}}}body")
     section = _sub(
-        body, "section", {"id": "ipa-key", "class": "lg-sec lg-newpage", "lang": language}
+        body,
+        "section",
+        {"id": "ipa-key", "class": "lg-sec lg-newpage", **_lang_attrs(language)},
     )
     _sub(section, "h1").text = IPA_KEY_TITLE
     _sub(section, "p").text = _IPA_INTRO
@@ -338,7 +359,7 @@ def ipa_key_document(
             example, description = ipa_symbol_display(item, ipa_variants=ipa_variants)
             row = _sub(rows, "tr")
             _sub(row, "td").text = item.symbol
-            _sub(row, "td", {"lang": example_language}).text = example
+            _sub(row, "td", _lang_attrs(example_language)).text = example
             _sub(row, "td").text = description
     link_href = sources_ipa_key_href(sources_href)
     if link_href is not None:
@@ -359,7 +380,9 @@ def who_is_who_document(
     root = _xhtml_document(title=WHO_IS_WHO_TITLE, language=language, stylesheet=stylesheet)
     body = root.find(f"{{{_XHTML_NAMESPACE}}}body")
     section = _sub(
-        body, "section", {"id": "who-is-who", "class": "lg-sec lg-newpage", "lang": language}
+        body,
+        "section",
+        {"id": "who-is-who", "class": "lg-sec lg-newpage", **_lang_attrs(language)},
     )
     _sub(section, "h1").text = WHO_IS_WHO_TITLE
     _append_who_groups(
@@ -392,8 +415,7 @@ def pronunciation_sources_document(
         {
             "id": "pronunciation-sources",
             "class": "lg-sec lg-newpage linguary-pronunciation-sources",
-            "lang": language,
-            _XML_LANG: language,
+            **_lang_attrs(language),
         },
     )
     _sub(section, "h1").text = title
@@ -406,7 +428,7 @@ def pronunciation_sources_document(
     provenance_para = _sub(section, "p")
     provenance_para.text = "Использованные транскрипции (JSON): "
     _sub(provenance_para, "code").text = provenance_href
-    _append_notice_blocks(section, notices_text)
+    _append_notice_blocks(section, format_epub_pronunciation_notices(notices_text))
     return root
 
 
@@ -445,7 +467,7 @@ def append_review(
     listing = _sub(section, "ul", {"class": "lg-entries"})
     for entry in entries:
         item = _sub(listing, "li")
-        head = _sub(item, "span", {"class": "lg-head", "lang": source_language})
+        head = _sub(item, "span", {"class": "lg-head", **_lang_attrs(source_language)})
         head.text = entry.expression
         head.tail = f" — {entry.translation} "
         _sub(item, "span", {"class": "lg-src-ref"}).text = f"(гл. {_roman(entry.first_chapter)})"
@@ -499,7 +521,7 @@ def _append_who_entry(
     show_first_chapter: bool,
 ) -> None:
     item = _sub(parent, "li")
-    head = _sub(item, "span", {"class": "lg-head", "lang": source_language})
+    head = _sub(item, "span", {"class": "lg-head", **_lang_attrs(source_language)})
     head.text = entry.source
     tail = f" — {entry.translation}."
     if entry.description.strip():

@@ -537,7 +537,7 @@ async def test_pedagogical_fragment_2_substitutes_accepted_a2_summary_without_sp
 
 
 def test_pedagogical_max_fragment_blocks_reduced_for_english_help(tmp_path) -> None:
-    """_pedagogical_max_fragment_blocks is <= 32 for english_help=True and <= 100 for standard mode."""
+    """_pedagogical_max_fragment_blocks is <= 100 for english_help=True and <= 150 for standard mode."""
     engine = create_database_engine(tmp_path / "frag_size.db")
     Base.metadata.create_all(engine)
     uow = SqlAlchemyUnitOfWork.for_engine(engine)
@@ -554,14 +554,14 @@ def test_pedagogical_max_fragment_blocks_reduced_for_english_help(tmp_path) -> N
         ac_eh_capped = _scenario(
             uow, FakeLLMClient(), context=eh_ctx, max_fragment_blocks=20, max_output_tokens=32_768
         )
-        assert ac_eh_default._pedagogical_max_fragment_blocks() == 32
-        assert ac_eh_small._pedagogical_max_fragment_blocks() == 24
+        assert ac_eh_default._pedagogical_max_fragment_blocks() == 99
+        assert ac_eh_small._pedagogical_max_fragment_blocks() == 30
         assert ac_eh_capped._pedagogical_max_fragment_blocks() == 20
 
         ac_std_default = _scenario(
             uow, FakeLLMClient(), context=std_ctx, max_fragment_blocks=160, max_output_tokens=32_768
         )
-        assert ac_std_default._pedagogical_max_fragment_blocks() == 100
+        assert ac_std_default._pedagogical_max_fragment_blocks() == 150
     finally:
         engine.dispose()
 

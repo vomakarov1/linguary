@@ -85,6 +85,75 @@ _EXCERPT_ELLIPSIS_RE = re.compile(r'\s*(?:…|\.{3})\s*')
 _CYRILLIC_WORD_RE = re.compile(r'^[А-Яа-яЁё]+$')
 
 
+def _gapped_excerpt_parts(
+    original_excerpt: str,
+    *,
+    max_parts: int = 4,
+) -> tuple[str, ...] | None:
+    if '…' not in original_excerpt and '...' not in original_excerpt:
+        return None
+    parts = tuple(
+        part
+        for raw in re.split(r'(?:…|\.{3})', original_excerpt)
+        if (part := raw.strip())
+    )
+    if not (2 <= len(parts) <= max_parts) or any(len(part) < 2 for part in parts):
+        return None
+    return parts
+
+
+def _original_excerpt_spans(
+    source_text: str,
+    original_excerpt: str,
+    *,
+    max_parts: int = 4,
+    max_gap_chars: int = 160,
+) -> tuple[tuple[int, int, str], ...] | None:
+    """Resolve `original_excerpt` in `source_text`, supporting gapped quotes with `…` / `...`."""
+    from linguary.application.analysis_merge import _quote_spans, find_quote_span
+
+    if not source_text or not original_excerpt or not original_excerpt.strip():
+        return None
+    if '…' not in original_excerpt and '...' not in original_excerpt:
+        span = find_quote_span(source_text, original_excerpt)
+        return (span,) if span is not None else None
+    direct = find_quote_span(source_text, original_excerpt)
+    if direct is not None:
+        return (direct,)
+    parts = _gapped_excerpt_parts(original_excerpt, max_parts=max_parts)
+    if parts is None:
+        return None
+    first_spans = _quote_spans(source_text, parts[0])
+    for first_span in first_spans:
+        matched: list[tuple[int, int, str]] = [first_span]
+        prev_end = first_span[1]
+        ok = True
+        for part in parts[1:]:
+            rel = find_quote_span(source_text[prev_end:], part)
+            if rel is None:
+                ok = False
+                break
+            next_start = prev_end + rel[0]
+            next_end = prev_end + rel[1]
+            if next_start < prev_end or next_start - prev_end > max_gap_chars:
+                ok = False
+                break
+            matched.append((next_start, next_end, rel[2]))
+            prev_end = next_end
+        if ok:
+            return tuple(matched)
+    return None
+
+
+def _is_pure_translate_result(result: BlockProcessingResult) -> bool:
+    if result.treatment is not BlockTreatment.TRANSLATE:
+        return False
+    segment_treatments = getattr(result, 'segment_treatments', ()) or ()
+    return not segment_treatments or all(
+        mode is BlockTreatment.TRANSLATE for mode in segment_treatments
+    )
+
+
 def _note_translation_target(
     result: BlockProcessingResult,
     *,
@@ -99,7 +168,10 @@ def _note_translation_target(
     if block is not None and segment_treatments and len(block.segment_spans) == len(segment_treatments):
         spans = _quote_spans(source_text, original_excerpt)
         if not spans:
-            return None
+            gapped = _original_excerpt_spans(source_text, original_excerpt)
+            if not gapped:
+                return None
+            spans = [(gapped[0][0], gapped[-1][1], source_text[gapped[0][0]:gapped[-1][1]])]
         segment_translations = getattr(result, 'segment_translations', ()) or ()
         overlapping_translations: list[str] = []
         for quote_start, quote_end, _ in spans:
@@ -253,14 +325,12 @@ def validate_note_sources(
     check_translated_excerpt: bool = False,
 ):
     """Reject ungrounded or repeated notes before binding final v3 evidence."""
-    from linguary.application.analysis_merge import find_quote_span
-
     for result in results:
         seen = set()
         block = None if blocks is None else blocks.get(result.block_id)
         source_text = source_texts[result.block_id]
         for note in result.language_notes:
-            if find_quote_span(source_text, note.original_excerpt) is None:
+            if _original_excerpt_spans(source_text, note.original_excerpt) is None:
                 raise _validation_error(
                     f'цитата языковой заметки отсутствует в исходном блоке ({result.block_id})',
                     rule_code='note_quote_missing',
@@ -318,10 +388,41 @@ def _validate_difficulties(plan, owners, source_texts=None):
                     ) from error
 
 
-def _quote_matches_anchor(quote: str, anchor_quote: str, difficulty_kind: str) -> bool:
-    from linguary.application.analysis_merge import _quote_matches_anchor as match_anchor
+def _quote_matches_anchor(
+    quote: str,
+    anchor_quote: str,
+    difficulty_kind: str,
+    *,
+    source_block_text: str | None = None,
+) -> bool:
+    from linguary.application.analysis_merge import (
+        _quote_matches_anchor as match_anchor,
+        find_quote_span,
+    )
 
-    return match_anchor(quote, anchor_quote, difficulty_kind)
+    if match_anchor(quote, anchor_quote, difficulty_kind):
+        return True
+    parts = _gapped_excerpt_parts(quote)
+    if parts is None:
+        return False
+    if _original_excerpt_spans(anchor_quote, quote) is not None:
+        return True
+    if source_block_text is not None:
+        clean_source = without_footnote_markers(source_block_text)
+        spans = _original_excerpt_spans(clean_source, quote)
+        if spans is None:
+            return False
+        if any(match_anchor(part, anchor_quote, difficulty_kind) for part in parts):
+            return True
+        anchor_span = find_quote_span(clean_source, anchor_quote)
+        if (
+            anchor_span is not None
+            and spans[0][0] <= anchor_span[0]
+            and anchor_span[1] <= spans[-1][1]
+        ):
+            return True
+        return False
+    return any(match_anchor(part, anchor_quote, difficulty_kind) for part in parts)
 
 
 def _hint_quote_matches_anchor(
@@ -331,7 +432,12 @@ def _hint_quote_matches_anchor(
     *,
     source_block_text: str | None = None,
 ) -> bool:
-    if _quote_matches_anchor(quote, anchor_quote, difficulty_kind):
+    if _quote_matches_anchor(
+        quote,
+        anchor_quote,
+        difficulty_kind,
+        source_block_text=source_block_text,
+    ):
         return True
     from linguary.application.explained_expressions import expression_words
     from linguary.application.layout.notes import (
@@ -370,7 +476,6 @@ def _matches_full_anchor(quote: str, anchor_quotes: tuple[str, ...]) -> bool:
 
 
 def _validate_artifact_source(artifact, difficulty, source_texts=None):
-    from linguary.application.analysis_merge import find_quote_span
     from linguary.application.layout.notes import _infinitive_end
 
     quote = without_footnote_markers(artifact.quotes[0]).strip()
@@ -392,6 +497,9 @@ def _validate_artifact_source(artifact, difficulty, source_texts=None):
                 quote,
                 without_footnote_markers(anchor.quote).strip(),
                 difficulty.kind,
+                source_block_text=(
+                    source_texts.get(anchor.block_id) if source_texts is not None else None
+                ),
             )
         )
         for anchor in anchors
@@ -401,7 +509,11 @@ def _validate_artifact_source(artifact, difficulty, source_texts=None):
             block_ids=(artifact.block_id,),
         )
     if source_texts is not None and not any(
-        find_quote_span(without_footnote_markers(source_texts.get(anchor.block_id, '')), quote) is not None
+        _original_excerpt_spans(
+            without_footnote_markers(source_texts.get(anchor.block_id, '')),
+            quote,
+        )
+        is not None
         or (
             is_hint
             and _infinitive_end(
@@ -418,13 +530,24 @@ def _validate_artifact_source(artifact, difficulty, source_texts=None):
         )
 
 
-def _checked_content_coverage(plan, results, before_you_read, evidence, *, owner_block_ids, source_texts=None, validators_version=1):
+def _checked_content_coverage(
+    plan,
+    results,
+    before_you_read,
+    evidence,
+    *,
+    owner_block_ids,
+    source_texts=None,
+    validators_version=1,
+    allow_translate_hint_note_for_explanation: bool = False,
+):
     owners = set(owner_block_ids)
     if evidence.version != plan.version or evidence.plan_sha256 != plan.sha256 or {r.block_id for r in results} != owners:
         raise ResultValidationError('устаревший план или неполный состав владельцев помощи')
     if validators_version == 4:
         _validate_difficulties(plan, owners, source_texts)
     catalog = {(a.kind, a.block_id, a.key): a for a in artifact_catalog(results, before_you_read, owners)}
+    results_by_id = {r.block_id: r for r in results}
     checked = []
     seen = set()
     for item in evidence.evidence:
@@ -454,6 +577,18 @@ def _checked_content_coverage(plan, results, before_you_read, evidence, *, owner
             )
         if validators_version == 4:
             _validate_artifact_source(a, difficulty, source_texts)
+            if (
+                not allow_translate_hint_note_for_explanation
+                and item.artifact_kind == 'glossary_hint.note'
+                and difficulty.help_kind == 'explanation'
+                and _is_pure_translate_result(results_by_id[item.block_id])
+            ):
+                raise _validation_error(
+                    f'объяснение трудности в переведённом блоке должно быть языковой заметкой, '
+                    f'а не glossary_hint.note ({item.difficulty_id}, {item.block_id})',
+                    rule_code='translate_explanation_must_be_language_note',
+                    block_ids=(item.block_id,),
+                )
         if item.artifact_kind.endswith('.translation'):
             if ((validators_version == 4 and difficulty.kind == 'grammar')
                     or difficulty.help_kind != 'lexical_hint' or not _substance(item.body_excerpt)):
@@ -492,15 +627,33 @@ def validate_content_coverage(plan, results, before_you_read, evidence, *, owner
     return checked
 
 
-def resolve_content_coverage(plan, results, before_you_read, evidence, *, owner_block_ids, source_texts, validators_version=4):
+def resolve_content_coverage(
+    plan,
+    results,
+    before_you_read,
+    evidence,
+    *,
+    owner_block_ids,
+    source_texts,
+    validators_version=4,
+    allow_translate_hint_note_for_explanation: bool = False,
+):
     """Retain uncovered planned difficulties without accepting invalid evidence."""
     from linguary.domain.learning import FragmentAssistance
 
     if validators_version != 4:
         raise ResultValidationError('частичное покрытие требует версии проверки 4')
     owners = set(owner_block_ids)
-    checked, missing = _checked_content_coverage(plan, results, before_you_read, evidence,
-        owner_block_ids=owners, source_texts=source_texts, validators_version=validators_version)
+    checked, missing = _checked_content_coverage(
+        plan,
+        results,
+        before_you_read,
+        evidence,
+        owner_block_ids=owners,
+        source_texts=source_texts,
+        validators_version=validators_version,
+        allow_translate_hint_note_for_explanation=allow_translate_hint_note_for_explanation,
+    )
     unresolved = {owner: tuple(FragmentAssistance(d.id, tuple(p.id for p in d.required_points if (d.id, p.id) in missing),
         'unresolved', None, d.anchors) for d in plan.difficulties
         if d.owner_block_id == owner and any((d.id, p.id) in missing for p in d.required_points))
@@ -578,8 +731,16 @@ def validate_saved_content_coverage(plan, results, before_you_read, *, owner_blo
                 f'отсутствуют свидетельства содержательного плана ({result.block_id})',
                 block_ids=(result.block_id,),
             )
-        checked, missing = resolve_content_coverage(plan, (result,), before_you_read, evidence,
-            owner_block_ids=(result.block_id,), source_texts=source_texts, validators_version=validators_version)
+        checked, missing = resolve_content_coverage(
+            plan,
+            (result,),
+            before_you_read,
+            evidence,
+            owner_block_ids=(result.block_id,),
+            source_texts=source_texts,
+            validators_version=validators_version,
+            allow_translate_hint_note_for_explanation=True,
+        )
         expected = {item.difficulty_id: item for item in missing[result.block_id]}
         if evidence.structural_coverage != ('partial' if expected else 'complete'):
             raise _validation_error(
@@ -693,10 +854,20 @@ def resolve_response_evidence(
                     if r is None:
                         continue
                     anchor_quote = without_footnote_markers(anchor.quote).strip()
+                    source_block_text = (
+                        source_texts.get(anchor.block_id)
+                        if source_texts is not None
+                        else None
+                    )
                     for note in r.language_notes:
                         note_quote = without_footnote_markers(note.original_excerpt).strip()
                         quote_ok = (
-                            _quote_matches_anchor(note_quote, anchor_quote, difficulty.kind)
+                            _quote_matches_anchor(
+                                note_quote,
+                                anchor_quote,
+                                difficulty.kind,
+                                source_block_text=source_block_text,
+                            )
                             if plan.version == 3
                             else (
                                 anchor_quote in note_quote
@@ -704,6 +875,12 @@ def resolve_response_evidence(
                                 or _same_word(anchor_quote, note_quote)
                                 or find_quote_span(note_quote, anchor_quote) is not None
                                 or find_quote_span(anchor_quote, note_quote) is not None
+                                or _quote_matches_anchor(
+                                    note_quote,
+                                    anchor_quote,
+                                    difficulty.kind,
+                                    source_block_text=source_block_text,
+                                )
                             )
                         )
                         if quote_ok:
@@ -726,11 +903,6 @@ def resolve_response_evidence(
                     if matched:
                         break
 
-                    source_block_text = (
-                        source_texts.get(anchor.block_id)
-                        if source_texts is not None
-                        else None
-                    )
                     for hint in r.glossary_hints:
                         hint_quote = without_footnote_markers(hint.original).strip()
                         quote_ok = (
@@ -763,6 +935,11 @@ def resolve_response_evidence(
                                 body_excerpt = hint.translation
                                 forbidden = anchor_substances
                             else:
+                                if (
+                                    difficulty.help_kind == 'explanation'
+                                    and _is_pure_translate_result(r)
+                                ):
+                                    continue
                                 kind = 'glossary_hint.note'
                                 body_excerpt = hint.note
                                 forbidden = anchor_substances | {_substance(hint.original), _substance(hint.translation)}

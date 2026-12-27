@@ -12,6 +12,10 @@ _UK_WEAK_FINAL_SEC_STRESS_RE = re.compile(r"ˌ(i|iz|ɪvz?)$")
 _UK_PALATAL_YOD_RE = re.compile(r"(tʃ|dʒ|ʃ)j([ˈˌ]?(?:uː|ɔː))")
 _STRESS_INSIDE_CLUSTER_RE = re.compile(r"tˈʃ|dˈʒ|tʃˈj|dʒˈj")
 _UK_PALATAL_YOD_ISSUE_RE = re.compile(r"(?:tʃ|dʒ|ʃ)j(?:uː|ɔː)")
+_VOICELESS_VOICED_END_RE = re.compile(r"(?:[pkfsθʃ]|tʃ)d$|(?:[pkftθsʃ]|tʃ)z$")
+_UK_NONFINAL_TENSE_I_RE = re.compile(
+    r"(?<![ˈˌ])i(?!ː)(?=[bcdfɡhjklmnpqrstvwzðθʃʒŋ])(?![zd]$)"
+)
 
 _UK_DISPLAY_ERRATA: Mapping[str, str] = {
     "monkshood": "ˈmʌŋkshʊd",
@@ -76,6 +80,12 @@ _UK_DISPLAY_ERRATA: Mapping[str, str] = {
     "alchemists": "ˈælkəmɪsts",
     "furious": "ˈfjʊəriəs",
     "furiously": "ˈfjʊəriəsli",
+    "once": "wʌns",
+    "photograph": "ˈfəʊtəɡrɑːf",
+    "photographs": "ˈfəʊtəɡrɑːfs",
+    "heavily": "ˈhɛvɪli",
+    "anxious": "ˈæŋkʃəs",
+    "anxiously": "ˈæŋkʃəsli",
 }
 
 _OPAQUE_SPELLING_RE = re.compile(
@@ -87,6 +97,8 @@ _PALATAL_SPELL_RE = re.compile(r"(?:ti|ci|si)")
 _NON_AFFRICATE_PALATAL_RE = re.compile(r"(?<!t)ʃ|(?<!d)ʒ")
 _MEDIAL_PT_RE = re.compile(r"(?<=.)pt")
 _SILENT_AL_RE = re.compile(r"al[mfk]")
+_GU_EI_RE = re.compile(r"gu[ei]")
+_BUS_IY_RE = re.compile(r"bus[iy]")
 _RARE_IPA_RE = re.compile(r"(?<!d)ʒ|θ|ð|ɔɪ|eə|ɪə|ʊə")
 _TION_SUFFIX_RE = re.compile(r"(?:ti|si)ons?$")
 _NON_ASCII_LETTER_RE = re.compile(r"[^a-z]")
@@ -448,6 +460,13 @@ def ipa_sanity_issues(display_ipa: str, *, variant: str) -> tuple[str, ...]:
         issues.append("stress_inside_cluster")
     if normalized_variant == "uk" and _UK_PALATAL_YOD_ISSUE_RE.search(cleaned) is not None:
         issues.append("uk_palatal_yod")
+    tokens = [tok for raw_tok in re.split(r"[\s,]+", cleaned) if (tok := raw_tok.strip("/"))]
+    if any(_VOICELESS_VOICED_END_RE.search(tok) is not None for tok in tokens):
+        issues.append("voiceless_voiced_cluster")
+    if normalized_variant == "uk" and any(
+        _UK_NONFINAL_TENSE_I_RE.search(tok) is not None for tok in tokens
+    ):
+        issues.append("uk_nonfinal_tense_i")
     return tuple(issues)
 
 
@@ -493,10 +512,32 @@ def _has_opaque_spelling(letters: str, stem_no_tion: str, ipa_clean: str) -> boo
         or ("sw" in letters and "w" not in ipa_clean)
         or ("pb" in letters and "p" not in ipa_clean)
         or (_MEDIAL_PT_RE.search(letters) is not None and "p" not in ipa_clean)
-        or ("ui" in letters and "ɪ" in ipa_clean)
+        or (
+            "ui" in letters
+            and "ɪ" in ipa_clean
+            and "uːɪ" not in ipa_clean
+            and "uɪ" not in ipa_clean
+        )
         or (_SILENT_AL_RE.search(letters) is not None and "l" not in ipa_clean)
         or ("ol" in letters and "ɜː" in ipa_clean)
         or ("bu" in letters and "ɛ" in ipa_clean)
+        or ("oise" in letters and "əs" in ipa_clean)
+        or (
+            "ear" in letters
+            and (
+                "ɜː" in ipa_clean
+                or "ɝ" in ipa_clean
+                or "ɑː" in ipa_clean
+                or "ɑr" in ipa_clean
+            )
+        )
+        or ("othes" in letters and ("əʊðz" in ipa_clean or "oʊðz" in ipa_clean))
+        or (_GU_EI_RE.search(letters) is not None and "ɡ" in ipa_clean and "w" not in ipa_clean)
+        or (_BUS_IY_RE.search(letters) is not None and "ɪ" in ipa_clean)
+        or (
+            "owl" in letters
+            and ("əʊl" in ipa_clean or "oʊl" in ipa_clean or "aʊl" in ipa_clean)
+        )
     )
 
 

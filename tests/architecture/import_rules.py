@@ -156,8 +156,8 @@ COMPOSITION_RULE = LayerRule(
     allow_third_party=True,
 )
 
-#: Web UI: takes dependencies from `composition` and does not depend on CLI —
-#: another view of the same application.
+#: Web UI: takes dependencies from `composition` and does not depend on `adapters`
+#: or CLI — another view of the same application.
 WEB_RULE = LayerRule(
     layer="web",
     package=f"{ROOT_PACKAGE}.web",
@@ -165,9 +165,24 @@ WEB_RULE = LayerRule(
         {
             f"{ROOT_PACKAGE}.domain",
             f"{ROOT_PACKAGE}.application",
-            f"{ROOT_PACKAGE}.adapters",
             f"{ROOT_PACKAGE}.composition",
             f"{ROOT_PACKAGE}.web",
+        }
+    ),
+    allow_third_party=True,
+)
+
+#: Command-line interface: takes dependencies from `composition` and does not depend
+#: on `adapters` or Web UI — a peer view of the same application.
+CLI_RULE = LayerRule(
+    layer="cli",
+    package=f"{ROOT_PACKAGE}.cli",
+    allowed_internal=frozenset(
+        {
+            f"{ROOT_PACKAGE}.domain",
+            f"{ROOT_PACKAGE}.application",
+            f"{ROOT_PACKAGE}.composition",
+            f"{ROOT_PACKAGE}.cli",
         }
     ),
     allow_third_party=True,

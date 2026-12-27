@@ -47,6 +47,7 @@ from linguary.adapters.epub.pronunciation_notices import (
 )
 from linguary.application.analysis_merge import sanitize_before_you_read_explanation
 from linguary.application.layout.book import BookLayout
+from linguary.application.layout.units import _normalize_english_apostrophes
 from linguary.application.ports.epub import (
     EpubExportFatalError,
     EpubImportFatalError,
@@ -335,6 +336,13 @@ a.lg-backref {
   color: inherit;
 }
 
+.lg-ipa-key-link {
+  font-size: 0.9em;
+  opacity: 0.78;
+  text-decoration: none;
+  color: inherit;
+}
+
 .lg-example-ref sup {
   font-size: 0.7em;
   vertical-align: super;
@@ -520,7 +528,9 @@ class EpubExportWriter(EpubWriter):
             notices_href = _unique_resource_name('linguary/pronunciation-sources.xhtml', used)
             provenance_href = _unique_resource_name('linguary/pronunciation-sources.json', used)
         with _OpaqueSource(request.source_epub_path) as opaque:
-            chapters = _render_chapters(request, opaque=opaque, warnings=warnings)
+            chapters = _render_chapters(
+                request, opaque=opaque, warnings=warnings, ipa_page_href=pages.ipa
+            )
         chapters = _insert_book_pages(chapters, request, pages, notices_href=notices_href)
         if notices is not None and notices_href is not None and provenance_href is not None:
             chapters += (_pronunciation_notices_chapter(
@@ -653,6 +663,24 @@ def _ipa_key_link(base: str | None, ipa_href: str | None) -> str | None:
     return sources_ipa_key_href(f"{_relative_href(base, ipa_href)}#ipa-key")
 
 
+def _has_regular_notes(layout: BookLayout) -> bool:
+    """Whether the book has regular numbered notes (excluding standalone-only IPA) that may use ↩."""
+    if not layout.features.has_notes:
+        return False
+    has_units = any(chapter.units for chapter in layout.chapters.values())
+    if not has_units:
+        return True
+    return any(
+        numbered.number is not None
+        and not numbered.note.is_standalone_ipa
+        and numbered.note.origin != "speaker"
+        for chapter in layout.chapters.values()
+        for units in chapter.units.values()
+        for unit in units
+        for numbered in unit.notes
+    )
+
+
 def _insert_book_pages(
     chapters: Sequence[_Chapter],
     request: EpubWriteRequest,
@@ -698,6 +726,7 @@ def _insert_book_pages(
                     ),
                     english_help=layout.features.english_help,
                     has_translation=layout.features.has_translation,
+                    has_notes=_has_regular_notes(layout),
                     has_standalone_ipa=layout.features.has_standalone_ipa,
                     has_speakers=layout.features.has_speakers,
                 ),
@@ -1201,7 +1230,11 @@ _is_front_matter = is_front_matter
 
 
 def _render_chapters(
-    request: EpubWriteRequest, *, opaque: _OpaqueSource, warnings: _ExportWarnings,
+    request: EpubWriteRequest,
+    *,
+    opaque: _OpaqueSource,
+    warnings: _ExportWarnings,
+    ipa_page_href: str | None = None,
 ) -> tuple[_Chapter, ...]:
     """Chapter documents in reading order.
 
@@ -1209,7 +1242,9 @@ def _render_chapters(
     and a story chapter following them recaps the last preceding story chapter.
     Story chapter numbering is not displaced by front matter sections.
     """
-    renderer = _ChapterRenderer(request=request, opaque=opaque, warnings=warnings)
+    renderer = _ChapterRenderer(
+        request=request, opaque=opaque, warnings=warnings, ipa_page_href=ipa_page_href
+    )
     chapters: list[_Chapter] = []
     previous: DocumentSection | None = None
     story_chapter_number = 1
@@ -1389,11 +1424,13 @@ class _ChapterRenderer:
         request: EpubWriteRequest,
         opaque: _OpaqueSource,
         warnings: _ExportWarnings,
+        ipa_page_href: str | None = None,
     ) -> None:
         self._request = request
         self._opaque = opaque
         self._warnings = warnings
         self._document = request.document
+        self._ipa_page_href = ipa_page_href
 
     @property
     def _show_ipa_variant(self) -> bool:
@@ -1528,7 +1565,7 @@ class _ChapterRenderer:
         for index, paragraph in enumerate(_paragraphs(summary)):
             is_ru_translation = index % 2 == 1 and _is_russian_paragraph(paragraph)
             attributes = (
-                {"class": "linguary-summary-translation", "lang": "ru"}
+                {"class": "linguary-summary-translation", "lang": "ru", _XML_LANG: "ru"}
                 if is_ru_translation
                 else None
             )
@@ -1796,6 +1833,7 @@ class _ChapterRenderer:
                     source_language=self._document.source_language,
                     target_language=self._document.target_language,
                     show_ipa_variant=self._show_ipa_variant,
+                    ipa_key_href=_ipa_key_link(state.href, self._ipa_page_href),
                 )
                 index += len(stanza_run)
                 continue
@@ -1917,6 +1955,7 @@ class _ChapterRenderer:
             return
 
         show_ipa_variant = self._show_ipa_variant
+        ipa_key_href = _ipa_key_link(state.href, self._ipa_page_href)
         for unit in self._units_for(block, state=state, source_only=source_only):
             render_unit(
                 host,
@@ -1927,6 +1966,7 @@ class _ChapterRenderer:
                 target_language=self._document.target_language,
                 show_ipa_variant=show_ipa_variant,
                 compact=compact,
+                ipa_key_href=ipa_key_href,
             )
 
     def _units_for(
@@ -3243,21 +3283,9 @@ def _is_russian_paragraph(text: str) -> bool:
     return cyrillic / len(letters) > 0.5
 
 
-_PREVIOUSLY_ENGLISH_APOSTROPHE_RE = re.compile(
-    r"(?P<quoted>(?<![A-Za-z])'[A-Za-z]+')"
-    r"|(?P<apos>(?<=[A-Za-z])'(?=[A-Za-z])|(?<=[A-Za-z]s)'(?!\w)|(?<=[A-Za-z]in)'(?!\w))",
-    re.IGNORECASE,
-)
-
-
 def _normalize_previously_apostrophes(text: str) -> str:
-    """Replace straight ASCII apostrophes inside English words with typographic `’`, keeping paired `'word'` intact."""
-    if "'" not in text:
-        return text
-    return _PREVIOUSLY_ENGLISH_APOSTROPHE_RE.sub(
-        lambda match: match.group("quoted") if match.group("quoted") is not None else "’",
-        text,
-    )
+    """Normalize English apostrophes and multi-word single-quoted phrases while keeping paired `'word'` intact."""
+    return _normalize_english_apostrophes(text)
 
 
 def _previously_heading(previous_title: str) -> str:

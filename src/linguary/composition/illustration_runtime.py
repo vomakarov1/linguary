@@ -8,7 +8,7 @@ from hashlib import sha256
 from typing import Any
 
 from linguary.adapters.config.settings import LLMSettings
-from linguary.adapters.llm.logging import LoggedObserver, LoggingLLMClient
+from linguary.adapters.llm.logging import LoggedObserver, LoggingLLMClient, settings_secrets
 from linguary.adapters.llm.openai_compatible import (
     OpenAICompatibleLLMClient,
     _is_openrouter_url,
@@ -243,6 +243,7 @@ class IllustrationRuntime(IllustrationRuntimePort):
             debug_payloads=llm.debug_llm_payloads,
             pricing=self._pricing_for(llm),
             on_logged=self._on_logged,
+            secrets=settings_secrets(llm),
         )
         return RateLimitedLLMClient(inner=logged, limiter=self._rate_limiter)
 

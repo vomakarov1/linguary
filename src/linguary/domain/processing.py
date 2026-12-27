@@ -343,6 +343,8 @@ class GlossarySnapshotEntry:
 
     `note` is translation guidance for this decision: what cannot be expressed by a single
     translation variant but must remain consistent throughout the book (PRD § 11).
+    `note_verified` is `False` for unreviewed model notes kept on auto-mandatory entries:
+    they still inform translation prompts, while `glossary_context_constraints` skips them.
     """
 
     source_text: str
@@ -351,6 +353,7 @@ class GlossarySnapshotEntry:
     status: TermStatus
     note: str = ""
     aliases: tuple[str, ...] = ()
+    note_verified: bool = True
 
     def __post_init__(self) -> None:
         if not self.source_text.strip():

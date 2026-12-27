@@ -297,7 +297,10 @@ def pipeline(tmp_path, name, *, retry=False, regenerate=False):
                     containers = [n for n in nodes if n.tag.rsplit('}', 1)[-1] == 'dd'
                                   and n.getparent().getparent().get('class') == 'linguary-before-you-read']
                 else:
-                    containers = [n for n in nodes if n.tag.rsplit('}', 1)[-1] == 'p'
+                    containers = [n for n in nodes if (
+                                  n.tag.rsplit('}', 1)[-1] == 'p'
+                                  or (n.tag.rsplit('}', 1)[-1] == 'span'
+                                      and 'lg-note-body' in (n.get('class') or '').split()))
                                   and n.getparent() is not None
                                   and n.getparent().tag.rsplit('}', 1)[-1] == 'li'
                                   and n.getparent().getparent() is not None

@@ -109,6 +109,10 @@ from linguary.application.ports.llm import (
 from linguary.application.ports.language_detection import LanguageDetector
 from linguary.application.ports.persistence import BookRecord, PersistenceError, UnitOfWork
 from linguary.application.retry_policy import ResultValidationError, RetryPolicy
+from linguary.application.token_budget import (
+    narrative_max_fragment_blocks_for,
+    pedagogical_max_fragment_blocks_for,
+)
 from linguary.application.validators.mixed_script import mixed_script_word
 from linguary.application.task_runner import TaskQueue
 from linguary.domain.content_plan import ContentPlan, ContextFact, Scene, canonical_sha
@@ -535,15 +539,23 @@ class AnalyzeChapter:
 
     def _narrative_max_fragment_blocks(self) -> int:
         """Maximum blocks per narrative fragment scaled by output token budget."""
-        if not self._extract_scene_visual_facts:
-            return min(self._max_fragment_blocks, 85, max(35, self._max_output_tokens // 400))
-        return min(self._max_fragment_blocks, max(20, self._max_output_tokens // 650))
+        return narrative_max_fragment_blocks_for(
+            {
+                "max_fragment_blocks": self._max_fragment_blocks,
+                "max_output_tokens": self._max_output_tokens,
+            },
+            extract_scene_visual_facts=self._extract_scene_visual_facts,
+        )
 
     def _pedagogical_max_fragment_blocks(self) -> int:
         """Maximum blocks per pedagogical fragment scaled by output token budget."""
-        if getattr(self._context_builder, "_english_help", False):
-            return min(self._max_fragment_blocks, 32, max(24, self._max_output_tokens // 650))
-        return min(self._max_fragment_blocks, 100, max(45, self._max_output_tokens // 320))
+        return pedagogical_max_fragment_blocks_for(
+            {
+                "max_fragment_blocks": self._max_fragment_blocks,
+                "max_output_tokens": self._max_output_tokens,
+            },
+            english_help=bool(getattr(self._context_builder, "_english_help", False)),
+        )
 
     async def _run_staged_narrative_pass(
         self, command: AnalyzeChapterCommand, document: CanonicalDocument, section: DocumentSection,
@@ -815,7 +827,7 @@ class AnalyzeChapter:
         if target_section is None:
             return
         key = (command.book_id, target_section.id)
-        poll_interval = 0.05
+        poll_interval = 0.25
         while self._is_section_analysis_pending(command.book_id, target_section.id):
             event = self._section_finished_events.get(key)
             if event is None:
@@ -2430,6 +2442,11 @@ def _record_success_in_tx(transaction: UnitOfWork, task_id: str | None) -> None:
         tasks_repo.save(task.succeed())
 
 
+def _sequential_pipeline_depth(concurrency: int) -> int:
+    """Bounded in-flight chapter window for staged sequential analysis pipelining."""
+    return min(4, max(2, int(concurrency or 1)))
+
+
 class ChapterAnalysisSequence:
     """Enqueues chapter analysis tasks for all unanalyzed chapters in parallel (P1.T2)."""
 
@@ -2470,7 +2487,7 @@ class ChapterAnalysisSequence:
             analyze_chapter._on_narrative_persisted = self._on_narrative_persisted
 
     def _is_staged_pipeline_capable(self) -> bool:
-        """Whether depth-2 narrative(N+1) || pedagogical(N) pipelining is enabled."""
+        """Whether staged narrative(N+1) || pedagogical(N) pipelining is enabled."""
         analyze = self._analyze_chapter
         if not bool(getattr(analyze, "_staged_analysis", False)):
             return False
@@ -2478,6 +2495,10 @@ class ChapterAnalysisSequence:
             return False
         context_builder = getattr(analyze, "_context_builder", None)
         return getattr(context_builder, "_content_plan_profile", None) == "content-plan-v3"
+
+    def _pipeline_depth(self) -> int:
+        concurrency = int(getattr(self._analyze_chapter, "_max_concurrency", 1) or 1)
+        return _sequential_pipeline_depth(concurrency)
 
     def _current_conditions_id(self, transaction: UnitOfWork, book_id: str) -> str | None:
         client_cond = getattr(
@@ -2545,7 +2566,7 @@ class ChapterAnalysisSequence:
                     and task.status in {TaskStatus.PENDING, TaskStatus.RUNNING}
                 )
         self._session_narrative_ready.add((book_id, effective_conditions_id, section_id))
-        if sequential_active and active_count >= 2:
+        if sequential_active and active_count >= self._pipeline_depth():
             return
         await self._enqueue_all(book_id, complete_if_empty=False)
 
@@ -2737,7 +2758,7 @@ class ChapterAnalysisSequence:
                 return []
             if not active_tasks:
                 return [unanalyzed[0].id]
-            if not self._is_staged_pipeline_capable() or len(active_tasks) >= 2:
+            if not self._is_staged_pipeline_capable() or len(active_tasks) >= self._pipeline_depth():
                 return []
             section_by_id = {section.id: section for section in ordered}
             has_pending_narrative = any(
