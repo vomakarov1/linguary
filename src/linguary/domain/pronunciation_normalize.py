@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import re
+import unicodedata
+
+from linguary.domain.errors import DomainError
 
 _ED_VOICELESS_RE = re.compile(r"([pkfʃ]|tʃ)d$")
 _S_VOICELESS_RE = re.compile(r"([pkftθ])z$")
@@ -234,6 +237,75 @@ _EN_DERIVATIVE_MAP: Mapping[str, str] = {
     "thicken": "thick",
     "quicken": "quick",
 }
+
+#: Exact symbol inventory shared with `IPA_REFERENCE` (verified by unit tests to stay in sync).
+LEARNER_IPA_REFERENCE_SYMBOLS: tuple[str, ...] = (
+    "tʃ", "dʒ", "eɪ", "aɪ", "ɔɪ", "aʊ", "əʊ", "oʊ", "ɪə", "eə", "ʊə",
+    "iː", "uː", "ɑː", "ɔː", "ɜː", "ˈ", "ˌ", "ː",
+    "ɪ", "i", "e", "ɛ", "æ", "ʌ", "ɒ", "ɑ", "ɔ", "ʊ", "ə", "ɜ", "ɝ",
+    "θ", "ð", "ʃ", "ʒ", "ŋ", "ɡ", "j", "w",
+)
+_LEARNER_IPA_REF_BY_LEN: tuple[str, ...] = tuple(
+    sorted(LEARNER_IPA_REFERENCE_SYMBOLS, key=len, reverse=True)
+)
+_LEARNER_IPA_ASCII_CONSONANTS: frozenset[str] = frozenset("bdfhklmnprstvz")
+_IPA_SUPRASEGMENTALS: frozenset[str] = frozenset("ˈˌː")
+
+
+def validate_learner_ipa(ipa: str, *, variant: str = "uk") -> str:
+    """Validate and canonicalize a single-word learner IPA transcription to `/.../`.
+
+    Accepts `/məˈɡɒnəɡəl/` or `məˈɡɒnəɡəl`. Rejects empty/whitespace strings, internal
+    spaces, unbalanced slashes, characters outside `IPA_REFERENCE` + English ASCII
+    consonants, and any `ipa_sanity_issues(..., variant=variant)`.
+    """
+    if not isinstance(ipa, str):
+        raise DomainError("транскрипция IPA должна быть строкой")
+    normalized_variant = variant.strip().lower() if isinstance(variant, str) else ""
+    if normalized_variant not in {"uk", "us"}:
+        raise DomainError(f"неподдерживаемый вариант произношения: {variant!r}")
+    stripped = unicodedata.normalize("NFC", ipa.strip())
+    if not stripped:
+        raise DomainError("транскрипция IPA не может быть пустой")
+    if stripped.startswith("/") or stripped.endswith("/"):
+        if not (stripped.startswith("/") and stripped.endswith("/") and len(stripped) >= 2):
+            raise DomainError(f"непарные слэши в транскрипции IPA: {ipa!r}")
+        body = stripped[1:-1]
+    else:
+        body = stripped
+    if not body:
+        raise DomainError("транскрипция IPA не может быть пустой")
+    if "/" in body:
+        raise DomainError(f"лишний символ '/' в транскрипции IPA: {ipa!r}")
+    if any(char.isspace() for char in body):
+        raise DomainError(f"транскрипция IPA не должна содержать пробелов: {ipa!r}")
+    if all(char in _IPA_SUPRASEGMENTALS for char in body):
+        raise DomainError(f"транскрипция IPA должна содержать звуки: {ipa!r}")
+
+    index = 0
+    length = len(body)
+    while index < length:
+        matched = next(
+            (symbol for symbol in _LEARNER_IPA_REF_BY_LEN if body.startswith(symbol, index)),
+            None,
+        )
+        if matched is not None:
+            index += len(matched)
+            continue
+        if body[index] in _LEARNER_IPA_ASCII_CONSONANTS:
+            index += 1
+            continue
+        raise DomainError(
+            f"недопустимый знак IPA {body[index]!r} в транскрипции {ipa!r}"
+        )
+
+    canonical = f"/{body}/"
+    issues = ipa_sanity_issues(canonical, variant=normalized_variant)
+    if issues:
+        raise DomainError(
+            f"некорректная транскрипция IPA {ipa!r} ({normalized_variant}): {', '.join(issues)}"
+        )
+    return canonical
 
 
 def normalize_display_ipa(ipa: str, *, variant: str, form: str | None = None) -> str:

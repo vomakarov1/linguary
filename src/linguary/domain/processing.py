@@ -354,12 +354,20 @@ class GlossarySnapshotEntry:
     note: str = ""
     aliases: tuple[str, ...] = ()
     note_verified: bool = True
+    pronunciation_ipa: str | None = None
 
     def __post_init__(self) -> None:
         if not self.source_text.strip():
             raise ProcessingRunError("исходный текст записи снимка глоссария пуст")
         if not self.translation.strip():
             raise ProcessingRunError(f"перевод записи {self.source_text!r} пуст")
+        if self.pronunciation_ipa is not None:
+            if not isinstance(self.pronunciation_ipa, str) or not self.pronunciation_ipa.strip():
+                raise ProcessingRunError(f"транскрипция записи {self.source_text!r} пуста")
+            if not self.status.is_user_decision:
+                raise ProcessingRunError(
+                    f"запись {self.source_text!r} без утверждения пользователем не может иметь транскрипцию"
+                )
 
 
 @dataclass(frozen=True, slots=True)
@@ -377,6 +385,32 @@ class GlossarySnapshot:
     def mandatory_entries(self) -> tuple[GlossarySnapshotEntry, ...]:
         """User decisions passed to the model as mandatory."""
         return tuple(entry for entry in self.entries if entry.status.is_user_decision)
+
+    def to_digest_payload(self) -> dict[str, list[dict[str, object]]]:
+        """Canonical JSON-ready payload for stable digests across schema additions.
+
+        Omits `pronunciation_ipa` when `None` so runs created before MR 5b keep
+        byte-identical digests (`glossary_sha` / `glossary_sha256`).
+        """
+        return {
+            "entries": [
+                {
+                    "source_text": entry.source_text,
+                    "translation": entry.translation,
+                    "type": entry.type.value,
+                    "status": entry.status.value,
+                    "note": entry.note,
+                    "aliases": list(entry.aliases),
+                    "note_verified": entry.note_verified,
+                    **(
+                        {"pronunciation_ipa": entry.pronunciation_ipa}
+                        if entry.pronunciation_ipa is not None
+                        else {}
+                    ),
+                }
+                for entry in self.entries
+            ]
+        }
 
 
 @dataclass(frozen=True, slots=True)

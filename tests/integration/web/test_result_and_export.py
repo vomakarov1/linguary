@@ -1528,7 +1528,7 @@ def test_analyze_initial_conditions_pause_resume_and_restart_routes_and_pending_
         manifest = root_manifest(
             book_id=restart_scenario.book_id,
             conditions_id=r_cond.id,
-            glossary_sha=payload_digest(asdict(r_run.glossary_snapshot)),
+            glossary_sha=payload_digest(r_run.glossary_snapshot.to_digest_payload()),
             analysis_sha=payload_digest(asdict(r_analysis)),
             plan_sha=None,
             ordered_blocks=ordered_blocks,

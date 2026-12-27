@@ -152,6 +152,7 @@ class TermConceptRow(Base):
     canonical_source_text: Mapped[str] = mapped_column(String)
     status: Mapped[str] = mapped_column(String)
     note: Mapped[str] = mapped_column(Text, default="", server_default="")
+    pronunciation_ipa: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 class TermVariantRow(Base):

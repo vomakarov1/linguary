@@ -34,7 +34,12 @@ from linguary.application.ports.llm import (
 from linguary.application.ports.persistence import BookRecord, UnitOfWork
 from linguary.application.ports.pronunciation import PronunciationSource, PronunciationVariant
 from linguary.application.validators.pronunciation import (
-    PronunciationSelection, PronunciationSkip, preserve_unavailable, verify_candidates,
+    PronunciationSelection,
+    PronunciationSkip,
+    match_glossary_pronunciations,
+    merge_glossary_pronunciations,
+    preserve_unavailable,
+    verify_candidates,
 )
 from linguary.application.retry_policy import (
     ResultValidationError, RetryPolicy, _ERROR_TYPES, classify_error, violation_of,
@@ -962,6 +967,17 @@ class TranslationCall:
                 proper_name_keys=proper_name_keys,
                 proper_name_phrases=proper_name_phrases,
             )
+        if (
+            context.request.pronunciation_candidates_version is not None
+            and self._pronunciation_variant in ('uk', 'us')
+        ):
+            glossary_accepted = match_glossary_pronunciations(
+                glossary,
+                texts=texts,
+                variant=self._pronunciation_variant,
+                scope_id=run_id,
+            )
+            selection = merge_glossary_pronunciations(selection, glossary_accepted)
         assistances = preserve_unavailable(selection, previous, texts=texts, variant=self._pronunciation_variant)
         return (tuple(replace(result, pronunciation_assistances=tuple(item for item in assistances
                     if item.anchor.block_id == result.block_id)) for result in results), selection.skipped, reason)

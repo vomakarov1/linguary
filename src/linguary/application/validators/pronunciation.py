@@ -1,5 +1,5 @@
 """Conservative local selection, independent of translations and model retries."""
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 import re
 import unicodedata
@@ -8,11 +8,19 @@ from linguary.application.llm_dto import PronunciationAnchorResponse, Pronunciat
 from linguary.application.ports.pronunciation import PronunciationSource, valid_lookup_form
 from linguary.domain.content_plan import SourceAnchor, canonical_sha
 from linguary.domain.errors import DomainError
+from linguary.domain.glossary import ConceptType
+from linguary.domain.processing import GlossarySnapshot
 from linguary.domain.pronunciation import (
+    GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+    GLOSSARY_PRONUNCIATION_ENTRY_PREFIX,
+    GLOSSARY_PRONUNCIATION_SOURCE_ID,
+    GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
     PronunciationAssistance,
+    PronunciationEvidence,
     canonical_pronunciation_form,
     canonicalize_pronunciation_apostrophes,
 )
+from linguary.domain.pronunciation_normalize import validate_learner_ipa
 
 
 @dataclass(frozen=True, slots=True)
@@ -624,3 +632,103 @@ def preserve_unavailable(selection, previous, *, texts, variant):
             continue
         merged.setdefault(item.anchor, item)
     return tuple(sorted(merged.values(), key=lambda item: (item.anchor.block_id, item.anchor.start, item.anchor.end)))
+
+
+_CAPITAL_SENSITIVE_GLOSSARY_TYPES: frozenset[ConceptType] = frozenset(
+    {ConceptType.PERSON, ConceptType.PLACE, ConceptType.ORGANIZATION}
+)
+
+
+def match_glossary_pronunciations(
+    glossary: GlossarySnapshot | None,
+    *,
+    texts: Mapping[str, str],
+    variant: str,
+    scope_id: str | None,
+) -> tuple[PronunciationAssistance, ...]:
+    """Deterministically match user-approved glossary IPA entries on whole-word spans."""
+    if glossary is None or not glossary.entries or variant not in {'uk', 'us'}:
+        return ()
+    by_folded: dict[str, list[tuple[str, str, bool]]] = {}
+    for entry in glossary.entries:
+        if not entry.status.is_user_decision or entry.pronunciation_ipa is None:
+            continue
+        canonical_form = canonicalize_pronunciation_apostrophes(entry.source_text.strip())
+        if not valid_lookup_form(canonical_form):
+            continue
+        try:
+            bare_ipa = validate_learner_ipa(entry.pronunciation_ipa, variant=variant).strip('/')
+        except DomainError:
+            continue
+        require_capital = (
+            entry.type in _CAPITAL_SENSITIVE_GLOSSARY_TYPES and canonical_form[:1].isupper()
+        )
+        by_folded.setdefault(canonical_pronunciation_form(canonical_form), []).append(
+            (canonical_form, bare_ipa, require_capital)
+        )
+    if not by_folded:
+        return ()
+
+    matched: list[PronunciationAssistance] = []
+    for block_id, text in texts.items():
+        for start, end in _iter_pronunciation_word_spans(text):
+            quote = text[start:end]
+            specs = by_folded.get(canonical_pronunciation_form(quote))
+            if not specs:
+                continue
+            canonical_quote = canonicalize_pronunciation_apostrophes(quote)
+            eligible = [
+                spec for spec in specs if not spec[2] or quote[:1].isupper()
+            ]
+            if not eligible:
+                continue
+            chosen = next(
+                (spec for spec in eligible if spec[0] == canonical_quote),
+                eligible[0],
+            )
+            canonical_form, bare_ipa, _ = chosen
+            evidence = PronunciationEvidence(
+                source_id=GLOSSARY_PRONUNCIATION_SOURCE_ID,
+                source_version=GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+                entry_id=f'{GLOSSARY_PRONUNCIATION_ENTRY_PREFIX}{canonical_form}:{variant}',
+                sense_id=None,
+                part_of_speech=None,
+                dictionary_form=canonical_form,
+                dictionary_ipa=bare_ipa,
+                attribution=GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+                kind='glossary_approved',
+            )
+            identity = (_normalized(canonical_form), unicodedata.normalize('NFC', bare_ipa), variant)
+            matched.append(
+                PronunciationAssistance(
+                    anchor=SourceAnchor(block_id, start, end, quote),
+                    form=canonical_form,
+                    ipa=bare_ipa,
+                    variant=variant,  # type: ignore[arg-type]
+                    hint_id='ph-' + canonical_sha((scope_id, identity)),
+                    evidence=evidence,
+                )
+            )
+    return tuple(matched)
+
+
+def merge_glossary_pronunciations(
+    selection: PronunciationSelection,
+    glossary_accepted: Sequence[PronunciationAssistance],
+) -> PronunciationSelection:
+    """Merge deterministic glossary IPAs into `selection`, preferring user-approved entries."""
+    if not glossary_accepted:
+        return selection
+    by_span = {
+        (item.anchor.block_id, item.anchor.start, item.anchor.end): item
+        for item in selection.accepted
+    }
+    for item in glossary_accepted:
+        by_span[(item.anchor.block_id, item.anchor.start, item.anchor.end)] = item
+    merged = tuple(
+        sorted(
+            by_span.values(),
+            key=lambda item: (item.anchor.block_id, item.anchor.start, item.anchor.end),
+        )
+    )
+    return replace(selection, accepted=merged)

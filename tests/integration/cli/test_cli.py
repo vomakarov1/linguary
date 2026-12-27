@@ -431,7 +431,7 @@ def test_cli_supports_pause_resume_restart_translation_and_warns_on_pending_corr
             manifest = root_manifest(
                 book_id="book-cli-ops",
                 conditions_id=cond.id,
-                glossary_sha=payload_digest(asdict(run.glossary_snapshot)),
+                glossary_sha=payload_digest(run.glossary_snapshot.to_digest_payload()),
                 analysis_sha=payload_digest(asdict(sec0_analysis)),
                 plan_sha=None,
                 ordered_blocks=sec0_blocks,
@@ -848,7 +848,7 @@ def test_cli_retry_and_restart_translation_warn_when_book_is_paused(
             manifest = root_manifest(
                 book_id=book_id,
                 conditions_id=cond.id,
-                glossary_sha=payload_digest(asdict(run.glossary_snapshot)),
+                glossary_sha=payload_digest(run.glossary_snapshot.to_digest_payload()),
                 analysis_sha=payload_digest(asdict(analysis)),
                 plan_sha=None,
                 ordered_blocks=blocks,
@@ -1039,7 +1039,7 @@ def test_cli_restart_translation_requires_acknowledge_flag_for_unknown_outcome(
             manifest = root_manifest(
                 book_id=book_id,
                 conditions_id=cond.id,
-                glossary_sha=payload_digest(asdict(run.glossary_snapshot)),
+                glossary_sha=payload_digest(run.glossary_snapshot.to_digest_payload()),
                 analysis_sha=payload_digest(asdict(analysis)),
                 plan_sha=None,
                 ordered_blocks=blocks,

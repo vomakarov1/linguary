@@ -91,6 +91,7 @@ class TermConcept:
     status: TermStatus = TermStatus.SUGGESTED
     variants: tuple[TermVariant, ...] = ()
     note: str = ""
+    pronunciation_ipa: str | None = None
 
 
     def __post_init__(self) -> None:
@@ -100,6 +101,13 @@ class TermConcept:
             raise GlossaryError("понятие глоссария не привязано к книге")
         if not self.canonical_source_text.strip():
             raise GlossaryError("исходный текст понятия глоссария пуст")
+        if self.pronunciation_ipa is not None:
+            if not isinstance(self.pronunciation_ipa, str) or not self.pronunciation_ipa.strip():
+                raise GlossaryError("транскрипция понятия глоссария пуста")
+            if not self.status.is_user_decision:
+                raise GlossaryError(
+                    f"понятие {self.id} без утверждения пользователем не может иметь транскрипцию"
+                )
         for variant in self.variants:
             if variant.concept_id != self.id:
                 raise GlossaryError(
@@ -119,6 +127,31 @@ class TermConcept:
             return None
         priority = {TermStatus.LOCKED: 0, TermStatus.APPROVED: 1, TermStatus.SUGGESTED: 2}
         return min(candidates, key=lambda variant: priority[variant.status])
+
+    def to_digest_payload(self) -> dict[str, object]:
+        """Canonical JSON-ready payload omitting `pronunciation_ipa` when `None`."""
+        return {
+            "id": self.id,
+            "book_id": self.book_id,
+            "type": self.type.value,
+            "canonical_source_text": self.canonical_source_text,
+            "status": self.status.value,
+            "variants": [
+                {
+                    "concept_id": variant.concept_id,
+                    "language": variant.language,
+                    "text": variant.text,
+                    "status": variant.status.value,
+                }
+                for variant in self.variants
+            ],
+            "note": self.note,
+            **(
+                {"pronunciation_ipa": self.pronunciation_ipa}
+                if self.pronunciation_ipa is not None
+                else {}
+            ),
+        }
 
 
 @dataclass(frozen=True, slots=True)

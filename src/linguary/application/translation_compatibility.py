@@ -107,7 +107,7 @@ def ensure_legacy_operation(transaction, *, task, conditions):
             saved_policy = conditions.payload.get('recovery_policy')
             policy = RecoveryPolicy(**thaw(saved_policy)) if saved_policy is not None else RecoveryPolicy()
             manifest = root_manifest(book_id=task.book_id, conditions_id=conditions.id,
-                glossary_sha=payload_digest(asdict(run.glossary_snapshot)), analysis_sha=payload_digest(asdict(analysis)),
+                glossary_sha=payload_digest(run.glossary_snapshot.to_digest_payload()), analysis_sha=payload_digest(asdict(analysis)),
                 plan_sha=None if analysis.content_plan is None else analysis.content_plan.sha256,
                 ordered_blocks=(block.id,), treatments=(treatment,), boundaries=((block.id,),),
                 atomic_intervals=((block.id,),), max_source_chars=len(block.text), policy=policy,
@@ -154,7 +154,7 @@ def ensure_legacy_operation(transaction, *, task, conditions):
         if manifest.get('root_key') != root.root_key or payload_digest(original) != root.root_key:
             _unavailable(root.id)
         if (manifest.get('book_id') != task.book_id or manifest.get('conditions_id') != conditions.id
-                or manifest.get('glossary_sha') != payload_digest(asdict(run.glossary_snapshot))):
+                or manifest.get('glossary_sha') != payload_digest(run.glossary_snapshot.to_digest_payload())):
             _unavailable(root.id)
         if root.operation_kind == 'translation':
             section_ids = {document.block(block_id).section_id for block_id in ordered}

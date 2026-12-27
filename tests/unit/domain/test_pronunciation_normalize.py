@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import pytest
 
+from linguary.domain.errors import DomainError
 from linguary.domain.pronunciation_normalize import (
+    LEARNER_IPA_REFERENCE_SYMBOLS,
     _longest_onset_suffix,
     ipa_sanity_issues,
     normalize_display_ipa,
     phonetic_difficulty_score,
     pronunciation_lemma_key,
+    validate_learner_ipa,
 )
 
 
@@ -415,3 +418,62 @@ def test_pronunciation_lemma_key_audit_pairs_and_regressions(form: str, expected
 )
 def test_pronunciation_lemma_key_contrastive_pairs_stay_distinct(left: str, right: str) -> None:
     assert pronunciation_lemma_key(left) != pronunciation_lemma_key(right)
+
+
+def test_learner_ipa_reference_symbols_match_application_ipa_reference() -> None:
+    from linguary.application.layout.ipa_reference import IPA_REFERENCE
+
+    assert set(LEARNER_IPA_REFERENCE_SYMBOLS) == {item.symbol for item in IPA_REFERENCE}
+
+
+@pytest.mark.parametrize(
+    ("raw_ipa", "variant", "expected"),
+    [
+        ("/məˈɡɒnəɡəl/", "uk", "/məˈɡɒnəɡəl/"),
+        ("məˈɡɒnəɡəl", "uk", "/məˈɡɒnəɡəl/"),
+        ("  /ˈhæɡrɪd/  ", "uk", "/ˈhæɡrɪd/"),
+        ("ˈɡrɪfɪndɔː", "uk", "/ˈɡrɪfɪndɔː/"),
+        ("/ˈdʌmbəldɔː/", "uk", "/ˈdʌmbəldɔː/"),
+        ("/ˈhɒɡwɔːts/", "uk", "/ˈhɒɡwɔːts/"),
+        ("/ˈkɝnəl/", "us", "/ˈkɝnəl/"),
+        ("/tʃjuːd/", "us", "/tʃjuːd/"),
+    ],
+)
+def test_validate_learner_ipa_accepts_and_canonicalizes(
+    raw_ipa: str, variant: str, expected: str
+) -> None:
+    assert validate_learner_ipa(raw_ipa, variant=variant) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw_ipa", "variant"),
+    [
+        ("", "uk"),
+        ("   ", "uk"),
+        ("/", "uk"),
+        ("//", "uk"),
+        ("/   /", "uk"),
+        ("/məˈɡɒnəɡəl", "uk"),
+        ("məˈɡɒnəɡəl/", "uk"),
+        ("//məˈɡɒnəɡəl//", "uk"),
+        ("/mə/ɡɒnəɡəl/", "uk"),
+        ("/mə ɡɒnəɡəl/", "uk"),
+        ("mə ɡɒnəɡəl", "uk"),
+        ("/ˈ/", "uk"),
+        ("/ː/", "uk"),
+        ("/bɑːx/", "uk"),
+        ("/маˈɡɒnəɡəl/", "uk"),
+        ("/ˈhægrɪd/", "uk"),  # ASCII g instead of IPA ɡ (U+0261)
+        ("/ˈwɪspɐ/", "uk"),
+        ("/θɹuː/", "uk"),
+        ("/əˈhəm/", "uk"),  # stressed_schwa
+        ("/tˈʃiːz/", "uk"),  # stress_inside_cluster
+        ("/tʃjuːd/", "uk"),  # uk_palatal_yod
+        ("/ˈbiːstlinəs/", "uk"),  # uk_nonfinal_tense_i
+        ("/kˈɒfd/", "uk"),  # voiceless_voiced_cluster
+        ("/məˈɡɒnəɡəl/", "au"),  # invalid variant
+    ],
+)
+def test_validate_learner_ipa_rejects_invalid_inputs(raw_ipa: str, variant: str) -> None:
+    with pytest.raises(DomainError):
+        validate_learner_ipa(raw_ipa, variant=variant)

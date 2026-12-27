@@ -195,7 +195,7 @@ class Recovery:
             for group in merged:
                 atomic = tuple(interval for interval in intervals if set(interval) <= set(group))
                 manifest = root_manifest(book_id=work.document.id, conditions_id=conditions.id,
-                    glossary_sha=_sha(asdict(work.run.glossary_snapshot)), analysis_sha=_sha(asdict(work.analysis)),
+                    glossary_sha=_sha(work.run.glossary_snapshot.to_digest_payload()), analysis_sha=_sha(asdict(work.analysis)),
                     plan_sha=None if work.analysis.content_plan is None else work.analysis.content_plan.sha256,
                     ordered_blocks=group, treatments=tuple(work.analysis.treatment_plan.treatment_for(block).value for block in group),
                     boundaries=boundaries, atomic_intervals=atomic, max_source_chars=max_source_chars, policy=self.policy,
@@ -266,7 +266,7 @@ class Recovery:
                 raise RecoveryError('conditions_unavailable', ref['root_id'])
             targets = tuple(root.manifest.get('ordered_blocks', ()))
             if (not targets or not set(targets) <= set(ordered) or covered.intersection(targets)
-                    or root.manifest.get('glossary_sha') != _sha(asdict(work.run.glossary_snapshot))
+                    or root.manifest.get('glossary_sha') != _sha(work.run.glossary_snapshot.to_digest_payload())
                     or root.manifest.get('analysis_sha') != _sha(asdict(work.analysis))):
                 raise RecoveryError('conditions_unavailable', root.id)
             covered.update(targets)

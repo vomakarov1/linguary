@@ -6,8 +6,16 @@ import pytest
 
 from linguary.application.ports.pronunciation import InflectionRule, SourceEntry
 from linguary.domain.content_plan import SourceAnchor
-from linguary.domain.errors import DomainError
-from linguary.domain.pronunciation import PronunciationAssistance, PronunciationEvidence
+from linguary.domain.errors import DomainError, GlossaryError, ProcessingRunError
+from linguary.domain.glossary import ConceptType, TermConcept, TermStatus, TermVariant
+from linguary.domain.processing import GlossarySnapshotEntry
+from linguary.domain.pronunciation import (
+    GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+    GLOSSARY_PRONUNCIATION_SOURCE_ID,
+    GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+    PronunciationAssistance,
+    PronunciationEvidence,
+)
 
 
 SNAPSHOT = '972cd67dd5f96bc5660e28070cde26e3928abcd7'
@@ -207,3 +215,102 @@ def test_wiktionary_kaikki_evidence_and_proper_noun_invariants():
         SourceEntry('queue', 'kjuː', 'uk', None, None, base_evidence, proper_name_confirmed=True)
     with pytest.raises(ValueError):
         SourceEntry('queue', 'kjuː', 'uk', None, None, base_evidence, proper_name_requires_mid_sentence=True)
+
+
+def test_glossary_approved_evidence_and_assistance_invariants():
+    evidence = PronunciationEvidence(
+        source_id=GLOSSARY_PRONUNCIATION_SOURCE_ID,
+        source_version=GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+        entry_id='glossary:McGonagall:uk',
+        sense_id=None,
+        part_of_speech=None,
+        dictionary_form='McGonagall',
+        dictionary_ipa='məˈɡɒnəɡəl',
+        attribution=GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+        kind='glossary_approved',
+    )
+    assistance = PronunciationAssistance(
+        SourceAnchor('b1', 0, 10, 'McGonagall'),
+        'McGonagall',
+        'məˈɡɒnəɡəl',
+        'uk',
+        'ph-mcg',
+        evidence,
+    )
+    assert assistance.evidence.kind == 'glossary_approved'
+    assert assistance.evidence.lexicon_variant is None
+
+    for changes in (
+        {'source_id': 'wiktionary-kaikki'},
+        {'source_version': 'book-glossary:v0'},
+        {'entry_id': 'concept:1'},
+        {'entry_id': 'glossary:'},
+        {'sense_id': 's1'},
+        {'part_of_speech': 'proper_noun'},
+        {'rule_id': 'r1', 'rule_version': '1'},
+        {'license_id': 'MIT'},
+        {'source_uri': 'https://example.com'},
+    ):
+        with pytest.raises(DomainError):
+            replace(evidence, **changes)
+
+    for bad_ipa in ('əˈhəm', 'bɑːx', 'mə ɡɒnəɡəl'):
+        bad_ev = replace(evidence, dictionary_ipa=bad_ipa)
+        with pytest.raises(DomainError):
+            PronunciationAssistance(
+                SourceAnchor('b1', 0, 10, 'McGonagall'),
+                'McGonagall',
+                bad_ipa,
+                'uk',
+                'ph-bad',
+                bad_ev,
+            )
+
+
+def test_glossary_domain_rejects_pronunciation_ipa_on_suggested_and_blank():
+    approved = TermConcept(
+        id='c-1',
+        book_id='b-1',
+        type=ConceptType.PERSON,
+        canonical_source_text='McGonagall',
+        status=TermStatus.APPROVED,
+        pronunciation_ipa='/məˈɡɒnəɡəl/',
+        variants=(TermVariant('c-1', 'ru', 'Макгонагалл', TermStatus.APPROVED),),
+    )
+    assert approved.pronunciation_ipa == '/məˈɡɒnəɡəl/'
+
+    for bad_kwargs in (
+        {'status': TermStatus.SUGGESTED, 'pronunciation_ipa': '/məˈɡɒnəɡəl/'},
+        {'status': TermStatus.APPROVED, 'pronunciation_ipa': ''},
+        {'status': TermStatus.APPROVED, 'pronunciation_ipa': '   '},
+    ):
+        with pytest.raises(GlossaryError):
+            TermConcept(
+                id='c-1',
+                book_id='b-1',
+                type=ConceptType.PERSON,
+                canonical_source_text='McGonagall',
+                **bad_kwargs,
+            )
+
+    entry = GlossarySnapshotEntry(
+        source_text='McGonagall',
+        translation='Макгонагалл',
+        type=ConceptType.PERSON,
+        status=TermStatus.LOCKED,
+        pronunciation_ipa='/məˈɡɒnəɡəl/',
+    )
+    assert entry.pronunciation_ipa == '/məˈɡɒnəɡəl/'
+
+    for bad_kwargs in (
+        {'status': TermStatus.SUGGESTED, 'pronunciation_ipa': '/məˈɡɒnəɡəl/'},
+        {'status': TermStatus.APPROVED, 'pronunciation_ipa': ''},
+        {'status': TermStatus.APPROVED, 'pronunciation_ipa': '   '},
+    ):
+        with pytest.raises(ProcessingRunError):
+            GlossarySnapshotEntry(
+                source_text='McGonagall',
+                translation='Макгонагалл',
+                type=ConceptType.PERSON,
+                **bad_kwargs,
+            )

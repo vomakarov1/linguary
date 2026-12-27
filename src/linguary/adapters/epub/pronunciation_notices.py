@@ -11,12 +11,21 @@ from linguary.adapters.pronunciation.source import BUNDLED_VERIFIED_SOURCES, SNA
 from linguary.application.ports.epub import EpubWriteRequest
 from linguary.application.pronunciation_projection import project_pronunciations
 from linguary.domain.document import DocumentSection, SectionRole
+from linguary.domain.pronunciation import GLOSSARY_PRONUNCIATION_SOURCE_ID
 
 
 _NOTICE_HASHES = {
     'NOTICE.md': '571f21f089f80dae8f52fc094aa7c1c243f82d99bcd12cbddc6ccd9e7e934837',
     'LICENSES.txt': 'a35bc160da1df57dd79594315bdc9c54ce5bccc264037a55118891c5fa32a5bc',
 }
+
+_GLOSSARY_PRONUNCIATION_NOTICE = (
+    '# Утверждённый глоссарий книги\n\n'
+    'Часть транскрипций в этой книге (источник `book-glossary` в файле метаданных) '
+    'задана и утверждена пользователем в глоссарии книги (например, для вымышленных '
+    'имён и реалий). Они проверены по знакам ключа к транскрипции '
+    'и не заимствованы из внешних словарных наборов.'
+)
 
 
 IPA_KEY_LINK_LABEL = 'Ключ к знакам'
@@ -168,6 +177,8 @@ def pronunciation_notice_bundle(
     }
     layout_visible = _layout_visible_ipa_by_block(request, selected)
     entries: dict[tuple[str, str], dict[str, str | None]] = {}
+    has_lexicon = False
+    has_glossary = False
     for block in blocks:
         result = request.block_results.get(block.id)
         if result is None or result.block_id != block.id:
@@ -178,12 +189,22 @@ def pronunciation_notice_bundle(
             key = (item.anchor.block_id, item.anchor.start, item.anchor.end, item.anchor.quote,
                    item.variant, evidence.entry_id, evidence.attribution)
             display_ipa = visible_display.get(key)
-            if evidence.kind != 'lexicon_form' or item.anchor.block_id != block.id or display_ipa is None:
+            if (
+                evidence.kind not in ('lexicon_form', 'glossary_approved')
+                or item.anchor.block_id != block.id
+                or display_ipa is None
+            ):
                 continue
             if block_layout_ipa is not None and (display_ipa, item.variant) not in block_layout_ipa:
                 continue
-            if (evidence.source_id, evidence.source_version, evidence.license_id) not in BUNDLED_VERIFIED_SOURCES:
-                raise ValueError('pronunciation source notices are unavailable')
+            if evidence.kind == 'lexicon_form':
+                if (evidence.source_id, evidence.source_version, evidence.license_id) not in BUNDLED_VERIFIED_SOURCES:
+                    raise ValueError('pronunciation source notices are unavailable')
+                has_lexicon = True
+            else:
+                if evidence.source_id != GLOSSARY_PRONUNCIATION_SOURCE_ID:
+                    raise ValueError('pronunciation source notices are unavailable')
+                has_glossary = True
             entry: dict[str, str | None] = dict(
                 form=item.form,
                 ipa=item.ipa,
@@ -198,7 +219,9 @@ def pronunciation_notice_bundle(
             entries.setdefault((evidence.source_version, evidence.entry_id), entry)
     if not entries:
         return None
-    return PronunciationNoticeBundle(
-        format_epub_pronunciation_notices(load_pronunciation_source_notices()),
-        tuple(entries.values()),
-    )
+    parts: list[str] = []
+    if has_glossary:
+        parts.append(_GLOSSARY_PRONUNCIATION_NOTICE)
+    if has_lexicon:
+        parts.append(format_epub_pronunciation_notices(load_pronunciation_source_notices()))
+    return PronunciationNoticeBundle('\n\n'.join(parts), tuple(entries.values()))

@@ -1781,6 +1781,227 @@ def test_apply_batch_updates_in_order_loads_review_once_and_rolls_back_on_error(
     assert uow.books.get(BOOK_ID).status is BookStatus.READY_TO_PROCESS
 
 
+def test_glossary_decision_pronunciation_ipa_lifecycle_and_strict_suggested_guard() -> None:
+    """MR 5b: IPA is validated, preserved across re-decisions/notes, cleared on empty/skip, and never on SUGGESTED."""
+    from linguary.application.glossary_review import glossary_snapshot
+    from linguary.domain.errors import DomainError
+
+    uow = glossary_book(
+        make_analysis_candidate(
+            source_text="McGonagall",
+            type=ConceptType.PERSON,
+            suggested_translation="Макгонагалл",
+        ),
+        make_analysis_candidate(
+            source_text="Gryffindor",
+            type=ConceptType.ORGANIZATION,
+            suggested_translation="Гриффиндор",
+        ),
+        hint_candidate(),
+    )
+    service = approve(uow)
+
+    # 1. Invalid IPA (foreign char, stressed_schwa, whitespace) is rejected.
+    for bad_ipa in ("/bɑːx/", "/əˈhəm/", "   ", "/mə ɡɒnəɡəl/"):
+        with pytest.raises(DomainError):
+            service(
+                GlossaryDecisionCommand(
+                    book_id=BOOK_ID,
+                    source_text="McGonagall",
+                    decision=GlossaryDecision.ACCEPT,
+                    pronunciation_ipa=bad_ipa,
+                )
+            )
+
+    # 2. --ipa on SKIP is rejected (even empty string).
+    for bad_skip_ipa in ("/məˈɡɒnəɡəl/", ""):
+        with pytest.raises(GlossaryReviewError, match="skip"):
+            service(
+                GlossaryDecisionCommand(
+                    book_id=BOOK_ID,
+                    source_text="McGonagall",
+                    decision=GlossaryDecision.SKIP,
+                    pronunciation_ipa=bad_skip_ipa,
+                )
+            )
+
+    # 3. Valid IPA without slashes is canonicalized to `/.../`.
+    accepted = service(
+        GlossaryDecisionCommand(
+            book_id=BOOK_ID,
+            source_text="McGonagall",
+            decision=GlossaryDecision.ACCEPT,
+            pronunciation_ipa="məˈɡɒnəɡəl",
+        )
+    )
+    assert accepted.pronunciation_ipa == "/məˈɡɒnəɡəl/"
+
+    # 4. Repeated decide without --ipa and set_note both preserve user IPA.
+    locked = service(
+        GlossaryDecisionCommand(
+            book_id=BOOK_ID,
+            source_text="McGonagall",
+            decision=GlossaryDecision.LOCK,
+        )
+    )
+    assert locked.pronunciation_ipa == "/məˈɡɒnəɡəl/"
+    noted = service.set_note(
+        GlossaryNoteCommand(book_id=BOOK_ID, source_text="McGonagall", note="женский род")
+    )
+    assert noted.pronunciation_ipa == "/məˈɡɒnəɡəl/"
+
+    # 5. accept_all_awaiting never assigns IPA; snapshot includes IPA only for approved/locked items.
+    service.accept_all_awaiting(BOOK_ID)
+    review = service.review(BOOK_ID)
+    assert review.item_for("McGonagall").pronunciation_ipa == "/məˈɡɒnəɡəl/"
+    assert review.item_for("Gryffindor").pronunciation_ipa is None
+    assert review.item_for(HINT).pronunciation_ipa is None
+
+    snap = glossary_snapshot(review, language="ru")
+    by_src = {entry.source_text: entry for entry in snap.entries}
+    assert by_src["McGonagall"].pronunciation_ipa == "/məˈɡɒnəɡəl/"
+    assert by_src["Gryffindor"].pronunciation_ipa is None
+    assert by_src[HINT].pronunciation_ipa is None
+
+    # 6. Explicit empty string clears IPA; SKIP on a concept with prior IPA clears it too.
+    cleared = service(
+        GlossaryDecisionCommand(
+            book_id=BOOK_ID,
+            source_text="McGonagall",
+            decision=GlossaryDecision.ACCEPT,
+            pronunciation_ipa="",
+        )
+    )
+    assert cleared.pronunciation_ipa is None
+
+    service(
+        GlossaryDecisionCommand(
+            book_id=BOOK_ID,
+            source_text="McGonagall",
+            decision=GlossaryDecision.ACCEPT,
+            pronunciation_ipa="/məˈɡɒnəɡəl/",
+        )
+    )
+    skipped = service(
+        GlossaryDecisionCommand(
+            book_id=BOOK_ID,
+            source_text="McGonagall",
+            decision=GlossaryDecision.SKIP,
+        )
+    )
+    assert skipped.status is TermStatus.SUGGESTED
+    assert skipped.pronunciation_ipa is None
+    snap_after_skip = glossary_snapshot(service.review(BOOK_ID), language="ru")
+    assert next(e for e in snap_after_skip.entries if e.source_text == "McGonagall").pronunciation_ipa is None
+
+
+def test_glossary_decision_ipa_uses_book_conditions_variant_and_batch_rolls_back() -> None:
+    """Validation respects configured `pronunciation_variant` (default `uk`, supports `us`) and batch atomicity."""
+    from linguary.domain.errors import DomainError
+
+    uow_uk = glossary_book(
+        make_analysis_candidate(
+            source_text="Chewdor",
+            type=ConceptType.PERSON,
+            suggested_translation="Чудор",
+        ),
+        make_analysis_candidate(
+            source_text="Hagrid",
+            type=ConceptType.PERSON,
+            suggested_translation="Хагрид",
+        ),
+    )
+    # Default variant is `uk`: `/tʃjuːd/` fails uk_palatal_yod and rolls back the whole batch.
+    with pytest.raises(DomainError, match="uk_palatal_yod"):
+        approve(uow_uk).apply_batch(
+            BOOK_ID,
+            (
+                GlossaryDecisionCommand(
+                    book_id=BOOK_ID,
+                    source_text="Hagrid",
+                    decision=GlossaryDecision.ACCEPT,
+                    pronunciation_ipa="/ˈhæɡrɪd/",
+                ),
+                GlossaryDecisionCommand(
+                    book_id=BOOK_ID,
+                    source_text="Chewdor",
+                    decision=GlossaryDecision.ACCEPT,
+                    pronunciation_ipa="/tʃjuːd/",
+                ),
+            ),
+        )
+    assert uow_uk.glossary.list_for_book(BOOK_ID) == ()
+
+    # Under `us` conditions, `/tʃjuːd/` is valid.
+    uow_uk.work = SimpleNamespace(
+        latest_conditions=lambda _bid: SimpleNamespace(
+            id="cond-us", payload={"pronunciation_variant": "us"}
+        )
+    )
+    saved = approve(uow_uk)(
+        GlossaryDecisionCommand(
+            book_id=BOOK_ID,
+            source_text="Chewdor",
+            decision=GlossaryDecision.ACCEPT,
+            pronunciation_ipa="/tʃjuːd/",
+        )
+    )
+    assert saved.pronunciation_ipa == "/tʃjuːd/"
+
+
+@pytest.mark.parametrize("source_text", ["Diagon Alley", "Professor McGonagall", "Mr. Bennet"])
+def test_glossary_decision_rejects_nonempty_ipa_for_multiword_or_punctuated_terms(
+    source_text: str,
+) -> None:
+    """MR 5b blocker 2: reject saving dead IPA on multi-word/punctuated terms while keeping clear/None/skip."""
+    uow = glossary_book(
+        make_analysis_candidate(
+            source_text=source_text,
+            type=ConceptType.PLACE if source_text == "Diagon Alley" else ConceptType.PERSON,
+            suggested_translation="Перевод",
+        ),
+    )
+    service = approve(uow)
+
+    with pytest.raises(GlossaryReviewError, match="однословных"):
+        service(
+            GlossaryDecisionCommand(
+                book_id=BOOK_ID,
+                source_text=source_text,
+                decision=GlossaryDecision.ACCEPT,
+                pronunciation_ipa="/məˈɡɒnəɡəl/",
+            )
+        )
+    assert uow.glossary.list_for_book(BOOK_ID) == ()
+
+    # Omitting IPA (`None`), clearing (`""`), and skipping remain allowed on multi-word terms.
+    accepted = service(
+        GlossaryDecisionCommand(
+            book_id=BOOK_ID,
+            source_text=source_text,
+            decision=GlossaryDecision.ACCEPT,
+        )
+    )
+    assert accepted.pronunciation_ipa is None
+    cleared = service(
+        GlossaryDecisionCommand(
+            book_id=BOOK_ID,
+            source_text=source_text,
+            decision=GlossaryDecision.ACCEPT,
+            pronunciation_ipa="",
+        )
+    )
+    assert cleared.pronunciation_ipa is None
+    skipped = service(
+        GlossaryDecisionCommand(
+            book_id=BOOK_ID,
+            source_text=source_text,
+            decision=GlossaryDecision.SKIP,
+        )
+    )
+    assert skipped.pronunciation_ipa is None
+
+
 
 
 
