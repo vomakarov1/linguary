@@ -315,6 +315,101 @@ def test_gapped_original_excerpt_passes_all_content_plan_validators() -> None:
     assert unrelated_ev.evidence == ()
 
 
+def test_gapped_original_excerpt_allows_long_paragraph_gaps() -> None:
+    long_source = (
+        "‘Nah – can’t spell it. All right – Voldemort.’ Hagrid shuddered. "
+        "‘Don’ make me say it again. Anyway, this – this wizard, about twenty years ago now, "
+        "started lookin’ fer followers. Got ’em, too – some were afraid, some just wanted a bit o’ "
+        "his power, ’cause he was gettin’ himself power, all right. Dark days, Harry. Didn’t know "
+        "who ter trust, didn’t dare get friendly with strange wizards or witches … Terrible things "
+        "happened. He was takin’ over. ’Course, some stood up to him – an’ he killed ’em. Horribly. "
+        "One o’ the only safe places left was Hogwarts. Reckon Dumbledore’s the only one "
+        "You-Know-Who was afraid of."
+    )
+    excerpt = "Nah … fer … Reckon"
+    spans = _original_excerpt_spans(long_source, excerpt)
+    assert spans is not None and len(spans) == 3
+    assert spans[2][0] - spans[1][1] > 160
+
+    note = LanguageNote(
+        id="n1",
+        block_id="b1",
+        original_excerpt=excerpt,
+        note="Разговорные сокращения в речи персонажа.",
+        translated_excerpt="Не-а … искать … Сдаётся мне",
+    )
+    result = BlockProcessingResult(
+        "b1",
+        BlockTreatment.TRANSLATE,
+        translated_text="— Не-а. Стал искать сторонников. Сдаётся мне, Дамблдор был единственным.",
+        language_notes=(note,),
+    )
+    validate_note_sources((result,), {"b1": long_source}, check_translated_excerpt=True)
+
+    missing_note = LanguageNote(
+        id="n2",
+        block_id="b1",
+        original_excerpt="missing phrase",
+        note="Нет в тексте.",
+    )
+    missing_result = BlockProcessingResult(
+        "b1",
+        BlockTreatment.TRANSLATE,
+        translated_text="Перевод.",
+        language_notes=(missing_note,),
+    )
+    with pytest.raises(ResultValidationError, match="не найдена «missing phrase»"):
+        validate_note_sources((missing_result,), {"b1": long_source})
+
+    # Wide gapped quote (>160-char gap) must bind d1 (speech_style on `Nah`/`fer`/`Reckon`)
+    # without falsely absorbing an unrelated critical d2 (`stood up to him`) inside the gap!
+    d1_start = long_source.index("Nah")
+    d1 = Difficulty(
+        id="d1-speech",
+        anchors=(SourceAnchor("b1", d1_start, d1_start + len("Nah"), "Nah"),),
+        owner_block_id="b1",
+        kind="speech_style",
+        priority="useful",
+        help_kind="explanation",
+        required_points=(RequiredPoint("p1", "объяснить разговорную речь Хагрида"),),
+    )
+    d2_start = long_source.index("stood up to him")
+    d2 = Difficulty(
+        id="d2-idiom",
+        anchors=(SourceAnchor("b1", d2_start, d2_start + len("stood up to him"), "stood up to him"),),
+        owner_block_id="b1",
+        kind="idiom",
+        priority="critical",
+        help_kind="explanation",
+        required_points=(RequiredPoint("p2", "объяснить оборот stand up to someone"),),
+    )
+    wide_plan = ContentPlan(version=3, profile="content-plan-v3", difficulties=(d1, d2), context_facts=())
+    wide_ev = resolve_response_evidence(
+        wide_plan,
+        TranslationResultResponse(
+            language_notes=(
+                LanguageNoteResponse("b1", excerpt, note.note, note.translated_excerpt),
+            ),
+        ),
+        (result,),
+        (),
+        owner_block_ids=("b1",),
+        source_texts={"b1": long_source},
+    )
+    assert [ev.difficulty_id for ev in wide_ev.evidence] == ["d1-speech"]
+    checked, unresolved = resolve_content_coverage(
+        wide_plan,
+        (result,),
+        (),
+        wide_ev,
+        owner_block_ids=("b1",),
+        source_texts={"b1": long_source},
+        validators_version=4,
+    )
+    assert [ev.difficulty_id for ev in checked] == ["d1-speech"]
+    assert [item.difficulty_id for item in unresolved["b1"]] == ["d2-idiom"]
+
+
 def test_translate_explanation_forbids_glossary_hint_live_but_allows_saved_db() -> None:
     source = "I could do with a cup of tea right now."
     diff = Difficulty(

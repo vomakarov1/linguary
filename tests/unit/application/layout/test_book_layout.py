@@ -4501,6 +4501,334 @@ def test_glossary_only_smart_reserve_respects_other_visible_help_per_segment() -
     assert [n.origin for n in _notes(layout, b_c4_gasp_with_ln.id)] == ["language_note"]
 
 
+def test_build_book_layout_mr1_false_friend_dedup_a1_ipa_irregular_verb_and_quote_verse() -> None:
+    """MR 1 integration: false_friend & short lexical dedup, A1 IPA filtering, irregular verb gloss, and QUOTE verse."""
+    from linguary.domain import LanguageNote
+    from linguary.domain.content_plan import ContentEvidence, HelpEvidence, artifact_key
+    from linguary.domain.pronunciation import PronunciationAssistance, PronunciationEvidence
+
+    def _note_ev(diff: Difficulty, note: LanguageNote) -> HelpEvidence:
+        key = artifact_key(
+            "language_note.note",
+            note.block_id,
+            {
+                "original_excerpt": note.original_excerpt,
+                "note": note.note,
+                "translated_excerpt": note.translated_excerpt,
+            },
+        )
+        return HelpEvidence(diff.id, diff.required_points[0].id, "language_note.note", note.block_id, key, note.note)
+
+    def _pron(blk: DocumentBlock, word: str, ipa: str, pid: str) -> PronunciationAssistance:
+        start = blk.text.index(word)
+        return PronunciationAssistance(
+            SourceAnchor(blk.id, start, start + len(word), word),
+            word,
+            ipa,
+            "uk",
+            pid,
+            PronunciationEvidence(
+                "synthetic", "v1", f"e-{pid}", "s-1", "word", word, ipa, "Synthetic"
+            ),
+        )
+
+    # Chapter 1: multiline QUOTE verse, irregular verb `clung`, `false_friend` `realise`,
+    # short idiom `could do with`, polysemous `smart`, wordplay `Diagon Alley`, and A1 IPA traps.
+    c1_verse = _block(
+        "c1",
+        0,
+        "Enter, stranger, but take heed\n"
+        "Of what awaits the sin of greed,\n"
+        "For those who take, but do not earn,\n"
+        "Must pay most dearly in their turn.",
+        kind=BlockType.QUOTE,
+    )
+    c1_clung = _block("c1", 1, "Harry clung to the broom as people would walk past two owls.")
+    c1_ff = _block("c1", 2, "He did not realise how smart his coat looked, and he could do with tea.")
+    c1_wp = _block("c1", 3, "Welcome to Diagon Alley, where a queue formed.")
+
+    # Chapter 2: repeated `false_friend` `realised`, repeated idiom `could do with`,
+    # different-sense `smarting` (vocab), repeated wordplay `Diagon Alley` (must stay!),
+    # and standalone A1 words `should`, `through`, `though`, `half`, `know`.
+    c2_ff = _block("c2", 0, "She suddenly realised he could do with a coat while his cheek was smarting.")
+    c2_wp = _block("c2", 1, "They walked back to Diagon Alley though two people should know half through the queue.")
+
+    d1_ff = _difficulty(c1_ff, "realise", "false_friend", "d1-ff")
+    d1_idiom = _difficulty(c1_ff, "could do with", "idiom", "d1-idiom")
+    d1_smart = _difficulty(c1_ff, "smart", "vocabulary", "d1-smart")
+    d1_wp = _difficulty(c1_wp, "Diagon Alley", "wordplay", "d1-wp")
+    d2_ff = _difficulty(c2_ff, "realised", "false_friend", "d2-ff")
+    d2_idiom = _difficulty(c2_ff, "could do with", "idiom", "d2-idiom")
+    d2_smart = _difficulty(c2_ff, "smarting", "vocabulary", "d2-smart")
+    d2_wp = _difficulty(c2_wp, "Diagon Alley", "wordplay", "d2-wp")
+
+    p1 = _plan(d1_ff, d1_idiom, d1_smart, d1_wp)
+    p2 = _plan(d2_ff, d2_idiom, d2_smart, d2_wp)
+
+    n1_ff = LanguageNote("ln1-ff", c1_ff.id, "realise", "realise — понимать, а не «реализовывать».", "понимать")
+    n1_idiom = LanguageNote("ln1-id", c1_ff.id, "could do with", "could do with — не помешало бы.", "не помешало бы")
+    n1_smart = LanguageNote("ln1-sm", c1_ff.id, "smart", "В британском английском smart — нарядный.", "нарядный")
+    n1_wp = LanguageNote("ln1-wp", c1_wp.id, "Diagon Alley", "Созвучно с diagonally — «по диагонали».")
+
+    n2_ff = LanguageNote("ln2-ff", c2_ff.id, "realised", "realised — осознала, а не «реализовала».", "осознала")
+    n2_idiom = LanguageNote("ln2-id", c2_ff.id, "could do with", "Оборот could do with — не помешал бы.", "не помешал бы")
+    n2_smart = LanguageNote("ln2-sm", c2_ff.id, "smarting", "Глагол to smart — саднить, щипать.", "саднила")
+    n2_wp = LanguageNote("ln2-wp", c2_wp.id, "Diagon Alley", "Повтор игры слов с diagonally.")
+
+    results = {
+        c1_verse.id: BlockProcessingResult(
+            c1_verse.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Войди, чужак, но помни впредь,\nЧто ждёт за алчность грозный суд,\nВедь те, кто взял, не смев успеть,\nРасплату тяжкую найдут.",
+        ),
+        c1_clung.id: BlockProcessingResult(
+            c1_clung.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("to cling", "цепляться"),),
+            pronunciation_assistances=(
+                _pron(c1_clung, "people", "ˈpiːpəl", "p-people"),
+                _pron(c1_clung, "would", "wʊd", "p-would"),
+                _pron(c1_clung, "walk", "wɔːk", "p-walk"),
+                _pron(c1_clung, "two", "tuː", "p-two"),
+            ),
+        ),
+        c1_ff.id: BlockProcessingResult(
+            c1_ff.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Он не мог понять, каким нарядным было пальто, и ему бы не помешало бы чаю.",
+            language_notes=(n1_ff, n1_idiom, n1_smart),
+            content_evidence=ContentEvidence(
+                p1.sha256,
+                (_note_ev(d1_ff, n1_ff), _note_ev(d1_idiom, n1_idiom), _note_ev(d1_smart, n1_smart)),
+            ),
+        ),
+        c1_wp.id: BlockProcessingResult(
+            c1_wp.id,
+            BlockTreatment.READ_AS_IS,
+            language_notes=(n1_wp,),
+            content_evidence=ContentEvidence(p1.sha256, (_note_ev(d1_wp, n1_wp),)),
+            pronunciation_assistances=(_pron(c1_wp, "queue", "kjuː", "p-queue"),),
+        ),
+        c2_ff.id: BlockProcessingResult(
+            c2_ff.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Она вдруг осознала, что ему не помешал бы плащ, а щека саднила.",
+            language_notes=(n2_ff, n2_idiom, n2_smart),
+            content_evidence=ContentEvidence(
+                p2.sha256,
+                (_note_ev(d2_ff, n2_ff), _note_ev(d2_idiom, n2_idiom), _note_ev(d2_smart, n2_smart)),
+            ),
+        ),
+        c2_wp.id: BlockProcessingResult(
+            c2_wp.id,
+            BlockTreatment.READ_AS_IS,
+            language_notes=(n2_wp,),
+            content_evidence=ContentEvidence(p2.sha256, (_note_ev(d2_wp, n2_wp),)),
+            pronunciation_assistances=(
+                _pron(c2_wp, "though", "ðəʊ", "p-though"),
+                _pron(c2_wp, "should", "ʃʊd", "p-should"),
+                _pron(c2_wp, "know", "nəʊ", "p-know"),
+                _pron(c2_wp, "half", "hɑːf", "p-half"),
+                _pron(c2_wp, "through", "θruː", "p-through"),
+            ),
+        ),
+    }
+    sections = (
+        _section("c1", 0, "Chapter 1", (c1_verse, c1_clung, c1_ff, c1_wp)),
+        _section("c2", 1, "Chapter 2", (c2_ff, c2_wp)),
+    )
+    analyses = (_analysis("a1", "c1", plan=p1), _analysis("a2", "c2", plan=p2))
+
+    layout = build_book_layout(
+        LayoutInputs(_document(sections), results, analyses, (), reader_level="a2")
+    )
+
+    # 1. Multiline QUOTE verse rendered as poem unit with translation.
+    verse_units = layout.chapters["c1"].units[c1_verse.id]
+    assert len(verse_units) == 1
+    assert verse_units[0].lines is True
+    assert verse_units[0].translation is not None
+
+    # 2. Irregular verb gloss pairs `to cling` with `clung`; high-frequency A1 words dropped from standalone IPA.
+    clung_notes = _notes(layout, c1_clung.id)
+    assert [(n.term, n.body) for n in clung_notes] == [("to cling (clung)", ("цепляться",))]
+
+    # 3. `realise`/`realised` (false_friend) and `could do with` (idiom) shown once;
+    #    different-sense `smart` («нарядный») vs `smarting` («саднила») both stay;
+    #    `wordplay` (`Diagon Alley`) is never collapsed.
+    assert len(_notes(layout, c1_ff.id)) == 3
+    c2_ff_notes = _notes(layout, c2_ff.id)
+    assert [n.body for n in c2_ff_notes] == [("Глагол to smart — саднить, щипать.",)]
+    assert len(_notes(layout, c1_wp.id)) == 2  # wordplay + standalone IPA `queue`
+    assert [n.term for n in _notes(layout, c1_wp.id) if n.is_standalone_ipa] == ["queue"]
+    assert [n.body for n in _notes(layout, c2_wp.id)] == [("Повтор игры слов с diagonally.",)]
+
+    # 4. None of the filtered high-frequency A1 words appear as standalone IPA anywhere in the book.
+    standalone_terms = {
+        item.note.term
+        for chapter in layout.chapters.values()
+        for grouped in chapter.units.values()
+        for unit in grouped
+        for item in unit.notes
+        if item.note.is_standalone_ipa
+    }
+    assert standalone_terms == {"queue"}
+
+
+def test_lexical_note_dedup_preserves_distinct_senses_on_read_as_is_and_with_ru_stopwords() -> None:
+    """Short `vocabulary`/`idiom` notes keep a 2nd distinct sense even with `translated_excerpt=None` or shared Russian stopwords."""
+    from linguary.domain import LanguageNote
+    from linguary.domain.content_plan import ContentEvidence, HelpEvidence, artifact_key
+
+    def _note_ev(diff: Difficulty, note: LanguageNote) -> HelpEvidence:
+        key = artifact_key(
+            "language_note.note",
+            note.block_id,
+            {
+                "original_excerpt": note.original_excerpt,
+                "note": note.note,
+                "translated_excerpt": note.translated_excerpt,
+            },
+        )
+        return HelpEvidence(diff.id, diff.required_points[0].id, "language_note.note", note.block_id, key, note.note)
+
+    # Case 1: READ_AS_IS / GLOSSARY_ONLY (`translated_excerpt=None`) — distinct senses of `smart` and `make out`,
+    # plus same-sense repeat of `could do with` (still collapsed via `note.note` stems).
+    c1_read = _block("c1", 0, "He wore a smart coat and could do with tea, unable to make out the sign.")
+    c2_read = _block("c2", 0, "His cheek was smarting, he could do with rest, and she tried to make out a story.")
+    # Case 2: TRANSLATE with multi-word `translated_excerpt` sharing Russian pronoun stopword `его`!
+    c1_tr = _block("c1", 1, "He could not make out his writing.")
+    c2_tr = _block("c2", 1, "He tried to make out a clever excuse.")
+
+    d1_smart = _difficulty(c1_read, "smart", "vocabulary", "d1-smart")
+    d1_cdw = _difficulty(c1_read, "could do with", "idiom", "d1-cdw")
+    d1_mo_r = _difficulty(c1_read, "make out", "idiom", "d1-mo-r")
+    d2_smart = _difficulty(c2_read, "smarting", "vocabulary", "d2-smart")
+    d2_cdw = _difficulty(c2_read, "could do with", "idiom", "d2-cdw")
+    d2_mo_r = _difficulty(c2_read, "make out", "idiom", "d2-mo-r")
+    d1_pick = _difficulty(c1_tr, "make out", "idiom", "d1-pick")
+    d2_pick = _difficulty(c2_tr, "make out", "idiom", "d2-pick")
+
+    # Separate book for Case 1 (READ_AS_IS / GLOSSARY_ONLY, `translated_excerpt=None`).
+    p1_r = _plan(d1_smart, d1_cdw, d1_mo_r)
+    p2_r = _plan(d2_smart, d2_cdw, d2_mo_r)
+    n1_smart = LanguageNote("n1-sm", c1_read.id, "smart", "В британском английском слово smart здесь означает «нарядный, опрятный».")
+    n1_cdw = LanguageNote("n1-cdw", c1_read.id, "could do with", "Оборот could do with означает «не помешало бы».")
+    n1_mo_r = LanguageNote("n1-mo", c1_read.id, "make out", "Фразовый глагол make out здесь значит «разобрать, разглядеть».")
+    n2_smart = LanguageNote("n2-sm", c2_read.id, "smarting", "Глагол smart здесь означает «саднить, щипать от боли».")
+    n2_cdw = LanguageNote("n2-cdw", c2_read.id, "could do with", "Выражение could do with — «не помешало бы», пригодилось бы.")
+    n2_mo_r = LanguageNote("n2-mo", c2_read.id, "make out", "Фразовый глагол make out здесь значит «выдумать, сочинить».")
+
+    layout_read = build_book_layout(
+        LayoutInputs(
+            _document((_section("c1", 0, "Chapter 1", (c1_read,)), _section("c2", 1, "Chapter 2", (c2_read,)))),
+            {
+                c1_read.id: BlockProcessingResult(
+                    c1_read.id,
+                    BlockTreatment.READ_AS_IS,
+                    language_notes=(n1_smart, n1_cdw, n1_mo_r),
+                    content_evidence=ContentEvidence(
+                        p1_r.sha256,
+                        (_note_ev(d1_smart, n1_smart), _note_ev(d1_cdw, n1_cdw), _note_ev(d1_mo_r, n1_mo_r)),
+                    ),
+                ),
+                c2_read.id: BlockProcessingResult(
+                    c2_read.id,
+                    BlockTreatment.GLOSSARY_ONLY,
+                    glossary_hints=(GlossaryHint("cheek", "щека"),),
+                    language_notes=(n2_smart, n2_cdw, n2_mo_r),
+                    content_evidence=ContentEvidence(
+                        p2_r.sha256,
+                        (_note_ev(d2_smart, n2_smart), _note_ev(d2_cdw, n2_cdw), _note_ev(d2_mo_r, n2_mo_r)),
+                    ),
+                ),
+            },
+            (_analysis("a1", "c1", plan=p1_r), _analysis("a2", "c2", plan=p2_r)),
+            (),
+            reader_level="a2",
+        )
+    )
+    assert len(_notes(layout_read, c1_read.id)) == 3
+    c2_read_bodies = [n.body[0] for n in _notes(layout_read, c2_read.id) if n.origin == "language_note"]
+    assert len(c2_read_bodies) == 2
+    assert any("саднить" in body for body in c2_read_bodies)
+    assert any("выдумать" in body for body in c2_read_bodies)
+    assert not any("помешало" in body for body in c2_read_bodies)
+
+    # Separate book for Case 2 (TRANSLATE with shared stopword `его` in `translated_excerpt`).
+    p1_t = _plan(d1_pick)
+    p2_t = _plan(d2_pick)
+    n1_tr = LanguageNote("n1-tr", c1_tr.id, "make out", "Разобрать почерк.", "не мог его разобрать")
+    n2_tr = LanguageNote("n2-tr", c2_tr.id, "make out", "Выдумать оправдание.", "он его выдумал")
+    layout_tr = build_book_layout(
+        LayoutInputs(
+            _document((_section("c1", 0, "Chapter 1", (c1_tr,)), _section("c2", 1, "Chapter 2", (c2_tr,)))),
+            {
+                c1_tr.id: BlockProcessingResult(
+                    c1_tr.id,
+                    BlockTreatment.TRANSLATE,
+                    translated_text="Он не мог его разобрать.",
+                    language_notes=(n1_tr,),
+                    content_evidence=ContentEvidence(p1_t.sha256, (_note_ev(d1_pick, n1_tr),)),
+                ),
+                c2_tr.id: BlockProcessingResult(
+                    c2_tr.id,
+                    BlockTreatment.TRANSLATE,
+                    translated_text="Он его выдумал.",
+                    language_notes=(n2_tr,),
+                    content_evidence=ContentEvidence(p2_t.sha256, (_note_ev(d2_pick, n2_tr),)),
+                ),
+            },
+            (_analysis("a1", "c1", plan=p1_t), _analysis("a2", "c2", plan=p2_t)),
+            (),
+            reader_level="a2",
+        )
+    )
+    assert [n.body for n in _notes(layout_tr, c1_tr.id)] == [("Разобрать почерк.",)]
+    assert [n.body for n in _notes(layout_tr, c2_tr.id)] == [("Выдумать оправдание.",)]
+
+    # Case 3: when no Russian content stems survive stopword filtering, do not suppress 2nd sense (cap stays 2).
+    c3_en = _block("c3", 0, "He tried to make out again.")
+    d3_en = _difficulty(c3_en, "make out", "idiom", "d3-en")
+    p1_en = _plan(d1_pick)
+    p2_en = _plan(d2_pick)
+    p3_en = _plan(d3_en)
+    n1_en = LanguageNote("n1-en", c1_tr.id, "make out", "See clearly.")
+    n2_en = LanguageNote("n2-en", c2_tr.id, "make out", "Invent a claim.")
+    n3_en = LanguageNote("n3-en", c3_en.id, "make out", "Third repetition capped.")
+    layout_en = build_book_layout(
+        LayoutInputs(
+            _document(
+                (
+                    _section("c1", 0, "Chapter 1", (c1_tr,)),
+                    _section("c2", 1, "Chapter 2", (c2_tr,)),
+                    _section("c3", 2, "Chapter 3", (c3_en,)),
+                )
+            ),
+            {
+                c1_tr.id: BlockProcessingResult(
+                    c1_tr.id, BlockTreatment.READ_AS_IS, language_notes=(n1_en,),
+                    content_evidence=ContentEvidence(p1_en.sha256, (_note_ev(d1_pick, n1_en),)),
+                ),
+                c2_tr.id: BlockProcessingResult(
+                    c2_tr.id, BlockTreatment.READ_AS_IS, language_notes=(n2_en,),
+                    content_evidence=ContentEvidence(p2_en.sha256, (_note_ev(d2_pick, n2_en),)),
+                ),
+                c3_en.id: BlockProcessingResult(
+                    c3_en.id, BlockTreatment.READ_AS_IS, language_notes=(n3_en,),
+                    content_evidence=ContentEvidence(p3_en.sha256, (_note_ev(d3_en, n3_en),)),
+                ),
+            },
+            (_analysis("a1", "c1", plan=p1_en), _analysis("a2", "c2", plan=p2_en), _analysis("a3", "c3", plan=p3_en)),
+            (),
+            reader_level="a2",
+        )
+    )
+    assert len(_notes(layout_en, c1_tr.id)) == 1
+    assert len(_notes(layout_en, c2_tr.id)) == 1
+    assert _notes(layout_en, c3_en.id) == ()
+
+
 
 
 

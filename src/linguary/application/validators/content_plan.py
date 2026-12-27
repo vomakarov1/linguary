@@ -107,7 +107,7 @@ def _original_excerpt_spans(
     original_excerpt: str,
     *,
     max_parts: int = 4,
-    max_gap_chars: int = 160,
+    max_gap_chars: int | None = None,
 ) -> tuple[tuple[int, int, str], ...] | None:
     """Resolve `original_excerpt` in `source_text`, supporting gapped quotes with `…` / `...`."""
     from linguary.application.analysis_merge import _quote_spans, find_quote_span
@@ -135,7 +135,9 @@ def _original_excerpt_spans(
                 break
             next_start = prev_end + rel[0]
             next_end = prev_end + rel[1]
-            if next_start < prev_end or next_start - prev_end > max_gap_chars:
+            if next_start < prev_end or (
+                max_gap_chars is not None and next_start - prev_end > max_gap_chars
+            ):
                 ok = False
                 break
             matched.append((next_start, next_end, rel[2]))
@@ -331,8 +333,11 @@ def validate_note_sources(
         source_text = source_texts[result.block_id]
         for note in result.language_notes:
             if _original_excerpt_spans(source_text, note.original_excerpt) is None:
+                excerpt_preview = note.original_excerpt.strip()[:80]
                 raise _validation_error(
-                    f'цитата языковой заметки отсутствует в исходном блоке ({result.block_id})',
+                    f'цитата языковой заметки отсутствует в исходном блоке ({result.block_id}): '
+                    f'не найдена «{excerpt_preview}» — копируй original_excerpt дословно из текста блока '
+                    '(при разрыве — 2–4 части в порядке следования через «…»)',
                     rule_code='note_quote_missing',
                     block_ids=(result.block_id,),
                 )
@@ -388,6 +393,9 @@ def _validate_difficulties(plan, owners, source_texts=None):
                     ) from error
 
 
+_ANCHOR_BOUNDING_BOX_MAX_GAP_CHARS = 160
+
+
 def _quote_matches_anchor(
     quote: str,
     anchor_quote: str,
@@ -415,12 +423,22 @@ def _quote_matches_anchor(
         if any(match_anchor(part, anchor_quote, difficulty_kind) for part in parts):
             return True
         anchor_span = find_quote_span(clean_source, anchor_quote)
-        if (
-            anchor_span is not None
-            and spans[0][0] <= anchor_span[0]
-            and anchor_span[1] <= spans[-1][1]
-        ):
-            return True
+        if anchor_span is not None:
+            if any(
+                part_start < anchor_span[1] and anchor_span[0] < part_end
+                for part_start, part_end, _ in spans
+            ):
+                return True
+            gaps_compact = all(
+                spans[idx + 1][0] - spans[idx][1] <= _ANCHOR_BOUNDING_BOX_MAX_GAP_CHARS
+                for idx in range(len(spans) - 1)
+            )
+            if (
+                gaps_compact
+                and spans[0][0] <= anchor_span[0]
+                and anchor_span[1] <= spans[-1][1]
+            ):
+                return True
         return False
     return any(match_anchor(part, anchor_quote, difficulty_kind) for part in parts)
 

@@ -30,7 +30,7 @@ import re
 import zipfile
 from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -47,6 +47,7 @@ from linguary.adapters.epub.pronunciation_notices import (
 )
 from linguary.application.analysis_merge import sanitize_before_you_read_explanation
 from linguary.application.layout.book import BookLayout
+from linguary.application.layout.legend import legend_lines
 from linguary.application.layout.units import _normalize_english_apostrophes
 from linguary.application.ports.epub import (
     EpubExportFatalError,
@@ -635,6 +636,45 @@ def _ipa_key_link(base: str | None, ipa_href: str | None) -> str | None:
     return sources_ipa_key_href(f"{_relative_href(base, ipa_href)}#ipa-key")
 
 
+_CHAPTER_SECTION_CLASSES: Mapping[str, str] = {
+    "previously": "linguary-previously",
+    "before_you_read": "linguary-before-you-read",
+    "review": "lg-review",
+}
+
+
+def _rendered_chapter_sections(chapters: Sequence[_Chapter]) -> frozenset[str]:
+    """Return chapter-front section keys actually present in rendered chapter XHTML."""
+    class_to_key = {css_class: key for key, css_class in _CHAPTER_SECTION_CLASSES.items()}
+    found: set[str] = set()
+    for chapter in chapters:
+        for element in chapter.root.iter():
+            raw_class = element.get("class")
+            if not raw_class:
+                continue
+            for token in raw_class.split():
+                key = class_to_key.get(token)
+                if key is not None:
+                    found.add(key)
+                    if len(found) == len(class_to_key):
+                        return frozenset(found)
+    return frozenset(found)
+
+
+def _effective_legend_lines(
+    chapters: Sequence[_Chapter],
+    layout: BookLayout,
+) -> tuple[str, ...]:
+    """Recompute legend lines without chapter-front sections absent from rendered chapters."""
+    tracked = layout.features.sections & frozenset(_CHAPTER_SECTION_CLASSES)
+    if not tracked:
+        return layout.legend
+    missing = tracked - _rendered_chapter_sections(chapters)
+    if not missing:
+        return layout.legend
+    return legend_lines(replace(layout.features, sections=layout.features.sections - missing))
+
+
 def _insert_book_pages(
     chapters: Sequence[_Chapter],
     request: EpubWriteRequest,
@@ -662,14 +702,15 @@ def _insert_book_pages(
     target = request.document.target_language
     source = request.document.source_language
     front: list[_Chapter] = []
-    if pages.legend is not None:
+    effective_legend = _effective_legend_lines(chapters, layout) if pages.legend is not None else ()
+    if pages.legend is not None and effective_legend:
         front.append(
             _Chapter(
                 "linguary-legend",
                 pages.legend,
                 LEGEND_TITLE,
                 legend_document(
-                    layout.legend,
+                    effective_legend,
                     language=target,
                     stylesheet=_relative_href(pages.legend, _STYLESHEET_FILE),
                     ipa_key_href=_ipa_key_link(pages.legend, pages.ipa),

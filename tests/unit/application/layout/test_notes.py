@@ -560,6 +560,78 @@ def test_attached_pronunciation_records_ipa_form_only_when_inflected() -> None:
     assert notes[1].ipa_form is None
 
 
+def test_irregular_verb_hint_pairs_surface_form_without_duplicating_ipa_form() -> None:
+    """Single-word irregular verbs display `to <base> (<surface>)` without duplicating `ipa_form`."""
+    from linguary.adapters.epub.layout_render import render_unit
+    from linguary.adapters.epub.writer import _SectionState, _element
+    from linguary.application.layout.units import LayoutUnit, NumberedNote
+    from linguary.domain import DocumentSection
+
+    cases = (
+        ("Harry clung to the broom.", "to cling", "цепляться", "clung", "to cling (clung)"),
+        ("He crept down the stairs.", "to creep", "красться", "crept", "to creep (crept)"),
+        ("We swore we would stop it.", "to swear", "клясться", "swore", "to swear (swore)"),
+        ("The dragon fled into the night.", "to flee", "бежать", "fled", "to flee (fled)"),
+        ("He lay awake in the dark.", "to lie", "лежать", "lay", "to lie (lay)"),
+        # Transparent / regular / base forms stay plain infinitive:
+        ("The fire burned all night.", "to burn", "гореть", "burned", "to burn"),
+        ("She was writing a letter.", "to write", "писать", "writing", "to write"),
+        ("He goes to school.", "to go", "ходить", "goes", "to go"),
+        ("Hold on and cling tight.", "to cling", "цепляться", "cling", "to cling"),
+    )
+    for text, original, translation, surface, expected_term in cases:
+        block = _block(text)
+        notes = block_notes(
+            block,
+            _result(block, treatment=BlockTreatment.GLOSSARY_ONLY, hints=(GlossaryHint(original, translation),)),
+            None,
+            (),
+        )
+        assert len(notes) == 1
+        assert notes[0].term == expected_term
+        assert notes[0].marker_end == _end(text, surface)
+
+    # With attached IPA for `clung`: `ipa_form` stays None so EPUB does not duplicate `(clung /klʌŋ/)`.
+    text = "Harry clung to the broom."
+    block = _block(text)
+    clung_notes = block_notes(
+        block,
+        _result(block, treatment=BlockTreatment.GLOSSARY_ONLY, hints=(GlossaryHint("to cling", "цепляться"),)),
+        None,
+        (_pron(block, "clung", "/klʌŋ/", "uk"),),
+    )
+    assert len(clung_notes) == 1
+    assert clung_notes[0].term == "to cling (clung)"
+    assert clung_notes[0].ipa == "/klʌŋ/"
+    assert clung_notes[0].ipa_form is None
+
+    host = _element("div")
+    unit = LayoutUnit(
+        block_id=block.id,
+        start=0,
+        end=len(text),
+        translation=None,
+        speaker=None,
+        notes=(NumberedNote(1, clung_notes[0]),),
+        continues=False,
+        ends_paragraph=True,
+        lines=False,
+    )
+    section = DocumentSection(block.section_id, "b1", "Ch 1", 0, "ch1.xhtml", (block,))
+    render_unit(
+        host,
+        block,
+        unit,
+        state=_SectionState(section=section, href="ch1.xhtml", number=1),
+        source_language="en",
+        target_language="ru",
+        show_ipa_variant=False,
+    )
+    rendered_note = "".join(next(el for el in host.iter() if el.tag.endswith("li")).itertext())
+    assert "to cling (clung) /klʌŋ/ — цепляться" in rendered_note
+    assert rendered_note.count("clung") == 1
+
+
 def test_identical_anchor_difficulties_merge_labels() -> None:
     """Equal anchor tuples are one note. Labels follow plan order and skip vocabulary."""
     text = "Curiouser and curiouser, said Alice."
@@ -1065,19 +1137,19 @@ def test_infinitive_and_case_insensitive_glossary_hints_find_marker_end_in_text(
     assert look_notes[0].marker_end == _span_end(look, "threw Uncle Vernon a dirty look")
 
     samples = (
-        ("The owl flutters past.", "to flutter", "flutters"),
-        ("Hagrid held the door.", "to hold", "held"),
-        ("Harry took the letter.", "to take", "took"),
-        ("The stone was thrown aside.", "to throw", "thrown"),
-        ("It was written there.", "to write", "written"),
-        ("The light was fading fast.", "to fade", "fading"),
-        ("Harry nodded once.", "to nod", "nodded"),
-        ("Dudley snivelled loudly.", "to snivel", "snivelled"),
-        ("They expelled the boy.", "to expel", "expelled"),
+        ("The owl flutters past.", "to flutter", "flutters", "to flutter"),
+        ("Hagrid held the door.", "to hold", "held", "to hold (held)"),
+        ("Harry took the letter.", "to take", "took", "to take (took)"),
+        ("The stone was thrown aside.", "to throw", "thrown", "to throw (thrown)"),
+        ("It was written there.", "to write", "written", "to write (written)"),
+        ("The light was fading fast.", "to fade", "fading", "to fade"),
+        ("Harry nodded once.", "to nod", "nodded", "to nod"),
+        ("Dudley snivelled loudly.", "to snivel", "snivelled", "to snivel"),
+        ("They expelled the boy.", "to expel", "expelled", "to expel"),
     )
-    for text, original, surface in samples:
+    for text, original, surface, expected_term in samples:
         sample = _hint_notes(text, GlossaryHint(original, "форма"))
-        assert sample[0].term == original
+        assert sample[0].term == expected_term
         assert sample[0].marker_end == _span_end(text, surface)
 
     # Surface pronunciation quote ("flutter", "To his surprise") pairs with infinitive/folded hint.

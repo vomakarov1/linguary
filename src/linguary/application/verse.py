@@ -26,6 +26,15 @@ _VERSE_SPEECH_VERB_RE = re.compile(
 )
 _VERSE_TAIL_MAX_LEN = 80
 _VERSE_TAIL_MAX_BLOCKS = 4
+_VERSE_IMPLICIT_TYPES = frozenset({BlockType.PARAGRAPH, BlockType.QUOTE})
+_VERSE_LETTER_LINE_RE = re.compile(
+    r"^\s*[‘“\"'«]*(?:"
+    r"(?i:(?:my\s+)?dear)\s+[A-ZА-ЯЁ][^.!?\n]{0,40},\s*[’”\"'»]*$"
+    r"|(?i:yours(?:\s+(?:sincerely|faithfully|truly|affectionately|ever))?"
+    r"|sincerely|best\s+wishes|kind\s+regards|warm\s+regards"
+    r"|(?:with\s+)?love|all\s+my\s+love)\s*,"
+    r")"
+)
 _VERSE_WORD_RE = re.compile(
     r"[A-Za-z\u00C0-\u024FА-Яа-яЁё]+(?:['’-][A-Za-z\u00C0-\u024FА-Яа-яЁё]+)*"
 )
@@ -69,10 +78,8 @@ def _is_full_block_italic(block: DocumentBlock) -> bool:
     )
 
 
-def _is_verse_paragraph_candidate(block: DocumentBlock) -> bool:
-    if block.type is not BlockType.PARAGRAPH:
-        return False
-    stripped = block.text.strip()
+def _is_verse_line_candidate(text: str) -> bool:
+    stripped = text.strip()
     if not stripped or len(stripped) > 100:
         return False
     if _VERSE_LIST_PREFIX_RE.match(stripped):
@@ -85,6 +92,12 @@ def _is_verse_paragraph_candidate(block: DocumentBlock) -> bool:
     internal = stripped[:-1]
     breaks = len(re.findall(r"[.!?…]\s+[A-ZА-ЯЁ]", internal))
     return breaks <= 1
+
+
+def _is_verse_paragraph_candidate(block: DocumentBlock) -> bool:
+    if block.type not in _VERSE_IMPLICIT_TYPES or "\n" in block.text:
+        return False
+    return _is_verse_line_candidate(block.text)
 
 
 def _has_speech_verb(text: str) -> bool:
@@ -123,18 +136,18 @@ def _advance_quote_stack(text: str, stack: list[str]) -> None:
             stack.pop()
 
 
-def _unclosed_quote_opener(blocks: Sequence[DocumentBlock]) -> str | None:
+def _unclosed_quote_opener_texts(texts: Sequence[str]) -> str | None:
     stack: list[str] = []
-    for block in blocks:
-        _advance_quote_stack(block.text.strip(), stack)
+    for text in texts:
+        _advance_quote_stack(text.strip(), stack)
     return stack[0] if stack else None
 
 
-def _has_lowercase_prose_ratio(blocks: Sequence[DocumentBlock]) -> bool:
+def _has_lowercase_prose_ratio_texts(texts: Sequence[str]) -> bool:
     non_initial_alpha = 0
     non_initial_lower = 0
-    for block in blocks:
-        tokens = _VERSE_WORD_RE.findall(block.text)
+    for text in texts:
+        tokens = _VERSE_WORD_RE.findall(text)
         for token in tokens[1:]:
             if len(token) > 1:
                 non_initial_alpha += 1
@@ -143,36 +156,108 @@ def _has_lowercase_prose_ratio(blocks: Sequence[DocumentBlock]) -> bool:
     return non_initial_alpha > 0 and non_initial_lower * 2 > non_initial_alpha
 
 
-def _is_valid_implicit_verse_run(
-    run: Sequence[DocumentBlock],
+def _is_valid_implicit_verse_texts(
+    texts: Sequence[str],
     *,
+    all_italic: bool,
     core_len: int | None = None,
 ) -> bool:
-    core = run if core_len is None else run[:core_len]
+    core = texts if core_len is None else texts[:core_len]
     if len(core) < 3:
         return False
-    if not _has_lowercase_prose_ratio(run):
+    if any(_VERSE_LETTER_LINE_RE.match(text) for text in texts):
         return False
-    final_closed = _VERSE_CLOSURE_PUNCT_RE.search(run[-1].text) is not None
-    all_italic = all(_is_full_block_italic(block) for block in run)
+    if not _has_lowercase_prose_ratio_texts(texts):
+        return False
+    final_closed = _VERSE_CLOSURE_PUNCT_RE.search(texts[-1]) is not None
     if not final_closed and not all_italic:
         return False
-    cardinal_starts = sum(1 for block in run if _VERSE_CARDINAL_START_RE.match(block.text))
-    if cardinal_starts * 2 >= len(run):
+    cardinal_starts = sum(1 for text in texts if _VERSE_CARDINAL_START_RE.match(text))
+    if cardinal_starts * 2 >= len(texts):
         return False
-    if not final_closed and sum(1 for block in run if "(" in block.text and ")" in block.text) * 2 >= len(run):
+    if not final_closed and sum(1 for text in texts if "(" in text and ")" in text) * 2 >= len(texts):
         return False
     non_final = len(core) - 1
     enjambed_caps = 0
     for index in range(non_final):
-        cur_text = core[index].text.strip()
-        next_text = core[index + 1].text.strip()
+        cur_text = core[index].strip()
+        next_text = core[index + 1].strip()
         if (
             _VERSE_TERMINAL_PUNCT_RE.search(cur_text) is None
             and _starts_with_upper_verse(next_text)
         ):
             enjambed_caps += 1
     return enjambed_caps >= 2 and enjambed_caps * 2 >= non_final
+
+
+def _is_valid_implicit_verse_run(
+    run: Sequence[DocumentBlock],
+    *,
+    core_len: int | None = None,
+) -> bool:
+    return _is_valid_implicit_verse_texts(
+        tuple(block.text for block in run),
+        all_italic=all(_is_full_block_italic(block) for block in run),
+        core_len=core_len,
+    )
+
+
+def _is_quoted_couplet_texts(t1: str, t2: str) -> bool:
+    if (
+        len(t1) > 100
+        or len(t2) > 100
+        or _has_speech_verb(t1)
+        or _has_speech_verb(t2)
+    ):
+        return False
+    opener = t1[0]
+    if (
+        opener not in _VERSE_QUOTE_PAIRS
+        or _unclosed_quote_opener_texts((t1,)) != opener
+        or _VERSE_TERMINAL_PUNCT_RE.search(t1) is not None
+        or _VERSE_DASH_END_RE.search(t1) is not None
+    ):
+        return False
+    expected_closer = _VERSE_QUOTE_PAIRS[opener]
+    return (
+        t2[0] not in _VERSE_OPENING_QUOTES
+        and _starts_with_upper_verse(t2)
+        and t2.endswith(expected_closer)
+        and _VERSE_CLOSURE_PUNCT_RE.search(t2) is not None
+        and _unclosed_quote_opener_texts((t1, t2)) is None
+        and _has_lowercase_prose_ratio_texts((t1, t2))
+    )
+
+
+def is_multiline_verse_block(block: DocumentBlock) -> bool:
+    """Whether a single PARAGRAPH/QUOTE block with `\\n` line breaks is a verse stanza."""
+    if block.type not in _VERSE_IMPLICIT_TYPES or "\n" not in block.text:
+        return False
+    lines = tuple(stripped for raw in block.text.splitlines() if (stripped := raw.strip()))
+    if len(lines) < 2 or not all(_is_verse_line_candidate(line) for line in lines):
+        return False
+    if len(lines) == 2:
+        return _is_quoted_couplet_texts(lines[0], lines[1])
+    all_italic = _is_full_block_italic(block)
+    if _is_valid_implicit_verse_texts(lines, all_italic=all_italic):
+        return True
+    enjambed = [
+        i for i in range(len(lines) - 1) if _is_enjambed_pair(lines[i], lines[i + 1])
+    ]
+    if len(enjambed) < 2 or enjambed[0] != 0:
+        return False
+    core_len = enjambed[-1] + 2
+    tail = lines[core_len:]
+    if not (0 < len(tail) <= _VERSE_TAIL_MAX_BLOCKS) or core_len < 3:
+        return False
+    if any(len(line) > _VERSE_TAIL_MAX_LEN or _has_speech_verb(line) for line in tail):
+        return False
+    if (
+        _unclosed_quote_opener_texts(lines[:core_len]) is None
+        or _unclosed_quote_opener_texts(lines) is not None
+    ):
+        return False
+    return _is_valid_implicit_verse_texts(lines, all_italic=all_italic, core_len=core_len)
 
 
 def _is_enjambed_pair(first_text: str, second_text: str) -> bool:
@@ -186,7 +271,7 @@ def _extract_implicit_verse_subruns(
     strip: Sequence[DocumentBlock],
 ) -> list[tuple[DocumentBlock, ...]]:
     """Trim leading/trailing prose paragraphs around enjambed verse lines inside a strip."""
-    if len(strip) < 3:
+    if len(strip) < 3 or any(_VERSE_LETTER_LINE_RE.match(block.text) for block in strip):
         return []
     enjambed_indices = [
         i for i in range(len(strip) - 1)
@@ -263,6 +348,7 @@ def _detect_implicit_couplets(
             first.id in covered_ids
             or second.id in covered_ids
             or second.order != first.order + 1
+            or first.type is not second.type
             or not _is_verse_paragraph_candidate(first)
             or not _is_verse_paragraph_candidate(second)
             or _is_full_block_italic(first) is not _is_full_block_italic(second)
@@ -271,32 +357,7 @@ def _detect_implicit_couplets(
             continue
         t1 = first.text.strip()
         t2 = second.text.strip()
-        if (
-            len(t1) > 100
-            or len(t2) > 100
-            or _has_speech_verb(t1)
-            or _has_speech_verb(t2)
-        ):
-            index += 1
-            continue
-        opener = t1[0]
-        if (
-            opener not in _VERSE_QUOTE_PAIRS
-            or _unclosed_quote_opener((first,)) != opener
-            or _VERSE_TERMINAL_PUNCT_RE.search(t1) is not None
-            or _VERSE_DASH_END_RE.search(t1) is not None
-        ):
-            index += 1
-            continue
-        expected_closer = _VERSE_QUOTE_PAIRS[opener]
-        if (
-            t2[0] in _VERSE_OPENING_QUOTES
-            or not _starts_with_upper_verse(t2)
-            or not t2.endswith(expected_closer)
-            or _VERSE_CLOSURE_PUNCT_RE.search(t2) is None
-            or _unclosed_quote_opener((first, second)) is not None
-            or not _has_lowercase_prose_ratio((first, second))
-        ):
+        if not _is_quoted_couplet_texts(t1, t2):
             index += 1
             continue
         couplets.append((first, second))
@@ -307,7 +368,7 @@ def _detect_implicit_couplets(
 def detect_verse_stanza_runs(
     blocks: Sequence[DocumentBlock],
 ) -> tuple[tuple[DocumentBlock, ...], ...]:
-    """Detect contiguous multi-block verse stanzas (explicit POEM or enjambed PARAGRAPH)."""
+    """Detect verse stanzas (explicit POEM, multiline blocks, or enjambed PARAGRAPH/QUOTE runs)."""
     ordered = tuple(sorted(blocks, key=lambda block: block.order))
     runs: list[tuple[DocumentBlock, ...]] = []
     n = len(ordered)
@@ -326,12 +387,27 @@ def detect_verse_stanza_runs(
                 runs.append(tuple(ordered[index:end]))
             index = end
             continue
+        if is_multiline_verse_block(block):
+            italic_flag = _is_full_block_italic(block)
+            end = index + 1
+            while (
+                end < n
+                and ordered[end].order == ordered[end - 1].order + 1
+                and ordered[end].type is block.type
+                and is_multiline_verse_block(ordered[end])
+                and _is_full_block_italic(ordered[end]) is italic_flag
+            ):
+                end += 1
+            runs.append(tuple(ordered[index:end]))
+            index = end
+            continue
         if _is_verse_paragraph_candidate(block):
             italic_flag = _is_full_block_italic(block)
             end = index + 1
             while (
                 end < n
                 and ordered[end].order == ordered[end - 1].order + 1
+                and ordered[end].type is block.type
                 and _is_verse_paragraph_candidate(ordered[end])
                 and _is_full_block_italic(ordered[end]) is italic_flag
             ):
@@ -348,4 +424,4 @@ def detect_verse_stanza_runs(
     return tuple(runs)
 
 
-__all__ = ["detect_verse_stanza_runs"]
+__all__ = ["detect_verse_stanza_runs", "is_multiline_verse_block"]

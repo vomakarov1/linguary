@@ -150,10 +150,47 @@ def test_standalone_ipa_limit_and_opaque_a1_whitelist() -> None:
     assert standalone_ipa_limit_for_section(297) == 2
     assert standalone_ipa_limit_for_section(3_500) == 15
     assert standalone_ipa_limit_for_section(0) == 0
-    # Must include opaque A1 traps, MUST NOT include basic transparent words:
-    for opaque in ("thought", "enough", "laugh", "heard", "heart", "clothes", "guess"):
+    # Must include opaque A1 traps, MUST NOT include basic high-frequency A1 words:
+    for opaque in ("laugh", "clothes", "island", "queue", "sword", "cupboard", "guess"):
         assert opaque in _OPAQUE_A1_IPA_EXCEPTIONS
-    for banned in ("eight", "another", "together", "school", "because", "cat", "book"):
+    for banned in (
+        "eight",
+        "another",
+        "together",
+        "school",
+        "because",
+        "cat",
+        "book",
+        "would",
+        "could",
+        "should",
+        "people",
+        "two",
+        "know",
+        "knew",
+        "write",
+        "wrote",
+        "walk",
+        "talk",
+        "friend",
+        "woman",
+        "women",
+        "eye",
+        "eyes",
+        "half",
+        "hour",
+        "answer",
+        "listen",
+        "through",
+        "though",
+        "thought",
+        "enough",
+        "heard",
+        "heart",
+        "buy",
+        "build",
+        "built",
+    ):
         assert banned not in _OPAQUE_A1_IPA_EXCEPTIONS
 
 
@@ -491,15 +528,15 @@ def test_mixed_chapter_standalone_ipa_read_as_is_priority_opaque_a1_and_prior_ch
     ch1_intro = _block("c1", 0, "The old colonel waited quietly by the gate.")
 
     # Chapter 2 (short chapter ~220 words -> limit = 2):
-    # - `eight`, `another`, `together`, `school`, `because`: banned A1 -> MUST be filtered out.
-    # - `thought`: in `_OPAQUE_A1_IPA_EXCEPTIONS` (score=5) on READ_AS_IS -> eligible!
+    # - `eight`, `another`, `together`, `school`, `because`, `would`, `should`, `people`, `through`: banned A1 -> MUST be filtered out.
+    # - `laugh`: in `_OPAQUE_A1_IPA_EXCEPTIONS` (score=5) on READ_AS_IS -> eligible!
     # - `bunk`: score=0 on READ_AS_IS -> MUST NOT displace `moustache` (score=7) on TRANSLATE!
     # - `moustache`: score=7 on TRANSLATE -> MUST win over `bunk` (score=0)!
-    # - `colonel`: score=5 on TRANSLATE, seen in ch1 prose -> penalized by -2 (effective=3), loses to `thought` (5+2=7) & `moustache` (7)!
+    # - `colonel`: score=5 on TRANSLATE, seen in ch1 prose -> penalized by -2 (effective=3), loses to `laugh` (5+2=7) & `moustache` (7)!
     filler = " ".join(["calm"] * 45)
-    b_banned = _block("c2", 0, f"Eight another together school because {filler}.")
+    b_banned = _block("c2", 0, f"Eight another together school because would should people through {filler}.")
     b_read_zero = _block("c2", 1, f"A wooden bunk stood nearby {filler}.")
-    b_read_opaque = _block("c2", 2, f"She paused in deep thought {filler}.")
+    b_read_opaque = _block("c2", 2, f"She let out a loud laugh {filler}.")
     b_tr_hard = _block("c2", 3, f"He stroked his thick moustache {filler}.")
     b_tr_prior = _block("c2", 4, f"The brave colonel bowed {filler}.")
 
@@ -514,6 +551,10 @@ def test_mixed_chapter_standalone_ipa_read_as_is_priority_opaque_a1_and_prior_ch
                 _pron(b_banned, "together", "təˈɡɛðə", "p-together"),
                 _pron(b_banned, "school", "skuːl", "p-school"),
                 _pron(b_banned, "because", "bɪˈkɒz", "p-because"),
+                _pron(b_banned, "would", "wʊd", "p-would"),
+                _pron(b_banned, "should", "ʃʊd", "p-should"),
+                _pron(b_banned, "people", "ˈpiːpəl", "p-people"),
+                _pron(b_banned, "through", "θruː", "p-through"),
             ),
         ),
         b_read_zero.id: BlockProcessingResult(
@@ -524,7 +565,7 @@ def test_mixed_chapter_standalone_ipa_read_as_is_priority_opaque_a1_and_prior_ch
         b_read_opaque.id: BlockProcessingResult(
             b_read_opaque.id,
             BlockTreatment.READ_AS_IS,
-            pronunciation_assistances=(_pron(b_read_opaque, "thought", "θɔːt", "p-thought"),),
+            pronunciation_assistances=(_pron(b_read_opaque, "laugh", "lɑːf", "p-laugh"),),
         ),
         b_tr_hard.id: BlockProcessingResult(
             b_tr_hard.id,
@@ -552,12 +593,12 @@ def test_mixed_chapter_standalone_ipa_read_as_is_priority_opaque_a1_and_prior_ch
         for item in unit.notes
         if item.note.is_standalone_ipa
     ]
-    # Short chapter (~250 words) -> limit = 2; winners must be `thought` (opaque A1 READ_AS_IS) and `moustache` (score=7 TRANSLATE).
+    # Short chapter (~250 words) -> limit = 2; winners must be `laugh` (opaque A1 READ_AS_IS) and `moustache` (score=7 TRANSLATE).
     assert len(ch2_standalone_terms) == 2
-    assert set(ch2_standalone_terms) == {"thought", "moustache"}
+    assert set(ch2_standalone_terms) == {"laugh", "moustache"}
     assert "bunk" not in ch2_standalone_terms
     assert "colonel" not in ch2_standalone_terms
-    for banned in ("eight", "another", "together", "school", "because"):
+    for banned in ("eight", "another", "together", "school", "because", "would", "should", "people", "through"):
         assert banned not in ch2_standalone_terms
 
 

@@ -79,29 +79,18 @@ MAX_STANDALONE_IPA_PER_CHAPTER = 15
 _STANDALONE_IPA_BUCKETS = 5
 _OPAQUE_A1_IPA_EXCEPTIONS: frozenset[str] = frozenset(
     {
-        "thought",
-        "enough",
         "laugh",
         "laughed",
         "laughing",
-        "heard",
-        "heart",
         "clothes",
-        "answer",
-        "listen",
         "whole",
         "island",
         "climb",
         "comb",
-        "know",
-        "knew",
         "knife",
         "knee",
         "knock",
-        "write",
-        "wrote",
         "wrong",
-        "hour",
         "honest",
         "autumn",
         "castle",
@@ -109,30 +98,12 @@ _OPAQUE_A1_IPA_EXCEPTIONS: frozenset[str] = frozenset(
         "sure",
         "busy",
         "business",
-        "half",
-        "walk",
-        "talk",
         "calm",
-        "should",
-        "would",
-        "could",
-        "through",
-        "though",
         "caught",
         "taught",
         "bought",
         "brought",
         "daughter",
-        "eye",
-        "eyes",
-        "build",
-        "built",
-        "buy",
-        "friend",
-        "people",
-        "woman",
-        "women",
-        "two",
         "once",
         "blood",
         "flood",
@@ -187,6 +158,7 @@ _BASIC_A1_IPA_STOPLIST: frozenset[str] = frozenset(
         "everyone",
         "everything",
         "everywhere",
+        "half",
         "herself",
         "himself",
         "inside",
@@ -200,12 +172,15 @@ _BASIC_A1_IPA_STOPLIST: frozenset[str] = frozenset(
         "ourselves",
         "outside",
         "several",
+        "should",
         "since",
         "somebody",
         "someone",
         "something",
         "somewhere",
         "themselves",
+        "though",
+        "through",
         "until",
         "which",
         "while",
@@ -589,6 +564,7 @@ class _StagedBlock:
 class _GrammarSeen:
     count: int
     last_chapter: int
+    seen_excerpt_stems: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True, slots=True)
@@ -3302,6 +3278,43 @@ def _grammar_note_rule(note: LanguageNote) -> tuple[str, int, int] | None:
 
 
 _CULTURAL_OR_TERM_CAP = 1
+_LEXICAL_TERM_DEDUP_KINDS = frozenset({"false_friend", "vocabulary", "idiom"})
+_PROTECTED_TERM_DEDUP_KINDS = frozenset({"speech_style", "wordplay", "parody"})
+_LEXICAL_DISTINCT_SENSE_CAP = 2
+_RU_NOTE_SENSE_STOPWORDS = frozenset(
+    (
+        "его ему ней нее них ним нем она оно они вас вам ваш ваша ваше ваши "
+        "нас нам наш наша наше наши тебя тебе твой твоя твое твои меня мне мой моя мое мои "
+        "себя себе собой свой своя свое свои это этот эта эти этого этой этому этим этом эту этих "
+        "тот того той тому тем том тех кто кого кому кем ком что чего чему чем "
+        "весь вся все всего всей всем всех сам сама само сами такой такая такое такие такого таким "
+        "один одна одно одни другой другая другое другие который которая которое которые какой какая какое какие "
+        "для под над при про без через между перед после около вокруг среди сквозь кроме вместо "
+        "как так чтобы чтоб когда если хотя или либо уже еще лишь только даже вот тут там здесь "
+        "где куда зачем почему также тоже ведь словно будто очень просто именно обычно часто иногда всегда "
+        "быть есть был была было были будет будут будем буду мог могла могло могли может могут мочь "
+        "стал стала стало стали стать имеет имеют иметь "
+        "слово слова словом слове слов глагол глагола глаголом глаголе фразовый фразового фразовом "
+        "оборот оборота оборотом выражение выражения выражении фраза фразы фразе идиома идиомы идиоме "
+        "значение значения значении значением смысл смысле смысла контекст контексте контекста "
+        "значит означает означают означать обозначает обозначают перевод переводе перевода переводится "
+        "перевести передает передают используется используют употребляется употребляют "
+        "буквально переносном переносный разговорное разговорный разговорная разговорном "
+        "английском британском американском русском предложении тексте речи героя персонажа форма форме формы"
+    ).split()
+)
+
+
+def _ru_note_excerpt_stems(text: str | None) -> frozenset[str]:
+    """Normalized Russian content stems (len >= 3, stopword-free, prefix <= 4) for sense-shift checks."""
+    if not text or not text.strip():
+        return frozenset()
+    normalized = text.casefold().replace("ё", "е")
+    return frozenset(
+        word[:4]
+        for word in _RU_WORD_RE.findall(normalized)
+        if len(word) >= 3 and word not in _RU_NOTE_SENSE_STOPWORDS
+    )
 
 
 def _linked_note_kinds(
@@ -3348,7 +3361,7 @@ def _deduplicate_grammar_notes(
     block_seq: int | None = None,
     critical_suppressed_counter: list[int] | None = None,
 ) -> frozenset[int]:
-    """Suppress repeated grammar, cultural-reference, and unlinked short-term `LanguageNote`s."""
+    """Suppress repeated grammar, cultural-reference, false-friend, and short lexical `LanguageNote`s."""
     if not result.language_notes:
         return frozenset()
     evidences = _evidences(result)
@@ -3358,6 +3371,7 @@ def _deduplicate_grammar_notes(
         if _note_only_dropped(note, evidences, dropped_difficulty_ids):
             continue
         is_critical = _note_is_critical(note, evidences, known, dropped_difficulty_ids)
+        allow_sense_shift = False
         matched = _grammar_note_rule(note)
         if matched is not None:
             key, cap, min_gap = matched
@@ -3366,14 +3380,21 @@ def _deduplicate_grammar_notes(
                 note, evidences, known, dropped_difficulty_ids
             )
             is_cultural = "cultural_reference" in linked_kinds
+            is_protected = bool(linked_kinds & _PROTECTED_TERM_DEDUP_KINDS)
+            is_false_friend = "false_friend" in linked_kinds and not is_protected
+            is_lexical_linked = (
+                bool(linked_kinds)
+                and not is_protected
+                and linked_kinds <= _LEXICAL_TERM_DEDUP_KINDS
+            )
             words = expression_words(note.original_excerpt)
-            if not is_cultural:
-                if linked_kinds or not (0 < len(words) <= 4):
+            if not is_cultural and not is_false_friend:
+                if (linked_kinds and not is_lexical_linked) or not (0 < len(words) <= 4):
                     continue
             term_key = vocabulary_dedup_key(note.original_excerpt)
             if not term_key:
                 continue
-            if not is_cultural and chapter_num > 0 and hint_history is not None:
+            if not linked_kinds and chapter_num > 0 and hint_history is not None:
                 hint_state = hint_history.get(term_key)
                 if (
                     hint_state is not None
@@ -3382,13 +3403,38 @@ def _deduplicate_grammar_notes(
                 ):
                     suppressed.add(index)
                     continue
+            allow_sense_shift = is_lexical_linked and not is_false_friend and not is_cultural
             key, cap, min_gap = f"term:{term_key}", _CULTURAL_OR_TERM_CAP, 0
+        excerpt_stems = (
+            (
+                _ru_note_excerpt_stems(note.translated_excerpt)
+                or _ru_note_excerpt_stems(note.note)
+            )
+            if allow_sense_shift
+            else frozenset()
+        )
         state = history.get(key)
         if state is None:
-            history[key] = _GrammarSeen(count=1, last_chapter=chapter_num)
+            history[key] = _GrammarSeen(
+                count=1,
+                last_chapter=chapter_num,
+                seen_excerpt_stems=set(excerpt_stems),
+            )
             continue
+        sense_shift = (
+            allow_sense_shift
+            and state.count < _LEXICAL_DISTINCT_SENSE_CAP
+            and (
+                not excerpt_stems
+                or not state.seen_excerpt_stems
+                or not (excerpt_stems & state.seen_excerpt_stems)
+            )
+        )
         bypass_gap = is_critical and chapter_num > state.last_chapter and state.count < cap
-        if state.count >= cap or (not bypass_gap and (chapter_num - state.last_chapter) < min_gap):
+        if not sense_shift and (
+            state.count >= cap
+            or (not bypass_gap and (chapter_num - state.last_chapter) < min_gap)
+        ):
             suppressed.add(index)
             if is_critical:
                 if critical_suppressed_counter is not None:
@@ -3405,6 +3451,8 @@ def _deduplicate_grammar_notes(
             continue
         state.count += 1
         state.last_chapter = chapter_num
+        if excerpt_stems:
+            state.seen_excerpt_stems.update(excerpt_stems)
     return frozenset(suppressed)
 
 
