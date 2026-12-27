@@ -2030,3 +2030,291 @@ def test_partial_generation_lists_unrequested_chapters_allows_prepare_on_failed_
         import asyncio
 
         asyncio.run(app.aclose())
+
+
+def test_api_v2_cards_provenance_v1_no_backfill_and_settings_preserves_legacy_policy(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    from linguary.domain.illustrations import TIMELESS_POSITION_KEY
+    from linguary.web.routes.result import block_anchor
+
+    app, client = _build_ready_app(tmp_path)
+    book_id = "book-api-cards"
+    try:
+        doc, _, sha = _seed_staged_ready_book(
+            app,
+            tmp_path,
+            book_id=book_id,
+            num_sections=1,
+            policy=IllustrationPolicy(policy_version=LEGACY_ILLUSTRATION_POLICY_VERSION),
+        )
+        sec0 = doc.ordered_sections[0]
+        blk0 = sec0.blocks[0]
+
+        # 1. Ordinary settings update via JSON and HTML form preserves legacy policy_version.
+        r_json = client.post(
+            f"/books/{book_id}/illustrations/settings",
+            json={
+                "expected_revision": 1,
+                "enabled": True,
+                "max_per_chapter": 1,
+                "model_reference": "gpt-5-mini",
+                "model_prompts": "gpt-5-mini",
+            },
+        )
+        assert r_json.status_code == 200
+        assert r_json.json()["settings_revision"] == 2
+        r_form = client.post(
+            f"/books/{book_id}/illustrations/settings",
+            data={
+                "expected_revision": "2",
+                "enabled": "true",
+                "max_per_chapter": "2",
+                "model_reference": "gpt-5-mini",
+                "model_prompts": "gpt-5-mini",
+            },
+            headers={"Accept": "text/html"},
+            follow_redirects=False,
+        )
+        assert r_form.status_code == 303
+        with app.unit_of_work.read_transaction() as tx:
+            assert (
+                tx.illustrations.get_head(book_id).effective_settings.policy.policy_version
+                == LEGACY_ILLUSTRATION_POLICY_VERSION
+            )
+
+        # 2. Seed historical v1 generation + active v2 generation with cards & moments.
+        with app.unit_of_work.transaction() as tx:
+            v1_sid = tx.illustrations.get_head(book_id).settings_id
+            assert v1_sid is not None
+            gen_v1, _ = tx.illustrations.create_or_get_generation(
+                book_id,
+                settings_id=v1_sid,
+                request_key="api-v1",
+                source_sha256=sha,
+                source_authority={},
+                requested_sections=(sec0.id,),
+            )
+            legacy_design = {
+                "entity_id": "ent-a",
+                "entity_kind": "person",
+                "trait": "hair",
+                "description_ru": "Светлые волосы",
+                "description_en": "light hair",
+                "assumption_ru": "Светлые волосы",
+            }
+            tx.illustrations.upsert_registry_items(
+                gen_v1.id,
+                [
+                    RegistryItem(
+                        generation_id=gen_v1.id,
+                        kind=IllustrationRegistryKind.DESIGN,
+                        item_key="ent-a:hair",
+                        entity_id="ent-a",
+                        position_key=TIMELESS_POSITION_KEY,
+                        is_back_applicable=False,
+                        payload_sha256=canonical_sha(legacy_design),
+                        payload=legacy_design,
+                    )
+                ],
+            )
+            tx.illustrations.update_generation_state(
+                book_id, gen_v1.id, state=IllustrationGenerationState.READY
+            )
+
+            rev_v2 = tx.illustrations.save_settings(
+                book_id,
+                expected_revision=3,
+                settings=IllustrationSettings(
+                    enabled=True,
+                    max_per_chapter=2,
+                    model_reference="gpt-5-mini",
+                    model_prompts="gpt-5-mini",
+                ),
+            )
+            gen_v2, _ = tx.illustrations.create_or_get_generation(
+                book_id,
+                settings_id=rev_v2.id,
+                request_key="api-v2",
+                source_sha256=sha,
+                source_authority={},
+                requested_sections=(sec0.id,),
+            )
+            quote = blk0.text[:27]
+            fact_payload = {
+                "schema_version": 2,
+                "fact_id": "f-cat",
+                "entity_id": "ent-mc",
+                "temporal_scope": "permanent",
+                "description_ru": "Полосатая шерсть",
+                "description_en": "tabby fur with square markings",
+                "slots": ["surface"],
+                "operation": "set",
+                "form_key": "nonhuman:cat",
+                "block_id": blk0.id,
+                "char_start": 0,
+                "char_end": len(quote),
+                "quote": quote,
+                "position_key": format_position_key(0, 0, len(quote)),
+            }
+            card_cat = {
+                "schema_version": 2,
+                "entity_id": "ent-mc",
+                "form_key": "nonhuman:cat",
+                "family": "nonhuman",
+                "age_band": None,
+                "form_class_en": "tabby cat",
+                "design_cutoff_position_key": format_position_key(0, 0, len(quote)),
+                "visual_anchor_en": "tabby fur with square markings, slim alert posture.",
+                "parts": [
+                    {
+                        "slots": ["surface"],
+                        "description_en": "tabby fur with square markings",
+                        "origin": "source_fact",
+                        "fact_ids": ["f-cat"],
+                        "assumption_ru": None,
+                    },
+                    {
+                        "slots": ["silhouette"],
+                        "description_en": "slim alert posture",
+                        "origin": "design_assumption",
+                        "fact_ids": [],
+                        "assumption_ru": "Поджарая настороженная осанка кошки",
+                    },
+                ],
+            }
+            tx.illustrations.upsert_registry_items(
+                gen_v2.id,
+                [
+                    RegistryItem(
+                        generation_id=gen_v2.id,
+                        kind=IllustrationRegistryKind.FACT,
+                        item_key="f-cat",
+                        entity_id="ent-mc",
+                        position_key=format_position_key(0, 0, len(quote)),
+                        is_back_applicable=False,
+                        payload_sha256=canonical_sha(fact_payload),
+                        payload=fact_payload,
+                    ),
+                    RegistryItem(
+                        generation_id=gen_v2.id,
+                        kind=IllustrationRegistryKind.DESIGN,
+                        item_key="card:ent-mc:nonhuman:cat",
+                        entity_id="ent-mc",
+                        position_key=format_position_key(0, 0, len(quote)),
+                        is_back_applicable=False,
+                        payload_sha256=canonical_sha(card_cat),
+                        payload=card_cat,
+                    ),
+                ],
+            )
+            (ch_v2,) = tx.illustrations.upsert_scopes(
+                gen_v2.id,
+                [
+                    IllustrationScopeSpec(
+                        stage=IllustrationScopeStage.CHAPTER,
+                        scope_key=sec0.id,
+                        section_id=sec0.id,
+                        section_order=0,
+                        section_title=sec0.title,
+                        input_sha256="e" * 64,
+                    )
+                ],
+            )
+            tx.illustrations.accept_scope(
+                ch_v2.id,
+                attempt_id=None,
+                expected_input_sha256=ch_v2.input_sha256,
+                payload={
+                    "schema_version": 1,
+                    "moments": [
+                        {
+                            "id": "m-cat",
+                            "scene_id": "sc-0",
+                            "title_ru": "Кошка на стене",
+                            "reason_ru": "Наблюдение",
+                            "event_ru": "Кошка сидит на стене",
+                            "prompt_en": "Cat prompt.",
+                            "insert_after_block_id": blk0.id,
+                            "anchors": [{"block_id": blk0.id, "start": 0, "end": len(quote), "quote": quote}],
+                            "character_descriptions": [
+                                {
+                                    "entity_id": "ent-mc",
+                                    "name_ru": "Кошка",
+                                    "description_ru": "Кошка",
+                                    "description_en": "tabby fur with square markings, slim alert posture.",
+                                    "fact_ids": ["f-cat"],
+                                    "assumptions_ru": ["Поджарая настороженная осанка кошки"],
+                                    "form_key": "nonhuman:cat",
+                                    "visual_anchor_en": "tabby fur with square markings, slim alert posture.",
+                                    "parts": [
+                                        {
+                                            "slots": ["surface"],
+                                            "description_en": "tabby fur with square markings",
+                                            "origin": "source_fact",
+                                            "fact_ids": ["f-cat"],
+                                            "assumption_ru": None,
+                                            "sources": [
+                                                {
+                                                    "fact_id": "f-cat",
+                                                    "block_id": blk0.id,
+                                                    "start": 0,
+                                                    "end": len(quote),
+                                                    "quote": quote,
+                                                }
+                                            ],
+                                        },
+                                        {
+                                            "slots": ["silhouette"],
+                                            "description_en": "slim alert posture",
+                                            "origin": "design_assumption",
+                                            "fact_ids": [],
+                                            "assumption_ru": "Поджарая настороженная осанка кошки",
+                                            "sources": [],
+                                        },
+                                    ],
+                                }
+                            ],
+                            "location_descriptions": [],
+                            "assumptions_ru": ["Поджарая настороженная осанка кошки"],
+                        }
+                    ],
+                },
+                output_sha256="f" * 64,
+                summary={"moment_count": 1},
+            )
+            tx.illustrations.update_generation_state(
+                book_id, gen_v2.id, state=IllustrationGenerationState.READY
+            )
+
+        expected_url = f"/books/{book_id}/result#{block_anchor(blk0.id)}"
+        # v2 registry exposes form_key, visual_anchor_en, parts with resolved sources + source_url.
+        reg_v2 = client.get(f"/books/{book_id}/illustrations/registry?kind=design").json()
+        card = reg_v2["items"][0]
+        assert card["form_key"] == "nonhuman:cat"
+        assert card["visual_anchor_en"] == "tabby fur with square markings, slim alert posture."
+        assert card["parts"][0]["origin"] == "source_fact"
+        assert card["parts"][0]["sources"][0]["quote"] == quote
+        assert card["parts"][0]["sources"][0]["source_url"] == expected_url
+        assert card["parts"][1]["origin"] == "design_assumption"
+        assert card["parts"][1]["assumption_ru"] == "Поджарая настороженная осанка кошки"
+
+        # v2 view exposes moment character provenance + source_url.
+        view_v2 = client.get(f"/books/{book_id}/illustrations", params={"section_id": sec0.id}).json()
+        char = view_v2["selected_chapter"]["moments"][0]["character_descriptions"][0]
+        assert char["form_key"] == "nonhuman:cat"
+        assert char["visual_anchor_en"] == "tabby fur with square markings, slim alert posture."
+        assert char["parts"][0]["sources"][0]["source_url"] == expected_url
+        assert char["parts"][1]["origin"] == "design_assumption"
+
+        # v1 historical registry does NOT backfill form_key, visual_anchor_en, or parts.
+        reg_v1 = client.get(
+            f"/books/{book_id}/illustrations/registry",
+            params={"generation_id": gen_v1.id, "kind": "design"},
+        ).json()
+        assert reg_v1["items"][0]["form_key"] is None
+        assert reg_v1["items"][0]["visual_anchor_en"] is None
+        assert reg_v1["items"][0]["parts"] == []
+    finally:
+        asyncio.run(app.aclose())

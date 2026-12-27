@@ -51,6 +51,7 @@ class CharacterCard:
 @dataclass(frozen=True, slots=True)
 class ResolvedAppearance:
     parts: tuple[VisualPart, ...]
+    form_key: str | None = None
 
     @property
     def visual_anchor_en(self) -> str:
@@ -114,4 +115,9 @@ def resolve_character_appearance(
             if part.origin == "design_assumption" and not occupied.intersection(part.slots)
         )
     resolved.sort(key=lambda part: min(VISUAL_SLOT_ORDER.index(slot) for slot in part.slots))
-    return ResolvedAppearance(tuple(resolved))
+    resolved_form_key = (
+        card.form.form_key
+        if card is not None
+        else (current.form_key if current is not None and current.family is not None else None)
+    )
+    return ResolvedAppearance(tuple(resolved), form_key=resolved_form_key)

@@ -1365,6 +1365,24 @@ def _diagnostics(args: argparse.Namespace) -> int:
         asyncio.run(application.aclose())
 
 
+def _print_visual_parts(parts: Sequence[Any], *, indent: str) -> None:
+    for part in parts:
+        origin_label = "source_fact" if part.origin == "source_fact" else "design_assumption"
+        slots = "+".join(part.slots)
+        line = f"{indent}* [{origin_label}] ({slots}) {part.description_en}"
+        if part.origin == "design_assumption" and part.assumption_ru:
+            line += f" — допущение: {part.assumption_ru}"
+        print(line)
+        for src in part.sources:
+            loc = src.block_id or src.fact_id
+            if src.start is not None and src.end is not None and src.block_id:
+                loc = f"{src.block_id}:{src.start}-{src.end}"
+            if src.quote:
+                print(f'{indent}  source [{src.fact_id} @ {loc}]: "{src.quote}"')
+            else:
+                print(f"{indent}  source [{src.fact_id} @ {loc}]")
+
+
 def _print_illustration_view(view: Any, *, as_json: bool) -> None:
     dto = IllustrationViewResponse.of_view(view)
     if as_json:
@@ -1388,6 +1406,12 @@ def _print_illustration_view(view: Any, *, as_json: bool) -> None:
             print(f"Zero reason: {ch.zero_reason_ru}")
         for moment in ch.moments:
             print(f"- {moment.title_ru}: {moment.prompt_en}")
+            for char in moment.character_descriptions:
+                if char.form_key or char.visual_anchor_en or char.parts:
+                    form_suffix = f" [form: {char.form_key}]" if char.form_key else ""
+                    anchor = char.visual_anchor_en or char.description_en
+                    print(f"  Character: {char.name_ru}{form_suffix} — {anchor}")
+                    _print_visual_parts(char.parts, indent="    ")
 
 
 def _illustrations_settings(args: argparse.Namespace) -> int:
@@ -1557,7 +1581,12 @@ def _illustrations_registry(args: argparse.Namespace) -> int:
                 print(f"Book: {dto.book_id}")
                 print(f"Items: {len(dto.items)}/{dto.pagination.total}")
                 for item in dto.items:
-                    print(f"- [{item.kind}] {item.item_key}: {item.summary_ru}")
+                    form_suffix = f" [form: {item.form_key}]" if item.form_key else ""
+                    print(f"- [{item.kind}] {item.item_key}{form_suffix}: {item.summary_ru}")
+                    if item.visual_anchor_en:
+                        print(f"  Anchor: {item.visual_anchor_en}")
+                    if item.parts:
+                        _print_visual_parts(item.parts, indent="  ")
             return 0
         finally:
             await application.aclose()

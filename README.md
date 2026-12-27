@@ -60,7 +60,15 @@ uv run python -m linguary.cli [--config PATH] [--reader-level LEVEL] <command>
 | `corrections {list\|resolve} <book_id>` | List (`--awaiting-only`) or resolve (`<candidate_id> --action accept\|keep`) chapter correction candidates |
 | `export <book_id> --output PATH [--mode full\|structure_only] [--strict-corrections]` | Assemble an EPUB (`--strict-corrections` fails if `awaiting_human` candidates remain) |
 | `diagnostics {list\|show\|purge} <book_id>` | Inspect or purge stored diagnostic calls locally (`show <call_id>`, `purge [--call-id ID]`) |
-| `illustrations {settings\|prepare\|retry\|status\|show\|registry} <book_id>` | Manage optional book illustration prompt preparation |
+| `illustrations {settings\|prepare\|retry\|status\|show\|registry} <book_id>` | Manage optional book illustration prompt preparation, inspect character anchor cards (`source_fact` vs `design_assumption`), and start a new generation (`prepare --force-new-generation`) |
+
+### Optional Illustration Prompts
+
+Book illustration preparation is an optional channel independent of translation and EPUB export. New generations use the `illustration-character-anchors-v1` policy, which builds per-form character appearance cards with explicit provenance (`source_fact` quotes vs `design_assumption` artistic choices) and embeds resolved character anchors verbatim into monochrome prompts.
+
+- Inspect cards, quotes, and assumptions via `illustrations registry <book_id>` / `illustrations show <book_id> <section_id>` (text or `--json`) or the Web UI at `/books/<book_id>/illustrations`.
+- Saving settings (`illustrations settings` or the Web form) preserves the book's existing illustration policy version without triggering a paid run.
+- Legacy `illustration-v1` generations remain readable in history; unfinished legacy runs stop with `policy_version_unsupported` and upgrade explicitly via `illustrations prepare <book_id> --force-new-generation` (or the Web UI button «Создать новое поколение»).
 
 ## Running with Docker
 

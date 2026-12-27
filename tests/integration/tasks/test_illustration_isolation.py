@@ -530,3 +530,134 @@ sequential_analysis = false
     assert rc == 0
     assert "Tasks failed: 0" in out
     assert "Optional illustration tasks failed: 1" in out
+
+
+def test_stopped_v1_policy_and_v2_cards_do_not_leak_into_primary_overview_or_export(
+    tmp_path: Path,
+) -> None:
+    from linguary.application.ports.epub import ExportedBook
+    from linguary.application.ports.export_validation import ExportValidationReport
+    from linguary.domain.content_plan import canonical_sha
+    from linguary.domain.illustrations import (
+        LEGACY_ILLUSTRATION_POLICY_VERSION,
+        IllustrationGenerationState,
+        IllustrationPolicy,
+        IllustrationReasonCode,
+        IllustrationRegistryKind,
+        IllustrationSettings,
+        RegistryItem,
+        format_position_key,
+    )
+
+    db = tmp_path / "iso-v2.db"
+    apply_migrations(db)
+    uow = SqlAlchemyUnitOfWork.for_engine(create_database_engine(db))
+    sec_id, _ = _seed_basic_book(uow, "book-iso-v2")
+
+    with uow.transaction() as tx:
+        rev_v1 = tx.illustrations.save_settings(
+            "book-iso-v2",
+            expected_revision=0,
+            settings=IllustrationSettings(
+                enabled=True,
+                max_per_chapter=2,
+                model_reference="gpt-5-mini",
+                model_prompts="gpt-5-mini",
+                policy=IllustrationPolicy(policy_version=LEGACY_ILLUSTRATION_POLICY_VERSION),
+            ),
+        )
+        gen_v1, _ = tx.illustrations.create_or_get_generation(
+            "book-iso-v2",
+            settings_id=rev_v1.id,
+            request_key="iso-v1",
+            source_sha256="a" * 64,
+            source_authority={},
+            requested_sections=(sec_id,),
+        )
+        tx.illustrations.update_generation_state(
+            "book-iso-v2",
+            gen_v1.id,
+            state=IllustrationGenerationState.FAILED,
+            reason_code=IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value,
+        )
+        rev_v2 = tx.illustrations.save_settings(
+            "book-iso-v2",
+            expected_revision=1,
+            settings=IllustrationSettings(
+                enabled=True,
+                max_per_chapter=2,
+                model_reference="gpt-5-mini",
+                model_prompts="gpt-5-mini",
+            ),
+        )
+        gen_v2, _ = tx.illustrations.create_or_get_generation(
+            "book-iso-v2",
+            settings_id=rev_v2.id,
+            request_key="iso-v2",
+            source_sha256="a" * 64,
+            source_authority={},
+            requested_sections=(sec_id,),
+        )
+        card_payload = {
+            "schema_version": 2,
+            "entity_id": "ent-alice",
+            "form_key": "human:adult",
+            "family": "human",
+            "age_band": "adult",
+            "form_class_en": "human",
+            "design_cutoff_position_key": format_position_key(0, 0, 5),
+            "visual_anchor_en": "plain dark coat.",
+            "parts": [
+                {
+                    "slots": ["upper", "lower"],
+                    "description_en": "plain dark coat",
+                    "origin": "design_assumption",
+                    "fact_ids": [],
+                    "assumption_ru": "Пальто по умолчанию",
+                }
+            ],
+        }
+        tx.illustrations.upsert_registry_items(
+            gen_v2.id,
+            [
+                RegistryItem(
+                    generation_id=gen_v2.id,
+                    kind=IllustrationRegistryKind.DESIGN,
+                    item_key="card:ent-alice:human:adult",
+                    entity_id="ent-alice",
+                    position_key=format_position_key(0, 0, 5),
+                    is_back_applicable=False,
+                    payload_sha256=canonical_sha(card_payload),
+                    payload=card_payload,
+                )
+            ],
+        )
+
+    ov = book_overview(uow, "book-iso-v2")
+    assert ov.progress.failures == ()
+    assert ov.progress.pending_tasks == 0
+    assert ov.progress.running_tasks == 0
+
+    class _FakeWriter:
+        def write(self, request: Any) -> Any:
+            Path(request.target_path).write_bytes(b"PK\x03\x04exported")
+            return ExportedBook(path=request.target_path, warnings=())
+
+    class _FakeValidator:
+        def validate(self, _request: Any) -> Any:
+            return ExportValidationReport(available=False, unavailable_reason="stub")
+
+    out_epub = tmp_path / "out.epub"
+    exported = ExportBook(
+        unit_of_work=uow,
+        writer=_FakeWriter(),  # type: ignore[arg-type]
+        validator=_FakeValidator(),  # type: ignore[arg-type]
+    )(
+        ExportBookCommand(
+            book_id="book-iso-v2",
+            target_path=str(out_epub),
+            mode=ExportMode.STRUCTURE_ONLY,
+        )
+    )
+    assert exported.book_id == "book-iso-v2"
+    assert out_epub.exists()

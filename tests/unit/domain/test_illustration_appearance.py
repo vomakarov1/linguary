@@ -20,7 +20,9 @@ def test_atomic_clothing_part_is_removed_when_a_single_slot_changes() -> None:
     after = resolve_character_appearance((human,), (card,), facts, event_position="02")
 
     assert before.parts == (face, outfit)
+    assert before.form_key == "human"
     assert after.parts == (face, jacket)
+    assert after.form_key == "human"
     assert after.visual_anchor_en == "Round face, Short jacket."
 
 
@@ -39,4 +41,26 @@ def test_new_age_or_ambiguous_form_does_not_inherit_the_earlier_card() -> None:
     ambiguous = resolve_character_appearance((child, adult, reiterated, animal, human), (card,), facts, event_position="04")
 
     assert aged.parts == (new_fact,)
+    assert aged.form_key == "human"
     assert ambiguous.parts == ()
+    assert ambiguous.form_key is None
+
+
+def test_nonhuman_cat_form_uses_only_cat_card_and_reports_cat_form_key() -> None:
+    cat = FormEvidence("nonhuman:cat", "nonhuman", None, "01")
+    human = FormEvidence("human:adult", "human", "adult", "02")
+    cat_part = VisualPart(("surface",), "Tabby fur with square markings", "source_fact", ("f-cat",))
+    human_part = VisualPart(("hair",), "Tight dark bun", "source_fact", ("f-bun",))
+    human_robe = VisualPart(("upper", "lower"), "Plain dark robe", "design_assumption", (), "Тёмная мантия")
+    cat_card = CharacterCard(cat, (cat_part,))
+    human_card = CharacterCard(human, (human_part, human_robe))
+    facts = [("01", "nonhuman:cat", cat_part), ("02", "human:adult", human_part)]
+
+    as_cat = resolve_character_appearance((cat, human), (cat_card, human_card), facts, event_position="01")
+    as_human = resolve_character_appearance((cat, human), (cat_card, human_card), facts, event_position="02")
+
+    assert as_cat.form_key == "nonhuman:cat"
+    assert as_cat.parts == (cat_part,)
+    assert "bun" not in as_cat.visual_anchor_en and "robe" not in as_cat.visual_anchor_en
+    assert as_human.form_key == "human:adult"
+    assert as_human.parts == (human_part, human_robe)

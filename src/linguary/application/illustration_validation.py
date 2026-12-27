@@ -266,6 +266,85 @@ def _appearance_reflected_in_prompt(desc_clean: str, prompt_lower: str) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
+class IllustrationVisualPartSource:
+    """Textual fact provenance backing a visual part."""
+
+    fact_id: str
+    block_id: str | None = None
+    start: int | None = None
+    end: int | None = None
+    quote: str | None = None
+    position_key: str | None = None
+    source_block_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        optional = (
+            ("block_id", self.block_id),
+            ("start", self.start),
+            ("end", self.end),
+            ("quote", self.quote),
+            ("position_key", self.position_key),
+        )
+        return {"fact_id": self.fact_id, **{k: v for k, v in optional if v is not None}}
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> IllustrationVisualPartSource:
+        raw_block, raw_pos = raw.get("block_id"), raw.get("position_key")
+        raw_start = raw.get("start") if raw.get("start") is not None else raw.get("char_start")
+        raw_end = raw.get("end") if raw.get("end") is not None else raw.get("char_end")
+        raw_quote = raw.get("quote")
+        return cls(
+            fact_id=str(raw["fact_id"]),
+            block_id=str(raw_block).strip() or None if raw_block is not None else None,
+            start=int(raw_start) if raw_start is not None else None,
+            end=int(raw_end) if raw_end is not None else None,
+            quote=str(raw_quote) if raw_quote is not None else None,
+            position_key=str(raw_pos).strip() or None if raw_pos is not None else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class IllustrationAppearancePart:
+    """Atomic visual part with explicit fact vs artistic-assumption provenance."""
+
+    slots: tuple[str, ...]
+    description_en: str
+    origin: str
+    fact_ids: tuple[str, ...] = ()
+    assumption_ru: str | None = None
+    sources: tuple[IllustrationVisualPartSource, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "slots": list(self.slots),
+            "description_en": self.description_en,
+            "origin": self.origin,
+            "fact_ids": list(self.fact_ids),
+            "assumption_ru": self.assumption_ru,
+            "sources": [src.to_dict() for src in self.sources],
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> IllustrationAppearancePart:
+        raw_assumption = raw.get("assumption_ru")
+        assumption_ru = (
+            str(raw_assumption).strip() or None if raw_assumption is not None else None
+        )
+        return cls(
+            slots=tuple(str(slot) for slot in (raw.get("slots") or ())),
+            description_en=str(raw.get("description_en", "")),
+            origin=str(raw.get("origin", "")),
+            fact_ids=tuple(str(fid) for fid in (raw.get("fact_ids") or ())),
+            assumption_ru=assumption_ru,
+            sources=tuple(
+                IllustrationVisualPartSource.from_dict(src)
+                for src in (raw.get("sources") or ())
+                if isinstance(src, Mapping) and src.get("fact_id") is not None
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class IllustrationAppearance:
     """Applicable character or location appearance bound to a moment."""
 
@@ -276,6 +355,9 @@ class IllustrationAppearance:
     fact_ids: tuple[str, ...] = ()
     assumptions_ru: tuple[str, ...] = ()
     name_en: str | None = None
+    form_key: str | None = None
+    visual_anchor_en: str | None = None
+    parts: tuple[IllustrationAppearancePart, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -288,20 +370,38 @@ class IllustrationAppearance:
         }
         if self.name_en is not None:
             payload["name_en"] = self.name_en
+        if self.form_key is not None:
+            payload["form_key"] = self.form_key
+        if self.visual_anchor_en is not None:
+            payload["visual_anchor_en"] = self.visual_anchor_en
+        if self.parts:
+            payload["parts"] = [part.to_dict() for part in self.parts]
         return payload
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> IllustrationAppearance:
         raw_name_en = raw.get("name_en")
         name_en = str(raw_name_en).strip() or None if raw_name_en is not None else None
+        raw_form_key = raw.get("form_key")
+        form_key = str(raw_form_key).strip() or None if raw_form_key is not None else None
+        raw_anchor = raw.get("visual_anchor_en")
+        visual_anchor_en = str(raw_anchor).strip() or None if raw_anchor is not None else None
+        parts = tuple(
+            IllustrationAppearancePart.from_dict(part)
+            for part in (raw.get("parts") or ())
+            if isinstance(part, Mapping)
+        )
         return cls(
             entity_id=str(raw["entity_id"]),
             name_ru=str(raw["name_ru"]),
             description_ru=str(raw["description_ru"]),
             description_en=str(raw["description_en"]),
-            fact_ids=tuple(str(fid) for fid in raw.get("fact_ids", ())),
-            assumptions_ru=tuple(str(a) for a in raw.get("assumptions_ru", ())),
+            fact_ids=tuple(str(fid) for fid in (raw.get("fact_ids") or ())),
+            assumptions_ru=tuple(str(a) for a in (raw.get("assumptions_ru") or ())),
             name_en=name_en,
+            form_key=form_key,
+            visual_anchor_en=visual_anchor_en,
+            parts=parts,
         )
 
 
@@ -687,6 +787,8 @@ __all__ = [
     "MONOCHROME_INK_DIRECTIVE",
     "ChapterIllustrationPlan",
     "IllustrationAppearance",
+    "IllustrationAppearancePart",
+    "IllustrationVisualPartSource",
     "ValidatedMoment",
     "compose_monochrome_prompt",
     "dedupe_texts",

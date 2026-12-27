@@ -1220,6 +1220,7 @@ def test_illustrations_stopped_legacy_page_and_html_force_new_generation_form(
             assert len(force_forms) == 1
             assert force_forms[0].xpath('.//input[@name="expected_generation_id"]/@value') == [old.id]
             assert force_forms[0].xpath('.//input[@name="return_generation_id"]') == []
+            assert "Создать новое поколение" in force_forms[0].text_content()
 
             # Wrong expected_generation_id from HTML form returns 404/409 error page.
             bad_submit = client.post(
@@ -1253,5 +1254,252 @@ def test_illustrations_stopped_legacy_page_and_html_force_new_generation_form(
                 assert head.revision_number == 2
                 assert head.active_generation_id not in (None, old.id)
                 assert head.effective_settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+    finally:
+        asyncio.run(app.aclose())
+
+
+def test_illustrations_v2_cards_html_distinguishes_facts_assumptions_forms_and_escapes_html(
+    tmp_path: Path,
+) -> None:
+    from linguary.domain.illustrations import TIMELESS_POSITION_KEY, format_position_key
+
+    app = _make_v3_app(tmp_path)
+    try:
+        sec_ids, _ = _seed_v3_book(app, tmp_path, "book-v2-html", chapter_count=1)
+        blk_id = "book-v2-html:b0"
+        quote = "Alice opened door 0"
+        xss_name = 'McGonagall <script>alert("x")</script>'
+        xss_assumption = 'Тёмная мантия <img src=x onerror="alert(1)">'
+
+        rev = app.illustrations.save_settings(
+            "book-v2-html",
+            expected_revision=0,
+            settings=IllustrationSettings(
+                enabled=True,
+                max_per_chapter=2,
+                model_reference="gpt-5-mini",
+                model_prompts="gpt-5-mini",
+            ),
+        )
+        with app.unit_of_work.transaction() as tx:
+            gen, _ = tx.illustrations.create_or_get_generation(
+                "book-v2-html",
+                settings_id=rev.id,
+                request_key="v2-html",
+                source_sha256=_epub_sha(tmp_path, "book-v2-html"),
+                source_authority={},
+                requested_sections=tuple(sec_ids),
+            )
+            ent_payload = {
+                "entity_id": "ent-mc",
+                "entity_kind": "person",
+                "canonical_name": xss_name,
+            }
+            fact_human = {
+                "schema_version": 2,
+                "fact_id": "f-bun",
+                "entity_id": "ent-mc",
+                "temporal_scope": "permanent",
+                "description_ru": "Тугой пучок",
+                "description_en": "dark hair in a tight bun",
+                "slots": ["hair"],
+                "operation": "set",
+                "form_key": "human:adult",
+                "block_id": blk_id,
+                "char_start": 0,
+                "char_end": len(quote),
+                "quote": quote,
+                "position_key": format_position_key(0, 0, len(quote)),
+            }
+            card_human = {
+                "schema_version": 2,
+                "entity_id": "ent-mc",
+                "form_key": "human:adult",
+                "family": "human",
+                "age_band": "adult",
+                "form_class_en": "human",
+                "design_cutoff_position_key": format_position_key(0, 0, len(quote)),
+                "visual_anchor_en": "dark hair in a tight bun, plain dark wool robe.",
+                "parts": [
+                    {
+                        "slots": ["hair"],
+                        "description_en": "dark hair in a tight bun",
+                        "origin": "source_fact",
+                        "fact_ids": ["f-bun"],
+                        "assumption_ru": None,
+                    },
+                    {
+                        "slots": ["upper", "lower"],
+                        "description_en": "plain dark wool robe",
+                        "origin": "design_assumption",
+                        "fact_ids": [],
+                        "assumption_ru": xss_assumption,
+                    },
+                ],
+            }
+            card_cat = {
+                "schema_version": 2,
+                "entity_id": "ent-mc",
+                "form_key": "nonhuman:cat",
+                "family": "nonhuman",
+                "age_band": None,
+                "form_class_en": "tabby cat",
+                "design_cutoff_position_key": format_position_key(0, 0, 5),
+                "visual_anchor_en": "striped tabby coat, slim feline silhouette.",
+                "parts": [
+                    {
+                        "slots": ["surface"],
+                        "description_en": "striped tabby coat",
+                        "origin": "design_assumption",
+                        "fact_ids": [],
+                        "assumption_ru": "Полосатая шерсть кошки",
+                    }
+                ],
+            }
+            tx.illustrations.upsert_registry_items(
+                gen.id,
+                [
+                    RegistryItem(
+                        generation_id=gen.id,
+                        kind=IllustrationRegistryKind.ENTITY,
+                        item_key="ent-mc",
+                        entity_id="ent-mc",
+                        position_key=TIMELESS_POSITION_KEY,
+                        is_back_applicable=False,
+                        payload_sha256=canonical_sha(ent_payload),
+                        payload=ent_payload,
+                    ),
+                    RegistryItem(
+                        generation_id=gen.id,
+                        kind=IllustrationRegistryKind.FACT,
+                        item_key="f-bun",
+                        entity_id="ent-mc",
+                        position_key=format_position_key(0, 0, len(quote)),
+                        is_back_applicable=False,
+                        payload_sha256=canonical_sha(fact_human),
+                        payload=fact_human,
+                    ),
+                    RegistryItem(
+                        generation_id=gen.id,
+                        kind=IllustrationRegistryKind.DESIGN,
+                        item_key="card:ent-mc:human:adult",
+                        entity_id="ent-mc",
+                        position_key=format_position_key(0, 0, len(quote)),
+                        is_back_applicable=False,
+                        payload_sha256=canonical_sha(card_human),
+                        payload=card_human,
+                    ),
+                    RegistryItem(
+                        generation_id=gen.id,
+                        kind=IllustrationRegistryKind.DESIGN,
+                        item_key="card:ent-mc:nonhuman:cat",
+                        entity_id="ent-mc",
+                        position_key=format_position_key(0, 0, 5),
+                        is_back_applicable=False,
+                        payload_sha256=canonical_sha(card_cat),
+                        payload=card_cat,
+                    ),
+                ],
+            )
+            (ch_scope,) = tx.illustrations.upsert_scopes(
+                gen.id,
+                [
+                    IllustrationScopeSpec(
+                        stage=IllustrationScopeStage.CHAPTER,
+                        scope_key=sec_ids[0],
+                        section_id=sec_ids[0],
+                        section_order=0,
+                        section_title="Chapter 1",
+                        input_sha256="a" * 64,
+                    )
+                ],
+            )
+            tx.illustrations.accept_scope(
+                ch_scope.id,
+                attempt_id=None,
+                expected_input_sha256=ch_scope.input_sha256,
+                payload={
+                    "schema_version": 1,
+                    "moments": [
+                        {
+                            "id": "m-1",
+                            "scene_id": "s0",
+                            "title_ru": "Появление профессора",
+                            "reason_ru": "Встреча",
+                            "event_ru": "Профессор ждёт у ворот",
+                            "prompt_en": "Prompt.",
+                            "insert_after_block_id": blk_id,
+                            "anchors": [{"block_id": blk_id, "start": 0, "end": len(quote), "quote": quote}],
+                            "character_descriptions": [
+                                {
+                                    "entity_id": "ent-mc",
+                                    "name_ru": xss_name,
+                                    "description_ru": xss_name,
+                                    "description_en": "dark hair in a tight bun, plain dark wool robe.",
+                                    "fact_ids": ["f-bun"],
+                                    "assumptions_ru": [xss_assumption],
+                                    "form_key": "human:adult",
+                                    "visual_anchor_en": "dark hair in a tight bun, plain dark wool robe.",
+                                    "parts": [
+                                        {
+                                            "slots": ["hair"],
+                                            "description_en": "dark hair in a tight bun",
+                                            "origin": "source_fact",
+                                            "fact_ids": ["f-bun"],
+                                            "assumption_ru": None,
+                                            "sources": [
+                                                {
+                                                    "fact_id": "f-bun",
+                                                    "block_id": blk_id,
+                                                    "start": 0,
+                                                    "end": len(quote),
+                                                    "quote": quote,
+                                                }
+                                            ],
+                                        },
+                                        {
+                                            "slots": ["upper", "lower"],
+                                            "description_en": "plain dark wool robe",
+                                            "origin": "design_assumption",
+                                            "fact_ids": [],
+                                            "assumption_ru": xss_assumption,
+                                            "sources": [],
+                                        },
+                                    ],
+                                }
+                            ],
+                            "location_descriptions": [],
+                            "assumptions_ru": [xss_assumption],
+                        }
+                    ],
+                },
+                output_sha256="b" * 64,
+                summary={"moment_count": 1},
+            )
+            tx.illustrations.update_generation_state(
+                "book-v2-html", gen.id, state=IllustrationGenerationState.READY
+            )
+
+        web = create_app(application=app, run_background_worker=False)
+        with TestClient(web, base_url="http://127.0.0.1:8000") as client:
+            resp = client.get(
+                f"/books/book-v2-html/illustrations?section_id={sec_ids[0]}&registry_kind=design",
+                headers=HTML_HEADERS,
+            )
+            assert resp.status_code == 200
+            assert '<script>alert("x")</script>' not in resp.text
+            assert '<img src=x onerror="alert(1)">' not in resp.text
+            tree = html.fromstring(resp.text)
+            assert tree.xpath('//span[@data-form-key="human:adult"]')
+            assert tree.xpath('//span[@data-form-key="nonhuman:cat"]')
+            assert tree.xpath('//li[@data-part-origin="source_fact" and contains(., "Факт из текста")]')
+            assert tree.xpath(
+                '//li[@data-part-origin="design_assumption" and contains(., "Художественное допущение")]'
+            )
+            assert tree.xpath('//a[contains(@href, "/books/book-v2-html/result#") and text()="К тексту"]')
+            assert "dark hair in a tight bun, plain dark wool robe." in resp.text
+            assert "striped tabby coat, slim feline silhouette." in resp.text
+            assert "human, adult" in resp.text
+            assert "nonhuman: tabby cat" in resp.text
     finally:
         asyncio.run(app.aclose())

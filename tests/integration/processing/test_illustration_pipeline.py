@@ -591,3 +591,503 @@ def test_cancellation_and_restart_retains_accepted_parts(tmp_path: Path) -> None
             assert ch1_scope.state is IllustrationScopeState.ACCEPTED
     finally:
         asyncio.run(app.aclose())
+
+
+def test_v2_character_anchors_end_to_end_forms_override_unresolved_participant_budget_and_export(
+    tmp_path: Path,
+) -> None:
+    from linguary.application.illustration_dto import (
+        IllustrationCandidateEventV2DTO,
+        IllustrationDesignV2Response,
+        IllustrationFactV2DTO,
+        IllustrationFormEvidenceDTO,
+        IllustrationPromptV2Response,
+        IllustrationSelectionReasonDTO,
+        IllustrationVisualPartDTO,
+    )
+    from linguary.domain.illustrations import IllustrationReasonCode, IllustrationRegistryKind
+
+    class _AnchorE2EFakeLLM:
+        supports_staged_analysis = True
+
+        def __init__(self) -> None:
+            self.requests: list[LLMRequest[Any]] = []
+            self.max_input_bytes: int = 0
+
+        async def generate(self, request: LLMRequest[Any]) -> LLMResponse[Any]:
+            self.requests.append(request)
+            req_bytes = len(request.instructions.encode("utf-8")) + len(
+                request.input_text.encode("utf-8")
+            )
+            self.max_input_bytes = max(self.max_input_bytes, req_bytes)
+            usage = TokenUsage(prompt_tokens=30, completion_tokens=30)
+
+            if request.kind is LLMResponseKind.CHAPTER_ANALYSIS_NARRATIVE:
+                aliases = tuple(alias for alias, _ in request.block_aliases) or ("b1",)
+                return LLMResponse(
+                    payload=NarrativeAnalysisResponse(
+                        translation_instructions="Сохраняй ровный стиль.",
+                        chapter_summary="Chapter narrative summary.",
+                        scenes=(
+                            QuotedSceneResponse(
+                                start_block_id=aliases[0],
+                                end_block_id=aliases[-1],
+                                summary="Сцена главы.",
+                                location="Улица",
+                                participants=("McGonagall",),
+                            ),
+                        ),
+                    ),
+                    provider="fake",
+                    model="gpt-5-mini",
+                    usage=usage,
+                )
+            if request.kind is LLMResponseKind.CHAPTER_ANALYSIS_PEDAGOGICAL:
+                aliases = tuple(alias for alias, _ in request.block_aliases) or ("b1",)
+                return LLMResponse(
+                    payload=PedagogicalAnalysisResponse(
+                        treatment_plan=tuple(
+                            TreatmentPlanItemResponse(
+                                source_block_id=a, treatment=BlockTreatment.TRANSLATE
+                            )
+                            for a in aliases
+                        )
+                    ),
+                    provider="fake",
+                    model="gpt-5-mini",
+                    usage=usage,
+                )
+
+            data = _extract_json(request.input_text)
+            if request.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+                units = data["units"]
+                unit_ids = tuple(str(u["source_unit_id"]) for u in units)
+                mentions: list[IllustrationMentionV2DTO] = []
+                facts: list[IllustrationFactV2DTO] = []
+                for unit in units:
+                    for block in unit["blocks"]:
+                        bid = str(block["block_id"])
+                        text = str(block["text"])
+                        if "tabby cat" in text:
+                            # Emit duplicate nested mention on same span to test dedup;
+                            # name stays spoiler-free ("tabby cat") and merges via ALIAS!
+                            mentions.append(
+                                IllustrationMentionV2DTO(
+                                    f"m-cat-{bid}",
+                                    "tabby cat",
+                                    "person",
+                                    "Professor McGonagall",
+                                    TextEvidenceDTO(bid, text, "a tabby cat", 1),
+                                    IllustrationFormEvidenceDTO(
+                                        "nonhuman",
+                                        "tabby cat",
+                                        None,
+                                        TextEvidenceDTO(bid, text, "tabby cat", 1),
+                                    ),
+                                )
+                            )
+                            mentions.append(
+                                IllustrationMentionV2DTO(
+                                    f"m-cat-dup-{bid}",
+                                    "tabby cat",
+                                    "person",
+                                    None,
+                                    TextEvidenceDTO(bid, text, "tabby cat", 1),
+                                    None,
+                                )
+                            )
+                            facts.append(
+                                IllustrationFactV2DTO(
+                                    f"f-cat-{bid}",
+                                    f"m-cat-{bid}",
+                                    "permanent",
+                                    "Квадратные отметины вокруг глаз",
+                                    "square markings around eyes",
+                                    ("mark",),
+                                    "set",
+                                    TextEvidenceDTO(bid, text, "square markings around its eyes", 1),
+                                )
+                            )
+                        if "tight dark bun" in text:
+                            mentions.append(
+                                IllustrationMentionV2DTO(
+                                    f"m-hum1-{bid}",
+                                    "Professor McGonagall",
+                                    "person",
+                                    None,
+                                    TextEvidenceDTO(bid, text, "Professor McGonagall", 1),
+                                    IllustrationFormEvidenceDTO(
+                                        "human",
+                                        "human",
+                                        "adult",
+                                        TextEvidenceDTO(bid, text, "severe woman with hair in a tight dark bun", 1),
+                                    ),
+                                )
+                            )
+                            facts.append(
+                                IllustrationFactV2DTO(
+                                    f"f-bun-{bid}",
+                                    f"m-hum1-{bid}",
+                                    "permanent",
+                                    "Волосы собраны в тугой пучок",
+                                    "hair drawn into a tight dark bun",
+                                    ("hair",),
+                                    "set",
+                                    TextEvidenceDTO(bid, text, "tight dark bun", 1),
+                                )
+                            )
+                        if "heavy tartan cloak" in text:
+                            mentions.append(
+                                IllustrationMentionV2DTO(
+                                    f"m-hum2-{bid}",
+                                    "Professor McGonagall",
+                                    "person",
+                                    None,
+                                    TextEvidenceDTO(bid, text, "Professor McGonagall", 1),
+                                    IllustrationFormEvidenceDTO(
+                                        "human",
+                                        "human",
+                                        "adult",
+                                        TextEvidenceDTO(bid, text, "Professor McGonagall", 1),
+                                    ),
+                                )
+                            )
+                            facts.append(
+                                IllustrationFactV2DTO(
+                                    f"f-cloak-{bid}",
+                                    f"m-hum2-{bid}",
+                                    "state_change",
+                                    "Тяжёлый клетчатый плащ",
+                                    "heavy tartan travelling cloak",
+                                    ("upper", "lower"),
+                                    "set",
+                                    TextEvidenceDTO(bid, text, "heavy tartan cloak", 1),
+                                )
+                            )
+                return LLMResponse(
+                    payload=IllustrationExtractV2Response(
+                        mentions=tuple(mentions),
+                        facts=tuple(facts),
+                        covered_source_unit_ids=unit_ids,
+                        complete=True,
+                    ),
+                    provider="fake",
+                    model="gpt-5-mini",
+                    usage=usage,
+                )
+
+            if request.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+                return LLMResponse(
+                    payload=IllustrationAliasResponse(
+                        decisions=tuple(
+                            IllustrationAliasDecisionDTO(p["pair_id"], "same_entity", ())
+                            for p in data.get("pairs", ())
+                        )
+                    ),
+                    provider="fake",
+                    model="gpt-5-mini",
+                    usage=usage,
+                )
+
+            if request.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
+                form_key = str(data["form_key"])
+                family = str(data["family"])
+                req_facts = data.get("facts", ())
+                parts: list[IllustrationVisualPartDTO] = []
+                for f in req_facts:
+                    parts.append(
+                        IllustrationVisualPartDTO(
+                            tuple(f["slots"]),
+                            str(f["description_en"]),
+                            "source_fact",
+                            (str(f["fact_id"]),),
+                            None,
+                        )
+                    )
+                if family == "nonhuman":
+                    parts.append(
+                        IllustrationVisualPartDTO(
+                            ("surface",),
+                            "striped tabby coat",
+                            "design_assumption",
+                            (),
+                            "Полосатый окрас шерсти кошки по умолчанию",
+                        )
+                    )
+                else:
+                    parts.append(
+                        IllustrationVisualPartDTO(
+                            ("upper", "lower"),
+                            "plain dark wool robe",
+                            "design_assumption",
+                            (),
+                            "Выбрана строгая тёмная мантия по умолчанию",
+                        )
+                    )
+                return LLMResponse(
+                    payload=IllustrationDesignV2Response(form_key=form_key, parts=tuple(parts)),
+                    provider="fake",
+                    model="gpt-5-mini",
+                    usage=usage,
+                )
+
+            if request.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+                scene_id = str(data["scene_id"])
+                blocks = data["blocks"]
+                unit_ids = tuple(str(b["source_unit_id"]) for b in blocks)
+                b0 = blocks[0]
+                bid, text = str(b0["block_id"]), str(b0["text"])
+                if "tabby cat" in text:
+                    ev = IllustrationCandidateEventV2DTO(
+                        "ev-cat",
+                        "Кошка на стене",
+                        "Кошка сидит на кирпичной стене.",
+                        "Первое появление кошки.",
+                        "reveal",
+                        TextEvidenceDTO(bid, text, "sat reading the map", 1),
+                        (TextEvidenceDTO(bid, text, "a tabby cat", 1),),
+                        (),
+                        bid,
+                    )
+                elif "tight dark bun" in text:
+                    ev = IllustrationCandidateEventV2DTO(
+                        "ev-hum1",
+                        "Строгая женщина на пороге",
+                        "Профессор стоит под фонарём.",
+                        "Первое появление в человеческом облике.",
+                        "arrival",
+                        TextEvidenceDTO(bid, text, "waited beneath the street lamp", 1),
+                        (TextEvidenceDTO(bid, text, "Professor McGonagall", 1),),
+                        (),
+                        bid,
+                    )
+                elif "heavy tartan cloak" in text:
+                    ev = IllustrationCandidateEventV2DTO(
+                        "ev-hum2",
+                        "Профессор в клетчатом плаще",
+                        "Профессор входит во двор в тяжёлом плаще.",
+                        "Смена одежды по тексту.",
+                        "arrival",
+                        TextEvidenceDTO(bid, text, "crossed the misty courtyard", 1),
+                        (TextEvidenceDTO(bid, text, "Professor McGonagall", 1),),
+                        (),
+                        bid,
+                    )
+                else:
+                    # Chapter 4: referring span does NOT match any extracted entity -> participant_unresolved!
+                    ev = IllustrationCandidateEventV2DTO(
+                        "ev-missing",
+                        "Незнакомец у ворот",
+                        "Незнакомец стучит в ворота.",
+                        "Проверка отказа при неизвестном участнике.",
+                        "mystery",
+                        TextEvidenceDTO(bid, text, "knocked on the iron gate", 1),
+                        (TextEvidenceDTO(bid, text, "A hooded stranger", 1),),
+                        (),
+                        bid,
+                    )
+                return LLMResponse(
+                    payload=IllustrationCandidatesV2Response(
+                        scene_id=scene_id,
+                        events=(ev,),
+                        zero_reason_ru=None,
+                        covered_source_unit_ids=unit_ids,
+                        complete=True,
+                    ),
+                    provider="fake",
+                    model="gpt-5-mini",
+                    usage=usage,
+                )
+
+            if request.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+                cid = str(data["candidates"][0]["candidate_id"])
+                return LLMResponse(
+                    payload=IllustrationSelectionResponse(
+                        selected_candidate_ids=(cid,),
+                        selection_reasons_ru=(
+                            IllustrationSelectionReasonDTO(cid, "Выразительный визуальный кадр."),
+                        ),
+                    ),
+                    provider="fake",
+                    model="gpt-5-mini",
+                    usage=usage,
+                )
+
+            if request.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
+                return LLMResponse(
+                    payload=IllustrationPromptV2Response(
+                        action_en="Subject 1 stands alert at the focal point of the scene",
+                        staging_en="Positioned slightly off-center beside the wall and lamp",
+                        setting_en="Quiet cobblestone street with stone archway behind",
+                        camera_en="Medium-wide eye-level frame",
+                        lighting_en="Crisp lantern light casting clean ink shadows",
+                    ),
+                    provider="fake",
+                    model="gpt-5-mini",
+                    usage=usage,
+                )
+
+            raise AssertionError(f"unexpected kind: {request.kind}")
+
+    fake_epub = tmp_path / "anchors.epub"
+    fake_epub.write_bytes(b"PK\x03\x04anchors-epub")
+    fake_llm = _AnchorE2EFakeLLM()
+    app = build_application(
+        settings=AppSettings(
+            storage=StorageSettings(data_root=str(tmp_path / "data")),
+            llm=LLMSettings(api_key="k", model="gpt-5-mini", staged_analysis=True, max_attempts=1),
+        ),
+        llm_client=fake_llm,
+        content_plan_profile="content-plan-v3",
+    )
+    try:
+        book_id = "book-v2-e2e"
+        chapters = (
+            (
+                f"{book_id}-ch1",
+                "Chapter 1: The Cat",
+                0,
+                "On the garden wall, a tabby cat with square markings around its eyes sat reading the map.",
+            ),
+            (
+                f"{book_id}-ch2",
+                "Chapter 2: The Woman",
+                1,
+                "Professor McGonagall, a severe woman with hair in a tight dark bun, waited beneath the street lamp.",
+            ),
+            (
+                f"{book_id}-ch3",
+                "Chapter 3: The Cloak",
+                2,
+                "Wearing a heavy tartan cloak, Professor McGonagall crossed the misty courtyard.",
+            ),
+            (
+                f"{book_id}-ch4",
+                "Chapter 4: The Stranger",
+                3,
+                "A hooded stranger knocked on the iron gate at midnight.",
+            ),
+        )
+        sections = tuple(
+            DocumentSection(
+                id=sid,
+                document_id=book_id,
+                title=title,
+                order=order,
+                source_resource_path=f"Text/ch{order + 1}.xhtml",
+                blocks=(
+                    DocumentBlock(
+                        id=f"{book_id}:b{order}",
+                        section_id=sid,
+                        type=BlockType.PARAGRAPH,
+                        order=0,
+                        text=text,
+                        source_reference=SourceReference(f"Text/ch{order + 1}.xhtml", "p[0]"),
+                        support_status=SupportStatus.SUPPORTED,
+                    ),
+                ),
+            )
+            for sid, title, order, text in chapters
+        )
+        doc = CanonicalDocument(
+            id=book_id,
+            metadata=BookMetadata(title="Anchors E2E Novel"),
+            source_language="en",
+            target_language="ru",
+            sections=sections,
+        )
+        book = BookRecord(
+            id=book_id,
+            metadata=doc.metadata,
+            source_language="en",
+            target_language="ru",
+            status=BookStatus.IMPORTED,
+            source_epub_path=str(fake_epub),
+            created_at=datetime(2026, 12, 27, tzinfo=UTC),
+        )
+        with app.unit_of_work.transaction() as tx:
+            tx.books.add(book)
+            tx.documents.save(doc)
+            app.book_conditions.create(tx, book, app.runtime_settings.revision)
+
+        asyncio.run(app.analysis.start(book_id))
+        asyncio.run(drain_tasks(app))
+
+        app.illustrations.save_settings(
+            book_id,
+            expected_revision=0,
+            settings=IllustrationSettings(
+                enabled=True,
+                max_per_chapter=2,
+                model_reference="gpt-5-mini",
+                model_prompts="gpt-5-mini",
+            ),
+        )
+        prep = asyncio.run(app.illustrations.prepare(book_id, expected_revision=1))
+        gen_id = prep.active_generation_id
+        assert gen_id is not None
+        asyncio.run(drain_tasks(app))
+
+        # 1. Verify wire request budget G-006 on every sent request.
+        assert fake_llm.requests
+        assert fake_llm.max_input_bytes <= 24576
+
+        # 2. Verify registry cards (AC-001, AC-002, AC-007, AC-008/009 provenance).
+        reg = app.illustrations.get_registry(
+            book_id, generation_id=gen_id, kind=IllustrationRegistryKind.DESIGN
+        )
+        assert len(reg.items) == 2
+        cards_by_family = {str(item.details["family"]): item for item in reg.items}
+        cat_card = cards_by_family["nonhuman"]
+        human_card = cards_by_family["human"]
+        assert cat_card.form_key != human_card.form_key
+        assert cat_card.visual_anchor_en is not None
+        assert human_card.visual_anchor_en is not None
+        assert "McGonagall" not in cat_card.visual_anchor_en
+        assert "McGonagall" not in human_card.visual_anchor_en
+        assert "robe" not in cat_card.visual_anchor_en.casefold()
+        assert "bun" not in cat_card.visual_anchor_en.casefold()
+        assert any(p.origin == "source_fact" and p.sources for p in human_card.parts)
+        assert any(p.origin == "design_assumption" and p.assumption_ru for p in human_card.parts)
+        assert any(src.source_block_id == f"{book_id}:b1" for p in human_card.parts for src in p.sources)
+
+        # 3. Verify chapter prompts & resolved appearances (AC-003, AC-004, AC-005, AC-007).
+        ch1 = app.illustrations.get(book_id, section_id=f"{book_id}-ch1").selected_chapter
+        ch2 = app.illustrations.get(book_id, section_id=f"{book_id}-ch2").selected_chapter
+        ch3 = app.illustrations.get(book_id, section_id=f"{book_id}-ch3").selected_chapter
+        ch4 = app.illustrations.get(book_id, section_id=f"{book_id}-ch4").selected_chapter
+        assert ch1 is not None and ch1.state == "ready"
+        assert ch2 is not None and ch2.state == "ready"
+        assert ch3 is not None and ch3.state == "ready"
+        assert ch4 is not None and ch4.state == "failed"
+        assert ch4.reason_code == IllustrationReasonCode.PARTICIPANT_UNRESOLVED.value
+
+        cat_moment = ch1.moments[0]
+        hum_before = ch2.moments[0]
+        hum_after = ch3.moments[0]
+        # AC-007: cat prompt has cat traits only, never human bun/robe.
+        assert "square markings around eyes" in cat_moment.prompt_en
+        assert "striped tabby coat" in cat_moment.prompt_en
+        assert "tight dark bun" not in cat_moment.prompt_en
+        assert "plain dark wool robe" not in cat_moment.prompt_en
+        assert cat_moment.character_descriptions[0].form_key == cat_card.form_key
+
+        # AC-003 & AC-005: human prompt 1 includes verbatim fact + assumption; prompt 2 repeats unchanged
+        # fact verbatim while applicable cloak fact overrides the incompatible robe assumption (AC-004)!
+        assert "hair drawn into a tight dark bun" in hum_before.prompt_en
+        assert "plain dark wool robe" in hum_before.prompt_en
+        assert "hair drawn into a tight dark bun" in hum_after.prompt_en
+        assert "heavy tartan travelling cloak" in hum_after.prompt_en
+        assert "plain dark wool robe" not in hum_after.prompt_en
+        hum_after_char = hum_after.character_descriptions[0]
+        assert hum_after_char.form_key == human_card.form_key
+        assert hum_after_char.visual_anchor_en == hum_after_char.description_en
+        assert all(p.origin == "source_fact" and p.sources for p in hum_after_char.parts)
+        assert all(p.origin != "design_assumption" for p in hum_after_char.parts)
+
+        # 4. Verify ordinary book overview & EPUB export remain unaffected by failed ch4 illustration.
+        ov = book_overview(app.unit_of_work, book_id)
+        assert ov.progress.failures == ()
+        assert ov.progress.pending_tasks == 0
+    finally:
+        asyncio.run(app.aclose())

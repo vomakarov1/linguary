@@ -48,6 +48,8 @@ from linguary.application.illustration_source import (
 from linguary.application.illustration_validation import (
     ChapterIllustrationPlan,
     IllustrationAppearance,
+    IllustrationAppearancePart,
+    IllustrationVisualPartSource,
     ValidatedMoment,
     compose_monochrome_prompt,
     dedupe_texts,
@@ -440,11 +442,33 @@ def _resolve_anchored_appearance(
         )
     name = _display_name_at_position(entity, position)
     name_ru = _display_name_ru_at_position(entity, position, name)
+    parts = tuple(
+        IllustrationAppearancePart(
+            slots=part.slots,
+            description_en=part.description_en,
+            origin=part.origin,
+            fact_ids=part.fact_ids,
+            assumption_ru=part.assumption_ru,
+            sources=tuple(
+                IllustrationVisualPartSource.from_dict({"fact_id": fid, **fact})
+                if (fact := registry.get(fid)) is not None
+                else IllustrationVisualPartSource(fact_id=fid)
+                for fid in part.fact_ids
+            ),
+        )
+        for part in resolved.parts
+    )
     return IllustrationAppearance(
-        entity_id, name_ru, name_ru, description,
+        entity_id,
+        name_ru,
+        name_ru,
+        description,
         tuple(dict.fromkeys(fid for part in resolved.parts for fid in part.fact_ids)),
         dedupe_texts(part.assumption_ru for part in resolved.parts if part.assumption_ru),
         entity["participant_name"],
+        form_key=resolved.form_key,
+        visual_anchor_en=description,
+        parts=parts,
     )
 
 
