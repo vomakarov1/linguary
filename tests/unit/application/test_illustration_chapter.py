@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -33,14 +34,10 @@ from linguary.application.illustration_chapter import (
     resolve_moments_with_shortlist_fallback,
 )
 from linguary.application.illustration_dto import (
-    IllustrationCandidateEventDTO,
     IllustrationCandidateEventV2DTO,
-    IllustrationCandidatesResponse,
     IllustrationCandidatesV2Response,
-    IllustrationFactScopeResponse,
     IllustrationPromptResponse,
     IllustrationPromptV2Response,
-    IllustrationQuoteAnchorDTO,
     IllustrationSelectionReasonDTO,
     IllustrationSelectionResponse,
     TextEvidenceDTO,
@@ -92,11 +89,14 @@ from linguary.domain import (
 )
 from linguary.domain.book_conditions import BookConditions
 from linguary.domain.content_plan import SourceAnchor, canonical_sha
+from linguary.domain.illustration_appearance import VISUAL_SLOT_ORDER
 from linguary.domain.illustrations import (
     ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
+    LEGACY_ILLUSTRATION_POLICY_VERSION,
     TIMELESS_POSITION_KEY,
     IllustrationGenerationState,
     IllustrationPolicy,
+    IllustrationReasonCode,
     IllustrationRegistryKind,
     IllustrationScopeStage,
     IllustrationScopeState,
@@ -471,438 +471,342 @@ def _fact_item(
     )
 
 
-async def test_later_scar_not_in_early_prompt(tmp_path: Path) -> None:
-    seen_fact_ids_in_ch0: list[str] = []
+def _anchored_character_items(
+    entity: RegistryItem,
+    sections_spec: list[tuple[str, str, int, list[tuple[str, str]]]],
+    *,
+    evidence_names: tuple[str, ...] | None = None,
+    appearance_en: str = "Plain silhouette",
+) -> tuple[RegistryItem, RegistryItem]:
+    names = evidence_names or (entity.raw_payload()["canonical_name"],)
+    occurrences = []
+    position_keys = []
+    for _, _, section_order, blocks in sections_spec:
+        for block_order, (block_id, text) in enumerate(blocks):
+            for name in names:
+                for match in re.finditer(rf"(?<!\w){re.escape(name)}(?!\w)", text):
+                    start, end = match.span()
+                    occurrences.append({
+                        "occurrence_key": canonical_sha((block_id, start, end, "person")),
+                        "block_id": block_id, "char_start": start, "char_end": end,
+                    })
+                    position_keys.append(format_position_key(section_order, block_order, end))
+    cutoff = min(position_keys)
+    form = {
+        "form_key": "human", "family": "human", "age_band": "adult",
+        "known_at_position_key": cutoff,
+    }
+    entity_payload = {
+        **entity.raw_payload(), "schema_version": 2, "occurrences": occurrences,
+        "mention_count": len(occurrences), "forms": [form],
+    }
+    card_payload = {
+        "schema_version": 2, "entity_id": entity.item_key,
+        "form_key": form["form_key"], "family": form["family"], "age_band": form["age_band"],
+        "design_cutoff_position_key": cutoff, "visual_anchor_en": appearance_en,
+        "parts": [{
+            "slots": ["silhouette"], "description_en": appearance_en,
+            "origin": "design_assumption", "fact_ids": [],
+            "assumption_ru": "Нейтральное допущение",
+        }],
+    }
+    return (
+        replace(entity, payload=entity_payload, payload_sha256=canonical_sha(entity_payload)),
+        RegistryItem(
+            generation_id=entity.generation_id, kind=IllustrationRegistryKind.DESIGN,
+            item_key=f"card:{entity.item_key}:human", entity_id=entity.item_key,
+            position_key=cutoff, is_back_applicable=False,
+            payload_sha256=canonical_sha(card_payload), payload=card_payload,
+        ),
+    )
 
-    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+
+def _anchored_fact_item(item: RegistryItem, slot: str, *, operation: str = "set") -> RegistryItem:
+    payload = {
+        **item.raw_payload(), "schema_version": 2, "slots": [slot], "operation": operation,
+        "known_at_position_key": item.position_key, "form_key": "human",
+    }
+    return replace(item, payload=payload, payload_sha256=canonical_sha(payload))
+
+def _fact_test_candidate(
+    data: dict[str, Any],
+    action: TextEvidenceDTO,
+    participant: TextEvidenceDTO,
+) -> IllustrationCandidatesV2Response:
+    return IllustrationCandidatesV2Response(
+        scene_id=data["scene_id"],
+        events=(
+            IllustrationCandidateEventV2DTO(
+                event_id="ev-1",
+                title_ru="Ключевой кадр",
+                event_ru="Героиня появляется в кадре.",
+                significance_ru="Важная сцена",
+                event_kind="action",
+                action=action,
+                participants=(participant,),
+                location_names=(),
+                insert_after_block_id=None,
+            ),
+        ),
+        zero_reason_ru=None,
+        covered_source_unit_ids=tuple(block["source_unit_id"] for block in data["blocks"]),
+        complete=True,
+    )
+
+
+def _fact_test_handler(
+    action: str,
+    *,
+    action_block: int = 0,
+    participant_block: int = 0,
+) -> Any:
+    def reply(req: LLMRequest[Any], _n: int) -> Any:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
-                scene_id=data["scene_id"],
-                events=(
-                    IllustrationCandidateEventDTO(
-                        event_id="ev-1",
-                        title_ru="Вход в зал",
-                        event_ru="Алиса входит в тихий зал.",
-                        significance_ru="Ключевая встреча",
-                        event_kind="arrival",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(block_id=blk["block_id"], quote="Alice entered"),
-                        ),
-                        participant_names=("Alice",),
-                    ),
-                ),
-                covered_source_unit_ids=(blk["source_unit_id"],),
-                complete=True,
+            assert req.contract_version == 2
+            act = data["blocks"][action_block]
+            actor = data["blocks"][participant_block]
+            return _fact_test_candidate(
+                data,
+                TextEvidenceDTO(act["block_id"], act["text"], action, 1),
+                TextEvidenceDTO(actor["block_id"], actor["text"], "Alice", 1),
             )
         if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
             cid = data["candidates"][0]["candidate_id"]
             return IllustrationSelectionResponse(
                 selected_candidate_ids=(cid,),
-                selection_reasons_ru=(
-                    IllustrationSelectionReasonDTO(candidate_id=cid, reason_ru="Начало главы"),
-                ),
+                selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Ключевой кадр"),),
             )
-        if req.kind is LLMResponseKind.ILLUSTRATION_FACT_SCOPE:
-            fids = [f["fact_id"] for f in data["facts"]]
-            if data["event_position_key"].startswith("000000:"):
-                seen_fact_ids_in_ch0.extend(fids)
-            return IllustrationFactScopeResponse(
-                event_id=data["event_id"],
-                applicable_fact_ids=tuple(fids),
-                excluded_fact_ids=(),
-                compact_description_ru=", ".join(f["description_ru"] for f in data["facts"]),
-                compact_description_en=", ".join(f["description_en"] for f in data["facts"]),
-                assumptions_ru=(),
-                complete=True,
-            )
-        if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
-            return IllustrationPromptResponse(
-                moment_id=data["moment_id"],
-                scene_composition_en="Alice stands at the tall doorway holding a lantern.",
-                used_fact_ids=tuple(data["allowed_fact_ids"]),
-                used_design_keys=tuple(data["allowed_design_keys"]),
-                assumptions_ru=(),
-            )
-        raise AssertionError(req.kind)
+        assert req.kind is LLMResponseKind.ILLUSTRATION_PROMPT
+        assert req.contract_version == 2
+        return IllustrationPromptV2Response(
+            "Subject 1 pauses", "Centered in the frame", "Indoors", "Medium shot", "Soft shadows",
+        )
 
+    return reply
+
+
+def _fact_test_moment(harness: _Harness, section_id: str) -> dict[str, Any]:
+    with harness.uow.read_transaction() as tx:
+        scope, = tx.illustrations.list_scopes(
+            harness.generation_id, stage=IllustrationScopeStage.CHAPTER, section_id=section_id,
+        )
+        assert scope.state is IllustrationScopeState.ACCEPTED and scope.payload is not None
+        moment, = scope.payload["moments"]
+        return dict(moment)
+
+
+async def test_later_scar_not_in_early_prompt(tmp_path: Path) -> None:
+    sections = [
+        ("sec-0", "Chapter 1", 0, [("b-0", "Alice entered the quiet stone hall.")]),
+        ("sec-5", "Chapter 6", 5, [("b-5", "Alice entered the courtyard with a fresh scar.")]),
+    ]
     harness = _seed_book_with_registry(
         tmp_path,
-        sections_spec=[
-            ("sec-0", "Chapter 1", 0, [("b-0", "Alice entered the quiet stone hall.")]),
-            ("sec-5", "Chapter 6", 5, [("b-5", "Alice entered the courtyard with a fresh scar.")]),
-        ],
+        sections_spec=sections,
         registry_items_spec=[
-            _entity_item("ent-alice", "Alice"),
-            _fact_item(
-                "f-early-cloak",
-                "ent-alice",
-                section_order=0,
-                temporal_scope="episodic",
-                desc_ru="В сером дорожном плаще",
-                desc_en="Wearing a grey travelling cloak",
+            *_anchored_character_items(_entity_item("ent-alice", "Alice"), sections),
+            _anchored_fact_item(
+                _fact_item(
+                    "f-early-cloak", "ent-alice", section_order=0, temporal_scope="episodic",
+                    desc_ru="В тёмном дорожном плаще", desc_en="Dark travelling cloak",
+                ),
+                "upper",
             ),
-            _fact_item(
-                "f-later-scar",
-                "ent-alice",
-                section_order=5,
-                temporal_scope="state_change",
-                desc_ru="Со шрамом на левой щеке",
-                desc_en="With a jagged scar across her left cheek",
+            _anchored_fact_item(
+                _fact_item(
+                    "f-later-scar", "ent-alice", section_order=5,
+                    desc_ru="Со шрамом на левой щеке", desc_en="Jagged scar on the left cheek",
+                ),
+                "mark",
             ),
         ],
-        handler=_handler,
+        handler=_fact_test_handler("Alice entered"),
     )
     await _drain_chapter_tasks(harness)
 
-    assert seen_fact_ids_in_ch0 == ["f-early-cloak"]
-    with harness.uow.transaction() as tx:
-        ch0 = tx.illustrations.list_scopes(
-            harness.generation_id, stage=IllustrationScopeStage.CHAPTER, section_id="sec-0"
-        )[0]
-        assert ch0.state is IllustrationScopeState.ACCEPTED
-        assert ch0.payload is not None
-        prompt_en = ch0.payload["moments"][0]["prompt_en"]
-        assert "grey travelling cloak" in prompt_en
-        assert "scar" not in prompt_en.casefold()
+    early = _fact_test_moment(harness, "sec-0")
+    assert tuple(early["character_descriptions"][0]["fact_ids"]) == ("f-early-cloak",)
+    assert "Dark travelling cloak" in early["prompt_en"]
+    assert "scar" not in early["prompt_en"].casefold()
+    late = _fact_test_moment(harness, "sec-5")
+    assert tuple(late["character_descriptions"][0]["fact_ids"]) == ("f-later-scar",)
+    assert "Jagged scar" in late["prompt_en"]
 
 
 async def test_position_key_numeric_order_blocks_ch10_leak_into_ch2(tmp_path: Path) -> None:
-    # Chapter 2 (order=2) MUST NOT see Chapter 10 (order=10) state_change fact even though "10" < "2" lexically!
-    seen_in_ch2: list[str] = []
-
-    def _handler(req: LLMRequest[Any], _n: int) -> Any:
-        data = json.loads(req.input_text)
-        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
-                scene_id=data["scene_id"],
-                events=(
-                    IllustrationCandidateEventDTO(
-                        event_id="ev-1",
-                        title_ru="Встреча",
-                        event_ru="Алиса идёт по мосту.",
-                        significance_ru="Важная сцена",
-                        event_kind="journey",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(block_id=blk["block_id"], quote="Alice crossed"),
-                        ),
-                        participant_names=("Alice",),
-                    ),
-                ),
-                covered_source_unit_ids=(blk["source_unit_id"],),
-                complete=True,
-            )
-        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
-            cid = data["candidates"][0]["candidate_id"]
-            return IllustrationSelectionResponse(
-                selected_candidate_ids=(cid,),
-                selection_reasons_ru=(
-                    IllustrationSelectionReasonDTO(candidate_id=cid, reason_ru="Ключевая сцена"),
-                ),
-            )
-        if req.kind is LLMResponseKind.ILLUSTRATION_FACT_SCOPE:
-            fids = [f["fact_id"] for f in data["facts"]]
-            if data["event_position_key"].startswith("000002:"):
-                seen_in_ch2.extend(fids)
-            return IllustrationFactScopeResponse(
-                event_id=data["event_id"],
-                applicable_fact_ids=tuple(fids),
-                excluded_fact_ids=(),
-                compact_description_ru="Алиса",
-                compact_description_en=", ".join(f["description_en"] for f in data["facts"]),
-                complete=True,
-            )
-        if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
-            return IllustrationPromptResponse(
-                moment_id=data["moment_id"],
-                scene_composition_en="Alice crosses the narrow bridge.",
-                used_fact_ids=tuple(data["allowed_fact_ids"]),
-                used_design_keys=(),
-            )
-        raise AssertionError(req.kind)
-
+    sections = [
+        ("sec-2", "Chapter 2", 2, [("b-2", "Alice crossed the wooden footbridge.")]),
+        ("sec-10", "Chapter 10", 10, [("b-10", "Alice crossed the iron bridge wearing armor.")]),
+    ]
     harness = _seed_book_with_registry(
         tmp_path,
-        sections_spec=[
-            ("sec-2", "Chapter 2", 2, [("b-2", "Alice crossed the wooden footbridge.")]),
-            ("sec-10", "Chapter 10", 10, [("b-10", "Alice crossed the iron bridge wearing armor.")]),
-        ],
+        sections_spec=sections,
         registry_items_spec=[
-            _entity_item("ent-alice", "Alice"),
-            _fact_item("f-ch2", "ent-alice", section_order=2, desc_ru="В шерстяной шали", desc_en="In a wool shawl"),
-            _fact_item("f-ch10", "ent-alice", section_order=10, desc_ru="В стальных доспехах", desc_en="In steel plate armor"),
+            *_anchored_character_items(_entity_item("ent-alice", "Alice"), sections),
+            _anchored_fact_item(
+                _fact_item(
+                    "f-ch2", "ent-alice", section_order=2,
+                    desc_ru="В шерстяной шали", desc_en="Wool shawl",
+                ),
+                "upper",
+            ),
+            _anchored_fact_item(
+                _fact_item(
+                    "f-ch10", "ent-alice", section_order=10,
+                    desc_ru="В стальных доспехах", desc_en="Steel plate armor",
+                ),
+                "upper",
+            ),
         ],
-        handler=_handler,
+        handler=_fact_test_handler("Alice crossed"),
     )
     await _drain_chapter_tasks(harness)
 
-    assert seen_in_ch2 == ["f-ch2"]
-    assert "f-ch10" not in seen_in_ch2
+    early = _fact_test_moment(harness, "sec-2")
+    assert tuple(early["character_descriptions"][0]["fact_ids"]) == ("f-ch2",)
+    assert "Steel plate armor" not in early["prompt_en"]
+    late = _fact_test_moment(harness, "sec-10")
+    assert tuple(late["character_descriptions"][0]["fact_ids"]) == ("f-ch10",)
 
 
-async def test_multi_anchor_event_uses_max_position_key(tmp_path: Path) -> None:
-    # Event has anchors in block 0 and block 2 -> event_position_key MUST be block 2's key,
-    # so a fact appearing in block 1 (between anchors) IS visible!
-    seen_facts: list[str] = []
-
-    def _handler(req: LLMRequest[Any], _n: int) -> Any:
-        data = json.loads(req.input_text)
-        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            return IllustrationCandidatesResponse(
-                scene_id=data["scene_id"],
-                events=(
-                    IllustrationCandidateEventDTO(
-                        event_id="ev-multi",
-                        title_ru="Переодевание и выход",
-                        event_ru="Алиса надевает плащ и выходит во двор.",
-                        significance_ru="Ключевой переход",
-                        event_kind="action",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(block_id="b-0", quote="Alice grabbed"),
-                            IllustrationQuoteAnchorDTO(block_id="b-2", quote="stepped outside"),
-                        ),
-                        participant_names=("Alice",),
-                    ),
-                ),
-                covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]),
-                complete=True,
-            )
-        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
-            cid = data["candidates"][0]["candidate_id"]
-            return IllustrationSelectionResponse(
-                selected_candidate_ids=(cid,),
-                selection_reasons_ru=(
-                    IllustrationSelectionReasonDTO(candidate_id=cid, reason_ru="Яркий момент"),
-                ),
-            )
-        if req.kind is LLMResponseKind.ILLUSTRATION_FACT_SCOPE:
-            seen_facts.extend(f["fact_id"] for f in data["facts"])
-            return IllustrationFactScopeResponse(
-                event_id=data["event_id"],
-                applicable_fact_ids=tuple(f["fact_id"] for f in data["facts"]),
-                excluded_fact_ids=(),
-                compact_description_ru="В тёмном плаще",
-                compact_description_en="Wearing a dark cloak",
-                complete=True,
-            )
-        if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
-            return IllustrationPromptResponse(
-                moment_id=data["moment_id"],
-                scene_composition_en="Alice steps outside into the rain.",
-                used_fact_ids=tuple(data["allowed_fact_ids"]),
-                used_design_keys=(),
-            )
-        raise AssertionError(req.kind)
-
-    harness = _seed_book_with_registry(
-        tmp_path,
-        sections_spec=[
-            (
-                "sec-0",
-                "Chapter 1",
-                0,
-                [
-                    ("b-0", "Alice grabbed her lantern from the hook."),
-                    ("b-1", "She fastened a heavy dark cloak over her shoulders."),
-                    ("b-2", "Then she stepped outside into the storm."),
-                ],
-            )
-        ],
-        registry_items_spec=[
-            _entity_item("ent-alice", "Alice"),
-            _fact_item("f-b1-cloak", "ent-alice", section_order=0, block_order=1, desc_ru="Тёмный плащ", desc_en="Heavy dark cloak"),
-        ],
-        handler=_handler,
-    )
-    await _drain_chapter_tasks(harness)
-    assert seen_facts == ["f-b1-cloak"]
-
-
-async def test_contradictory_facts_preserved_separately(tmp_path: Path) -> None:
-    def _handler(req: LLMRequest[Any], _n: int) -> Any:
-        data = json.loads(req.input_text)
-        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
-                scene_id=data["scene_id"],
-                events=(
-                    IllustrationCandidateEventDTO(
-                        event_id="ev-1",
-                        title_ru="Портрет у окна",
-                        event_ru="Алиса смотрит в окно.",
-                        significance_ru="Крупный план",
-                        event_kind="portrait",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(
-                                block_id=blk["block_id"], quote="gazed out the narrow window"
-                            ),
-                        ),
-                        participant_names=("Alice",),
-                    ),
-                ),
-                covered_source_unit_ids=(blk["source_unit_id"],),
-                complete=True,
-            )
-        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
-            cid = data["candidates"][0]["candidate_id"]
-            return IllustrationSelectionResponse(
-                selected_candidate_ids=(cid,),
-                selection_reasons_ru=(
-                    IllustrationSelectionReasonDTO(candidate_id=cid, reason_ru="Выразительный кадр"),
-                ),
-            )
-        if req.kind is LLMResponseKind.ILLUSTRATION_FACT_SCOPE:
-            fids = [f["fact_id"] for f in data["facts"]]
-            return IllustrationFactScopeResponse(
-                event_id=data["event_id"],
-                applicable_fact_ids=tuple(fids),
-                excluded_fact_ids=(),
-                compact_description_ru="Глаза описаны противоречиво (синие и серые)",
-                compact_description_en="Eyes described variously in source; render in neutral monochrome value",
-                assumptions_ru=("В тексте есть противоречие в цвете глаз; оба факта сохранены отдельно.",),
-                complete=True,
-            )
-        if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
-            return IllustrationPromptResponse(
-                moment_id=data["moment_id"],
-                scene_composition_en="Alice gazes out a tall window.",
-                used_fact_ids=tuple(data["allowed_fact_ids"]),
-                used_design_keys=(),
-            )
-        raise AssertionError(req.kind)
-
-    harness = _seed_book_with_registry(
-        tmp_path,
-        sections_spec=[("sec-0", "Chapter 1", 0, [("b-0", "Alice gazed out the narrow window.")])],
-        registry_items_spec=[
-            _entity_item("ent-alice", "Alice"),
-            _fact_item("f-blue", "ent-alice", section_order=0, char_start=0, temporal_scope="permanent", desc_ru="Синие глаза", desc_en="Blue eyes"),
-            _fact_item("f-grey", "ent-alice", section_order=0, char_start=1, temporal_scope="permanent", desc_ru="Серые глаза", desc_en="Grey eyes"),
-        ],
-        handler=_handler,
-    )
-    await _drain_chapter_tasks(harness)
-    with harness.uow.transaction() as tx:
-        ch = tx.illustrations.list_scopes(
-            harness.generation_id, stage=IllustrationScopeStage.CHAPTER, section_id="sec-0"
-        )[0]
-        assert ch.payload is not None
-        char = ch.payload["moments"][0]["character_descriptions"][0]
-        assert set(char["fact_ids"]) == {"f-blue", "f-grey"}
-        assert any("противоречие" in a for a in ch.payload["moments"][0]["assumptions_ru"])
-
-
-async def test_backward_propagation_fetched_via_query_registry_items_and_requires_invariance_no_spoiler(
+async def test_action_evidence_end_includes_facts_after_earlier_participant_evidence(
     tmp_path: Path,
 ) -> None:
-    seen_prompt_fact_ids: list[str] = []
-    fact_scope_calls = 0
-
-    def _handler(req: LLMRequest[Any], _n: int) -> Any:
-        nonlocal fact_scope_calls
-        data = json.loads(req.input_text)
-        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
-                scene_id=data["scene_id"],
-                events=(
-                    IllustrationCandidateEventDTO(
-                        event_id="ev-1",
-                        title_ru="У камина",
-                        event_ru="Алиса сидит у камина.",
-                        significance_ru="Знакомство с героиней",
-                        event_kind="character",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(block_id=blk["block_id"], quote="Alice sat"),
-                        ),
-                        participant_names=("Alice",),
-                    ),
-                ),
-                covered_source_unit_ids=(blk["source_unit_id"],),
-                complete=True,
-            )
-        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
-            cid = data["candidates"][0]["candidate_id"]
-            return IllustrationSelectionResponse(
-                selected_candidate_ids=(cid,),
-                selection_reasons_ru=(
-                    IllustrationSelectionReasonDTO(candidate_id=cid, reason_ru="Важный портрет"),
-                ),
-            )
-        if req.kind is LLMResponseKind.ILLUSTRATION_FACT_SCOPE:
-            fact_scope_calls += 1
-            return IllustrationFactScopeResponse(
-                event_id=data["event_id"],
-                applicable_fact_ids=tuple(f["fact_id"] for f in data["facts"]),
-                excluded_fact_ids=(),
-                compact_description_ru="Высокая, с прямыми волосами",
-                compact_description_en="Tall with straight dark hair",
-                complete=True,
-            )
-        if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
-            seen_prompt_fact_ids.extend(data["allowed_fact_ids"])
-            return IllustrationPromptResponse(
-                moment_id=data["moment_id"],
-                scene_composition_en="Alice sits beside the fireplace.",
-                used_fact_ids=tuple(data["allowed_fact_ids"]),
-                used_design_keys=(),
-            )
-        raise AssertionError(req.kind)
-
+    sections = [
+        (
+            "sec-0", "Chapter 1", 0,
+            [
+                ("b-0", "Alice grabbed her lantern from the hook."),
+                ("b-1", "She fastened a heavy dark cloak over her shoulders."),
+                ("b-2", "Then she stepped outside into the storm. She got a scar."),
+            ],
+        )
+    ]
     harness = _seed_book_with_registry(
         tmp_path,
-        sections_spec=[("sec-0", "Chapter 1", 0, [("b-0", "Alice sat quietly near the hearth.")])],
+        sections_spec=sections,
         registry_items_spec=[
-            _entity_item("ent-alice", "Alice"),
-            # Permanent + back_applicable + NOT spoiler -> INCLUDED in ch0 via deterministic fast-path!
-            _fact_item(
-                "f-perm-ok",
-                "ent-alice",
-                section_order=7,
-                temporal_scope="permanent",
-                back_applicable=True,
-                reveals_future_spoiler=False,
-                desc_ru="Высокого роста",
-                desc_en="Tall stature",
+            *_anchored_character_items(_entity_item("ent-alice", "Alice"), sections),
+            _anchored_fact_item(
+                _fact_item(
+                    "f-b1-cloak", "ent-alice", section_order=0, block_order=1,
+                    desc_ru="Тёмный плащ", desc_en="Heavy dark cloak",
+                ),
+                "upper",
             ),
-            # Permanent + back_applicable + SPOILER -> BLOCKED!
-            _fact_item(
-                "f-perm-spoiler",
-                "ent-alice",
-                section_order=8,
-                temporal_scope="permanent",
-                back_applicable=True,
-                reveals_future_spoiler=True,
-                desc_ru="Королевское родимое пятно-спойлер",
-                desc_en="Royal birthmark spoiler",
-            ),
-            # State change + back_applicable=True -> BLOCKED (not invariant)!
-            _fact_item(
-                "f-state-late",
-                "ent-alice",
-                section_order=6,
-                temporal_scope="state_change",
-                back_applicable=True,
-                reveals_future_spoiler=False,
-                desc_ru="Повязка на руке",
-                desc_en="Bandage on arm",
+            _anchored_fact_item(
+                _fact_item(
+                    "f-b2-scar", "ent-alice", section_order=0, block_order=2, char_start=53,
+                    desc_ru="Шрам", desc_en="Jagged scar",
+                ),
+                "mark",
             ),
         ],
-        handler=_handler,
+        handler=_fact_test_handler("stepped outside", action_block=2),
     )
     await _drain_chapter_tasks(harness)
-    assert fact_scope_calls == 0
-    assert seen_prompt_fact_ids == ["f-perm-ok"]
+
+    moment = _fact_test_moment(harness, "sec-0")
+    assert tuple(moment["character_descriptions"][0]["fact_ids"]) == ("f-b1-cloak",)
+    assert "Heavy dark cloak" in moment["prompt_en"]
+    assert "scar" not in moment["prompt_en"].casefold()
+    winner, = harness.chapter.selection.selected_moments(
+        harness.generation_id, "sec-0",
+    ).winners
+    assert winner.event_position_key == format_position_key(0, 2, len("Then she stepped outside"))
+    assert [anchor.block_id for anchor in winner.anchors] == ["b-2"]
+
+
+async def test_contradictory_facts_preserved_separately_and_latest_slot_resolved(
+    tmp_path: Path,
+) -> None:
+    sections = [("sec-0", "Chapter 1", 0, [("b-0", "Alice gazed out the narrow window.")])]
+    harness = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=sections,
+        registry_items_spec=[
+            *_anchored_character_items(_entity_item("ent-alice", "Alice"), sections),
+            _anchored_fact_item(
+                _fact_item(
+                    "f-narrow", "ent-alice", section_order=0, char_start=6,
+                    temporal_scope="permanent", desc_ru="Узкие глаза", desc_en="Narrow eyes",
+                ),
+                "face",
+            ),
+            _anchored_fact_item(
+                _fact_item(
+                    "f-round", "ent-alice", section_order=0, char_start=8,
+                    temporal_scope="permanent", desc_ru="Круглые глаза", desc_en="Round eyes",
+                ),
+                "face",
+            ),
+        ],
+        handler=_fact_test_handler("gazed out the narrow window"),
+    )
+    await _drain_chapter_tasks(harness)
+
     with harness.uow.read_transaction() as tx:
-        ch = tx.illustrations.list_scopes(
-            harness.generation_id, stage=IllustrationScopeStage.CHAPTER, section_id="sec-0"
-        )[0]
-        assert ch.payload is not None
-        assert list(ch.payload["moments"][0]["character_descriptions"][0]["fact_ids"]) == [
-            "f-perm-ok"
-        ]
+        facts, _ = tx.illustrations.query_registry_items(
+            harness.generation_id, kind=IllustrationRegistryKind.FACT, entity_id="ent-alice",
+        )
+        assert {item.item_key for item in facts} == {"f-narrow", "f-round"}
+    moment = _fact_test_moment(harness, "sec-0")
+    assert tuple(moment["character_descriptions"][0]["fact_ids"]) == ("f-round",)
+    assert "Round eyes" in moment["prompt_en"]
+    assert "Narrow eyes" not in moment["prompt_en"]
+
+
+async def test_backward_propagation_query_requires_invariance_and_no_spoiler(
+    tmp_path: Path,
+) -> None:
+    from linguary.application.illustration_chapter import _load_all_registry_items
+
+    sections = [("sec-0", "Chapter 1", 0, [("b-0", "Alice sat quietly near the hearth.")])]
+    harness = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=sections,
+        registry_items_spec=[
+            *_anchored_character_items(_entity_item("ent-alice", "Alice"), sections),
+            _anchored_fact_item(
+                _fact_item(
+                    "f-perm-ok", "ent-alice", section_order=7, temporal_scope="permanent",
+                    back_applicable=True, desc_ru="Высокого роста", desc_en="Tall stature",
+                ),
+                "silhouette",
+            ),
+            _anchored_fact_item(
+                _fact_item(
+                    "f-perm-spoiler", "ent-alice", section_order=8, temporal_scope="permanent",
+                    back_applicable=True, reveals_future_spoiler=True,
+                    desc_ru="Родимое пятно", desc_en="Royal birthmark",
+                ),
+                "mark",
+            ),
+            _anchored_fact_item(
+                _fact_item(
+                    "f-state-late", "ent-alice", section_order=6, temporal_scope="state_change",
+                    back_applicable=True, desc_ru="Повязка на руке", desc_en="Bandage on arm",
+                ),
+                "mark",
+            ),
+        ],
+        handler=_fact_test_handler("Alice sat"),
+    )
+
+    with harness.uow.read_transaction() as tx:
+        legacy_visible = _load_all_registry_items(
+            tx, harness.generation_id, kind=IllustrationRegistryKind.FACT, entity_id="ent-alice",
+            max_position_key=format_position_key(0, 0, len("Alice sat")),
+            include_back_applicable=True,
+        )
+        assert [item.item_key for item in legacy_visible] == ["f-perm-ok"]
+
+    await _drain_chapter_tasks(harness)
+    current = _fact_test_moment(harness, "sec-0")
+    assert tuple(current["character_descriptions"][0]["fact_ids"]) == ()
+    assert "Plain silhouette" in current["prompt_en"]
+    assert "Tall stature" not in current["prompt_en"]
 
 
 def test_ambiguous_identity_remains_separate() -> None:
@@ -1018,34 +922,29 @@ def test_foreign_anchor_and_block_alias_rejected(tmp_path: Path) -> None:
         )
 
 
-async def test_paginated_fact_scoping_chronological_folding_resolves_clothing_change_and_caps_32_ids(
+async def test_slot_resolution_folds_many_chronological_facts_and_clothing_change_without_fact_scope(
     tmp_path: Path,
 ) -> None:
-    fact_scope_pages_seen: list[tuple[int, bool, str]] = []
+    sections = [
+        (
+            "sec-0",
+            "Chapter 1",
+            0,
+            [
+                ("b-0", "Earlier notes about Alice and her wardrobe."),
+                ("b-1", "Alice entered the ballroom."),
+            ],
+        )
+    ]
 
     def _handler(req: LLMRequest[Any], _n: int) -> Any:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            target_blk = data["blocks"][-1]
-            return IllustrationCandidatesResponse(
-                scene_id=data["scene_id"],
-                events=(
-                    IllustrationCandidateEventDTO(
-                        event_id="ev-1",
-                        title_ru="Бал в замке",
-                        event_ru="Алиса входит в бальный зал.",
-                        significance_ru="Смена наряда",
-                        event_kind="entrance",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(
-                                block_id=target_blk["block_id"], quote="Alice entered"
-                            ),
-                        ),
-                        participant_names=("Alice",),
-                    ),
+            return _chapter_candidates_v2(
+                req,
+                _chapter_event_v2(
+                    data["blocks"][-1], action="Alice entered", participants=("Alice",)
                 ),
-                covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]),
-                complete=True,
             )
         if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
             cid = data["candidates"][0]["candidate_id"]
@@ -1055,86 +954,75 @@ async def test_paginated_fact_scoping_chronological_folding_resolves_clothing_ch
                     IllustrationSelectionReasonDTO(candidate_id=cid, reason_ru="Яркий выход"),
                 ),
             )
-        if req.kind is LLMResponseKind.ILLUSTRATION_FACT_SCOPE:
-            fact_scope_pages_seen.append(
-                (data["page_index"], data["is_consolidation"], data["running_summary_en"])
-            )
-            fids = [f["fact_id"] for f in data["facts"]]
-            if data["is_consolidation"]:
-                # Consolidate down to <=32 keeping latest velvet dress, excluding old travelling coat!
-                kept = [fid for fid in fids if fid != "f-000"][:30]
-                return IllustrationFactScopeResponse(
-                    event_id=data["event_id"],
-                    applicable_fact_ids=tuple(kept),
-                    excluded_fact_ids=("f-000",) if "f-000" in fids else (),
-                    compact_description_ru="В бархатном вечернем платье",
-                    compact_description_en="Wearing a dark velvet evening gown",
-                    complete=True,
-                )
-            return IllustrationFactScopeResponse(
-                event_id=data["event_id"],
-                applicable_fact_ids=tuple(fids[:20]),
-                excluded_fact_ids=(),
-                compact_description_ru=f"Сводка страницы {data['page_index']}",
-                compact_description_en=f"Running summary page {data['page_index']}",
-                complete=True,
-            )
         if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
-            return IllustrationPromptResponse(
-                moment_id=data["moment_id"],
-                scene_composition_en="Alice enters the grand ballroom.",
-                used_fact_ids=tuple(data["allowed_fact_ids"]),
-                used_design_keys=(),
-            )
+            return _chapter_prompt_v2(req, "Subject 1 enters the grand ballroom.")
         raise AssertionError(req.kind)
 
-    # Create 40 large facts so they paginate across >=3 pages under standard 24576 B cap AND accumulate >32 IDs -> triggers consolidation!
-    many_facts = [_entity_item("ent-alice", "Alice")] + [
-        _fact_item(
-            f"f-{i:03d}",
-            "ent-alice",
-            section_order=0,
-            block_order=0,
-            char_start=i,
-            temporal_scope="episodic",
-            desc_ru=f"Деталь внешности {i}: " + ("подробное описание " * 30),
-            desc_en=f"Appearance detail {i}: " + ("detailed visual note " * 30),
-        )
-        for i in range(40)
+    # Seed 40 chronological facts across slots (>32) including an early travelling coat and a later evening gown.
+    other_slots = tuple(slot for slot in VISUAL_SLOT_ORDER if slot != "upper")
+    many_facts: list[RegistryItem] = [
+        *_anchored_character_items(_entity_item("ent-alice", "Alice"), sections),
+        _anchored_fact_item(
+            _fact_item(
+                "f-000",
+                "ent-alice",
+                section_order=0,
+                block_order=0,
+                char_start=0,
+                temporal_scope="permanent",
+                desc_ru="Дорожное пальто",
+                desc_en="Heavy travelling coat",
+            ),
+            "upper",
+        ),
+        *[
+            _anchored_fact_item(
+                _fact_item(
+                    f"f-{i:03d}",
+                    "ent-alice",
+                    section_order=0,
+                    block_order=0,
+                    char_start=i,
+                    temporal_scope="permanent",
+                    desc_ru=f"Деталь {i}",
+                    desc_en=f"Visual detail {i}",
+                ),
+                other_slots[(i - 1) % len(other_slots)],
+            )
+            for i in range(1, 39)
+        ],
+        _anchored_fact_item(
+            _fact_item(
+                "f-039",
+                "ent-alice",
+                section_order=0,
+                block_order=1,
+                char_start=0,
+                temporal_scope="state_change",
+                desc_ru="Тёмное бархатное платье",
+                desc_en="Dark velvet evening gown",
+            ),
+            "upper",
+        ),
     ]
 
     harness = _seed_book_with_registry(
         tmp_path,
-        sections_spec=[
-            (
-                "sec-0",
-                "Chapter 1",
-                0,
-                [
-                    ("b-0", "Earlier notes about Alice and her wardrobe."),
-                    ("b-1", "Alice entered the ballroom."),
-                ],
-            )
-        ],
+        sections_spec=sections,
         registry_items_spec=many_facts,
         handler=_handler,
         policy=IllustrationPolicy(),
     )
     await _drain_chapter_tasks(harness)
 
-    # Multiple chronological pages with non-empty running_summary passed forward + final consolidation!
-    assert len(fact_scope_pages_seen) >= 3
-    assert fact_scope_pages_seen[1][2].startswith("Running summary page 0")
-    assert any(is_consol for _, is_consol, _ in fact_scope_pages_seen)
-    with harness.uow.transaction() as tx:
-        ch = tx.illustrations.list_scopes(
-            harness.generation_id, stage=IllustrationScopeStage.CHAPTER, section_id="sec-0"
-        )[0]
-        assert ch.state is IllustrationScopeState.ACCEPTED and ch.payload is not None
-        char = ch.payload["moments"][0]["character_descriptions"][0]
-        assert len(char["fact_ids"]) <= 32
-        assert "f-000" not in char["fact_ids"]
-        assert "velvet evening gown" in ch.payload["moments"][0]["prompt_en"]
+    assert all(r.kind is not LLMResponseKind.ILLUSTRATION_FACT_SCOPE for r in harness.client.requests)
+    moment = _fact_test_moment(harness, "sec-0")
+    char = moment["character_descriptions"][0]
+    assert len(char["fact_ids"]) <= len(VISUAL_SLOT_ORDER) <= 32
+    assert "f-000" not in char["fact_ids"]
+    assert "f-039" in char["fact_ids"]
+    assert "Dark velvet evening gown" in moment["prompt_en"]
+    assert "Heavy travelling coat" not in moment["prompt_en"]
 
 
 def test_prompt_contains_actual_scoped_descriptions_and_monochrome_directive() -> None:
@@ -1280,20 +1168,45 @@ def test_fallback_to_shortlist_rechecks_diversity_and_reason_ru_or_zero_when_ide
     assert bound[1][0].reason_ru == "Ключевая находка главы"
 
 
+def _chapter_event_v2(
+    block: dict[str, Any],
+    *,
+    event_id: str = "ev-1",
+    action: str | None = None,
+    participants: tuple[str, ...] = (),
+) -> IllustrationCandidateEventV2DTO:
+    return IllustrationCandidateEventV2DTO(
+        event_id, "Действие", "Ключевой эпизод главы.", "Важное событие.", "action",
+        TextEvidenceDTO(block["block_id"], block["text"], action or block["text"].strip(), 1),
+        tuple(TextEvidenceDTO(block["block_id"], block["text"], name, 1) for name in participants),
+        (), block["block_id"],
+    )
+
+
+def _chapter_candidates_v2(
+    request: LLMRequest[Any], *events: IllustrationCandidateEventV2DTO,
+) -> IllustrationCandidatesV2Response:
+    assert request.contract_version == 2
+    data = json.loads(request.input_text)
+    return IllustrationCandidatesV2Response(
+        data["scene_id"], events, None if events else "Тихая описательная глава.",
+        tuple(block["source_unit_id"] for block in data["blocks"]), True,
+    )
+
+
+def _chapter_prompt_v2(request: LLMRequest[Any], action: str) -> IllustrationPromptV2Response:
+    assert request.contract_version == 2
+    return IllustrationPromptV2Response(
+        action, "Foreground", "Stone surroundings", "Wide view", "Soft shadows",
+    )
+
+
 async def test_analysis_pass_mirror_uses_book_conditions_id_under_fk_on_and_analyze_chapter_filters_pass_kind(
     tmp_path: Path,
 ) -> None:
     def _handler(req: LLMRequest[Any], _n: int) -> Any:
-        data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
-                scene_id=data["scene_id"],
-                events=(),
-                zero_reason_ru="Тихая описательная глава.",
-                covered_source_unit_ids=(blk["source_unit_id"],),
-                complete=True,
-            )
+            return _chapter_candidates_v2(req)
         raise AssertionError(req.kind)
 
     harness = _seed_book_with_registry(
@@ -1336,24 +1249,7 @@ async def test_limit_or_model_or_style_profile_change_only_rebuilds_prompt_parts
     def _handler(req: LLMRequest[Any], _n: int) -> Any:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
-                scene_id=data["scene_id"],
-                events=(
-                    IllustrationCandidateEventDTO(
-                        event_id="ev-1",
-                        title_ru="Выход",
-                        event_ru="Алиса выходит на крыльцо.",
-                        significance_ru="Ключевой шаг",
-                        event_kind="exit",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(block_id=blk["block_id"], quote="Alice stepped"),
-                        ),
-                    ),
-                ),
-                covered_source_unit_ids=(blk["source_unit_id"],),
-                complete=True,
-            )
+            return _chapter_candidates_v2(req, _chapter_event_v2(data["blocks"][0], action="Alice stepped"))
         if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
             cid = data["candidates"][0]["candidate_id"]
             return IllustrationSelectionResponse(
@@ -1363,12 +1259,7 @@ async def test_limit_or_model_or_style_profile_change_only_rebuilds_prompt_parts
                 ),
             )
         if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
-            return IllustrationPromptResponse(
-                moment_id=data["moment_id"],
-                scene_composition_en="Alice steps onto the stone porch.",
-                used_fact_ids=(),
-                used_design_keys=(),
-            )
+            return _chapter_prompt_v2(req, "A figure steps onto the stone porch.")
         raise AssertionError(req.kind)
 
     harness = _seed_book_with_registry(
@@ -1459,32 +1350,20 @@ def _design_item(
     )
 
 
-async def test_used_design_keys_controls_final_prompt_appearances_and_assumptions_both_branches(
+async def test_anchored_card_parts_override_by_source_facts_and_propagate_assumptions_both_branches(
     tmp_path: Path,
 ) -> None:
+    sections = [("sec-0", "Chapter 1", 0, [("b-0", "Alice met Bob in the quiet hallway.")])]
     prompt_inputs_seen: list[dict[str, Any]] = []
 
     def _handler(req: LLMRequest[Any], _n: int) -> Any:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
-                scene_id=data["scene_id"],
-                events=(
-                    IllustrationCandidateEventDTO(
-                        event_id="ev-1",
-                        title_ru="Встреча в коридоре",
-                        event_ru="Алиса и Боб разговаривают в коридоре.",
-                        significance_ru="Важная встреча",
-                        event_kind="meeting",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(block_id=blk["block_id"], quote="Alice met Bob"),
-                        ),
-                        participant_names=("Alice", "Bob"),
-                    ),
+            return _chapter_candidates_v2(
+                req,
+                _chapter_event_v2(
+                    data["blocks"][0], action="Alice met Bob", participants=("Alice", "Bob")
                 ),
-                covered_source_unit_ids=(blk["source_unit_id"],),
-                complete=True,
             )
         if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
             cid = data["candidates"][0]["candidate_id"]
@@ -1494,119 +1373,117 @@ async def test_used_design_keys_controls_final_prompt_appearances_and_assumption
                     IllustrationSelectionReasonDTO(candidate_id=cid, reason_ru="Ключевая встреча"),
                 ),
             )
-        if req.kind is LLMResponseKind.ILLUSTRATION_FACT_SCOPE:
-            assert data["style"] == "monochrome_ink"
-            return IllustrationFactScopeResponse(
-                event_id=data["event_id"],
-                applicable_fact_ids=tuple(f["fact_id"] for f in data["facts"]),
-                excluded_fact_ids=(),
-                compact_description_ru="В простом шерстяном плаще",
-                compact_description_en="In a plain wool cloak",
-                assumptions_ru=("Допущений нет.",),
-                complete=True,
-            )
         if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
             prompt_inputs_seen.append(data)
-            # Deliberately select ONLY palette_value for Alice (with facts) and hair for Bob (no facts),
-            # omitting Alice's `eyes` and Bob's `attire_default`!
-            return IllustrationPromptResponse(
-                moment_id=data["moment_id"],
-                scene_composition_en="Alice in a plain wool cloak speaks with Bob in the hallway.",
-                used_fact_ids=tuple(data["allowed_fact_ids"]),
-                used_design_keys=("ent-alice:palette_value", "ent-bob:hair"),
-                assumptions_ru=("Нет: указано в фактах.", "Нейтральный ракурс камеры"),
-            )
+            return _chapter_prompt_v2(req, "Subject 1 speaks with Subject 2 in the hallway.")
         raise AssertionError(req.kind)
+
+    alice_ent, alice_base_card = _anchored_character_items(
+        _entity_item("ent-alice", "Alice"), sections
+    )
+    alice_card_payload = {
+        **alice_base_card.raw_payload(),
+        "visual_anchor_en": "Slender ink-drawn silhouette, Heavy winter overcoat.",
+        "parts": [
+            {
+                "slots": ["silhouette"],
+                "description_en": "Slender ink-drawn silhouette",
+                "origin": "design_assumption",
+                "fact_ids": [],
+                "assumption_ru": "Контрастная монохромная подача",
+            },
+            {
+                "slots": ["upper"],
+                "description_en": "Heavy winter overcoat",
+                "origin": "design_assumption",
+                "fact_ids": [],
+                "assumption_ru": "Лишнее допущение про зимнее пальто",
+            },
+        ],
+    }
+    alice_card = replace(
+        alice_base_card,
+        payload=alice_card_payload,
+        payload_sha256=canonical_sha(alice_card_payload),
+    )
+
+    bob_ent, bob_base_card = _anchored_character_items(_entity_item("ent-bob", "Bob"), sections)
+    bob_card_payload = {
+        **bob_base_card.raw_payload(),
+        "visual_anchor_en": "Compact silhouette, Short neat hair.",
+        "parts": [
+            {
+                "slots": ["silhouette"],
+                "description_en": "Compact silhouette",
+                "origin": "design_assumption",
+                "fact_ids": [],
+                "assumption_ru": None,
+            },
+            {
+                "slots": ["hair"],
+                "description_en": "Short neat hair",
+                "origin": "design_assumption",
+                "fact_ids": [],
+                "assumption_ru": "Нейтральная стрижка Боба",
+            },
+        ],
+    }
+    bob_card = replace(
+        bob_base_card,
+        payload=bob_card_payload,
+        payload_sha256=canonical_sha(bob_card_payload),
+    )
 
     harness = _seed_book_with_registry(
         tmp_path,
-        sections_spec=[("sec-0", "Chapter 1", 0, [("b-0", "Alice met Bob in the quiet hallway.")])],
+        sections_spec=sections,
         registry_items_spec=[
-            _entity_item("ent-alice", "Alice"),
-            _entity_item("ent-bob", "Bob"),
-            _fact_item(
-                "f-alice-cloak",
-                "ent-alice",
-                section_order=0,
-                temporal_scope="episodic",
-                desc_ru="В шерстяном плаще",
-                desc_en="In a plain wool cloak",
-            ),
-            _design_item(
-                "ent-alice",
-                "palette_value",
-                desc_ru="Высококонтрастная штриховка тушью",
-                desc_en="High-contrast ink crosshatching",
-                assumption_ru="Контрастная монохромная подача",
-            ),
-            _design_item(
-                "ent-alice",
-                "eyes",
-                desc_ru="Закрытые спящие глаза",
-                desc_en="Closed sleeping eyes",
-                assumption_ru="Лишнее допущение про закрытые глаза",
-            ),
-            _design_item(
-                "ent-bob",
-                "hair",
-                desc_ru="Короткие аккуратные волосы",
-                desc_en="Short neat hair",
-                assumption_ru="Нейтральная стрижка Боба",
-            ),
-            _design_item(
-                "ent-bob",
-                "attire_default",
-                desc_ru="Тяжёлое зимнее пальто",
-                desc_en="Heavy winter overcoat",
-                assumption_ru="Лишнее допущение про зимнее пальто",
+            alice_ent,
+            alice_card,
+            bob_ent,
+            bob_card,
+            _anchored_fact_item(
+                _fact_item(
+                    "f-alice-cloak",
+                    "ent-alice",
+                    section_order=0,
+                    temporal_scope="episodic",
+                    desc_ru="В шерстяном плаще",
+                    desc_en="Plain wool cloak",
+                ),
+                "upper",
             ),
         ],
         handler=_handler,
     )
     await _drain_chapter_tasks(harness)
 
+    assert all(r.kind is not LLMResponseKind.ILLUSTRATION_FACT_SCOPE for r in harness.client.requests)
     assert len(prompt_inputs_seen) == 1
-    avail_keys = {t["key"] for t in prompt_inputs_seen[0]["available_design_traits"]}
-    assert avail_keys == {
-        "ent-alice:palette_value",
-        "ent-alice:eyes",
-        "ent-bob:hair",
-        "ent-bob:attire_default",
-    }
-    # Base characters sent to PROMPT must NOT pre-bake unused DESIGN traits.
-    alice_pre = next(c for c in prompt_inputs_seen[0]["characters"] if c["entity_id"] == "ent-alice")
-    assert "Closed sleeping eyes" not in alice_pre["description_en"]
-    bob_pre = next(c for c in prompt_inputs_seen[0]["characters"] if c["entity_id"] == "ent-bob")
-    assert "Heavy winter overcoat" not in bob_pre["description_en"]
+    assert "available_design_traits" not in prompt_inputs_seen[0]
+    assert prompt_inputs_seen[0]["participants"]["Subject 1"]["source_name"] == "Alice"
+    assert prompt_inputs_seen[0]["participants"]["Subject 2"]["source_name"] == "Bob"
 
-    with harness.uow.transaction() as tx:
-        ch = tx.illustrations.list_scopes(
-            harness.generation_id, stage=IllustrationScopeStage.CHAPTER, section_id="sec-0"
-        )[0]
-        assert ch.state is IllustrationScopeState.ACCEPTED and ch.payload is not None
-        moment = ch.payload["moments"][0]
-        prompt_en = moment["prompt_en"]
-        chars_by_id = {c["entity_id"]: c for c in moment["character_descriptions"]}
+    moment = _fact_test_moment(harness, "sec-0")
+    prompt_en = moment["prompt_en"]
+    chars_by_id = {c["entity_id"]: c for c in moment["character_descriptions"]}
 
-        # Selected design traits materialized; unused ones strictly excluded!
-        assert "High-contrast ink crosshatching" in chars_by_id["ent-alice"]["description_en"]
-        assert "Closed sleeping eyes" not in chars_by_id["ent-alice"]["description_en"]
-        assert "Closed sleeping eyes" not in prompt_en
+    # Alice's source fact overrides the conflicting `upper` design assumption; `silhouette` stays.
+    assert "Slender ink-drawn silhouette" in chars_by_id["ent-alice"]["description_en"]
+    assert "Plain wool cloak" in chars_by_id["ent-alice"]["description_en"]
+    assert "Heavy winter overcoat" not in chars_by_id["ent-alice"]["description_en"]
+    assert "Heavy winter overcoat" not in prompt_en
 
-        # Bob had no facts -> fallback "Bob" was replaced by selected `hair` trait, without `attire_default`!
-        assert chars_by_id["ent-bob"]["description_en"] == "Short neat hair"
-        assert "Heavy winter overcoat" not in chars_by_id["ent-bob"]["description_en"]
-        assert "Heavy winter overcoat" not in prompt_en
+    # Bob has no facts -> uses his grounded character card parts.
+    assert "Compact silhouette" in chars_by_id["ent-bob"]["description_en"]
+    assert "Short neat hair" in chars_by_id["ent-bob"]["description_en"]
+    assert "Short neat hair" in prompt_en
 
-        # Assumptions contain ONLY real assumptions from PROMPT + used_design_keys, no placeholders!
-        assumps = moment["assumptions_ru"]
-        assert "Контрастная монохромная подача" in assumps
-        assert "Нейтральная стрижка Боба" in assumps
-        assert "Нейтральный ракурс камеры" in assumps
-        assert all("Допущений нет" not in a for a in assumps)
-        assert all("Нет: указано" not in a for a in assumps)
-        assert all("закрытые глаза" not in a for a in assumps)
-        assert all("зимнее пальто" not in a for a in assumps)
+    # Assumptions contain only kept card assumptions; overridden `upper` assumption is excluded.
+    assumps = moment["assumptions_ru"]
+    assert "Контрастная монохромная подача" in assumps
+    assert "Нейтральная стрижка Боба" in assumps
+    assert all("зимнее пальто" not in a for a in assumps)
 
 
 def test_compose_monochrome_prompt_deduplicates_clauses_and_validate_moment_handles_partial_and_full_coverage(
@@ -1863,44 +1740,55 @@ def test_resolve_entity_name_prefers_canonical_over_alias_and_preserves_ambiguou
     assert st5 == "unmatched" and ent5 is None
 
 
-async def test_display_name_at_position_prevents_name_spoilers_in_fact_scope_and_appearances(
+async def test_display_name_at_position_prevents_name_spoilers_in_prompt_and_appearances(
     tmp_path: Path,
 ) -> None:
-    fact_scope_entity_names: list[tuple[str, str]] = []
+    sections = [
+        (
+            "sec-0",
+            "Chapter 1",
+            0,
+            [
+                ("b-0", "A tabby cat sat stiffly on the brick wall."),
+                ("b-1", "The street grew dark as lamps went out."),
+                ("b-2", "Professor McGonagall spoke sharply to the tall wizard."),
+            ],
+        )
+    ]
+    prompt_inputs_seen: list[dict[str, Any]] = []
 
     def _handler(req: LLMRequest[Any], _n: int) -> Any:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            return IllustrationCandidatesResponse(
-                scene_id=data["scene_id"],
-                events=(
-                    IllustrationCandidateEventDTO(
-                        event_id="ev-early",
-                        title_ru="Кошка на стене",
-                        event_ru="Полосатая кошка сидит на садовой стене.",
-                        significance_ru="Загадочное наблюдение",
-                        event_kind="observation",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(block_id="b-0", quote="A tabby cat sat"),
-                        ),
-                        participant_names=("tabby cat",),
-                    ),
-                    IllustrationCandidateEventDTO(
-                        event_id="ev-late",
-                        title_ru="Появление профессора",
-                        event_ru="Профессор Макгонагалл обращается к Дамблдору.",
-                        significance_ru="Раскрытие личности",
-                        event_kind="revelation",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(
-                                block_id="b-2", quote="Professor McGonagall spoke"
-                            ),
-                        ),
-                        participant_names=("Professor McGonagall",),
-                    ),
+            b0, _, b2 = data["blocks"]
+            return _chapter_candidates_v2(
+                req,
+                IllustrationCandidateEventV2DTO(
+                    event_id="ev-early",
+                    title_ru="Кошка на стене",
+                    event_ru="Полосатая кошка сидит на садовой стене.",
+                    significance_ru="Загадочное наблюдение",
+                    event_kind="observation",
+                    action=TextEvidenceDTO(b0["block_id"], b0["text"], "A tabby cat sat", 1),
+                    participants=(TextEvidenceDTO(b0["block_id"], b0["text"], "tabby cat", 1),),
+                    location_names=(),
+                    insert_after_block_id="b-0",
                 ),
-                covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]),
-                complete=True,
+                IllustrationCandidateEventV2DTO(
+                    event_id="ev-late",
+                    title_ru="Появление профессора",
+                    event_ru="Профессор Макгонагалл обращается к Дамблдору.",
+                    significance_ru="Раскрытие личности",
+                    event_kind="revelation",
+                    action=TextEvidenceDTO(
+                        b2["block_id"], b2["text"], "Professor McGonagall spoke", 1
+                    ),
+                    participants=(
+                        TextEvidenceDTO(b2["block_id"], b2["text"], "Professor McGonagall", 1),
+                    ),
+                    location_names=(),
+                    insert_after_block_id="b-2",
+                ),
             )
         if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
             cids = tuple(c["candidate_id"] for c in data["candidates"])
@@ -1911,28 +1799,18 @@ async def test_display_name_at_position_prevents_name_spoilers_in_fact_scope_and
                     for cid in cids
                 ),
             )
-        if req.kind is LLMResponseKind.ILLUSTRATION_FACT_SCOPE:
-            fact_scope_entity_names.append((data["event_position_key"], data["entity_name"]))
-            fids = tuple(f["fact_id"] for f in data["facts"])
-            return IllustrationFactScopeResponse(
-                event_id=data["event_id"],
-                applicable_fact_ids=fids,
-                excluded_fact_ids=(),
-                compact_description_ru="Стройный силуэт",
-                compact_description_en="Slender silhouette",
-                complete=True,
-            )
         if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
-            return IllustrationPromptResponse(
-                moment_id=data["moment_id"],
-                scene_composition_en="Monochrome scene on the quiet street.",
-                depicted_entity_ids=tuple(c["entity_id"] for c in data["characters"]),
-                used_fact_ids=tuple(data["allowed_fact_ids"]),
-                used_design_keys=(),
-            )
+            prompt_inputs_seen.append(data)
+            return _chapter_prompt_v2(req, "Subject 1 pauses on the quiet street.")
         raise AssertionError(req.kind)
 
+    cat_start = len("A ")
+    cat_end = cat_start + len("tabby cat")
+    prof_end = len("Professor McGonagall")
+    cat_pos = format_position_key(0, 0, cat_end)
+    prof_pos = format_position_key(0, 2, prof_end)
     mcgonagall_pay = {
+        "schema_version": 2,
         "entity_id": "ent-mc",
         "entity_kind": "person",
         "canonical_name": "Professor McGonagall",
@@ -1941,6 +1819,34 @@ async def test_display_name_at_position_prevents_name_spoilers_in_fact_scope_and
             "tabby cat": format_position_key(0, 0, 0),
             "Professor McGonagall": format_position_key(0, 2, 0),
         },
+        "occurrences": [
+            {
+                "occurrence_key": canonical_sha(("b-0", cat_start, cat_end, "person")),
+                "block_id": "b-0",
+                "char_start": cat_start,
+                "char_end": cat_end,
+            },
+            {
+                "occurrence_key": canonical_sha(("b-2", 0, prof_end, "person")),
+                "block_id": "b-2",
+                "char_start": 0,
+                "char_end": prof_end,
+            },
+        ],
+        "forms": [
+            {
+                "form_key": "cat",
+                "family": "nonhuman",
+                "age_band": None,
+                "known_at_position_key": cat_pos,
+            },
+            {
+                "form_key": "human",
+                "family": "human",
+                "age_band": "adult",
+                "known_at_position_key": prof_pos,
+            },
+        ],
         "section_orders": [0],
         "mention_count": 2,
         "first_position_key": format_position_key(0, 0, 0),
@@ -1955,41 +1861,100 @@ async def test_display_name_at_position_prevents_name_spoilers_in_fact_scope_and
         payload_sha256=canonical_sha(mcgonagall_pay),
         payload=mcgonagall_pay,
     )
+    cat_card_pay = {
+        "schema_version": 2,
+        "entity_id": "ent-mc",
+        "form_key": "cat",
+        "family": "nonhuman",
+        "age_band": None,
+        "design_cutoff_position_key": cat_pos,
+        "visual_anchor_en": "Slender tabby cat.",
+        "parts": [
+            {
+                "slots": ["silhouette"],
+                "description_en": "Slender tabby cat",
+                "origin": "design_assumption",
+                "fact_ids": [],
+                "assumption_ru": "Силуэт кошки",
+            }
+        ],
+    }
+    human_card_pay = {
+        "schema_version": 2,
+        "entity_id": "ent-mc",
+        "form_key": "human",
+        "family": "human",
+        "age_band": "adult",
+        "design_cutoff_position_key": prof_pos,
+        "visual_anchor_en": "Tall stern woman.",
+        "parts": [
+            {
+                "slots": ["silhouette"],
+                "description_en": "Tall stern woman",
+                "origin": "design_assumption",
+                "fact_ids": [],
+                "assumption_ru": "Силуэт женщины",
+            }
+        ],
+    }
+    cat_fact = _fact_item(
+        "f-cat",
+        "ent-mc",
+        section_order=0,
+        block_order=0,
+        temporal_scope="episodic",
+        desc_ru="Полосатая шерсть",
+        desc_en="Striped tabby fur",
+    )
+    cat_fact_payload = {
+        **cat_fact.raw_payload(),
+        "schema_version": 2,
+        "slots": ["surface"],
+        "operation": "set",
+        "known_at_position_key": cat_fact.position_key,
+        "form_key": "cat",
+    }
 
     harness = _seed_book_with_registry(
         tmp_path,
-        sections_spec=[
-            (
-                "sec-0",
-                "Chapter 1",
-                0,
-                [
-                    ("b-0", "A tabby cat sat stiffly on the brick wall."),
-                    ("b-1", "The street grew dark as lamps went out."),
-                    ("b-2", "Professor McGonagall spoke sharply to the tall wizard."),
-                ],
-            )
-        ],
+        sections_spec=sections,
         registry_items_spec=[
             mcgonagall_item,
-            _fact_item(
-                "f-cat",
-                "ent-mc",
-                section_order=0,
-                block_order=0,
-                temporal_scope="episodic",
-                desc_ru="Полосатая кошка",
-                desc_en="Tabby cat",
+            RegistryItem(
+                generation_id="placeholder",
+                kind=IllustrationRegistryKind.DESIGN,
+                item_key="card:ent-mc:cat",
+                entity_id="ent-mc",
+                position_key=cat_pos,
+                is_back_applicable=False,
+                payload_sha256=canonical_sha(cat_card_pay),
+                payload=cat_card_pay,
             ),
+            RegistryItem(
+                generation_id="placeholder",
+                kind=IllustrationRegistryKind.DESIGN,
+                item_key="card:ent-mc:human",
+                entity_id="ent-mc",
+                position_key=prof_pos,
+                is_back_applicable=False,
+                payload_sha256=canonical_sha(human_card_pay),
+                payload=human_card_pay,
+            ),
+            replace(cat_fact, payload=cat_fact_payload, payload_sha256=canonical_sha(cat_fact_payload)),
         ],
         handler=_handler,
         book_id="book-no-name-spoiler",
     )
     await _drain_chapter_tasks(harness)
 
-    fact_scope_entity_names.sort(key=lambda x: x[0])
-    assert fact_scope_entity_names[0][1] == "tabby cat"
-    assert fact_scope_entity_names[1][1] == "Professor McGonagall"
+    assert all(r.kind is not LLMResponseKind.ILLUSTRATION_FACT_SCOPE for r in harness.client.requests)
+    assert len(prompt_inputs_seen) == 2
+    by_action = {p["action_evidence"][0]: p for p in prompt_inputs_seen}
+    early_in = by_action["A tabby cat sat"]
+    late_in = by_action["Professor McGonagall spoke"]
+    assert early_in["participants"]["Subject 1"]["source_name"] == "tabby cat"
+    assert "McGonagall" not in json.dumps(early_in)
+    assert late_in["participants"]["Subject 1"]["source_name"] == "Professor McGonagall"
 
     with harness.uow.transaction() as tx:
         ch = tx.illustrations.list_scopes(
@@ -2003,40 +1968,55 @@ async def test_display_name_at_position_prevents_name_spoilers_in_fact_scope_and
         assert early_char["name_ru"] == "tabby cat"
         assert early_char["name_en"] == "tabby cat"
         assert "McGonagall" not in moments[0]["prompt_en"]
+        assert "Slender tabby cat" in moments[0]["prompt_en"]
+        assert "Tall stern woman" not in moments[0]["prompt_en"]
         assert late_char["name_ru"] == "Professor McGonagall"
         assert late_char["name_en"] == "Professor McGonagall"
+        assert "Tall stern woman" in moments[1]["prompt_en"]
 
 
 async def test_depicted_entity_ids_filters_prompt_and_moment_and_validates_owners(
     tmp_path: Path,
 ) -> None:
+    sections = [
+        (
+            "sec-0",
+            "Chapter 1",
+            0,
+            [("b-0", "Rows of photographs of Dudley stood on the mantelpiece, with no sign of Harry.")],
+        )
+    ]
     prompt_inputs_seen: list[dict[str, Any]] = []
 
     def _handler(req: LLMRequest[Any], _n: int) -> Any:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
-                scene_id=data["scene_id"],
-                events=(
-                    IllustrationCandidateEventDTO(
-                        event_id="ev-photos",
-                        title_ru="Фотографии на каминной полке",
-                        event_ru="На каминной полке стоят фотографии Дадли, а Гарри в кадре нет.",
-                        significance_ru="Контраст отношения семьи",
-                        event_kind="detail",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(
-                                block_id=blk["block_id"], quote="photographs of Dudley"
-                            ),
-                        ),
-                        # Absent Harry mistakenly listed by CANDIDATES; PROMPT excludes him via depicted_entity_ids!
-                        participant_names=("Dudley", "Harry"),
-                        location_names=(),
+            return _chapter_candidates_v2(
+                req,
+                IllustrationCandidateEventV2DTO(
+                    event_id="ev-photos",
+                    title_ru="Фотографии на каминной полке",
+                    event_ru="На каминной полке стоят фотографии Дадли, а Гарри в кадре нет.",
+                    significance_ru="Контраст отношения семьи",
+                    event_kind="detail",
+                    action=TextEvidenceDTO(
+                        data["blocks"][0]["block_id"],
+                        data["blocks"][0]["text"],
+                        "photographs of Dudley",
+                        1,
                     ),
+                    # Only depicted participant Dudley is grounded; absent Harry is omitted.
+                    participants=(
+                        TextEvidenceDTO(
+                            data["blocks"][0]["block_id"],
+                            data["blocks"][0]["text"],
+                            "Dudley",
+                            1,
+                        ),
+                    ),
+                    location_names=(),
+                    insert_after_block_id="b-0",
                 ),
-                covered_source_unit_ids=(blk["source_unit_id"],),
-                complete=True,
             )
         if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
             cid = data["candidates"][0]["candidate_id"]
@@ -2046,57 +2026,40 @@ async def test_depicted_entity_ids_filters_prompt_and_moment_and_validates_owner
                     IllustrationSelectionReasonDTO(candidate_id=cid, reason_ru="Яркая деталь"),
                 ),
             )
-        if req.kind is LLMResponseKind.ILLUSTRATION_FACT_SCOPE:
-            fids = tuple(f["fact_id"] for f in data["facts"])
-            desc_en = ", ".join(f["description_en"] for f in data["facts"])
-            desc_ru = ", ".join(f["description_ru"] for f in data["facts"])
-            return IllustrationFactScopeResponse(
-                event_id=data["event_id"],
-                applicable_fact_ids=fids,
-                excluded_fact_ids=(),
-                compact_description_ru=desc_ru,
-                compact_description_en=desc_en,
-                complete=True,
-            )
         if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
             prompt_inputs_seen.append(data)
-            return IllustrationPromptResponse(
-                moment_id=data["moment_id"],
-                scene_composition_en="Mantelpiece lined with framed photographs of a plump boy.",
-                depicted_entity_ids=("ent-dudley",),
-                used_fact_ids=("f-dudley",),
-                used_design_keys=(),
+            return _chapter_prompt_v2(
+                req, "Framed photographs of Subject 1 line the mantelpiece."
             )
         raise AssertionError(req.kind)
 
     harness = _seed_book_with_registry(
         tmp_path,
-        sections_spec=[
-            (
-                "sec-0",
-                "Chapter 1",
-                0,
-                [("b-0", "Rows of photographs of Dudley stood on the mantelpiece, with no sign of Harry.")],
-            )
-        ],
+        sections_spec=sections,
         registry_items_spec=[
-            _entity_item("ent-dudley", "Dudley"),
-            _entity_item("ent-harry", "Harry"),
-            _fact_item(
-                "f-dudley",
-                "ent-dudley",
-                section_order=0,
-                temporal_scope="permanent",
-                desc_ru="Пухлый мальчик",
-                desc_en="plump boy",
+            *_anchored_character_items(_entity_item("ent-dudley", "Dudley"), sections),
+            *_anchored_character_items(_entity_item("ent-harry", "Harry"), sections),
+            _anchored_fact_item(
+                _fact_item(
+                    "f-dudley",
+                    "ent-dudley",
+                    section_order=0,
+                    temporal_scope="permanent",
+                    desc_ru="Пухлый мальчик",
+                    desc_en="Plump boy",
+                ),
+                "silhouette",
             ),
-            _fact_item(
-                "f-harry",
-                "ent-harry",
-                section_order=0,
-                temporal_scope="permanent",
-                desc_ru="Шрам-молния на лбу",
-                desc_en="lightning-shaped scar on forehead",
+            _anchored_fact_item(
+                _fact_item(
+                    "f-harry",
+                    "ent-harry",
+                    section_order=0,
+                    temporal_scope="permanent",
+                    desc_ru="Шрам-молния на лбу",
+                    desc_en="Lightning-shaped scar on forehead",
+                ),
+                "mark",
             ),
         ],
         handler=_handler,
@@ -2104,22 +2067,18 @@ async def test_depicted_entity_ids_filters_prompt_and_moment_and_validates_owner
     )
     await _drain_chapter_tasks(harness)
 
-    # Empty locations -> scene_location_ru reference field passed to PROMPT!
     assert len(prompt_inputs_seen) == 1
-    assert prompt_inputs_seen[0]["locations"] == []
-    assert prompt_inputs_seen[0]["scene_location_ru"] == "Зал"
+    assert list(prompt_inputs_seen[0]["participants"]) == ["Subject 1"]
+    assert prompt_inputs_seen[0]["participants"]["Subject 1"]["source_name"] == "Dudley"
+    assert "Harry" not in json.dumps(prompt_inputs_seen[0])
 
-    with harness.uow.transaction() as tx:
-        ch = tx.illustrations.list_scopes(
-            harness.generation_id, stage=IllustrationScopeStage.CHAPTER, section_id="sec-0"
-        )[0]
-        assert ch.state is IllustrationScopeState.ACCEPTED and ch.payload is not None
-        moment = ch.payload["moments"][0]
-        assert [c["entity_id"] for c in moment["character_descriptions"]] == ["ent-dudley"]
-        assert "Harry" not in moment["prompt_en"]
-        assert "scar" not in moment["prompt_en"].casefold()
+    moment = _fact_test_moment(harness, "sec-0")
+    assert [c["entity_id"] for c in moment["character_descriptions"]] == ["ent-dudley"]
+    assert "Plump boy" in moment["prompt_en"]
+    assert "Harry" not in moment["prompt_en"]
+    assert "scar" not in moment["prompt_en"].casefold()
 
-    # Unit checks for _validate_render_response on depicted_entity_ids invariants & legacy None
+    # Unit checks for _validate_render_response on legacy depicted_entity_ids & v2 Subject labels
     from linguary.domain.illustrations import IllustrationScope, IllustrationSettingsRevision
 
     chapter = IllustrationChapter.__new__(IllustrationChapter)
@@ -2129,6 +2088,19 @@ async def test_depicted_entity_ids_filters_prompt_and_moment_and_validates_owner
         book_id="book-1",
         revision=1,
         settings_sha256="a" * 64,
+        settings=IllustrationSettings(
+            enabled=True,
+            model_reference="m",
+            model_prompts="m",
+            policy=IllustrationPolicy(policy_version=LEGACY_ILLUSTRATION_POLICY_VERSION),
+        ),
+        created_at=now,
+    )
+    rev_v2 = IllustrationSettingsRevision(
+        id="rev-v2",
+        book_id="book-1",
+        revision=2,
+        settings_sha256="b" * 64,
         settings=IllustrationSettings(enabled=True, model_reference="m", model_prompts="m"),
         created_at=now,
     )
@@ -2171,6 +2143,23 @@ async def test_depicted_entity_ids_filters_prompt_and_moment_and_validates_owner
         created_at=now,
         updated_at=now,
     )
+
+    # v2 Subject label validation: unknown Subject 3 rejected; empty characters still-life accepted.
+    assert chapter._validate_render_response(
+        scope,
+        IllustrationPromptV2Response("Subject 3 enters", "Centered", "Indoors", "Wide view", "Soft shadows"),
+        rev_v2,
+    ).ok is False
+    empty_v2_scope = replace(scope, summary={"moment_id": "m1", "characters": []})
+    empty_v2_ok = chapter._validate_render_response(
+        empty_v2_scope,
+        IllustrationPromptV2Response(
+            "Framed photographs sit on a shelf", "Centered", "Stone hearth", "Medium shot", "Soft shadows"
+        ),
+        rev_v2,
+    )
+    assert empty_v2_ok.ok is True and empty_v2_ok.payload is not None
+    assert "Subject 1:" not in empty_v2_ok.payload["prompt_en"]
 
     # Duplicate depicted_entity_ids -> rejected
     assert chapter._validate_render_response(
@@ -2362,39 +2351,35 @@ async def test_chapter_glossary_terms_ru_non_spoiler_localized_appearances_and_w
     # Defensive check: fake tx without glossary attr returns {}.
     assert _collect_book_glossary_terms_ru(SimpleNamespace(), "book-x") == {}
 
-    fact_scope_inputs: list[dict[str, Any]] = []
+    sections = [
+        (
+            "sec-0",
+            "Chapter 1",
+            0,
+            [("b-0", "Nick looked at the trees in Everlost while Allie waited nearby.")],
+        ),
+        (
+            "sec-1",
+            "Chapter 2",
+            1,
+            [("b-1", "The McGill sailed across the misty sea.")],
+        ),
+    ]
     prompt_inputs: list[dict[str, Any]] = []
 
     def _handler(req: LLMRequest[Any], _n: int) -> Any:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            if data["section_id"] == "sec-1":
-                return IllustrationCandidatesResponse(
-                    scene_id=data["scene_id"],
-                    events=(),
-                    zero_reason_ru="Тихая глава.",
-                    covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]),
-                    complete=True,
-                )
-            return IllustrationCandidatesResponse(
-                scene_id=data["scene_id"],
-                events=(
-                    IllustrationCandidateEventDTO(
-                        event_id="ev-1",
-                        title_ru="Ник в лесу",
-                        event_ru="Ник смотрит на деревья.",
-                        significance_ru="Ключевая встреча",
-                        event_kind="encounter",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(
-                                block_id="b-0", quote="Nick looked at the trees"
-                            ),
-                        ),
-                        participant_names=("Nick", "Allie"),
-                    ),
+            blk = data["blocks"][0]
+            if blk["block_id"] == "b-1":
+                return _chapter_candidates_v2(req)
+            return _chapter_candidates_v2(
+                req,
+                _chapter_event_v2(
+                    blk,
+                    action="Nick looked at the trees in Everlost while Allie waited nearby",
+                    participants=("Nick", "Allie"),
                 ),
-                covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]),
-                complete=True,
             )
         if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
             cids = tuple(c["candidate_id"] for c in data["candidates"])
@@ -2405,29 +2390,12 @@ async def test_chapter_glossary_terms_ru_non_spoiler_localized_appearances_and_w
                     for cid in cids
                 ),
             )
-        if req.kind is LLMResponseKind.ILLUSTRATION_FACT_SCOPE:
-            fact_scope_inputs.append(data)
-            fids = tuple(f["fact_id"] for f in data["facts"])
-            return IllustrationFactScopeResponse(
-                event_id=data["event_id"],
-                applicable_fact_ids=fids,
-                excluded_fact_ids=(),
-                compact_description_ru="Мальчик в тёмном пальто",
-                compact_description_en="Boy in a dark coat",
-                complete=True,
-            )
         if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
             prompt_inputs.append(data)
-            return IllustrationPromptResponse(
-                moment_id=data["moment_id"],
-                scene_composition_en="Nick and Allie stand among tall trees in crisp ink.",
-                depicted_entity_ids=tuple(c["entity_id"] for c in data["characters"]),
-                used_fact_ids=tuple(data["allowed_fact_ids"]),
-                used_design_keys=(),
-            )
+            return _chapter_prompt_v2(req, "Subject 1 and Subject 2 stand among tall trees.")
         raise AssertionError(req.kind)
 
-    nick_pay = {
+    nick_base = {
         "entity_id": "ent-nick",
         "entity_kind": "person",
         "canonical_name": "Nick",
@@ -2440,7 +2408,7 @@ async def test_chapter_glossary_terms_ru_non_spoiler_localized_appearances_and_w
         "first_position_key": format_position_key(0, 0, 0),
     }
     # Allie has 0 facts -> verifies fallback description_ru also uses localized name_ru ("Элли")!
-    allie_pay = {
+    allie_base = {
         "entity_id": "ent-allie",
         "entity_kind": "person",
         "canonical_name": "Allie",
@@ -2452,54 +2420,52 @@ async def test_chapter_glossary_terms_ru_non_spoiler_localized_appearances_and_w
         "mention_count": 1,
         "first_position_key": format_position_key(0, 0, 10),
     }
+    nick_items = _anchored_character_items(
+        RegistryItem(
+            generation_id="placeholder",
+            kind=IllustrationRegistryKind.ENTITY,
+            item_key="ent-nick",
+            entity_id="ent-nick",
+            position_key=TIMELESS_POSITION_KEY,
+            is_back_applicable=False,
+            payload_sha256=canonical_sha(nick_base),
+            payload=nick_base,
+        ),
+        sections,
+        appearance_en="Slender boy",
+    )
+    allie_items = _anchored_character_items(
+        RegistryItem(
+            generation_id="placeholder",
+            kind=IllustrationRegistryKind.ENTITY,
+            item_key="ent-allie",
+            entity_id="ent-allie",
+            position_key=TIMELESS_POSITION_KEY,
+            is_back_applicable=False,
+            payload_sha256=canonical_sha(allie_base),
+            payload=allie_base,
+        ),
+        sections,
+        appearance_en="Slender girl",
+    )
+    nick_coat_fact = _anchored_fact_item(
+        _fact_item(
+            "f-nick-coat",
+            "ent-nick",
+            section_order=0,
+            block_order=0,
+            temporal_scope="episodic",
+            desc_ru="В тёмном пальто",
+            desc_en="Wearing a dark coat",
+        ),
+        "upper",
+    )
+    anchored_registry_items = [*nick_items, *allie_items, nick_coat_fact]
 
     harness = _seed_book_with_registry(
         tmp_path,
-        sections_spec=[
-            (
-                "sec-0",
-                "Chapter 1",
-                0,
-                [("b-0", "Nick looked at the trees in Everlost while Allie waited nearby.")],
-            ),
-            (
-                "sec-1",
-                "Chapter 2",
-                1,
-                [("b-1", "The McGill sailed across the misty sea.")],
-            ),
-        ],
-        registry_items_spec=[
-            RegistryItem(
-                generation_id="placeholder",
-                kind=IllustrationRegistryKind.ENTITY,
-                item_key="ent-nick",
-                entity_id="ent-nick",
-                position_key=TIMELESS_POSITION_KEY,
-                is_back_applicable=False,
-                payload_sha256=canonical_sha(nick_pay),
-                payload=nick_pay,
-            ),
-            RegistryItem(
-                generation_id="placeholder",
-                kind=IllustrationRegistryKind.ENTITY,
-                item_key="ent-allie",
-                entity_id="ent-allie",
-                position_key=TIMELESS_POSITION_KEY,
-                is_back_applicable=False,
-                payload_sha256=canonical_sha(allie_pay),
-                payload=allie_pay,
-            ),
-            _fact_item(
-                "f-nick-coat",
-                "ent-nick",
-                section_order=0,
-                block_order=0,
-                temporal_scope="episodic",
-                desc_ru="В тёмном пальто",
-                desc_en="Wearing a dark coat",
-            ),
-        ],
+        sections_spec=sections,
+        registry_items_spec=anchored_registry_items,
         handler=_handler,
         book_id="book-ch-gloss",
     )
@@ -2626,40 +2592,7 @@ async def test_chapter_glossary_terms_ru_non_spoiler_localized_appearances_and_w
         )
         tx.illustrations.upsert_registry_items(
             gen2.id,
-            [
-                RegistryItem(
-                    generation_id=gen2.id,
-                    kind=IllustrationRegistryKind.ENTITY,
-                    item_key="ent-nick",
-                    entity_id="ent-nick",
-                    position_key=TIMELESS_POSITION_KEY,
-                    is_back_applicable=False,
-                    payload_sha256=canonical_sha(nick_pay),
-                    payload=nick_pay,
-                ),
-                RegistryItem(
-                    generation_id=gen2.id,
-                    kind=IllustrationRegistryKind.ENTITY,
-                    item_key="ent-allie",
-                    entity_id="ent-allie",
-                    position_key=TIMELESS_POSITION_KEY,
-                    is_back_applicable=False,
-                    payload_sha256=canonical_sha(allie_pay),
-                    payload=allie_pay,
-                ),
-                dc_replace(
-                    _fact_item(
-                        "f-nick-coat",
-                        "ent-nick",
-                        section_order=0,
-                        block_order=0,
-                        temporal_scope="episodic",
-                        desc_ru="В тёмном пальто",
-                        desc_en="Wearing a dark coat",
-                    ),
-                    generation_id=gen2.id,
-                ),
-            ],
+            [dc_replace(item, generation_id=gen2.id) for item in anchored_registry_items],
         )
         gen2 = tx.illustrations.seal_registry(harness.book_id, gen2.id, registry_sha256="c" * 64)
         gen2 = tx.illustrations.update_generation_state(
@@ -2681,18 +2614,17 @@ async def test_chapter_glossary_terms_ru_non_spoiler_localized_appearances_and_w
 
     await _drain_chapter_tasks(harness)
 
-    # Check ch0 FACT_SCOPE and PROMPT received non-spoiler glossary_terms_ru.
-    ch0_fs = [x for x in fact_scope_inputs if x["event_position_key"].startswith("000000:")]
-    assert len(ch0_fs) == 1
-    assert ch0_fs[0]["glossary_terms_ru"] == {"Allie": "Элли", "Everlost": "Эверлост", "Nick": "Ник"}
-    assert "The McGill" not in ch0_fs[0]["glossary_terms_ru"]
-
+    # Check v2 PROMPT stayed anonymous/non-spoiler and localized appearances persisted cleanly.
+    assert all(r.kind is not LLMResponseKind.ILLUSTRATION_FACT_SCOPE for r in harness.client.requests)
     assert len(prompt_inputs) == 1
     p_in = prompt_inputs[0]
-    assert p_in["glossary_terms_ru"] == {"Allie": "Элли", "Everlost": "Эверлост", "Nick": "Ник"}
-    assert "The McGill" not in p_in["glossary_terms_ru"]
+    assert "glossary_terms_ru" not in p_in
+    assert "The McGill" not in json.dumps(p_in)
+    assert p_in["participants"]["Subject 1"]["source_name"] == "Nick"
+    assert p_in["participants"]["Subject 2"]["source_name"] == "Allie"
 
-    chars_by_id = {c["entity_id"]: c for c in p_in["characters"]}
+    moment = _fact_test_moment(harness, "sec-0")
+    chars_by_id = {c["entity_id"]: c for c in moment["character_descriptions"]}
     assert chars_by_id["ent-nick"]["name_ru"] == "Ник"
     assert chars_by_id["ent-nick"]["name_en"] == "Nick"
     assert chars_by_id["ent-allie"]["name_ru"] == "Элли"
@@ -2709,12 +2641,12 @@ async def test_chapter_glossary_terms_ru_non_spoiler_localized_appearances_and_w
     many = {f"Word{i:02d}": f"Слово{i:02d}" for i in range(40)}
 
     def _probe(g: dict[str, str]) -> LLMRequest[Any]:
-        pay: dict[str, Any] = {"moment_id": "m1", "event_ru": "Событие"}
+        pay: dict[str, Any] = {"section_id": "sec-0", "max_select": 2, "candidates": []}
         if g:
             pay["glossary_terms_ru"] = g
         return IllustrationContext.build_for_kind(
-            kind=LLMResponseKind.ILLUSTRATION_PROMPT,
-            stage=IllustrationScopeStage.PROMPT,
+            kind=LLMResponseKind.ILLUSTRATION_SELECTION,
+            stage=IllustrationScopeStage.SELECTION,
             input_payload=pay,
             book_id=harness.book_id,
             conditions_id=None,
@@ -2746,35 +2678,28 @@ async def test_chapter_glossary_terms_ru_non_spoiler_localized_appearances_and_w
     )
 
 
-async def test_trivial_permanent_fact_scope_fast_path_and_guards(tmp_path: Path) -> None:
-    # 1. Single permanent fact without color words -> fast-path skips FACT_SCOPE LLM call
-    #    and populates allowed_fact_ids + available_design_traits + IllustrationAppearance.
-    fact_scope_entities: list[str] = []
+async def test_anchored_appearance_resolution_monochrome_and_cyrillic_guards(tmp_path: Path) -> None:
+    sections = [
+        (
+            "sec-0",
+            "Ch 1",
+            0,
+            [("b-0", "Alice, Bob, Clara, and Eva met on the stone square.")],
+        )
+    ]
     seen_prompt_inputs: list[dict[str, Any]] = []
 
     def _handler(req: LLMRequest[Any], _n: int) -> Any:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
-                scene_id=data["scene_id"],
-                events=(
-                    IllustrationCandidateEventDTO(
-                        event_id="ev-fp",
-                        title_ru="Встреча героев",
-                        event_ru="Алиса, Боб и Клара встречаются на площади.",
-                        significance_ru="Ключевая встреча",
-                        event_kind="encounter",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(
-                                block_id=blk["block_id"], quote="Alice, Bob, Clara, David, and Eva met"
-                            ),
-                        ),
-                        participant_names=("Alice", "Bob", "Clara", "David", "Eva"),
-                    ),
+            return _chapter_candidates_v2(
+                req,
+                _chapter_event_v2(
+                    data["blocks"][0],
+                    event_id="ev-fp",
+                    action="Alice, Bob, Clara, and Eva met",
+                    participants=("Alice", "Bob", "Clara", "Eva"),
                 ),
-                covered_source_unit_ids=(blk["source_unit_id"],),
-                complete=True,
             )
         if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
             cid = data["candidates"][0]["candidate_id"]
@@ -2784,110 +2709,103 @@ async def test_trivial_permanent_fact_scope_fast_path_and_guards(tmp_path: Path)
                     IllustrationSelectionReasonDTO(candidate_id=cid, reason_ru="Ключевой кадр"),
                 ),
             )
-        if req.kind is LLMResponseKind.ILLUSTRATION_FACT_SCOPE:
-            fact_scope_entities.append(str(data["entity_id"]))
-            fids = tuple(f["fact_id"] for f in data["facts"])
-            desc_by_ent = {
-                "ent-clara": ("Светлый взгляд", "Bright gaze"),
-                "ent-bob": ("В плаще", "In a cloak"),
-                "ent-david": ("В тёмном плаще", "In a dark cloak"),
-                "ent-eva": ("Высокая с короткими волосами", "Tall with short hair"),
-            }
-            desc_ru, desc_en = desc_by_ent[str(data["entity_id"])]
-            return IllustrationFactScopeResponse(
-                event_id=data["event_id"],
-                applicable_fact_ids=fids,
-                excluded_fact_ids=(),
-                compact_description_ru=desc_ru,
-                compact_description_en=desc_en,
-                complete=True,
-            )
         if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
             seen_prompt_inputs.append(data)
-            return IllustrationPromptResponse(
-                moment_id=data["moment_id"],
-                scene_composition_en="Alice, Bob, Clara, David, and Eva stand on the stone square in monochrome ink.",
-                depicted_entity_ids=("ent-alice", "ent-bob", "ent-clara", "ent-david", "ent-eva"),
-                used_fact_ids=tuple(data["allowed_fact_ids"]),
-                used_design_keys=(),
+            return _chapter_prompt_v2(
+                req, "Subject 1, Subject 2, Subject 3, and Subject 4 stand on the stone square."
             )
         raise AssertionError(req.kind)
 
+    alice_ent, alice_base_card = _anchored_character_items(
+        _entity_item("ent-alice", "Alice"), sections
+    )
+    alice_card_payload = {
+        **alice_base_card.raw_payload(),
+        "visual_anchor_en": "Plain silhouette, Short dark hair.",
+        "parts": [
+            *alice_base_card.raw_payload()["parts"],
+            {
+                "slots": ["hair"],
+                "description_en": "Short dark hair",
+                "origin": "design_assumption",
+                "fact_ids": [],
+                "assumption_ru": "нейтральный выбор",
+            },
+        ],
+    }
+    alice_card = replace(
+        alice_base_card,
+        payload=alice_card_payload,
+        payload_sha256=canonical_sha(alice_card_payload),
+    )
+
     harness = _seed_book_with_registry(
         tmp_path,
-        sections_spec=[
-            (
-                "sec-0",
-                "Ch 1",
-                0,
-                [("b-0", "Alice, Bob, Clara, David, and Eva met on the stone square.")],
-            )
-        ],
+        sections_spec=sections,
         registry_items_spec=[
-            _entity_item("ent-alice", "Alice"),
-            _entity_item("ent-bob", "Bob"),
-            _entity_item("ent-clara", "Clara"),
-            _entity_item("ent-david", "David"),
-            _entity_item("ent-eva", "Eva"),
-            # Alice: 1 permanent fact, no color words, clean EN/RU -> FAST-PATH!
-            _fact_item(
-                "f-alice-perm",
-                "ent-alice",
-                section_order=0,
-                temporal_scope="permanent",
-                desc_ru="Высокого роста",
-                desc_en="Tall stature",
+            alice_ent,
+            alice_card,
+            *_anchored_character_items(_entity_item("ent-bob", "Bob"), sections),
+            *_anchored_character_items(_entity_item("ent-clara", "Clara"), sections),
+            *_anchored_character_items(_entity_item("ent-eva", "Eva"), sections),
+            # Alice: permanent silhouette fact overrides card silhouette while keeping card `hair`.
+            _anchored_fact_item(
+                _fact_item(
+                    "f-alice-perm",
+                    "ent-alice",
+                    section_order=0,
+                    temporal_scope="permanent",
+                    desc_ru="Высокого роста",
+                    desc_en="Tall stature",
+                ),
+                "silhouette",
             ),
-            _design_item(
-                "ent-alice",
+            # Bob: current-scene episodic fact resolved deterministically without FACT_SCOPE.
+            _anchored_fact_item(
+                _fact_item(
+                    "f-bob-ep",
+                    "ent-bob",
+                    section_order=0,
+                    temporal_scope="episodic",
+                    desc_ru="В дорожном плаще",
+                    desc_en="Wearing a travelling cloak",
+                ),
+                "upper",
+            ),
+            # Clara: chromatic color word ("green") stripped for monochrome_ink deterministically.
+            _anchored_fact_item(
+                _fact_item(
+                    "f-clara-color",
+                    "ent-clara",
+                    section_order=0,
+                    temporal_scope="permanent",
+                    desc_ru="Яркие зелёные глаза",
+                    desc_en="Bright green eyes",
+                ),
+                "face",
+            ),
+            # Eva: 2 permanent facts across distinct slots merged in canonical slot order.
+            _anchored_fact_item(
+                _fact_item(
+                    "f-eva-p1",
+                    "ent-eva",
+                    section_order=0,
+                    temporal_scope="permanent",
+                    desc_ru="Высокого роста",
+                    desc_en="Tall stature",
+                ),
+                "silhouette",
+            ),
+            _anchored_fact_item(
+                _fact_item(
+                    "f-eva-p2",
+                    "ent-eva",
+                    section_order=0,
+                    temporal_scope="permanent",
+                    desc_ru="Короткие волосы",
+                    desc_en="Short hair",
+                ),
                 "hair",
-                desc_ru="Тёмные короткие волосы",
-                desc_en="Short dark hair",
-                assumption_ru="нейтральный выбор",
-            ),
-            # Bob: 1 episodic fact -> MUST call FACT_SCOPE (NO fast-path for episodic)!
-            _fact_item(
-                "f-bob-ep",
-                "ent-bob",
-                section_order=0,
-                temporal_scope="episodic",
-                desc_ru="В дорожном плаще",
-                desc_en="Wearing a travelling cloak",
-            ),
-            # Clara: 1 permanent fact WITH chromatic color word ("Green") in monochrome_ink -> MUST call FACT_SCOPE!
-            _fact_item(
-                "f-clara-color",
-                "ent-clara",
-                section_order=0,
-                temporal_scope="permanent",
-                desc_ru="Яркие зелёные глаза",
-                desc_en="Bright green eyes",
-            ),
-            # David: 1 permanent fact WITH Cyrillic in description_en -> MUST call FACT_SCOPE!
-            _fact_item(
-                "f-david-cyr",
-                "ent-david",
-                section_order=0,
-                temporal_scope="permanent",
-                desc_ru="Тёмный плащ",
-                desc_en="Dark плащ",
-            ),
-            # Eva: 2 local permanent facts within compact limits -> FAST-PATH!
-            _fact_item(
-                "f-eva-p1",
-                "ent-eva",
-                section_order=0,
-                temporal_scope="permanent",
-                desc_ru="Высокого роста",
-                desc_en="Tall stature",
-            ),
-            _fact_item(
-                "f-eva-p2",
-                "ent-eva",
-                section_order=0,
-                temporal_scope="permanent",
-                desc_ru="Короткие волосы",
-                desc_en="Short hair",
             ),
         ],
         handler=_handler,
@@ -2895,24 +2813,67 @@ async def test_trivial_permanent_fact_scope_fast_path_and_guards(tmp_path: Path)
     )
     await _drain_chapter_tasks(harness)
 
-    # Alice (1 permanent) and Eva (2 local permanent) bypassed FACT_SCOPE; Bob (episodic), Clara (color), David (Cyrillic) ran FACT_SCOPE!
-    assert "ent-alice" not in fact_scope_entities
-    assert "ent-eva" not in fact_scope_entities
-    assert set(fact_scope_entities) == {"ent-bob", "ent-clara", "ent-david"}
+    assert all(r.kind is not LLMResponseKind.ILLUSTRATION_FACT_SCOPE for r in harness.client.requests)
     assert len(seen_prompt_inputs) == 1
-    p_in = seen_prompt_inputs[0]
-    assert "f-alice-perm" in p_in["allowed_fact_ids"]
-    assert "f-eva-p1" in p_in["allowed_fact_ids"]
-    assert "f-eva-p2" in p_in["allowed_fact_ids"]
-    assert "ent-alice:hair" in p_in["allowed_design_keys"]
-    alice_char = next(c for c in p_in["characters"] if c["entity_id"] == "ent-alice")
-    assert alice_char["description_en"] == "Tall stature"
-    assert alice_char["description_ru"] == "Высокого роста"
-    assert alice_char["fact_ids"] == ["f-alice-perm"]
-    eva_char = next(c for c in p_in["characters"] if c["entity_id"] == "ent-eva")
-    assert eva_char["description_en"] == "Tall stature; Short hair"
-    assert eva_char["description_ru"] == "Высокого роста; Короткие волосы"
-    assert eva_char["fact_ids"] == ["f-eva-p1", "f-eva-p2"]
+    moment = _fact_test_moment(harness, "sec-0")
+    chars_by_id = {c["entity_id"]: c for c in moment["character_descriptions"]}
+    assert chars_by_id["ent-alice"]["description_en"] == "Tall stature, Short dark hair."
+    assert tuple(chars_by_id["ent-alice"]["fact_ids"]) == ("f-alice-perm",)
+    assert "Wearing a travelling cloak" in chars_by_id["ent-bob"]["description_en"]
+    assert tuple(chars_by_id["ent-bob"]["fact_ids"]) == ("f-bob-ep",)
+    assert "Bright eyes" in chars_by_id["ent-clara"]["description_en"]
+    assert "green" not in chars_by_id["ent-clara"]["description_en"].casefold()
+    assert "green" not in moment["prompt_en"].casefold()
+    assert chars_by_id["ent-eva"]["description_en"] == "Tall stature, Short hair."
+    assert tuple(chars_by_id["ent-eva"]["fact_ids"]) == ("f-eva-p1", "f-eva-p2")
+
+    # David: Cyrillic in description_en is rejected deterministically with APPEARANCE_UNRESOLVED!
+    david_sections = [("sec-0", "Ch 1", 0, [("b-0", "David stepped into the square.")])]
+
+    def _david_handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            return _chapter_candidates_v2(
+                req,
+                _chapter_event_v2(data["blocks"][0], action="David stepped", participants=("David",)),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=(cid,),
+                selection_reasons_ru=(
+                    IllustrationSelectionReasonDTO(candidate_id=cid, reason_ru="Ключевой кадр"),
+                ),
+            )
+        raise AssertionError(req.kind)
+
+    david_harness = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=david_sections,
+        registry_items_spec=[
+            *_anchored_character_items(_entity_item("ent-david", "David"), david_sections),
+            _anchored_fact_item(
+                _fact_item(
+                    "f-david-cyr",
+                    "ent-david",
+                    section_order=0,
+                    temporal_scope="permanent",
+                    desc_ru="Тёмный плащ",
+                    desc_en="Dark плащ",
+                ),
+                "upper",
+            ),
+        ],
+        handler=_david_handler,
+        book_id="book-fact-cyrillic-guard",
+    )
+    await _drain_chapter_tasks(david_harness)
+    assert all(r.kind is not LLMResponseKind.ILLUSTRATION_PROMPT for r in david_harness.client.requests)
+    with david_harness.uow.read_transaction() as tx:
+        gen = tx.illustrations.get_generation(david_harness.book_id, david_harness.generation_id)
+        assert gen is not None
+        assert gen.state is IllustrationGenerationState.FAILED
+        assert gen.reason_code == IllustrationReasonCode.APPEARANCE_UNRESOLVED.value
 
 
 async def test_prompt_truncated_retry_recovers_on_second_attempt(tmp_path: Path) -> None:
@@ -2925,24 +2886,7 @@ async def test_prompt_truncated_retry_recovers_on_second_attempt(tmp_path: Path)
         nonlocal prompt_calls
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
-                scene_id=data["scene_id"],
-                events=(
-                    IllustrationCandidateEventDTO(
-                        event_id="ev-1",
-                        title_ru="У ворот",
-                        event_ru="Алиса открывает ворота.",
-                        significance_ru="Начало пути",
-                        event_kind="entry",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(block_id=blk["block_id"], quote="Alice opened"),
-                        ),
-                    ),
-                ),
-                covered_source_unit_ids=(blk["source_unit_id"],),
-                complete=True,
-            )
+            return _chapter_candidates_v2(req, _chapter_event_v2(data["blocks"][0], action="Alice opened"))
         if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
             cid = data["candidates"][0]["candidate_id"]
             return IllustrationSelectionResponse(
@@ -2956,13 +2900,7 @@ async def test_prompt_truncated_retry_recovers_on_second_attempt(tmp_path: Path)
             seen_prompt_repairs.append(req.repair_turns)
             if prompt_calls == 1:
                 raise LLMResponseFormatError("truncated prompt response", truncated=True)
-            return IllustrationPromptResponse(
-                moment_id=data["moment_id"],
-                scene_composition_en="Alice pushes open the heavy iron gate in crisp ink.",
-                depicted_entity_ids=(),
-                used_fact_ids=(),
-                used_design_keys=(),
-            )
+            return _chapter_prompt_v2(req, "The heavy iron gate swings inward.")
         raise AssertionError(req.kind)
 
     harness = _seed_book_with_registry(
@@ -3009,7 +2947,7 @@ async def test_prompt_anchor_quotes_and_technical_assumptions_filtered(tmp_path:
     assert "транспорт" in fact_scope_instr.casefold()
     assert "деформац" in fact_scope_instr.casefold()
 
-    # 3. End-to-end PROMPT receives anchor_quotes (<= 3, <= 240 chars) and strips technical assumptions without repair!
+    # 3. The v2 prompt receives verbatim action evidence without 240-char truncation.
     seen_prompt_inputs: list[dict[str, Any]] = []
     prompt_calls = 0
     long_quote = "Alice stepped across the old bridge " + ("under flickering lanterns " * 12)
@@ -3019,24 +2957,7 @@ async def test_prompt_anchor_quotes_and_technical_assumptions_filtered(tmp_path:
         nonlocal prompt_calls
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
-                scene_id=data["scene_id"],
-                events=(
-                    IllustrationCandidateEventDTO(
-                        event_id="ev-q",
-                        title_ru="На мосту",
-                        event_ru="Алиса идёт по мосту под фонарями.",
-                        significance_ru="Ключевой переход",
-                        event_kind="crossing",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(block_id=blk["block_id"], quote=long_quote),
-                        ),
-                    ),
-                ),
-                covered_source_unit_ids=(blk["source_unit_id"],),
-                complete=True,
-            )
+            return _chapter_candidates_v2(req, _chapter_event_v2(data["blocks"][0], action=long_quote.strip()))
         if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
             cid = data["candidates"][0]["candidate_id"]
             return IllustrationSelectionResponse(
@@ -3048,17 +2969,7 @@ async def test_prompt_anchor_quotes_and_technical_assumptions_filtered(tmp_path:
         if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
             prompt_calls += 1
             seen_prompt_inputs.append(data)
-            return IllustrationPromptResponse(
-                moment_id=data["moment_id"],
-                scene_composition_en="Alice crosses an old arched stone bridge beneath dim lanterns.",
-                depicted_entity_ids=(),
-                used_fact_ids=(),
-                used_design_keys=(),
-                assumptions_ru=(
-                    "Поле description_en не уточняет тип фонарей.",
-                    "Фонари изображены подвесными коваными.",
-                ),
-            )
+            return _chapter_prompt_v2(req, "A figure crosses an arched stone bridge beneath dim lanterns.")
         raise AssertionError(req.kind)
 
     harness = _seed_book_with_registry(
@@ -3070,51 +2981,44 @@ async def test_prompt_anchor_quotes_and_technical_assumptions_filtered(tmp_path:
     )
     await _drain_chapter_tasks(harness)
 
-    assert prompt_calls == 1  # No repair turn wasted on filtering technical assumption!
+    assert prompt_calls == 1
     assert len(seen_prompt_inputs) == 1
-    anchor_quotes = seen_prompt_inputs[0].get("anchor_quotes")
-    assert isinstance(anchor_quotes, list) and len(anchor_quotes) == 1
-    assert len(anchor_quotes[0]) == 240
-    assert anchor_quotes[0] == long_quote.strip()[:240]
+    anchor_quotes = seen_prompt_inputs[0]["action_evidence"]
+    assert anchor_quotes == [long_quote.strip()]
 
     with harness.uow.read_transaction() as tx:
         ch = tx.illustrations.list_scopes(
             harness.generation_id, stage=IllustrationScopeStage.CHAPTER, section_id="sec-0"
         )[0]
         assert ch.payload is not None
-        assert list(ch.payload["moments"][0]["assumptions_ru"]) == [
-            "Фонари изображены подвесными коваными."
-        ]
+        assert ch.payload["moments"][0]["assumptions_ru"] == ()
+        assert ch.state is IllustrationScopeState.ACCEPTED
 
 
-async def test_multi_permanent_fact_scope_fast_path_guards(tmp_path: Path) -> None:
-    fact_scope_entities: list[str] = []
+async def test_anchored_multi_slot_resolution_dedup_and_no_future_back_propagation(
+    tmp_path: Path,
+) -> None:
+    sections = [
+        (
+            "sec-0",
+            "Ch 1",
+            0,
+            [("b-0", "Frank, Grace, Henry, and Iris stood in the stone hall.")],
+        )
+    ]
     seen_prompt_inputs: list[dict[str, Any]] = []
 
     def _handler(req: LLMRequest[Any], _n: int) -> Any:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
-                scene_id=data["scene_id"],
-                events=(
-                    IllustrationCandidateEventDTO(
-                        event_id="ev-mp",
-                        title_ru="Собрание",
-                        event_ru="Фрэнк, Грейс, Генри и Айрис стоят в зале.",
-                        significance_ru="Ключевая встреча",
-                        event_kind="encounter",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(
-                                block_id=blk["block_id"],
-                                quote="Frank, Grace, Henry, and Iris stood",
-                            ),
-                        ),
-                        participant_names=("Frank", "Grace", "Henry", "Iris"),
-                    ),
+            return _chapter_candidates_v2(
+                req,
+                _chapter_event_v2(
+                    data["blocks"][0],
+                    event_id="ev-mp",
+                    action="Frank, Grace, Henry, and Iris stood",
+                    participants=("Frank", "Grace", "Henry", "Iris"),
                 ),
-                covered_source_unit_ids=(blk["source_unit_id"],),
-                complete=True,
             )
         if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
             cid = data["candidates"][0]["candidate_id"]
@@ -3124,104 +3028,113 @@ async def test_multi_permanent_fact_scope_fast_path_guards(tmp_path: Path) -> No
                     IllustrationSelectionReasonDTO(candidate_id=cid, reason_ru="Ключевой кадр"),
                 ),
             )
-        if req.kind is LLMResponseKind.ILLUSTRATION_FACT_SCOPE:
-            fact_scope_entities.append(str(data["entity_id"]))
-            fids = tuple(f["fact_id"] for f in data["facts"])
-            return IllustrationFactScopeResponse(
-                event_id=data["event_id"],
-                applicable_fact_ids=fids,
-                excluded_fact_ids=(),
-                compact_description_ru="Сводный облик",
-                compact_description_en="Compact silhouette",
-                complete=True,
-            )
         if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
             seen_prompt_inputs.append(data)
-            return IllustrationPromptResponse(
-                moment_id=data["moment_id"],
-                scene_composition_en="Frank, Grace, Henry, and Iris stand in the vaulted hall.",
-                depicted_entity_ids=("ent-frank", "ent-grace", "ent-henry", "ent-iris"),
-                used_fact_ids=tuple(data["allowed_fact_ids"]),
-                used_design_keys=(),
+            return _chapter_prompt_v2(
+                req, "Subject 1, Subject 2, Subject 3, and Subject 4 stand in the vaulted hall."
             )
         raise AssertionError(req.kind)
 
+    grace_slots = ("silhouette", "hair", "face", "upper", "footwear")
     harness = _seed_book_with_registry(
         tmp_path,
-        sections_spec=[
-            (
-                "sec-0",
-                "Ch 1",
-                0,
-                [("b-0", "Frank, Grace, Henry, and Iris stood in the stone hall.")],
-            )
-        ],
+        sections_spec=sections,
         registry_items_spec=[
-            _entity_item("ent-frank", "Frank"),
-            _entity_item("ent-grace", "Grace"),
-            _entity_item("ent-henry", "Henry"),
-            _entity_item("ent-iris", "Iris"),
-            # Frank: 4 local permanent facts with one duplicate -> FAST-PATH + deduplicated!
-            _fact_item("f-fr-1", "ent-frank", section_order=0, temporal_scope="permanent", desc_ru="Высокий", desc_en="Tall"),
-            _fact_item("f-fr-2", "ent-frank", section_order=0, temporal_scope="permanent", desc_ru="Высокий", desc_en="Tall"),
-            _fact_item("f-fr-3", "ent-frank", section_order=0, temporal_scope="permanent", desc_ru="Очки", desc_en="Round glasses"),
-            _fact_item("f-fr-4", "ent-frank", section_order=0, temporal_scope="permanent", desc_ru="Борода", desc_en="Short beard"),
-            # Grace: 5 local permanent facts -> MUST call FACT_SCOPE (> 4)!
-            *[_fact_item(f"f-gr-{i}", "ent-grace", section_order=0, temporal_scope="permanent", desc_ru=f"Черта {i}", desc_en=f"Trait {i}") for i in range(5)],
-            # Henry: 2 permanent facts, one from a LATER block in the SAME chapter (back_applicable=True) -> MUST call FACT_SCOPE!
-            _fact_item("f-he-1", "ent-henry", section_order=0, block_order=0, temporal_scope="permanent", desc_ru="Худой", desc_en="Slender"),
-            _fact_item("f-he-2", "ent-henry", section_order=0, block_order=9, temporal_scope="permanent", back_applicable=True, reveals_future_spoiler=False, desc_ru="Шрам", desc_en="Scar"),
-            # Iris: 2 local permanent facts exceeding 400 chars in EN -> MUST call FACT_SCOPE!
-            _fact_item("f-ir-1", "ent-iris", section_order=0, temporal_scope="permanent", desc_ru="Плащ", desc_en="A" * 220),
-            _fact_item("f-ir-2", "ent-iris", section_order=0, temporal_scope="permanent", desc_ru="Сапоги", desc_en="B" * 220),
+            *_anchored_character_items(_entity_item("ent-frank", "Frank"), sections),
+            *_anchored_character_items(_entity_item("ent-grace", "Grace"), sections),
+            *_anchored_character_items(_entity_item("ent-henry", "Henry"), sections),
+            *_anchored_character_items(_entity_item("ent-iris", "Iris"), sections),
+            # Frank: duplicate silhouette slot + face + hair -> latest slot wins and canonical order applies.
+            _anchored_fact_item(
+                _fact_item("f-fr-1", "ent-frank", section_order=0, char_start=0, temporal_scope="permanent", desc_ru="Высокий", desc_en="Tall"),
+                "silhouette",
+            ),
+            _anchored_fact_item(
+                _fact_item("f-fr-2", "ent-frank", section_order=0, char_start=1, temporal_scope="permanent", desc_ru="Высокий", desc_en="Tall"),
+                "silhouette",
+            ),
+            _anchored_fact_item(
+                _fact_item("f-fr-3", "ent-frank", section_order=0, char_start=2, temporal_scope="permanent", desc_ru="Очки", desc_en="Round glasses"),
+                "face",
+            ),
+            _anchored_fact_item(
+                _fact_item("f-fr-4", "ent-frank", section_order=0, char_start=3, temporal_scope="permanent", desc_ru="Борода", desc_en="Short beard"),
+                "hair",
+            ),
+            # Grace: 5 permanent facts across 5 slots -> all 5 resolved deterministically without FACT_SCOPE.
+            *[
+                _anchored_fact_item(
+                    _fact_item(f"f-gr-{i}", "ent-grace", section_order=0, char_start=i, temporal_scope="permanent", desc_ru=f"Черта {i}", desc_en=f"Trait {i}"),
+                    slot,
+                )
+                for i, slot in enumerate(grace_slots)
+            ],
+            # Henry: later-block back_applicable permanent fact MUST NOT back-propagate into b-0.
+            _anchored_fact_item(
+                _fact_item("f-he-1", "ent-henry", section_order=0, block_order=0, temporal_scope="permanent", desc_ru="Худой", desc_en="Slender"),
+                "silhouette",
+            ),
+            _anchored_fact_item(
+                _fact_item("f-he-2", "ent-henry", section_order=0, block_order=9, temporal_scope="permanent", back_applicable=True, reveals_future_spoiler=False, desc_ru="Шрам", desc_en="Scar"),
+                "mark",
+            ),
+            # Iris: multi-slot permanent facts resolved deterministically without FACT_SCOPE.
+            _anchored_fact_item(
+                _fact_item("f-ir-1", "ent-iris", section_order=0, char_start=0, temporal_scope="permanent", desc_ru="Плащ", desc_en="Heavy wool cloak"),
+                "upper",
+            ),
+            _anchored_fact_item(
+                _fact_item("f-ir-2", "ent-iris", section_order=0, char_start=1, temporal_scope="permanent", desc_ru="Сапоги", desc_en="Muddy leather boots"),
+                "footwear",
+            ),
         ],
         handler=_handler,
         book_id="book-multi-perm-guards",
     )
     await _drain_chapter_tasks(harness)
 
-    assert "ent-frank" not in fact_scope_entities
-    assert set(fact_scope_entities) == {"ent-grace", "ent-henry", "ent-iris"}
-    frank_char = next(c for c in seen_prompt_inputs[0]["characters"] if c["entity_id"] == "ent-frank")
-    assert frank_char["description_en"] == "Tall; Round glasses; Short beard"
-    assert frank_char["description_ru"] == "Высокий; Очки; Борода"
-    assert frank_char["fact_ids"] == ["f-fr-1", "f-fr-2", "f-fr-3", "f-fr-4"]
+    assert all(r.kind is not LLMResponseKind.ILLUSTRATION_FACT_SCOPE for r in harness.client.requests)
+    assert len(seen_prompt_inputs) == 1
+    moment = _fact_test_moment(harness, "sec-0")
+    chars_by_id = {c["entity_id"]: c for c in moment["character_descriptions"]}
+    assert chars_by_id["ent-frank"]["description_en"] == "Tall, Short beard, Round glasses."
+    assert tuple(chars_by_id["ent-frank"]["fact_ids"]) == ("f-fr-2", "f-fr-4", "f-fr-3")
+    assert tuple(chars_by_id["ent-grace"]["fact_ids"]) == tuple(f"f-gr-{i}" for i in range(5))
+    assert tuple(chars_by_id["ent-henry"]["fact_ids"]) == ("f-he-1",)
+    assert "Scar" not in chars_by_id["ent-henry"]["description_en"]
+    assert tuple(chars_by_id["ent-iris"]["fact_ids"]) == ("f-ir-1", "f-ir-2")
+    assert "Heavy wool cloak" in chars_by_id["ent-iris"]["description_en"]
+    assert "Muddy leather boots" in chars_by_id["ent-iris"]["description_en"]
 
 
 async def test_episodic_facts_isolated_to_current_scene(tmp_path: Path) -> None:
-    seen_fact_scope_fids: list[str] = []
-    seen_prompt_fids: list[str] = []
+    sections = [
+        (
+            "sec-0",
+            "Ch 1",
+            0,
+            [
+                ("b-0", "Alice pulled on old dirty socks in the cupboard."),
+                ("b-1", "Alice stood by the glass holding a folded umbrella."),
+            ],
+        )
+    ]
 
     def _handler(req: LLMRequest[Any], _n: int) -> Any:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             blk = data["blocks"][0]
             if blk["block_id"] == "b-1":
-                return IllustrationCandidatesResponse(
-                    scene_id=data["scene_id"],
-                    events=(
-                        IllustrationCandidateEventDTO(
-                            event_id="ev-zoo",
-                            title_ru="У вольера",
-                            event_ru="Алиса смотрит на стекло.",
-                            significance_ru="Ключевая сцена",
-                            event_kind="encounter",
-                            quote_anchors=(
-                                IllustrationQuoteAnchorDTO(block_id="b-1", quote="Alice stood by the glass"),
-                            ),
-                            participant_names=("Alice",),
-                        ),
+                return _chapter_candidates_v2(
+                    req,
+                    _chapter_event_v2(
+                        blk,
+                        event_id="ev-zoo",
+                        action="Alice stood by the glass",
+                        participants=("Alice",),
                     ),
-                    covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]),
-                    complete=True,
                 )
-            return IllustrationCandidatesResponse(
-                scene_id=data["scene_id"],
-                events=(),
-                zero_reason_ru="Тихая сцена.",
-                covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]),
-                complete=True,
-            )
+            return _chapter_candidates_v2(req)
         if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
             cid = data["candidates"][0]["candidate_id"]
             return IllustrationSelectionResponse(
@@ -3230,41 +3143,13 @@ async def test_episodic_facts_isolated_to_current_scene(tmp_path: Path) -> None:
                     IllustrationSelectionReasonDTO(candidate_id=cid, reason_ru="Яркий момент"),
                 ),
             )
-        if req.kind is LLMResponseKind.ILLUSTRATION_FACT_SCOPE:
-            seen_fact_scope_fids.extend(f["fact_id"] for f in data["facts"])
-            fids = tuple(f["fact_id"] for f in data["facts"])
-            return IllustrationFactScopeResponse(
-                event_id=data["event_id"],
-                applicable_fact_ids=fids,
-                excluded_fact_ids=(),
-                compact_description_ru="В очках и школьной мантии с зонтом",
-                compact_description_en="Wearing glasses and school robes holding an umbrella",
-                complete=True,
-            )
         if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
-            seen_prompt_fids.extend(data["allowed_fact_ids"])
-            return IllustrationPromptResponse(
-                moment_id=data["moment_id"],
-                scene_composition_en="Alice stands near the glass wearing glasses and school robes holding an umbrella.",
-                depicted_entity_ids=("ent-alice",),
-                used_fact_ids=tuple(data["allowed_fact_ids"]),
-                used_design_keys=(),
-            )
+            return _chapter_prompt_v2(req, "Subject 1 stands near the glass wall.")
         raise AssertionError(req.kind)
 
     harness = _seed_book_with_registry(
         tmp_path,
-        sections_spec=[
-            (
-                "sec-0",
-                "Ch 1",
-                0,
-                [
-                    ("b-0", "Alice pulled on old dirty socks in the cupboard."),
-                    ("b-1", "Alice stood by the glass holding a folded umbrella."),
-                ],
-            )
-        ],
+        sections_spec=sections,
         registry_items_spec=[],
         handler=_handler,
         book_id="book-episodic-scene",
@@ -3346,45 +3231,70 @@ async def test_episodic_facts_isolated_to_current_scene(tmp_path: Path) -> None:
             harness.book_id, gen2.id, manifest=snap.manifest, manifest_sha256=snap.manifest_sha256
         )
         raw_items = [
-            _entity_item("ent-alice", "Alice"),
+            *_anchored_character_items(_entity_item("ent-alice", "Alice"), sections),
             # Earlier scene (b-0) episodic fact -> MUST BE EXCLUDED from scene 1 (starting at b-1)!
-            _fact_item(
-                "f-ep-old-scene",
-                "ent-alice",
-                section_order=0,
-                block_order=0,
-                temporal_scope="episodic",
-                desc_ru="В старых носках",
-                desc_en="Wearing old socks",
+            _anchored_fact_item(
+                _fact_item(
+                    "f-ep-old-scene",
+                    "ent-alice",
+                    section_order=0,
+                    block_order=0,
+                    temporal_scope="episodic",
+                    desc_ru="В старых носках",
+                    desc_en="Wearing old socks",
+                ),
+                "footwear",
+            ),
+            # Earlier scene (b-0) outfit state_change -> MUST BE EXCLUDED from scene 1 in v2!
+            _anchored_fact_item(
+                _fact_item(
+                    "f-outfit-old-scene",
+                    "ent-alice",
+                    section_order=0,
+                    block_order=0,
+                    temporal_scope="state_change",
+                    desc_ru="Школьная мантия",
+                    desc_en="School robes",
+                ),
+                "upper",
             ),
             # Current scene (b-1) episodic fact -> INCLUDED!
-            _fact_item(
-                "f-ep-cur-scene",
-                "ent-alice",
-                section_order=0,
-                block_order=1,
-                temporal_scope="episodic",
-                desc_ru="Держит сложенный зонт",
-                desc_en="Holding a folded umbrella",
+            _anchored_fact_item(
+                _fact_item(
+                    "f-ep-cur-scene",
+                    "ent-alice",
+                    section_order=0,
+                    block_order=1,
+                    temporal_scope="episodic",
+                    desc_ru="Держит сложенный зонт",
+                    desc_en="Holding a folded umbrella",
+                ),
+                "accessory",
             ),
-            # Earlier scene permanent + state_change facts -> INCLUDED!
-            _fact_item(
-                "f-perm",
-                "ent-alice",
-                section_order=0,
-                block_order=0,
-                temporal_scope="permanent",
-                desc_ru="Круглые очки",
-                desc_en="Round glasses",
+            # Earlier scene permanent + non-outfit state_change facts -> INCLUDED!
+            _anchored_fact_item(
+                _fact_item(
+                    "f-perm",
+                    "ent-alice",
+                    section_order=0,
+                    block_order=0,
+                    temporal_scope="permanent",
+                    desc_ru="Круглые очки",
+                    desc_en="Round glasses",
+                ),
+                "face",
             ),
-            _fact_item(
-                "f-state",
-                "ent-alice",
-                section_order=0,
-                block_order=0,
-                temporal_scope="state_change",
-                desc_ru="Школьная мантия",
-                desc_en="School robes",
+            _anchored_fact_item(
+                _fact_item(
+                    "f-state",
+                    "ent-alice",
+                    section_order=0,
+                    block_order=0,
+                    temporal_scope="state_change",
+                    desc_ru="Повязка на щеке",
+                    desc_en="Bandage on cheek",
+                ),
+                "mark",
             ),
         ]
         tx.illustrations.upsert_registry_items(
@@ -3399,9 +3309,17 @@ async def test_episodic_facts_isolated_to_current_scene(tmp_path: Path) -> None:
         harness.chapter.plan_chapter_scopes(tx, gen2, snap)
     await _drain_chapter_tasks(harness)
 
-    assert "f-ep-old-scene" not in seen_fact_scope_fids
+    assert all(r.kind is not LLMResponseKind.ILLUSTRATION_FACT_SCOPE for r in harness.client.requests)
+    moment = _fact_test_moment(harness, "sec-0")
+    seen_prompt_fids = moment["character_descriptions"][0]["fact_ids"]
     assert "f-ep-old-scene" not in seen_prompt_fids
+    assert "f-outfit-old-scene" not in seen_prompt_fids
     assert set(seen_prompt_fids) == {"f-perm", "f-state", "f-ep-cur-scene"}
+    assert "old socks" not in moment["prompt_en"].casefold()
+    assert "School robes" not in moment["prompt_en"]
+    assert "Round glasses" in moment["prompt_en"]
+    assert "Bandage on cheek" in moment["prompt_en"]
+    assert "Holding a folded umbrella" in moment["prompt_en"]
 
 
 async def test_prompt_speech_bubble_rejected_and_repaired(tmp_path: Path) -> None:
@@ -3421,24 +3339,7 @@ async def test_prompt_speech_bubble_rejected_and_repaired(tmp_path: Path) -> Non
         nonlocal prompt_calls
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
-                scene_id=data["scene_id"],
-                events=(
-                    IllustrationCandidateEventDTO(
-                        event_id="ev-sb",
-                        title_ru="Разговор",
-                        event_ru="Алиса восклицает у окна.",
-                        significance_ru="Важный момент",
-                        event_kind="dialogue",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(block_id=blk["block_id"], quote="Alice cried out"),
-                        ),
-                    ),
-                ),
-                covered_source_unit_ids=(blk["source_unit_id"],),
-                complete=True,
-            )
+            return _chapter_candidates_v2(req, _chapter_event_v2(data["blocks"][0], action="Alice cried out"))
         if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
             cid = data["candidates"][0]["candidate_id"]
             return IllustrationSelectionResponse(
@@ -3450,21 +3351,11 @@ async def test_prompt_speech_bubble_rejected_and_repaired(tmp_path: Path) -> Non
         if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
             prompt_calls += 1
             seen_repairs.append(req.repair_turns)
-            if prompt_calls == 1:
-                return IllustrationPromptResponse(
-                    moment_id=data["moment_id"],
-                    scene_composition_en="Alice shouts by the window with a dramatic speech balloon above her head.",
-                    depicted_entity_ids=(),
-                    used_fact_ids=(),
-                    used_design_keys=(),
-                )
-            return IllustrationPromptResponse(
-                moment_id=data["moment_id"],
-                scene_composition_en="Alice leans toward the open window with an urgent expression.",
-                depicted_entity_ids=(),
-                used_fact_ids=(),
-                used_design_keys=(),
+            action = (
+                "A speech balloon floats above the figure."
+                if prompt_calls == 1 else "A figure leans toward the open window."
             )
+            return _chapter_prompt_v2(req, action)
         raise AssertionError(req.kind)
 
     harness = _seed_book_with_registry(
@@ -3478,7 +3369,7 @@ async def test_prompt_speech_bubble_rejected_and_repaired(tmp_path: Path) -> Non
 
     assert prompt_calls == 2
     assert len(seen_repairs) == 2
-    assert any("speech balloon" in msg for _, msg in seen_repairs[1])
+    assert any("без описания внешности и надписей" in msg for _, msg in seen_repairs[1])
 
 
 def test_build_illustration_registry_view_hides_alias_decision_and_keeps_raw_query_all_kinds(

@@ -14,8 +14,8 @@ from linguary.adapters.config import AppSettings, CheckSettings, LLMSettings, St
 from linguary.application.analysis_pass_cache import encode_pass
 from linguary.application.context_builder import ContextBuilder
 from linguary.application.illustration_dto import (
-    IllustrationDesignResponse,
-    IllustrationExtractResponse,
+    IllustrationCandidatesV2Response,
+    IllustrationExtractV2Response,
 )
 from linguary.application.illustration_source import _pass_model_dependencies
 from linguary.application.illustrations import revoke_active_in_transaction
@@ -238,18 +238,14 @@ async def test_task_runner_retry_end_to_end_preserves_failed_task_dispatches_a2_
             # First activation uses 3 calls (ordinals 1..3 -> FAILED); second activation uses ordinals 4, 5 (fail) and 6 (succeed)!
             raise LLMResponseFormatError(f"bad format on call {call_no}")
         if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
-            return IllustrationExtractResponse(
+            return IllustrationExtractV2Response(
                 mentions=(),
                 facts=(),
                 covered_source_unit_ids=(data["units"][0]["source_unit_id"],),
                 complete=True,
             )
-        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            return IllustrationDesignResponse(entity_id=data["entity_id"], traits=())
         # For chapter stage after registry seals, return empty candidates cleanly.
-        from linguary.application.illustration_dto import IllustrationCandidatesResponse
-
-        return IllustrationCandidatesResponse(
+        return IllustrationCandidatesV2Response(
             scene_id=data["scene_id"],
             events=(),
             zero_reason_ru="Тихая сцена.",
@@ -353,15 +349,13 @@ async def test_multi_call_scope_activation_ownership(tmp_path: Path) -> None:
         if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
             if call_no == 1:
                 raise LLMResponseFormatError("first attempt invalid")
-            return IllustrationExtractResponse(
+            return IllustrationExtractV2Response(
                 mentions=(),
                 facts=(),
                 covered_source_unit_ids=(data["units"][0]["source_unit_id"],),
                 complete=True,
             )
-        from linguary.application.illustration_dto import IllustrationCandidatesResponse
-
-        return IllustrationCandidatesResponse(
+        return IllustrationCandidatesV2Response(
             scene_id=data["scene_id"],
             events=(),
             zero_reason_ru="Тихо.",
@@ -395,7 +389,7 @@ async def test_late_answer_cannot_replace_current_and_exits_running_state(tmp_pa
         started.set()
         await release.wait()
         data = json.loads(req.input_text)
-        return IllustrationExtractResponse(
+        return IllustrationExtractV2Response(
             mentions=(),
             facts=(),
             covered_source_unit_ids=(data["units"][0]["source_unit_id"],),
@@ -446,7 +440,7 @@ async def test_disable_and_source_change_during_call_exits_running_state(tmp_pat
         started.set()
         await release.wait()
         data = json.loads(req.input_text)
-        return IllustrationExtractResponse(
+        return IllustrationExtractV2Response(
             mentions=(),
             facts=(),
             covered_source_unit_ids=(data["units"][0]["source_unit_id"],),
@@ -491,7 +485,7 @@ async def test_revoke_supersedes_pending_running_and_failed_tasks_and_worker_kee
         started.set()
         await release.wait()
         data = json.loads(req.input_text)
-        return IllustrationExtractResponse(
+        return IllustrationExtractV2Response(
             mentions=(),
             facts=(),
             covered_source_unit_ids=(data["units"][0]["source_unit_id"],),
@@ -537,7 +531,7 @@ async def test_disable_mid_call_and_split_or_fail_rejected_on_revoked_or_stale(
         started.set()
         await release.wait()
         data = json.loads(req.input_text)
-        return IllustrationExtractResponse(
+        return IllustrationExtractV2Response(
             mentions=(),
             facts=(),
             covered_source_unit_ids=(data["units"][0]["source_unit_id"],),
@@ -661,3 +655,152 @@ async def test_mixed_scope_failure_and_late_acceptance_transitions_gen_to_failed
             assert final_gen.reason_code == IllustrationReasonCode.PROVIDER_ERROR.value
     finally:
         await app.aclose()
+
+
+async def test_late_tx3_on_unsupported_policy_stops_in_place_and_protects_replacement(
+    tmp_path: Path,
+) -> None:
+    from linguary.adapters.db.illustration_models import IllustrationSettingsRow
+    from linguary.domain.illustrations import (
+        ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
+        LEGACY_ILLUSTRATION_POLICY_VERSION,
+        IllustrationAttemptState,
+    )
+
+    # Case 1: unstopped policy mismatch detected directly in TX3 stops gen1 cleanly (never stuck in RUNNING).
+    started1 = asyncio.Event()
+    release1 = asyncio.Event()
+
+    async def _handler1(req: LLMRequest[Any], _n: int) -> Any:
+        started1.set()
+        await release1.wait()
+        data = json.loads(req.input_text)
+        return IllustrationExtractV2Response(
+            mentions=(),
+            facts=(),
+            covered_source_unit_ids=(data["units"][0]["source_unit_id"],),
+            complete=True,
+        )
+
+    app1 = _make_app(tmp_path / "case1", _AsyncScriptedClient(_handler1))
+    try:
+        _seed_book(app1, tmp_path / "case1", book_id="book-tx3-stop")
+        view1 = await app1.illustrations.prepare("book-tx3-stop", expected_revision=1)
+        gen1 = view1.active_generation_id
+        assert gen1 is not None
+
+        drain_coro = asyncio.create_task(drain_tasks(app1))
+        await started1.wait()
+
+        with app1.unit_of_work.transaction() as tx:
+            sid = tx.illustrations.get_head("book-tx3-stop").settings_id
+            assert sid is not None
+            row = tx.illustrations._session.get(IllustrationSettingsRow, sid)
+            assert row is not None
+            pj = dict(row.payload_json)
+            pol = dict(pj.get("policy") or {})
+            pol["policy_version"] = LEGACY_ILLUSTRATION_POLICY_VERSION
+            pj["policy"] = pol
+            row.payload_json = pj
+            tx.illustrations._session.flush()
+
+        release1.set()
+        await drain_coro
+
+        with app1.unit_of_work.read_transaction() as tx:
+            gen_after = tx.illustrations.get_generation("book-tx3-stop", gen1)
+            assert gen_after is not None
+            assert gen_after.state is IllustrationGenerationState.FAILED
+            assert gen_after.reason_code == IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value
+            sc = tx.illustrations.list_scopes(gen1, stage=IllustrationScopeStage.EXTRACT)[0]
+            assert sc.state is IllustrationScopeState.FAILED
+            assert sc.reason_code == IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value
+            assert sc.payload is None
+            from sqlalchemy import select
+            from linguary.adapters.db.illustration_models import IllustrationAttemptRow
+
+            att = tx.illustrations._session.scalars(
+                select(IllustrationAttemptRow).where(IllustrationAttemptRow.scope_id == sc.id)
+            ).one()
+            assert att.state == IllustrationAttemptState.STALE.value
+            assert att.outcome_json == {"reason_code": "policy_version_unsupported"}
+    finally:
+        await app1.aclose()
+
+    # Case 2: stopped + replaced by force_new_generation while call is in flight -> late TX3 cannot touch gen2.
+    started2 = asyncio.Event()
+    release2 = asyncio.Event()
+    call_count = 0
+
+    async def _handler2(req: LLMRequest[Any], _n: int) -> Any:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            started2.set()
+            await release2.wait()
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            return IllustrationExtractV2Response(
+                mentions=(),
+                facts=(),
+                covered_source_unit_ids=(data["units"][0]["source_unit_id"],),
+                complete=True,
+            )
+        return IllustrationCandidatesV2Response(
+            scene_id=data["scene_id"],
+            events=(),
+            zero_reason_ru="Тихая сцена.",
+            covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]),
+            complete=True,
+        )
+
+    app2 = _make_app(tmp_path / "case2", _AsyncScriptedClient(_handler2))
+    try:
+        _seed_book(app2, tmp_path / "case2", book_id="book-tx3-repl")
+        view2 = await app2.illustrations.prepare("book-tx3-repl", expected_revision=1)
+        old_id = view2.active_generation_id
+        assert old_id is not None
+
+        drain_old = asyncio.create_task(app2.runner.run_next())
+        await started2.wait()
+
+        with app2.unit_of_work.transaction() as tx:
+            sid = tx.illustrations.get_head("book-tx3-repl").settings_id
+            assert sid is not None
+            row = tx.illustrations._session.get(IllustrationSettingsRow, sid)
+            assert row is not None
+            pj = dict(row.payload_json)
+            pol = dict(pj.get("policy") or {})
+            pol["policy_version"] = LEGACY_ILLUSTRATION_POLICY_VERSION
+            pj["policy"] = pol
+            row.payload_json = pj
+            row.settings_sha256 = IllustrationSettings.from_payload(pj).sha256()
+            tx.illustrations._session.flush()
+
+        replaced = await app2.illustrations.prepare(
+            "book-tx3-repl",
+            expected_revision=1,
+            expected_generation_id=old_id,
+            force_new_generation=True,
+        )
+        new_id = replaced.active_generation_id
+        assert new_id not in (None, old_id)
+
+        release2.set()
+        await drain_old
+        await drain_tasks(app2)
+
+        with app2.unit_of_work.read_transaction() as tx:
+            head = tx.illustrations.get_head("book-tx3-repl")
+            assert head.active_generation_id == new_id
+            assert head.effective_settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+            old_gen = tx.illustrations.get_generation("book-tx3-repl", old_id)
+            assert old_gen is not None
+            assert old_gen.state is IllustrationGenerationState.FAILED
+            assert old_gen.reason_code == IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value
+            old_sc = tx.illustrations.list_scopes(old_id, stage=IllustrationScopeStage.EXTRACT)[0]
+            assert old_sc.state is IllustrationScopeState.FAILED and old_sc.payload is None
+            new_gen = tx.illustrations.get_generation("book-tx3-repl", new_id)
+            assert new_gen is not None and new_gen.state is IllustrationGenerationState.READY
+    finally:
+        await app2.aclose()

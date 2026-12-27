@@ -43,6 +43,7 @@ from linguary.application.illustrations import (
     dispatch_scope_task,
     finalize_generation_state_in_tx,
     revoke_active_in_transaction,
+    stop_unsupported_generation_in_tx,
 )
 from linguary.application.llm_rejections import finalize_response, record_rejection
 from linguary.application.ports.illustrations import IllustrationRuntimePort
@@ -67,6 +68,7 @@ from linguary.domain.book_conditions import thaw
 from linguary.domain.content_plan import canonical_sha
 from linguary.domain.illustrations import (
     ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
+    ILLUSTRATION_POLICY_VERSION,
     IllustrationAttemptState,
     IllustrationError,
     IllustrationGeneration,
@@ -850,6 +852,13 @@ class IllustrationSelection:
         id_factory: Callable[[], str] | None = None,
     ) -> tuple[tuple[IllustrationScope, ...], bool]:
         """Plan bounded `CANDIDATES` scopes (or advance tournament) inside an open transaction."""
+        policy_version = (
+            revision.settings.policy.policy_version
+            if revision.id == generation.settings_id
+            else None
+        )
+        if stop_unsupported_generation_in_tx(tx, generation, policy_version=policy_version):
+            return (), False
         factory = id_factory or self._id_factory
         existing = tx.illustrations.list_scopes(
             generation.id, stage=IllustrationScopeStage.CANDIDATES, section_id=section_id
@@ -1151,6 +1160,14 @@ class IllustrationSelection:
                         )
                     return
                 revision = tx.illustrations.get_settings(book_id, gen.settings_id)
+                if stop_unsupported_generation_in_tx(
+                    tx,
+                    gen,
+                    policy_version=(
+                        revision.settings.policy.policy_version if revision is not None else None
+                    ),
+                ):
+                    return
                 if (
                     revision is None
                     or head.settings_id != revision.id
@@ -1321,6 +1338,10 @@ class IllustrationSelection:
                         )
                     except IllustrationOwnershipError:
                         pass
+                    return
+                if stop_unsupported_generation_in_tx(
+                    tx, gen, policy_version=revision.settings.policy.policy_version
+                ):
                     return
                 try:
                     tx.illustrations.mark_attempt_sent(
@@ -1608,6 +1629,11 @@ class IllustrationSelection:
                     stale_reason = IllustrationReasonCode.SETTINGS_CHANGED.value
                 elif cur_rev is None or not cur_rev.settings.enabled:
                     stale_reason = IllustrationReasonCode.CHANNEL_DISABLED.value
+                elif cur_rev.settings.policy.policy_version != ILLUSTRATION_POLICY_VERSION:
+                    stop_unsupported_generation_in_tx(
+                        tx, gen, policy_version=cur_rev.settings.policy.policy_version
+                    )
+                    stale_reason = IllustrationReasonCode.STALE_ATTEMPT.value
                 else:
                     cur_snap = self._source.snapshot(tx, book_id)
                     if (
@@ -2692,6 +2718,11 @@ class IllustrationSelection:
                 stale_reason = IllustrationReasonCode.SETTINGS_CHANGED.value
             elif cur_rev is None or not cur_rev.settings.enabled:
                 stale_reason = IllustrationReasonCode.CHANNEL_DISABLED.value
+            elif cur_rev.settings.policy.policy_version != ILLUSTRATION_POLICY_VERSION:
+                stop_unsupported_generation_in_tx(
+                    tx, gen, policy_version=cur_rev.settings.policy.policy_version
+                )
+                stale_reason = IllustrationReasonCode.STALE_ATTEMPT.value
             else:
                 cur_snap = self._source.snapshot(tx, book_id)
                 if (

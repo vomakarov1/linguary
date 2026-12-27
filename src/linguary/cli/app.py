@@ -1443,12 +1443,17 @@ def _illustrations_prepare(args: argparse.Namespace) -> int:
     async def execute() -> int:
         try:
             expected_rev = args.expected_revision
-            if expected_rev is None:
-                expected_rev = application.illustrations.get(args.book_id).settings_revision
+            expected_gen = args.expected_generation_id
+            if expected_rev is None or (args.force_new_generation and expected_gen is None):
+                current = application.illustrations.get(args.book_id)
+                if expected_rev is None:
+                    expected_rev = current.settings_revision
+                if args.force_new_generation and expected_gen is None:
+                    expected_gen = current.active_generation_id
             view = await application.illustrations.prepare(
                 args.book_id,
                 expected_revision=expected_rev,
-                expected_generation_id=args.expected_generation_id,
+                expected_generation_id=expected_gen,
                 section_id=args.section_id,
                 force_new_generation=bool(args.force_new_generation),
             )

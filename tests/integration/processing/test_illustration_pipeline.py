@@ -17,12 +17,11 @@ from linguary.application.book_overview import book_overview
 from linguary.application.illustration_dto import (
     IllustrationAliasDecisionDTO,
     IllustrationAliasResponse,
-    IllustrationCandidatesResponse,
-    IllustrationDesignResponse,
-    IllustrationDesignTraitDTO,
-    IllustrationExtractResponse,
-    IllustrationMentionDTO,
+    IllustrationCandidatesV2Response,
+    IllustrationExtractV2Response,
+    IllustrationMentionV2DTO,
     IllustrationSelectionResponse,
+    TextEvidenceDTO,
 )
 from linguary.application.llm_dto import (
     NarrativeAnalysisResponse,
@@ -89,9 +88,9 @@ def _extract_json(text: str) -> dict[str, Any]:
 class _PipelineFakeLLM:
     supports_staged_analysis = True
 
-    def __init__(self, *, fail_section_once: str | None = None) -> None:
-        self.fail_section_once = fail_section_once
-        self._failed_once = False
+    def __init__(self, *, fail_quote: str | None = None, fail_calls: int = 0) -> None:
+        self.fail_quote = fail_quote
+        self.fail_calls = fail_calls
         self.calls: list[tuple[LLMResponseKind, str | None]] = []
 
     async def generate(self, request: LLMRequest[Any]) -> LLMResponse[Any]:
@@ -136,29 +135,16 @@ class _PipelineFakeLLM:
             data = _extract_json(request.input_text)
             units = data.get("units", ())
             unit_ids = tuple(str(u["source_unit_id"]) for u in units if isinstance(u, dict))
-            first_blk_id = None
-            for u in units:
-                for blk in u.get("blocks", ()):
-                    first_blk_id = str(blk["block_id"])
-                    break
-                if first_blk_id:
-                    break
-            mentions = (
-                (
-                    IllustrationMentionDTO(
-                        mention_id="m1",
-                        name="Alice",
-                        entity_kind="person",
-                        alias_of_hint=None,
-                        quote_block_id=first_blk_id,
-                        quote="Alice",
-                    ),
+            mentions = tuple(
+                IllustrationMentionV2DTO(
+                    f"alice-{idx}", "Alice", "person", None,
+                    TextEvidenceDTO(block["block_id"], block["text"], "Alice", 1), None,
                 )
-                if first_blk_id
-                else ()
+                for idx, block in enumerate(block for unit in units for block in unit["blocks"])
+                if "Alice" in block["text"]
             )
             return LLMResponse(
-                payload=IllustrationExtractResponse(
+                payload=IllustrationExtractV2Response(
                     mentions=mentions,
                     facts=(),
                     covered_source_unit_ids=unit_ids,
@@ -185,32 +171,12 @@ class _PipelineFakeLLM:
                 model="gpt-5-mini",
                 usage=usage,
             )
-        if request.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            data = _extract_json(request.input_text)
-            entity = data.get("entity", {})
-            eid = str(entity.get("entity_id") or data.get("entity_id") or "ent-1")
-            trait = str((data.get("allowed_traits") or ["clothing"])[0])
-            return LLMResponse(
-                payload=IllustrationDesignResponse(
-                    entity_id=eid,
-                    traits=(
-                        IllustrationDesignTraitDTO(
-                            trait=trait,
-                            description_ru="Тёмный плащ.",
-                            description_en="Dark cloak.",
-                            assumption_ru="Предположение.",
-                        ),
-                    ),
-                ),
-                provider="fake",
-                model="gpt-5-mini",
-                usage=usage,
-            )
         if request.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             data = _extract_json(request.input_text)
-            sec_id = str(data.get("section_id") or "")
-            if self.fail_section_once == sec_id and not self._failed_once:
-                self._failed_once = True
+            if self.fail_calls and self.fail_quote and any(
+                self.fail_quote in block["text"] for block in data["blocks"]
+            ):
+                self.fail_calls -= 1
                 raise LLMTransportError("simulated chapter 2 outage")
             scene_id = str(data.get("scene_id") or "s000")
             unit_ids = tuple(
@@ -219,7 +185,7 @@ class _PipelineFakeLLM:
                 if isinstance(b, dict)
             )
             return LLMResponse(
-                payload=IllustrationCandidatesResponse(
+                payload=IllustrationCandidatesV2Response(
                     scene_id=scene_id,
                     events=(),
                     zero_reason_ru="Обычный переходный эпизод без выразительной сцены.",
@@ -539,7 +505,7 @@ def test_cancellation_and_restart_retains_accepted_parts(tmp_path: Path) -> None
     fake_epub = tmp_path / "partial.epub"
     fake_epub.write_bytes(b"PK\x03\x04partial-epub")
     # Fail chapter 2 ONCE on CANDIDATES, while reference & chapter 1 succeed!
-    fake_llm = _PipelineFakeLLM(fail_section_once="book-partial-sec-01")
+    fake_llm = _PipelineFakeLLM(fail_quote="in chapter 2.", fail_calls=3)
     app = build_application(
         settings=AppSettings(
             storage=StorageSettings(data_root=str(tmp_path / "data")),
@@ -578,22 +544,6 @@ def test_cancellation_and_restart_retains_accepted_parts(tmp_path: Path) -> None
             ),
         )
         # First attempt: reference + chapter 0 accepted, chapter 1 fails with transient error (after 3 activation calls)
-        # To fail immediately on 1st attempt without succeeding on 2nd attempt in same activation, make fail_section_once fail 3 times!
-        fake_llm._failed_once = False
-        fail_remaining = [3]
-        orig_generate = fake_llm.generate
-
-        async def _flaky_generate(request: LLMRequest[Any]) -> LLMResponse[Any]:
-            if request.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-                data = _extract_json(request.input_text)
-                if data.get("section_id") == "book-partial-sec-01" and fail_remaining[0] > 0:
-                    fail_remaining[0] -= 1
-                    raise LLMTransportError("simulated ch2 outage")
-            return await orig_generate(request)
-
-        fake_llm.generate = _flaky_generate  # type: ignore[method-assign]
-        fake_llm.fail_section_once = None
-
         view_start = asyncio.run(app.illustrations.prepare(doc.id, expected_revision=1))
         gen_id = view_start.active_generation_id
         assert gen_id is not None

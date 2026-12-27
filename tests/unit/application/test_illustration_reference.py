@@ -93,6 +93,7 @@ from linguary.domain.book_conditions import BookConditions
 from linguary.domain.content_plan import canonical_sha
 from linguary.domain.illustrations import (
     ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
+    LEGACY_ILLUSTRATION_POLICY_VERSION,
     TIMELESS_POSITION_KEY,
     IllustrationGenerationState,
     IllustrationPolicy,
@@ -124,6 +125,16 @@ class _ScriptedClient(LLMClient):
             model="gpt-5-mini",
             provider="fake",
         )
+
+
+def _evidence(block: dict[str, Any], excerpt: str, occurrence: int = 1) -> TextEvidenceDTO:
+    return TextEvidenceDTO(block["block_id"], block["text"], excerpt, occurrence)
+
+
+def _same_entity_aliases(data: dict[str, Any]) -> IllustrationAliasResponse:
+    return IllustrationAliasResponse(decisions=tuple(
+        IllustrationAliasDecisionDTO(pair["pair_id"], "same_entity", ()) for pair in data["pairs"]
+    ))
 
 
 def _real_sizer(model: str = "gpt-5-mini") -> RequestWireSizer:
@@ -533,14 +544,14 @@ async def test_complete_false_splits_composite_and_fails_atomic(tmp_path: Path) 
             blocks = [b for u in units for b in u["blocks"]]
             # Return complete=False when >1 block (composite), and also for b-atomic!
             if len(blocks) > 1:
-                return IllustrationExtractResponse(
+                return IllustrationExtractV2Response(
                     mentions=(), facts=(), covered_source_unit_ids=(), complete=False
                 )
             if blocks[0]["block_id"] == "b-atomic":
-                return IllustrationExtractResponse(
+                return IllustrationExtractV2Response(
                     mentions=(), facts=(), covered_source_unit_ids=(), complete=False
                 )
-            return IllustrationExtractResponse(
+            return IllustrationExtractV2Response(
                 mentions=(),
                 facts=(),
                 covered_source_unit_ids=(units[0]["source_unit_id"],),
@@ -586,7 +597,7 @@ async def test_complete_false_splits_composite_and_fails_atomic(tmp_path: Path) 
 async def test_complete_true_missing_covered_units_rejected(tmp_path: Path) -> None:
     def _handler(req: LLMRequest[Any], _n: int) -> Any:
         # Always omits covered_source_unit_ids while claiming complete=True.
-        return IllustrationExtractResponse(
+        return IllustrationExtractV2Response(
             mentions=(), facts=(), covered_source_unit_ids=(), complete=True
         )
 
@@ -601,7 +612,7 @@ async def test_complete_true_missing_covered_units_rejected(tmp_path: Path) -> N
 
     # 1 initial call + 1 repair call = 2 calls, then fails model_output_invalid.
     assert len(harness.client.requests) == 2
-    assert harness.client.requests[1].repair_turns
+    assert "covered_source_unit_ids" in harness.client.requests[1].repair_turns[0][1]
     with harness.uow.transaction() as tx:
         scopes = tx.illustrations.list_scopes(gen_id, stage=IllustrationScopeStage.EXTRACT)
         assert scopes[0].state is IllustrationScopeState.FAILED
@@ -637,71 +648,23 @@ async def test_ambiguous_repeated_quote_and_footnote_marker_resolution(tmp_path:
     assert resolved.anchor.start == 7
     assert resolved.position_key == format_position_key(1, 0, 7)
 
-    # 2. Ambiguous repeated quote triggers repair and resolves on unique longer quote
+    # 2. Ambiguous repeated quote triggers repair and resolves via the second occurrence in a unique outer quote
     text = "The red coat hung there. Later Alice put on the red coat by the door."
 
-    def _handler(req: LLMRequest[Any], call_no: int) -> Any:
-        data = json.loads(req.input_text)
-        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
-            unit_id = data["units"][0]["source_unit_id"]
-            if call_no == 1:
-                return IllustrationExtractResponse(
-                    mentions=(
-                        IllustrationMentionDTO(
-                            mention_id="m1",
-                            name="Alice",
-                            entity_kind="person",
-                            alias_of_hint=None,
-                            quote_block_id="b-rep",
-                            quote="Alice",
-                        ),
-                    ),
-                    facts=(
-                        IllustrationFactDTO(
-                            fact_id="f1",
-                            subject_mention_id="m1",
-                            temporal_scope="episodic",
-                            back_applicable=False,
-                            reveals_future_spoiler=False,
-                            description_ru="В красном пальто",
-                            description_en="Wearing a red coat",
-                            quote_block_id="b-rep",
-                            quote="red coat",  # repeated twice -> ambiguous!
-                        ),
-                    ),
-                    covered_source_unit_ids=(unit_id,),
-                    complete=True,
-                )
-            return IllustrationExtractResponse(
-                mentions=(
-                    IllustrationMentionDTO(
-                        mention_id="m1",
-                        name="Alice",
-                        entity_kind="person",
-                        alias_of_hint=None,
-                        quote_block_id="b-rep",
-                        quote="Alice",
-                    ),
-                ),
-                facts=(
-                    IllustrationFactDTO(
-                        fact_id="f1",
-                        subject_mention_id="m1",
-                        temporal_scope="episodic",
-                        back_applicable=False,
-                        reveals_future_spoiler=False,
-                        description_ru="В красном пальто",
-                        description_en="Wearing a red coat",
-                        quote_block_id="b-rep",
-                        quote="put on the red coat by the door",
-                    ),
-                ),
-                covered_source_unit_ids=(unit_id,),
-                complete=True,
-            )
-        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            return IllustrationDesignResponse(entity_id=data["entity_id"], traits=())
-        raise AssertionError(f"unexpected {req.kind}")
+    def _handler(req: LLMRequest[Any], call_no: int) -> IllustrationExtractV2Response:
+        assert req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT
+        unit, = json.loads(req.input_text)["units"]
+        block, = unit["blocks"]
+        return IllustrationExtractV2Response(
+            mentions=(IllustrationMentionV2DTO("m1", "Alice", "person", None, _evidence(block, "Alice"), None),),
+            facts=(IllustrationFactV2DTO(
+                "f1", "m1", "episodic", "В красном пальто", "Wearing a red coat", ("upper",), "set",
+                TextEvidenceDTO(block["block_id"], "red coat", "red coat", 1)
+                if call_no == 1 else _evidence(block, "red coat", 2),
+            ),),
+            covered_source_unit_ids=(unit["source_unit_id"],),
+            complete=True,
+        )
 
     harness = _seed_book_with_narrative(
         tmp_path,
@@ -711,19 +674,21 @@ async def test_ambiguous_repeated_quote_and_footnote_marker_resolution(tmp_path:
     ref, gen_id = _create_and_plan(harness)
     await _drain_ref_tasks(harness, ref)
 
-    assert len(harness.client.requests) >= 2
+    assert len(harness.client.requests) == 2
     assert "повторяется" in harness.client.requests[1].repair_turns[0][1]
     with harness.uow.transaction() as tx:
         gen = tx.illustrations.get_generation(harness.book_id, gen_id)
         assert gen is not None and gen.registry_sha256 is not None
         facts, _ = tx.illustrations.query_registry_items(gen_id, kind=IllustrationRegistryKind.FACT)
         assert len(facts) == 1
-        assert facts[0].payload["quote"] == "put on the red coat by the door"
+        assert facts[0].payload["quote"] == "red coat"
+        assert facts[0].payload["char_start"] == text.rindex("red coat")
+        assert facts[0].position_key == format_position_key(0, 0, text.rindex("red coat") + len("red coat"))
 
 
 async def test_split_depth_call_limit_and_scope_limit_exhausted(tmp_path: Path) -> None:
     def _always_incomplete(_req: LLMRequest[Any], _n: int) -> Any:
-        return IllustrationExtractResponse(
+        return IllustrationExtractV2Response(
             mentions=(), facts=(), covered_source_unit_ids=(), complete=False
         )
 
@@ -794,73 +759,52 @@ async def test_split_depth_call_limit_and_scope_limit_exhausted(tmp_path: Path) 
 
 async def test_no_unbounded_final_merge(tmp_path: Path) -> None:
     sections = [
-        (f"sec-{i}", f"Chapter {i}", [(f"b-{i}", f"Hero{i} stood under arch{i} in silence.")])
+        (f"sec-{i}", f"Chapter {i}", [(f"b-{i}", f"Hero{i}, a figure with a narrow face, watched. Hero{i} waited.")])
         for i in range(1, 5)
     ]
 
     def _handler(req: LLMRequest[Any], _n: int) -> Any:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
-            mentions = []
-            facts = []
-            covered = []
-            for u in data["units"]:
-                covered.append(u["source_unit_id"])
-                blk = u["blocks"][0]
-                idx = blk["block_id"].split("-")[1]
-                mentions.append(
-                    IllustrationMentionDTO(
-                        mention_id=f"m{idx}",
-                        name=f"Hero{idx}",
-                        entity_kind="person",
-                        alias_of_hint=None,
-                        quote_block_id=blk["block_id"],
-                        quote=f"Hero{idx}",
-                    )
-                )
-                facts.append(
-                    IllustrationFactDTO(
-                        fact_id=f"f{idx}",
-                        subject_mention_id=f"m{idx}",
-                        temporal_scope="permanent",
-                        back_applicable=True,
-                        reveals_future_spoiler=False,
-                        description_ru=f"Герой {idx}",
-                        description_en=f"Hero {idx}",
-                        quote_block_id=blk["block_id"],
-                        quote=f"arch{idx}",
-                    )
-                )
-            return IllustrationExtractResponse(
-                mentions=tuple(mentions),
-                facts=tuple(facts),
-                covered_source_unit_ids=tuple(covered),
+            unit, = data["units"]
+            block, = unit["blocks"]
+            name = block["text"].split(",", 1)[0]
+            form = IllustrationFormEvidenceDTO(
+                "human", "figure", None, _evidence(block, "a figure with a narrow face"),
+            )
+            return IllustrationExtractV2Response(
+                mentions=(
+                    IllustrationMentionV2DTO("m1", name, "person", None, _evidence(block, name), form),
+                    IllustrationMentionV2DTO("m2", name, "person", None, _evidence(block, name, 2), None),
+                ),
+                facts=(IllustrationFactV2DTO(
+                    "f1", "m1", "permanent", "Узкое лицо", "Narrow face", ("face",), "set",
+                    _evidence(block, "narrow face"),
+                ),),
+                covered_source_unit_ids=(unit["source_unit_id"],),
                 complete=True,
             )
-        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            return IllustrationDesignResponse(
-                entity_id=data["entity_id"],
-                traits=(
-                    IllustrationDesignTraitDTO(
-                        trait="hair",
-                        description_ru="Тёмные волосы",
-                        description_en="Dark hair",
-                        assumption_ru="нейтральное допущение",
-                    ),
-                ),
-            )
-        raise AssertionError(f"unexpected kind {req.kind}")
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            assert all(pair["left"]["name"] == pair["right"]["name"] for pair in data["pairs"])
+            return _same_entity_aliases(data)
+        assert req.kind is LLMResponseKind.ILLUSTRATION_DESIGN
+        fact, = data["facts"]
+        assert fact["description_en"] == "Narrow face"
+        return IllustrationDesignV2Response(
+            data["form_key"],
+            (IllustrationVisualPartDTO(("face",), "Narrow face", "source_fact", (fact["fact_id"],), None),),
+        )
 
     harness = _seed_book_with_narrative(tmp_path, sections_blocks=sections, handler=_handler)
     ref, gen_id = _create_and_plan(harness)
     await _drain_ref_tasks(harness, ref)
 
-    # Only EXTRACT + per-entity DESIGN calls; NO whole-book final merge call!
     kinds = [r.kind for r in harness.client.requests]
-    assert set(kinds) <= {
-        LLMResponseKind.ILLUSTRATION_EXTRACT,
-        LLMResponseKind.ILLUSTRATION_DESIGN,
-    }
+    assert kinds == (
+        [LLMResponseKind.ILLUSTRATION_EXTRACT] * len(sections)
+        + [LLMResponseKind.ILLUSTRATION_ALIAS]
+        + [LLMResponseKind.ILLUSTRATION_DESIGN] * len(sections)
+    )
     sizer = _real_sizer()
     assert all(sizer.measure(r).size_bytes <= 24576 for r in harness.client.requests)
     with harness.uow.transaction() as tx:
@@ -955,16 +899,16 @@ async def test_alias_blocking_batched_and_same_name_not_identity(tmp_path: Path)
                 covered.append(u["source_unit_id"])
                 blk = u["blocks"][0]
                 mentions.append(
-                    IllustrationMentionDTO(
+                    IllustrationMentionV2DTO(
                         mention_id=f"m-{blk['block_id']}",
                         name="John",
                         entity_kind="person",
                         alias_of_hint=None,
-                        quote_block_id=blk["block_id"],
-                        quote="John",
+                        evidence=_evidence(blk, "John"),
+                        form=None,
                     )
                 )
-            return IllustrationExtractResponse(
+            return IllustrationExtractV2Response(
                 mentions=tuple(mentions),
                 facts=(),
                 covered_source_unit_ids=tuple(covered),
@@ -981,8 +925,6 @@ async def test_alias_blocking_batched_and_same_name_not_identity(tmp_path: Path)
                     for p in pairs
                 )
             )
-        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            return IllustrationDesignResponse(entity_id=data["entity_id"], traits=())
         raise AssertionError(f"unexpected {req.kind}")
 
     harness = _seed_book_with_narrative(tmp_path, sections_blocks=sections, handler=_handler)
@@ -1035,58 +977,44 @@ async def test_saved_shards_resume_without_calls(tmp_path: Path) -> None:
     def _handler(req: LLMRequest[Any], _n: int) -> Any:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
-            u = data["units"][0]
-            blk = u["blocks"][0]
-            return IllustrationExtractResponse(
+            unit, = data["units"]
+            block, = unit["blocks"]
+            form = IllustrationFormEvidenceDTO("human", "woman", "adult", _evidence(block, "a woman with bright green eyes"))
+            return IllustrationExtractV2Response(
                 mentions=(
-                    IllustrationMentionDTO(
-                        mention_id="m1",
-                        name="Alice",
-                        entity_kind="person",
-                        alias_of_hint=None,
-                        quote_block_id=blk["block_id"],
-                        quote="Alice",
-                    ),
+                    IllustrationMentionV2DTO("m1", "Alice", "person", None, _evidence(block, "Alice"), form),
+                    IllustrationMentionV2DTO("m2", "Alice", "person", None, _evidence(block, "Alice", 2), None),
                 ),
-                facts=(
-                    IllustrationFactDTO(
-                        fact_id="f1",
-                        subject_mention_id="m1",
-                        temporal_scope="permanent",
-                        back_applicable=True,
-                        reveals_future_spoiler=False,
-                        description_ru="Зелёные глаза",
-                        description_en="Green eyes",
-                        quote_block_id=blk["block_id"],
-                        quote="green eyes",
-                    ),
-                ),
-                covered_source_unit_ids=(u["source_unit_id"],),
+                facts=(IllustrationFactV2DTO(
+                    "f1", "m1", "permanent", "Зелёные глаза", "Green eyes", ("face",), "set",
+                    _evidence(block, "green eyes"),
+                ),),
+                covered_source_unit_ids=(unit["source_unit_id"],),
                 complete=True,
             )
-        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            return IllustrationDesignResponse(
-                entity_id=data["entity_id"],
-                traits=(
-                    IllustrationDesignTraitDTO(
-                        trait="hair",
-                        description_ru="Короткие тёмные волосы",
-                        description_en="Short dark hair",
-                        assumption_ru="нейтральный выбор",
-                    ),
-                ),
-            )
-        raise AssertionError(f"unexpected {req.kind}")
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return _same_entity_aliases(data)
+        assert req.kind is LLMResponseKind.ILLUSTRATION_DESIGN
+        fact, = data["facts"]
+        assert fact["description_en"] == "Green eyes"
+        return IllustrationDesignV2Response(
+            data["form_key"],
+            (IllustrationVisualPartDTO(("face",), "Light eyes", "source_fact", (fact["fact_id"],), None),),
+        )
 
     harness = _seed_book_with_narrative(
         tmp_path,
-        sections_blocks=[("sec-1", "Ch 1", [("b-1", "Alice had bright green eyes.")])],
+        sections_blocks=[("sec-1", "Ch 1", [("b-1", "Alice, a woman with bright green eyes, watched. Alice waved.")])],
         handler=_handler,
     )
     ref, gen1 = _create_and_plan(harness)
     await _drain_ref_tasks(harness, ref)
     calls_first = len(harness.client.requests)
-    assert calls_first == 2  # 1 EXTRACT + 1 DESIGN
+    assert [request.kind for request in harness.client.requests] == [
+        LLMResponseKind.ILLUSTRATION_EXTRACT,
+        LLMResponseKind.ILLUSTRATION_ALIAS,
+        LLMResponseKind.ILLUSTRATION_DESIGN,
+    ]
 
     # Revoke gen1 and start gen2 under same settings/source -> all shards reused with 0 new calls!
     with harness.uow.transaction() as tx:
@@ -1368,27 +1296,27 @@ async def test_entity_persists_canonical_name_alias_first_positions_and_section_
                 for blk in u["blocks"]:
                     if "tabby cat" in blk["text"]:
                         mentions.append(
-                            IllustrationMentionDTO(
+                            IllustrationMentionV2DTO(
                                 mention_id=f"m-{blk['block_id']}",
                                 name="tabby cat",
                                 entity_kind="person",
                                 alias_of_hint="Professor McGonagall",
-                                quote_block_id=blk["block_id"],
-                                quote="tabby cat",
+                                evidence=_evidence(blk, "tabby cat"),
+                                form=None,
                             )
                         )
                     elif "Professor McGonagall" in blk["text"]:
                         mentions.append(
-                            IllustrationMentionDTO(
+                            IllustrationMentionV2DTO(
                                 mention_id=f"m-{blk['block_id']}",
                                 name="Professor McGonagall",
                                 entity_kind="person",
                                 alias_of_hint=None,
-                                quote_block_id=blk["block_id"],
-                                quote="Professor McGonagall",
+                                evidence=_evidence(blk, "Professor McGonagall"),
+                                form=None,
                             )
                         )
-            return IllustrationExtractResponse(
+            return IllustrationExtractV2Response(
                 mentions=tuple(mentions),
                 facts=(),
                 covered_source_unit_ids=tuple(covered),
@@ -1403,8 +1331,6 @@ async def test_entity_persists_canonical_name_alias_first_positions_and_section_
                     for p in data["pairs"]
                 )
             )
-        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            return IllustrationDesignResponse(entity_id=data["entity_id"], traits=())
         raise AssertionError(req.kind)
 
     harness = _seed_book_with_narrative(
@@ -1668,35 +1594,34 @@ async def test_composite_extract_auto_splits_after_validation_repairs_exhausted(
             seen_unit_counts.append(total_blocks)
             if total_blocks > 1:
                 # Emit unknown subject_mention_id on composite packet so all repair turns fail.
-                first_blk = units[0]["blocks"][0]["block_id"]
-                return IllustrationExtractResponse(
+                first_blk = units[0]["blocks"][0]
+                return IllustrationExtractV2Response(
                     mentions=(),
                     facts=(
-                        IllustrationFactDTO(
+                        IllustrationFactV2DTO(
                             fact_id="f-bad",
                             subject_mention_id="missing-mention",
                             temporal_scope="permanent",
-                            back_applicable=True,
-                            reveals_future_spoiler=False,
                             description_ru="Описание",
                             description_en="Description",
-                            quote_block_id=first_blk,
-                            quote=units[0]["blocks"][0]["text"][:10],
+                            slots=("face",),
+                            operation="set",
+                            evidence=_evidence(first_blk, first_blk["text"][:10]),
                         ),
                     ),
                     covered_source_unit_ids=tuple(u["source_unit_id"] for u in units),
                     complete=True,
                 )
             blk = units[0]["blocks"][0]
-            return IllustrationExtractResponse(
+            return IllustrationExtractV2Response(
                 mentions=(
-                    IllustrationMentionDTO(
+                    IllustrationMentionV2DTO(
                         mention_id="m1",
                         name="Alice",
                         entity_kind="person",
                         alias_of_hint=None,
-                        quote_block_id=blk["block_id"],
-                        quote="Alice",
+                        evidence=_evidence(blk, "Alice"),
+                        form=None,
                     ),
                 ),
                 facts=(),
@@ -1711,18 +1636,6 @@ async def test_composite_extract_auto_splits_after_validation_repairs_exhausted(
                     )
                     for p in data.get("pairs", ())
                 )
-            )
-        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            return IllustrationDesignResponse(
-                entity_id=data["entity_id"],
-                traits=(
-                    IllustrationDesignTraitDTO(
-                        trait="palette_value",
-                        description_ru="Контрастная штриховка",
-                        description_en="Crisp ink hatching",
-                        assumption_ru="нейтральный выбор",
-                    ),
-                ),
             )
         raise AssertionError(f"unexpected {req.kind}")
 
@@ -1777,15 +1690,15 @@ async def test_composite_extract_auto_splits_after_format_error_repairs_exhauste
             if total_blocks > 1:
                 raise LLMResponseFormatError("invalid json schema")
             blk = units[0]["blocks"][0]
-            return IllustrationExtractResponse(
+            return IllustrationExtractV2Response(
                 mentions=(
-                    IllustrationMentionDTO(
+                    IllustrationMentionV2DTO(
                         mention_id="m1",
                         name="Alice",
                         entity_kind="person",
                         alias_of_hint=None,
-                        quote_block_id=blk["block_id"],
-                        quote="Alice",
+                        evidence=_evidence(blk, "Alice"),
+                        form=None,
                     ),
                 ),
                 facts=(),
@@ -1800,18 +1713,6 @@ async def test_composite_extract_auto_splits_after_format_error_repairs_exhauste
                     )
                     for p in data.get("pairs", ())
                 )
-            )
-        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            return IllustrationDesignResponse(
-                entity_id=data["entity_id"],
-                traits=(
-                    IllustrationDesignTraitDTO(
-                        trait="palette_value",
-                        description_ru="Контрастная штриховка",
-                        description_en="Crisp ink hatching",
-                        assumption_ru="нейтральный выбор",
-                    ),
-                ),
             )
         raise AssertionError(f"unexpected {req.kind}")
 
@@ -1850,20 +1751,19 @@ async def test_composite_extract_respects_max_split_depth_on_repeated_validation
     def _handler(req: LLMRequest[Any], _n: int) -> Any:
         data = json.loads(req.input_text)
         units = data["units"]
-        first_blk = units[0]["blocks"][0]["block_id"]
-        return IllustrationExtractResponse(
+        first_blk = units[0]["blocks"][0]
+        return IllustrationExtractV2Response(
             mentions=(),
             facts=(
-                IllustrationFactDTO(
+                IllustrationFactV2DTO(
                     fact_id="f-bad",
                     subject_mention_id="missing-mention",
                     temporal_scope="permanent",
-                    back_applicable=True,
-                    reveals_future_spoiler=False,
                     description_ru="Описание",
                     description_en="Description",
-                    quote_block_id=first_blk,
-                    quote=units[0]["blocks"][0]["text"][:10],
+                    slots=("face",),
+                    operation="set",
+                    evidence=_evidence(first_blk, first_blk["text"][:10]),
                 ),
             ),
             covered_source_unit_ids=tuple(u["source_unit_id"] for u in units),
@@ -2091,7 +1991,7 @@ def test_display_name_preserves_canonical_once_revealed() -> None:
     assert _display_name_at_position(entity, format_position_key(3, 5, 0)) == "Nick"
 
 
-async def test_entity_persists_glossary_translations_and_design_glossary_terms_ru(
+async def test_entity_persists_glossary_translations_and_design_stays_anonymous(
     tmp_path: Path,
 ) -> None:
     from linguary.domain.glossary import ConceptType, TermConcept, TermStatus, TermVariant
@@ -2101,54 +2001,38 @@ async def test_entity_persists_glossary_translations_and_design_glossary_terms_r
     def _handler(req: LLMRequest[Any], _n: int) -> Any:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
-            u = data["units"][0]
-            blk = u["blocks"][0]
-            return IllustrationExtractResponse(
+            unit, = data["units"]
+            block, = unit["blocks"]
+            form = IllustrationFormEvidenceDTO(
+                "human", "boy", "child", _evidence(block, "a boy with chocolate around his mouth"),
+            )
+            return IllustrationExtractV2Response(
                 mentions=(
-                    IllustrationMentionDTO(
-                        mention_id="m1",
-                        name="Nick",
-                        entity_kind="person",
-                        alias_of_hint=None,
-                        quote_block_id=blk["block_id"],
-                        quote="Nick",
-                    ),
+                    IllustrationMentionV2DTO("m1", "Nick", "person", None, _evidence(block, "Nick"), form),
+                    IllustrationMentionV2DTO("m2", "Nick", "person", None, _evidence(block, "Nick", 2), None),
                 ),
-                facts=(
-                    IllustrationFactDTO(
-                        fact_id="f1",
-                        subject_mention_id="m1",
-                        temporal_scope="permanent",
-                        back_applicable=True,
-                        reveals_future_spoiler=False,
-                        description_ru="Мальчик с шоколадом вокруг рта в Everlost",
-                        description_en="Boy with chocolate around his mouth in Everlost",
-                        quote_block_id=blk["block_id"],
-                        quote="chocolate around his mouth",
-                    ),
-                ),
-                covered_source_unit_ids=(u["source_unit_id"],),
+                facts=(IllustrationFactV2DTO(
+                    "f1", "m1", "permanent", "Шоколад вокруг рта", "Chocolate around the mouth",
+                    ("face",), "set", _evidence(block, "chocolate around his mouth"),
+                ),),
+                covered_source_unit_ids=(unit["source_unit_id"],),
                 complete=True,
             )
-        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            design_inputs.append(data)
-            return IllustrationDesignResponse(
-                entity_id=data["entity_id"],
-                traits=(
-                    IllustrationDesignTraitDTO(
-                        trait="palette_value",
-                        description_ru="Чёткий силуэт тушью",
-                        description_en="Crisp ink silhouette",
-                        assumption_ru="",
-                    ),
-                ),
-            )
-        raise AssertionError(f"unexpected {req.kind}")
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return _same_entity_aliases(data)
+        assert req.kind is LLMResponseKind.ILLUSTRATION_DESIGN
+        design_inputs.append(data)
+        assert all(term not in req.input_text for term in ("Nick", "Everlost", "Ник", "Эверлост", "Future Villain"))
+        fact, = data["facts"]
+        return IllustrationDesignV2Response(
+            data["form_key"],
+            (IllustrationVisualPartDTO(("face",), fact["description_en"], "source_fact", (fact["fact_id"],), None),),
+        )
 
     harness = _seed_book_with_narrative(
         tmp_path,
         sections_blocks=[
-            ("sec-1", "Ch 1", [("b-1", "Nick stood in Everlost with chocolate around his mouth.")])
+            ("sec-1", "Ch 1", [("b-1", "Nick, a boy with chocolate around his mouth, stood in Everlost. Nick waved.")])
         ],
         handler=_handler,
     )
@@ -2219,11 +2103,11 @@ async def test_entity_persists_glossary_translations_and_design_glossary_terms_r
     assert ent_pay["alias_translations_ru"] == {"Nick": "Ник"}
 
     assert len(design_inputs) == 1
-    assert design_inputs[0]["glossary_terms_ru"] == {"Everlost": "Эверлост", "Nick": "Ник"}
-    assert "Future Villain" not in design_inputs[0]["glossary_terms_ru"]
+    assert "glossary_terms_ru" not in design_inputs[0]
 
-    # Wire budget truncates glossary_terms_ru in _build_bounded_design_input when tight.
+    # Legacy design packets still truncate glossary context to their wire budget.
     sizer = _real_sizer()
+    legacy_policy = IllustrationPolicy(policy_version=LEGACY_ILLUSTRATION_POLICY_VERSION)
     base_req = IllustrationContext.build_for_kind(
         kind=LLMResponseKind.ILLUSTRATION_DESIGN,
         stage=IllustrationScopeStage.DESIGN,
@@ -2233,15 +2117,16 @@ async def test_entity_persists_glossary_translations_and_design_glossary_terms_r
             sizer=sizer,
             book_id=harness.book_id,
             conditions_id=None,
-            policy=IllustrationPolicy(),
+            policy=legacy_policy,
         ),
         book_id=harness.book_id,
         conditions_id=None,
-        policy=IllustrationPolicy(),
+        policy=legacy_policy,
     )
     tight_budget = sizer.measure(base_req).size_bytes + 80
     many_terms = {f"Term{i:02d}": f"Термин{i:02d}" for i in range(30)}
     tight_policy = IllustrationPolicy(
+        policy_version=LEGACY_ILLUSTRATION_POLICY_VERSION,
         max_request_bytes=tight_budget + REPAIR_RESERVE_BYTES,
         repair_reserve_bytes=REPAIR_RESERVE_BYTES,
     )
@@ -2275,60 +2160,42 @@ async def test_design_truncated_retry_recovers_and_exhaustion_fails_cleanly(
     design_calls = 0
     seen_design_repairs: list[tuple[tuple[str | None, str], ...]] = []
 
+    def _extract(data: dict[str, Any]) -> IllustrationExtractV2Response:
+        unit, = data["units"]
+        block, = unit["blocks"]
+        return IllustrationExtractV2Response(
+            mentions=(
+                IllustrationMentionV2DTO(
+                    "m1", "Alice", "person", None, _evidence(block, "Alice"),
+                    IllustrationFormEvidenceDTO("human", "woman", "adult", _evidence(block, "a woman")),
+                ),
+                IllustrationMentionV2DTO("m2", "Alice", "person", None, _evidence(block, "Alice", 2), None),
+            ),
+            facts=(),
+            covered_source_unit_ids=(unit["source_unit_id"],),
+            complete=True,
+        )
+
     def _handler_recover(req: LLMRequest[Any], _n: int) -> Any:
         nonlocal design_calls
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
-            u = data["units"][0]
-            blk = u["blocks"][0]
-            return IllustrationExtractResponse(
-                mentions=(
-                    IllustrationMentionDTO(
-                        mention_id="m1",
-                        name="Alice",
-                        entity_kind="person",
-                        alias_of_hint=None,
-                        quote_block_id=blk["block_id"],
-                        quote="Alice",
-                    ),
-                ),
-                facts=(
-                    IllustrationFactDTO(
-                        fact_id="f1",
-                        subject_mention_id="m1",
-                        temporal_scope="permanent",
-                        back_applicable=True,
-                        reveals_future_spoiler=False,
-                        description_ru="Светлые волосы",
-                        description_en="Light hair",
-                        quote_block_id=blk["block_id"],
-                        quote="light hair",
-                    ),
-                ),
-                covered_source_unit_ids=(u["source_unit_id"],),
-                complete=True,
-            )
-        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            design_calls += 1
-            seen_design_repairs.append(req.repair_turns)
-            if design_calls == 1:
-                raise LLMResponseFormatError("truncated", truncated=True)
-            return IllustrationDesignResponse(
-                entity_id=data["entity_id"],
-                traits=(
-                    IllustrationDesignTraitDTO(
-                        trait="palette_value",
-                        description_ru="Чёткий силуэт",
-                        description_en="Crisp ink silhouette",
-                        assumption_ru="",
-                    ),
-                ),
-            )
-        raise AssertionError(req.kind)
+            return _extract(data)
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return _same_entity_aliases(data)
+        assert req.kind is LLMResponseKind.ILLUSTRATION_DESIGN
+        design_calls += 1
+        seen_design_repairs.append(req.repair_turns)
+        if design_calls == 1:
+            raise LLMResponseFormatError("truncated", truncated=True)
+        return IllustrationDesignV2Response(
+            data["form_key"],
+            (IllustrationVisualPartDTO(("silhouette",), "Crisp ink silhouette", "design_assumption", (), "Деталь силуэта"),),
+        )
 
     h1 = _seed_book_with_narrative(
         tmp_path,
-        sections_blocks=[("sec-1", "Ch 1", [("b-1", "Alice had light hair.")])],
+        sections_blocks=[("sec-1", "Ch 1", [("b-1", "Alice, a woman, stood. Alice waited.")])],
         handler=_handler_recover,
         book_id="book-design-trunc-ok",
         policy=IllustrationPolicy(max_calls_per_scope_activation=3),
@@ -2351,43 +2218,16 @@ async def test_design_truncated_retry_recovers_and_exhaustion_fails_cleanly(
         nonlocal always_calls
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
-            u = data["units"][0]
-            blk = u["blocks"][0]
-            return IllustrationExtractResponse(
-                mentions=(
-                    IllustrationMentionDTO(
-                        mention_id="m1",
-                        name="Bob",
-                        entity_kind="person",
-                        alias_of_hint=None,
-                        quote_block_id=blk["block_id"],
-                        quote="Bob",
-                    ),
-                ),
-                facts=(
-                    IllustrationFactDTO(
-                        fact_id="f1",
-                        subject_mention_id="m1",
-                        temporal_scope="permanent",
-                        back_applicable=True,
-                        reveals_future_spoiler=False,
-                        description_ru="Высокий рост",
-                        description_en="Tall build",
-                        quote_block_id=blk["block_id"],
-                        quote="tall",
-                    ),
-                ),
-                covered_source_unit_ids=(u["source_unit_id"],),
-                complete=True,
-            )
-        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            always_calls += 1
-            raise LLMResponseFormatError("truncated again", truncated=True)
-        raise AssertionError(req.kind)
+            return _extract(data)
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return _same_entity_aliases(data)
+        assert req.kind is LLMResponseKind.ILLUSTRATION_DESIGN
+        always_calls += 1
+        raise LLMResponseFormatError("truncated again", truncated=True)
 
     h2 = _seed_book_with_narrative(
         tmp_path,
-        sections_blocks=[("sec-1", "Ch 1", [("b-1", "Bob was tall.")])],
+        sections_blocks=[("sec-1", "Ch 1", [("b-1", "Alice, a woman, stood. Alice waited.")])],
         handler=_handler_always_trunc,
         book_id="book-design-trunc-fail",
         policy=IllustrationPolicy(max_calls_per_scope_activation=2),
@@ -2485,41 +2325,38 @@ async def test_wire_id_aliases_extract_long_and_short_ids_and_repair_rewrite(
             blk = u["blocks"][0]
             if extract_calls == 1:
                 # Omit covered_source_unit_ids to trigger repair mentioning source_unit_id!
-                return IllustrationExtractResponse(
+                return IllustrationExtractV2Response(
                     mentions=(),
                     facts=(),
                     covered_source_unit_ids=(),
                     complete=True,
                 )
-            return IllustrationExtractResponse(
+            return IllustrationExtractV2Response(
                 mentions=(
-                    IllustrationMentionDTO(
+                    IllustrationMentionV2DTO(
                         mention_id="m1",
                         name="Alice",
                         entity_kind="person",
                         alias_of_hint=None,
-                        quote_block_id=blk["block_id"],
-                        quote="Alice",
+                        evidence=_evidence(blk, "Alice"),
+                        form=None,
                     ),
                 ),
                 facts=(
-                    IllustrationFactDTO(
+                    IllustrationFactV2DTO(
                         fact_id="f1",
                         subject_mention_id="m1",
                         temporal_scope="permanent",
-                        back_applicable=True,
-                        reveals_future_spoiler=False,
                         description_ru="Высокого роста",
                         description_en="Tall stature",
-                        quote_block_id=blk["block_id"],
-                        quote="tall",
+                        slots=("silhouette",),
+                        operation="set",
+                        evidence=_evidence(blk, "tall"),
                     ),
                 ),
                 covered_source_unit_ids=(u["source_unit_id"],),
                 complete=True,
             )
-        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            return IllustrationDesignResponse(entity_id=data["entity_id"], traits=())
         raise AssertionError(req.kind)
 
     h = _seed_book_with_narrative(
@@ -2550,49 +2387,53 @@ async def test_wire_id_aliases_extract_long_and_short_ids_and_repair_rewrite(
 
 
 async def test_design_selection_filters_one_off_background_entities(tmp_path: Path) -> None:
-    designed_names: list[str] = []
-
     def _handler(req: LLMRequest[Any], _n: int) -> Any:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
-            u = data["units"][0]
-            b0, b1 = u["blocks"][0], u["blocks"][1]
-            return IllustrationExtractResponse(
+            unit, = data["units"]
+            b0, b1 = unit["blocks"]
+            return IllustrationExtractV2Response(
                 mentions=(
-                    # One-off bystander with 1 episodic fact and no glossary -> SKIP DESIGN!
-                    IllustrationMentionDTO("m-bg", "Passerby", "person", None, b0["block_id"], "Passerby"),
-                    # One-off character with 1 permanent fact -> KEEP DESIGN!
-                    IllustrationMentionDTO("m-perm", "Alice", "person", None, b0["block_id"], "Alice"),
-                    # Recurring character (mention_count=2) with 0 facts -> KEEP DESIGN!
-                    IllustrationMentionDTO("m-rec1", "Bob", "person", None, b0["block_id"], "Bob"),
-                    IllustrationMentionDTO("m-rec2", "Bob", "person", None, b1["block_id"], "Bob"),
+                    IllustrationMentionV2DTO(
+                        "m-bg", "Passerby", "person", None, _evidence(b0, "Passerby"),
+                        IllustrationFormEvidenceDTO("human", "man", "adult", _evidence(b0, "a man")),
+                    ),
+                    IllustrationMentionV2DTO(
+                        "m-perm", "Alice", "person", None, _evidence(b0, "Alice"),
+                        IllustrationFormEvidenceDTO("human", "woman", "adult", _evidence(b0, "a woman")),
+                    ),
+                    IllustrationMentionV2DTO(
+                        "m-rec1", "Bob", "person", None, _evidence(b0, "Bob"),
+                        IllustrationFormEvidenceDTO("human", "boy", "child", _evidence(b0, "a boy")),
+                    ),
+                    IllustrationMentionV2DTO("m-rec2", "Bob", "person", None, _evidence(b1, "Bob"), None),
                 ),
                 facts=(
-                    IllustrationFactDTO(
-                        "f-bg", "m-bg", "episodic", False, False, "Держит зонт", "Holding an umbrella", b0["block_id"], "umbrella"
+                    IllustrationFactV2DTO(
+                        "f-bg", "m-bg", "episodic", "Держит зонт", "Holding an umbrella",
+                        ("accessory",), "set", _evidence(b0, "umbrella"),
                     ),
-                    IllustrationFactDTO(
-                        "f-perm", "m-perm", "permanent", True, False, "Шрам на щеке", "Scar on cheek", b0["block_id"], "scar"
+                    IllustrationFactV2DTO(
+                        "f-perm", "m-perm", "permanent", "Шрам на щеке", "Scar on cheek",
+                        ("mark",), "set", _evidence(b0, "scar"),
                     ),
                 ),
-                covered_source_unit_ids=(u["source_unit_id"],),
+                covered_source_unit_ids=(unit["source_unit_id"],),
                 complete=True,
             )
         if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
-            return IllustrationAliasResponse(
-                decisions=tuple(
-                    IllustrationAliasDecisionDTO(
-                        pair_id=p["pair_id"],
-                        verdict="same_entity" if p["left"]["name"] == p["right"]["name"] else "different",
-                        evidence_fact_ids=(),
-                    )
-                    for p in data["pairs"]
+            return IllustrationAliasResponse(decisions=tuple(
+                IllustrationAliasDecisionDTO(
+                    pair["pair_id"], "same_entity" if pair["left"]["name"] == pair["right"]["name"] else "different", (),
                 )
-            )
-        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            designed_names.append(data["canonical_name"])
-            return IllustrationDesignResponse(entity_id=data["entity_id"], traits=())
-        raise AssertionError(req.kind)
+                for pair in data["pairs"]
+            ))
+        assert req.kind is LLMResponseKind.ILLUSTRATION_DESIGN
+        assert data["form_class_en"] == "boy"
+        return IllustrationDesignV2Response(
+            data["form_key"],
+            (IllustrationVisualPartDTO(("silhouette",), "Lean build", "design_assumption", (), "Деталь силуэта"),),
+        )
 
     h = _seed_book_with_narrative(
         tmp_path,
@@ -2601,7 +2442,7 @@ async def test_design_selection_filters_one_off_background_entities(tmp_path: Pa
                 "sec-1",
                 "Ch 1",
                 [
-                    ("b-0", "Passerby held an umbrella while Alice showed her scar and Bob smiled."),
+                    ("b-0", "Passerby, a man, held an umbrella. Alice, a woman, showed her scar. Bob, a boy, smiled."),
                     ("b-1", "Bob waved goodbye."),
                 ],
             )
@@ -2609,10 +2450,17 @@ async def test_design_selection_filters_one_off_background_entities(tmp_path: Pa
         handler=_handler,
         book_id="book-design-filter",
     )
-    ref, _ = _create_and_plan(h)
+    ref, gen_id = _create_and_plan(h)
     await _drain_ref_tasks(h, ref)
-    assert set(designed_names) == {"Alice", "Bob"}
-    assert "Passerby" not in designed_names
+    with h.uow.read_transaction() as tx:
+        entities, _ = tx.illustrations.query_registry_items(gen_id, kind=IllustrationRegistryKind.ENTITY)
+        by_id = {entity.entity_id: entity.raw_payload() for entity in entities}
+        assert {entity["canonical_name"]: entity["mention_count"] for entity in by_id.values()} == {
+            "Passerby": 1, "Alice": 1, "Bob": 2,
+        }
+        cards, _ = tx.illustrations.query_registry_items(gen_id, kind=IllustrationRegistryKind.DESIGN)
+        card, = cards
+        assert by_id[card.entity_id]["canonical_name"] == "Bob"
 
 
 def test_build_bounded_design_input_episodic_context_only_and_extract_back_applicable_instruction() -> None:
@@ -2720,21 +2568,20 @@ async def test_extract_composite_split_preserves_canonical_uuids_and_realiases_c
             u = data["units"][0]
             b = u["blocks"][0]
             name = "Alice" if "Alice" in b["text"] else "Bob"
-            return IllustrationExtractResponse(
+            return IllustrationExtractV2Response(
                 mentions=(
-                    IllustrationMentionDTO(f"m-{name}", name, "person", None, b["block_id"], name),
+                    IllustrationMentionV2DTO(f"m-{name}", name, "person", None, _evidence(b, name), None),
                 ),
                 facts=(
-                    IllustrationFactDTO(
+                    IllustrationFactV2DTO(
                         f"f-{name}",
                         f"m-{name}",
                         "permanent",
-                        True,
-                        False,
                         f"Черта {name}",
                         f"Trait {name}",
-                        b["block_id"],
-                        name,
+                        ("silhouette",),
+                        "set",
+                        _evidence(b, name),
                     ),
                 ),
                 covered_source_unit_ids=(u["source_unit_id"],),
@@ -2742,8 +2589,6 @@ async def test_extract_composite_split_preserves_canonical_uuids_and_realiases_c
             )
         if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
             return IllustrationAliasResponse(decisions=())
-        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            return IllustrationDesignResponse(entity_id=data["entity_id"], traits=())
         raise AssertionError(req.kind)
 
     h = _seed_book_with_narrative(
@@ -2798,16 +2643,16 @@ async def test_alias_blocking_batches_over_16_on_12_same_name_mentions(tmp_path:
                 covered.append(u["source_unit_id"])
                 blk = u["blocks"][0]
                 mentions.append(
-                    IllustrationMentionDTO(
+                    IllustrationMentionV2DTO(
                         mention_id=f"m-{blk['block_id']}",
                         name="John",
                         entity_kind="person",
                         alias_of_hint=None,
-                        quote_block_id=blk["block_id"],
-                        quote="John",
+                        evidence=_evidence(blk, "John"),
+                        form=None,
                     )
                 )
-            return IllustrationExtractResponse(
+            return IllustrationExtractV2Response(
                 mentions=tuple(mentions),
                 facts=(),
                 covered_source_unit_ids=tuple(covered),
@@ -2824,8 +2669,6 @@ async def test_alias_blocking_batches_over_16_on_12_same_name_mentions(tmp_path:
                     for p in pairs
                 )
             )
-        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            return IllustrationDesignResponse(entity_id=data["entity_id"], traits=())
         raise AssertionError(f"unexpected {req.kind}")
 
     harness = _seed_book_with_narrative(
@@ -2957,44 +2800,41 @@ async def test_suggested_glossary_localizes_entity_without_design_explosion_and_
     )
     from linguary.domain.glossary import ConceptType, TermConcept, TermStatus, TermVariant
 
-    design_entity_ids: list[str] = []
-
     def _handler(req: LLMRequest[Any], _n: int) -> Any:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
-            u = data["units"][0]
-            blk = u["blocks"][0]
-            if blk["block_id"] == "b-0":
-                return IllustrationExtractResponse(
-                    mentions=(
-                        IllustrationMentionDTO(
-                            "m-quirrell", "Quirrell", "person", None, "b-0", "Quirrell"
-                        ),
-                        IllustrationMentionDTO(
-                            "m-dumbledore", "Dumbledore", "person", None, "b-0", "Dumbledore"
-                        ),
+            unit, = data["units"]
+            block, = unit["blocks"]
+            mentions = ()
+            if block["block_id"] == "b-0":
+                mentions = (
+                    IllustrationMentionV2DTO(
+                        "m-quirrell", "Quirrell", "person", None, _evidence(block, "Quirrell"),
+                        IllustrationFormEvidenceDTO("human", "man", "adult", _evidence(block, "a nervous man")),
                     ),
-                    facts=(),
-                    covered_source_unit_ids=(u["source_unit_id"],),
-                    complete=True,
+                    IllustrationMentionV2DTO(
+                        "m-dumbledore", "Dumbledore", "person", None, _evidence(block, "Dumbledore"),
+                        IllustrationFormEvidenceDTO("human", "man", "adult", _evidence(block, "an older man")),
+                    ),
+                    IllustrationMentionV2DTO(
+                        "m-dumbledore2", "Dumbledore", "person", None, _evidence(block, "Dumbledore", 2), None,
+                    ),
                 )
-            return IllustrationExtractResponse(
-                mentions=(),
-                facts=(),
-                covered_source_unit_ids=(u["source_unit_id"],),
-                complete=True,
+            return IllustrationExtractV2Response(
+                mentions=mentions, facts=(), covered_source_unit_ids=(unit["source_unit_id"],), complete=True,
             )
         if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
-            return IllustrationAliasResponse(decisions=())
-        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            design_entity_ids.append(str(data["entity_id"]))
-            return IllustrationDesignResponse(entity_id=data["entity_id"], traits=())
-        raise AssertionError(req.kind)
+            return _same_entity_aliases(data)
+        assert req.kind is LLMResponseKind.ILLUSTRATION_DESIGN
+        return IllustrationDesignV2Response(
+            data["form_key"],
+            (IllustrationVisualPartDTO(("hair",), "Long hair", "design_assumption", (), "Деталь причёски"),),
+        )
 
     harness = _seed_book_with_narrative(
         tmp_path,
         sections_blocks=[
-            ("sec-0", "Ch 1", [("b-0", "Quirrell spoke with Dumbledore.")]),
+            ("sec-0", "Ch 1", [("b-0", "Quirrell, a nervous man, spoke with Dumbledore, an older man. Dumbledore nodded.")]),
             ("sec-1", "Ch 2", [("b-1", "Later in the corridor.")]),
         ],
         handler=_handler,
@@ -3002,8 +2842,7 @@ async def test_suggested_glossary_localizes_entity_without_design_explosion_and_
     )
 
     # Seed:
-    # - Dumbledore: APPROVED in tx.glossary -> triggers DESIGN + localized
-    # - Quirrell: ONLY in ChapterAnalysis (suggested) -> localized, MUST NOT trigger DESIGN!
+    # Dumbledore has an approved term and recurs. Quirrell has one occurrence and suggested translations.
     # - Also test chapter dedup: sec-0 has BOTH ChapterAnalysis ("Квиррелл") and NARRATIVE pass;
     #   sec-1 has ChapterAnalysis ("Квиррел"). Frequency without double counting: tie (1 vs 1) -> sec-0 wins ("Квиррелл")!
     with harness.uow.transaction() as tx:
@@ -3188,8 +3027,11 @@ async def test_suggested_glossary_localizes_entity_without_design_explosion_and_
         by_name = {e.raw_payload()["canonical_name"]: e.raw_payload() for e in entities}
         assert by_name["Dumbledore"]["glossary_translation_ru"] == "Дамблдор"
         assert by_name["Quirrell"]["glossary_translation_ru"] == "Квиррелл"
-        # Only APPROVED Dumbledore triggered DESIGN; suggested-only Quirrell did NOT!
-        assert design_entity_ids == [by_name["Dumbledore"]["entity_id"]]
+        assert by_name["Dumbledore"]["mention_count"] == 2
+        assert by_name["Quirrell"]["mention_count"] == 1
+        cards, _ = tx.illustrations.query_registry_items(gen_id, kind=IllustrationRegistryKind.DESIGN)
+        card, = cards
+        assert card.entity_id == by_name["Dumbledore"]["entity_id"]
 
 
 

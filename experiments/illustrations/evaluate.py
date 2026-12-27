@@ -23,18 +23,18 @@ from linguary.adapters.config import AppSettings, LLMSettings, StorageSettings, 
 from linguary.application.illustration_dto import (
     IllustrationAliasDecisionDTO,
     IllustrationAliasResponse,
-    IllustrationCandidateEventDTO,
-    IllustrationCandidatesResponse,
-    IllustrationDesignResponse,
-    IllustrationDesignTraitDTO,
-    IllustrationExtractResponse,
-    IllustrationFactDTO,
-    IllustrationFactScopeResponse,
-    IllustrationMentionDTO,
-    IllustrationPromptResponse,
-    IllustrationQuoteAnchorDTO,
+    IllustrationCandidateEventV2DTO,
+    IllustrationCandidatesV2Response,
+    IllustrationDesignV2Response,
+    IllustrationExtractV2Response,
+    IllustrationFactV2DTO,
+    IllustrationFormEvidenceDTO,
+    IllustrationMentionV2DTO,
+    IllustrationPromptV2Response,
     IllustrationSelectionReasonDTO,
     IllustrationSelectionResponse,
+    IllustrationVisualPartDTO,
+    TextEvidenceDTO,
 )
 from linguary.application.illustration_source import (
     IllustrationSourceSnapshot,
@@ -84,6 +84,10 @@ def _extract_json_block(text: str) -> dict[str, Any]:
     if start == -1 or end == -1 or end <= start:
         return {}
     return json.loads(text[start : end + 1])
+
+
+def _evidence(block: dict[str, Any], phrase: str) -> TextEvidenceDTO:
+    return TextEvidenceDTO(block["block_id"], block["text"], phrase, 1)
 
 
 class SyntheticEvalLLMClient:
@@ -160,133 +164,66 @@ class SyntheticEvalLLMClient:
             data = _extract_json_block(request.input_text)
             units = data.get("units", ())
             unit_ids = tuple(str(u["source_unit_id"]) for u in units if isinstance(u, dict))
-            mentions: list[IllustrationMentionDTO] = []
-            facts: list[IllustrationFactDTO] = []
+            mentions: list[IllustrationMentionV2DTO] = []
+            facts: list[IllustrationFactV2DTO] = []
             for unit in units:
-                for blk in unit.get("blocks", ()):
-                    bid = str(blk["block_id"])
-                    txt = str(blk["text"])
-                    if "Young John Miller" in txt:
-                        mentions.append(
-                            IllustrationMentionDTO(
-                                mention_id="m_jm_1",
-                                name="John Miller",
-                                entity_kind="person",
-                                alias_of_hint=None,
-                                quote_block_id=bid,
-                                quote="Young John Miller",
-                            )
-                        )
-                        facts.append(
-                            IllustrationFactDTO(
-                                fact_id="f_jm_hair",
-                                subject_mention_id="m_jm_1",
-                                temporal_scope="permanent",
-                                back_applicable=True,
-                                reveals_future_spoiler=False,
-                                description_ru="Тёмные вьющиеся волосы и шерстяной бушлат.",
-                                description_en="Dark curly hair and heavy wool peacoat.",
-                                quote_block_id=bid,
-                                quote="dark curly hair and wool peacoat",
-                            )
-                        )
-                        mentions.append(
-                            IllustrationMentionDTO(
-                                mention_id="m_lh_1",
-                                name="Old Lighthouse",
-                                entity_kind="location",
-                                alias_of_hint=None,
-                                quote_block_id=bid,
-                                quote="Old Lighthouse",
-                            )
-                        )
-                        facts.append(
-                            IllustrationFactDTO(
-                                fact_id="f_lh_arch",
-                                subject_mention_id="m_lh_1",
-                                temporal_scope="permanent",
-                                back_applicable=True,
-                                reveals_future_spoiler=False,
-                                description_ru="Каменная арка старого маяка у гавани.",
-                                description_en="Weathered stone arch of the old harbor lighthouse.",
-                                quote_block_id=bid,
-                                quote="stone arch of the Old Lighthouse",
-                            )
-                        )
-                    if "Captain John Vance" in txt and "brass-tipped cane" in txt:
-                        mentions.append(
-                            IllustrationMentionDTO(
-                                mention_id="m_jv_1",
-                                name="Captain John Vance",
-                                entity_kind="person",
-                                alias_of_hint=None,
-                                quote_block_id=bid,
-                                quote="Captain John Vance",
-                            )
-                        )
-                        facts.append(
-                            IllustrationFactDTO(
-                                fact_id="f_jv_cane",
-                                subject_mention_id="m_jv_1",
-                                temporal_scope="permanent",
-                                back_applicable=True,
-                                reveals_future_spoiler=False,
-                                description_ru="Пожилой капитан с тростью с латунным наконечником.",
-                                description_en="Elderly captain leaning on a brass-tipped cane.",
-                                quote_block_id=bid,
-                                quote="brass-tipped cane",
-                            )
-                        )
-                    if "scarlet festival cloak" in txt:
-                        mentions.append(
-                            IllustrationMentionDTO(
-                                mention_id="m_jm_3",
-                                name="John Miller",
-                                entity_kind="person",
-                                alias_of_hint=None,
-                                quote_block_id=bid,
-                                quote="John Miller",
-                            )
-                        )
-                        facts.append(
-                            IllustrationFactDTO(
-                                fact_id="f_jm_cloak_temp",
-                                subject_mention_id="m_jm_3",
-                                temporal_scope="episodic",
-                                back_applicable=False,
-                                reveals_future_spoiler=False,
-                                description_ru="Одолженный праздничный плащ на один вечер.",
-                                description_en="Borrowed festival cloak worn for a single evening.",
-                                quote_block_id=bid,
-                                quote="borrowed scarlet festival cloak",
-                            )
-                        )
-                    if "jagged scar" in txt:
-                        mentions.append(
-                            IllustrationMentionDTO(
-                                mention_id="m_jm_10",
-                                name="John Miller",
-                                entity_kind="person",
-                                alias_of_hint=None,
-                                quote_block_id=bid,
-                                quote="John Miller",
-                            )
-                        )
-                        facts.append(
-                            IllustrationFactDTO(
-                                fact_id="f_jm_scar_ch10",
-                                subject_mention_id="m_jm_10",
-                                temporal_scope="state_change",
-                                back_applicable=False,
-                                reveals_future_spoiler=True,
-                                description_ru="Неровный шрам на левой щеке после бури.",
-                                description_en="Jagged scar across the left cheek from the storm.",
-                                quote_block_id=bid,
-                                quote="jagged scar across John Miller's left cheek",
-                            )
-                        )
+                for block in unit["blocks"]:
+                    text = block["text"]
+                    if "Young John Miller" in text:
+                        mentions.append(IllustrationMentionV2DTO(
+                            "m_jm_1", "John Miller", "person", None, _evidence(block, "John Miller"),
+                            IllustrationFormEvidenceDTO("human", "man", None, _evidence(block, "his dark curly hair")),
+                        ))
+                        mentions.append(IllustrationMentionV2DTO(
+                            "m_lh_1", "Old Lighthouse", "location", None, _evidence(block, "Old Lighthouse"), None,
+                        ))
+                        facts.extend((
+                            IllustrationFactV2DTO(
+                                "f_jm_hair", "m_jm_1", "permanent", "Тёмные вьющиеся волосы.",
+                                "Dark curly hair", ("hair",), "set", _evidence(block, "dark curly hair"),
+                            ),
+                            IllustrationFactV2DTO(
+                                "f_jm_coat", "m_jm_1", "permanent", "Шерстяной бушлат.",
+                                "Heavy wool peacoat", ("upper",), "set", _evidence(block, "wool peacoat"),
+                            ),
+                            IllustrationFactV2DTO(
+                                "f_lh_arch", "m_lh_1", "permanent", "Каменная арка старого маяка.",
+                                "Weathered stone arch", ("surface",), "set", _evidence(block, "stone arch of the Old Lighthouse"),
+                            ),
+                        ))
+                    if "Captain John Vance" in text:
+                        has_cane = "brass-tipped cane" in text
+                        mentions.append(IllustrationMentionV2DTO(
+                            "m_jv_1" if has_cane else "m_jv_10", "Captain John Vance", "person", None,
+                            _evidence(block, "Captain John Vance"),
+                            IllustrationFormEvidenceDTO(
+                                "human", "man", "adult", _evidence(block, "elderly Captain John Vance"),
+                            ) if has_cane else None,
+                        ))
+                        if has_cane:
+                            facts.append(IllustrationFactV2DTO(
+                                "f_jv_cane", "m_jv_1", "permanent", "Трость с металлическим наконечником.",
+                                "Metal-tipped cane", ("accessory",), "set", _evidence(block, "brass-tipped cane"),
+                            ))
+                    if "scarlet festival cloak" in text:
+                        mentions.append(IllustrationMentionV2DTO(
+                            "m_jm_3", "John Miller", "person", None, _evidence(block, "John Miller"), None,
+                        ))
+                        facts.append(IllustrationFactV2DTO(
+                            "f_jm_cloak_temp", "m_jm_3", "episodic", "Одолженный праздничный плащ.",
+                            "Borrowed festival cloak", ("upper",), "set", _evidence(block, "borrowed scarlet festival cloak"),
+                        ))
+                    if "jagged scar" in text:
+                        mentions.append(IllustrationMentionV2DTO(
+                            "m_jm_10", "John Miller", "person", None, _evidence(block, "John Miller"), None,
+                        ))
+                        facts.append(IllustrationFactV2DTO(
+                            "f_jm_scar_ch10", "m_jm_10", "state_change", "Неровный шрам на левой щеке.",
+                            "Jagged scar across the left cheek", ("mark",), "set",
+                            _evidence(block, "jagged scar across John Miller's left cheek"),
+                        ))
             return LLMResponse(
-                payload=IllustrationExtractResponse(
+                payload=IllustrationExtractV2Response(
                     mentions=tuple(mentions),
                     facts=tuple(facts),
                     covered_source_unit_ids=unit_ids,
@@ -302,8 +239,7 @@ class SyntheticEvalLLMClient:
             decisions = []
             for pair in data.get("pairs", ()):
                 pid = str(pair["pair_id"])
-                pair_text = json.dumps(pair, ensure_ascii=False)
-                verdict = "different" if "Vance" in pair_text else "same_entity"
+                verdict = "same_entity" if pair["left"]["name"] == pair["right"]["name"] else "different"
                 decisions.append(
                     IllustrationAliasDecisionDTO(pair_id=pid, verdict=verdict, evidence_fact_ids=())
                 )
@@ -316,22 +252,19 @@ class SyntheticEvalLLMClient:
 
         if request.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
             data = _extract_json_block(request.input_text)
-            entity = data.get("entity", {})
-            eid = str(entity.get("entity_id") or data.get("entity_id") or "ent-unknown")
-            allowed_traits = data.get("allowed_traits") or ["attire_default"]
-            trait = str(allowed_traits[0])
+            parts = [
+                IllustrationVisualPartDTO(
+                    tuple(fact["slots"]), fact["description_en"], "source_fact", (fact["fact_id"],), None,
+                )
+                for fact in data["facts"] if fact["operation"] == "set" and fact.get("description_en")
+            ]
+            if all("silhouette" not in fact["slots"] for fact in data["facts"]):
+                parts.append(IllustrationVisualPartDTO(
+                    ("silhouette",), "Lean maritime silhouette", "design_assumption", (),
+                    "Уточнено для цельной графики тушью.",
+                ))
             return LLMResponse(
-                payload=IllustrationDesignResponse(
-                    entity_id=eid,
-                    traits=(
-                        IllustrationDesignTraitDTO(
-                            trait=trait,
-                            description_ru="Сдержанный морской облик начала века.",
-                            description_en="Weathered early-century maritime silhouette.",
-                            assumption_ru="Уточнено для цельной графики тушью.",
-                        ),
-                    ),
-                ),
+                payload=IllustrationDesignV2Response(data["form_key"], tuple(parts)),
                 provider="synthetic_fake",
                 model="fake-eval",
                 usage=usage,
@@ -339,46 +272,29 @@ class SyntheticEvalLLMClient:
 
         if request.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             data = _extract_json_block(request.input_text)
-            scene_id = str(data.get("scene_id") or "s000")
-            section_id = str(data.get("section_id") or "")
-            blocks = data.get("blocks", ())
-            unit_ids = tuple(str(b["source_unit_id"]) for b in blocks if isinstance(b, dict))
-            if section_id == "sec-03-conversation":
-                return LLMResponse(
-                    payload=IllustrationCandidatesResponse(
-                        scene_id=scene_id,
-                        events=(),
-                        zero_reason_ru="Обычный бытовой разговор за чаем без выразительного визуального действия.",
-                        covered_source_unit_ids=unit_ids,
-                        complete=True,
-                    ),
-                    provider="synthetic_fake",
-                    model="fake-eval",
-                    usage=usage,
-                )
-            first_blk = blocks[0]
-            bid = str(first_blk["block_id"])
-            txt = str(first_blk["text"])
-            quote = txt[:48]
+            blocks = data["blocks"]
+            miller = next((block for block in blocks if "John Miller" in block["text"]), None)
+            vance = next((block for block in blocks if "Captain John Vance" in block["text"]), None)
+            events = ()
+            if miller is not None and vance is not None:
+                harbor = "stone arch" in miller["text"]
+                events = (IllustrationCandidateEventV2DTO(
+                    event_id="ev-harbor" if harbor else "ev-storm",
+                    title_ru="Встреча у старого маяка" if harbor else "Шторм на вершине маяка",
+                    event_ru="Напряжённый момент у маяка перед штормом." if harbor else "Вэнс поворачивает луч маяка.",
+                    significance_ru="Ключевой поворот главы.",
+                    event_kind="turning_point",
+                    action=_evidence(vance, vance["text"]),
+                    participants=(_evidence(miller, "John Miller"), _evidence(vance, "Captain John Vance")),
+                    location_names=("Old Lighthouse",),
+                    insert_after_block_id=vance["block_id"],
+                ),)
             return LLMResponse(
-                payload=IllustrationCandidatesResponse(
-                    scene_id=scene_id,
-                    events=(
-                        IllustrationCandidateEventDTO(
-                            event_id=f"ev-{section_id}",
-                            title_ru="Встреча у старого маяка"
-                            if section_id == "sec-02-harbor"
-                            else "Шторм на вершине маяка",
-                            event_ru="Напряжённый драматический момент у маяка в шторм.",
-                            significance_ru="Ключевой поворот главы.",
-                            event_kind="turning_point",
-                            quote_anchors=(IllustrationQuoteAnchorDTO(block_id=bid, quote=quote),),
-                            insert_after_block_id=bid,
-                            participant_names=("John Miller", "John Vance"),
-                            location_names=("Old Lighthouse",),
-                        ),
-                    ),
-                    covered_source_unit_ids=unit_ids,
+                payload=IllustrationCandidatesV2Response(
+                    scene_id=data["scene_id"],
+                    events=events,
+                    zero_reason_ru=None if events else "Спокойный эпизод без выразительного визуального действия.",
+                    covered_source_unit_ids=tuple(block["source_unit_id"] for block in blocks),
                     complete=True,
                 ),
                 provider="synthetic_fake",
@@ -407,50 +323,16 @@ class SyntheticEvalLLMClient:
                 usage=usage,
             )
 
-        if request.kind is LLMResponseKind.ILLUSTRATION_FACT_SCOPE:
-            data = _extract_json_block(request.input_text)
-            ev_id = str(data.get("event_id") or "ev-1")
-            facts = data.get("facts", ())
-            applicable = tuple(str(f["fact_id"]) for f in facts if isinstance(f, dict))
-            return LLMResponse(
-                payload=IllustrationFactScopeResponse(
-                    event_id=ev_id,
-                    applicable_fact_ids=applicable,
-                    excluded_fact_ids=(),
-                    compact_description_ru="Персонаж в соответствии с фактами до текущей сцены.",
-                    compact_description_en="Character matching all facts established up to this scene.",
-                    assumptions_ru=(),
-                    complete=True,
-                ),
-                provider="synthetic_fake",
-                model="fake-eval",
-                usage=usage,
-            )
-
         if request.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
             data = _extract_json_block(request.input_text)
-            moment_id = str(data.get("moment_id") or "m1")
-            chars = data.get("character_descriptions", ())
-            locs = data.get("location_descriptions", ())
-            used_facts: list[str] = []
-            desc_parts: list[str] = []
-            for item in (*chars, *locs):
-                if isinstance(item, dict):
-                    used_facts.extend(str(fid) for fid in item.get("fact_ids", ()))
-                    if item.get("description_en"):
-                        desc_parts.append(str(item["description_en"]))
-            composition = (
-                "Dramatic coastal harbor night in monochrome ink line art: "
-                + "; ".join(desc_parts or ["stormy lighthouse arch in driving rain"])
-                + ", strong crosshatching and stark ink contrast."
-            )
+            subjects = tuple(data["participants"])
             return LLMResponse(
-                payload=IllustrationPromptResponse(
-                    moment_id=moment_id,
-                    scene_composition_en=composition,
-                    used_fact_ids=tuple(dict.fromkeys(used_facts)),
-                    used_design_keys=(),
-                    assumptions_ru=(),
+                payload=IllustrationPromptV2Response(
+                    action_en=f"{' and '.join(subjects)} brace against the wind.",
+                    staging_en="Figures in the foreground.",
+                    setting_en="Lighthouse above choppy coastal water.",
+                    camera_en="Wide view.",
+                    lighting_en="Stark contrast and heavy crosshatching.",
                 ),
                 provider="synthetic_fake",
                 model="fake-eval",

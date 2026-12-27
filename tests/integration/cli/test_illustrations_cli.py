@@ -472,3 +472,144 @@ def test_cli_illustrations_validation_errors_paused_warning_and_text_output(
     assert parsed["state"] == "paused"
     assert parsed["reason_code"] == "book_paused"
     assert "паузе" in cap.err.lower() or "paused" in cap.err.lower()
+
+
+def test_cli_illustrations_force_new_generation_auto_and_explicit_generation(
+    tmp_path: Path, capsys: Any
+) -> None:
+    from linguary.domain.illustrations import (
+        ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
+        LEGACY_ILLUSTRATION_POLICY_VERSION,
+        IllustrationGenerationState,
+        IllustrationPolicy,
+        IllustrationSettings,
+    )
+
+    cfg, data_root = _write_config(tmp_path)
+    _seed_cli_book(tmp_path, data_root, "book-cli-force")
+
+    app = build_application(
+        settings=AppSettings(
+            storage=StorageSettings(data_root=str(data_root)),
+            llm=LLMSettings(api_key="sk-test-secret-key"),
+        )
+    )
+    try:
+        with app.unit_of_work.transaction() as tx:
+            rev = tx.illustrations.save_settings(
+                "book-cli-force",
+                expected_revision=0,
+                settings=IllustrationSettings(
+                    enabled=True,
+                    max_per_chapter=2,
+                    model_reference="gpt-5-mini",
+                    model_prompts="gpt-5-mini",
+                    policy=IllustrationPolicy(policy_version=LEGACY_ILLUSTRATION_POLICY_VERSION),
+                ),
+            )
+            cond = tx.work.latest_conditions("book-cli-force")
+            assert cond is not None
+            old, _ = tx.illustrations.create_or_get_generation(
+                "book-cli-force",
+                settings_id=rev.id,
+                request_key="cli-legacy",
+                source_sha256=str(cond.payload["source_sha256"]),
+                source_authority={},
+                requested_sections=("book-cli-force-sec-0",),
+            )
+            tx.illustrations.update_generation_state(
+                "book-cli-force", old.id, state=IllustrationGenerationState.READY
+            )
+            other, _ = tx.illustrations.create_or_get_generation(
+                "book-cli-force",
+                settings_id=rev.id,
+                request_key="cli-legacy-2",
+                source_sha256="0" * 64,
+                source_authority={},
+                requested_sections=("book-cli-force-sec-0",),
+            )
+            tx.illustrations.revoke_generation(
+                "book-cli-force", other.id, reason_code=IllustrationReasonCode.SOURCE_CHANGED.value
+            )
+            # Restore old as active generation so other.id triggers generation_conflict.
+            from linguary.adapters.db.illustration_models import IllustrationHeadRow
+
+            head_row = tx.illustrations._session.get(IllustrationHeadRow, "book-cli-force")
+            assert head_row is not None
+            head_row.active_generation_id = old.id
+            tx.illustrations._session.flush()
+    finally:
+        asyncio.run(app.aclose())
+
+    # 1. Explicit mismatched --expected-generation fails with generation_conflict.
+    rc = main(
+        [
+            "--config",
+            str(cfg),
+            "illustrations",
+            "prepare",
+            "book-cli-force",
+            "--force-new-generation",
+            "--expected-generation",
+            other.id,
+            "--json",
+        ]
+    )
+    assert rc == 1
+    cap = capsys.readouterr()
+    assert json.loads(cap.err) == {"detail": {"reason_code": "generation_conflict"}}
+
+    # 2. Omitting --expected-generation auto-resolves active generation and upgrades v1 -> v2.
+    rc = main(
+        [
+            "--config",
+            str(cfg),
+            "illustrations",
+            "prepare",
+            "book-cli-force",
+            "--force-new-generation",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    out_v2 = json.loads(capsys.readouterr().out)
+    v2_id = out_v2["active_generation_id"]
+    assert v2_id not in (None, old.id)
+    assert out_v2["settings_revision"] == 2
+
+    # 3. Mark v2 READY and replace again with explicit --expected-generation.
+    app2 = build_application(
+        settings=AppSettings(
+            storage=StorageSettings(data_root=str(data_root)),
+            llm=LLMSettings(api_key="sk-test-secret-key"),
+        )
+    )
+    try:
+        with app2.unit_of_work.transaction() as tx:
+            assert (
+                tx.illustrations.get_head("book-cli-force").effective_settings.policy.policy_version
+                == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+            )
+            tx.illustrations.update_generation_state(
+                "book-cli-force", v2_id, state=IllustrationGenerationState.READY
+            )
+    finally:
+        asyncio.run(app2.aclose())
+
+    rc = main(
+        [
+            "--config",
+            str(cfg),
+            "illustrations",
+            "prepare",
+            "book-cli-force",
+            "--force-new-generation",
+            "--expected-generation",
+            v2_id,
+            "--json",
+        ]
+    )
+    assert rc == 0
+    out_v3 = json.loads(capsys.readouterr().out)
+    assert out_v3["active_generation_id"] not in (None, old.id, v2_id)
+    assert out_v3["settings_revision"] == 2

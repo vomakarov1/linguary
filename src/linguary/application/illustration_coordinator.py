@@ -10,6 +10,7 @@ from linguary.application.illustrations import (
     dispatch_scope_task,
     finalize_generation_state_in_tx,
     revoke_active_in_transaction,
+    stop_unsupported_generation_in_tx,
 )
 from linguary.application.ports.persistence import UnitOfWork
 from linguary.domain import TaskStatus, TaskType
@@ -76,6 +77,14 @@ class IllustrationCoordinator:
             return False
         gen = illustrations_repo.get_generation(book_id, head.active_generation_id)
         if gen is None or gen.state is IllustrationGenerationState.REVOKED:
+            return False
+
+        policy_version = (
+            head.effective_settings.policy.policy_version
+            if head.settings_id == gen.settings_id
+            else None
+        )
+        if stop_unsupported_generation_in_tx(tx, gen, policy_version=policy_version):
             return False
 
         snapshot = self._source.snapshot(
@@ -197,8 +206,10 @@ class IllustrationCoordinator:
             illustrations_repo = getattr(tx, "illustrations", None)
             if illustrations_repo is None:
                 return
+            active = illustrations_repo.list_active_generations()
+            supported = [gen for gen in active if not stop_unsupported_generation_in_tx(tx, gen)]
             illustrations_repo.recover_interrupted_attempts()
-            for gen in illustrations_repo.list_active_generations():
+            for gen in supported:
                 scopes = illustrations_repo.list_scopes(gen.id)
                 for scope in scopes:
                     if scope.task_id is None:

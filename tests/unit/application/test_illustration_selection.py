@@ -21,11 +21,12 @@ from linguary.adapters.validation import Py3LangidDetector
 from linguary.application.analysis_pass_cache import encode_pass
 from linguary.application.context_builder import ContextBuilder
 from linguary.application.illustration_dto import (
-    IllustrationCandidateEventDTO,
+    IllustrationCandidateEventV2DTO,
     IllustrationCandidatesResponse,
-    IllustrationQuoteAnchorDTO,
+    IllustrationCandidatesV2Response,
     IllustrationSelectionReasonDTO,
     IllustrationSelectionResponse,
+    TextEvidenceDTO,
 )
 from linguary.application.illustration_selection import (
     IllustrationSelection,
@@ -64,7 +65,7 @@ from linguary.domain import (
     TaskStatus,
     TaskType,
 )
-from linguary.domain.book_conditions import BookConditions
+from linguary.domain.book_conditions import BookConditions, thaw
 from linguary.domain.content_plan import canonical_sha
 from linguary.domain.illustrations import (
     IllustrationGenerationState,
@@ -85,6 +86,8 @@ class _ScriptedClient(LLMClient):
 
     async def generate(self, request: LLMRequest[Any]) -> LLMResponse[Any]:
         self.requests.append(request)
+        if request.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            assert request.contract_version == 2
         payload = self._handler(request, len(self.requests))
         return LLMResponse(payload=payload, raw_content="", model="gpt-5-mini", provider="fake")
 
@@ -355,6 +358,20 @@ async def _drain_selection_tasks(harness: _Harness) -> int:
     return ran
 
 
+def _candidate_scope_inputs(harness: _Harness, generation_id: str) -> list[dict[str, Any]]:
+    with harness.uow.read_transaction() as tx:
+        return [
+            thaw(scope.summary["request_input"])
+            for scope in tx.illustrations.list_scopes(
+                generation_id, stage=IllustrationScopeStage.CANDIDATES,
+            )
+        ]
+
+
+def _text_evidence(block_id: str, quote: str) -> TextEvidenceDTO:
+    return TextEvidenceDTO(block_id, quote, quote, 1)
+
+
 def _make_card(
     cid: str,
     *,
@@ -405,23 +422,22 @@ async def test_candidates_from_all_scenes(tmp_path: Path) -> None:
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             seen_scenes.append(data["scene_id"])
             blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(
-                    IllustrationCandidateEventDTO(
+                    IllustrationCandidateEventV2DTO(
                         event_id=f"ev-{blk['block_id']}",
                         title_ru=f"Сцена {blk['block_id']}",
                         event_ru=f"Событие в блоке {blk['block_id']}",
                         significance_ru=f"Поворотный момент {blk['block_id']}",
                         event_kind="encounter",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(
-                                block_id=blk["block_id"], quote=blk["text"][:15]
-                            ),
-                        ),
+                        action=_text_evidence(blk["block_id"], blk["text"][:15]),
+                        participants=(),
+                        location_names=(),
                         insert_after_block_id=blk["block_id"],
                     ),
                 ),
+                zero_reason_ru=None,
                 covered_source_unit_ids=(blk["source_unit_id"],),
                 complete=True,
             )
@@ -464,20 +480,22 @@ async def test_selection_runs_when_candidates_at_or_below_quota_and_can_return_z
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(
-                    IllustrationCandidateEventDTO(
+                    IllustrationCandidateEventV2DTO(
                         event_id="ev-weak",
                         title_ru="Обычный разговор",
                         event_ru="Персонажи обсуждают погоду.",
                         significance_ru="Слабый бытовой эпизод",
                         event_kind="dialogue",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(block_id=blk["block_id"], quote="weather"),
-                        ),
+                        action=_text_evidence(blk["block_id"], "weather"),
+                        participants=(),
+                        location_names=(),
+                        insert_after_block_id=None,
                     ),
                 ),
+                zero_reason_ru=None,
                 covered_source_unit_ids=(blk["source_unit_id"],),
                 complete=True,
             )
@@ -519,22 +537,22 @@ async def test_tournament_bounded_and_resumable(tmp_path: Path) -> None:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(
-                    IllustrationCandidateEventDTO(
+                    IllustrationCandidateEventV2DTO(
                         event_id=f"ev-{blk['block_id']}",
                         title_ru=f"Момент {blk['block_id']}",
                         event_ru=f"Событие в {blk['block_id']}",
                         significance_ru=f"Важный шаг {blk['block_id']}",
                         event_kind="action",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(
-                                block_id=blk["block_id"], quote=blk["text"][:14]
-                            ),
-                        ),
+                        action=_text_evidence(blk["block_id"], blk["text"][:14]),
+                        participants=(),
+                        location_names=(),
+                        insert_after_block_id=None,
                     ),
                 ),
+                zero_reason_ru=None,
                 covered_source_unit_ids=(blk["source_unit_id"],),
                 complete=True,
             )
@@ -582,22 +600,22 @@ async def test_tournament_byte_split_guarantees_strict_progress(tmp_path: Path) 
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(
-                    IllustrationCandidateEventDTO(
+                    IllustrationCandidateEventV2DTO(
                         event_id=f"ev-{blk['block_id']}",
                         title_ru=f"Длинное название {blk['block_id']}",
                         event_ru=f"Подробное описание {blk['block_id']} " + ("текст " * 140),
                         significance_ru=f"Высокая значимость {blk['block_id']} " + ("важно " * 140),
                         event_kind="action",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(
-                                block_id=blk["block_id"], quote=blk["text"][:14]
-                            ),
-                        ),
+                        action=_text_evidence(blk["block_id"], blk["text"][:14]),
+                        participants=(),
+                        location_names=(),
+                        insert_after_block_id=None,
                     ),
                 ),
+                zero_reason_ru=None,
                 covered_source_unit_ids=(blk["source_unit_id"],),
                 complete=True,
             )
@@ -642,22 +660,22 @@ async def test_tournament_singleton_and_all_zero_round_with_zero_reason(tmp_path
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(
-                    IllustrationCandidateEventDTO(
+                    IllustrationCandidateEventV2DTO(
                         event_id=f"ev-{blk['block_id']}",
                         title_ru=f"Сцена {blk['block_id']}",
                         event_ru=f"Действие {blk['block_id']}",
                         significance_ru=f"Важность {blk['block_id']}",
                         event_kind="action",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(
-                                block_id=blk["block_id"], quote=blk["text"][:12]
-                            ),
-                        ),
+                        action=_text_evidence(blk["block_id"], blk["text"][:12]),
+                        participants=(),
+                        location_names=(),
+                        insert_after_block_id=None,
                     ),
                 ),
+                zero_reason_ru=None,
                 covered_source_unit_ids=(blk["source_unit_id"],),
                 complete=True,
             )
@@ -703,22 +721,22 @@ async def test_shortlist_lifo_by_round_and_excludes_winners_and_duplicates(tmp_p
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(
-                    IllustrationCandidateEventDTO(
+                    IllustrationCandidateEventV2DTO(
                         event_id=f"ev-{blk['block_id']}",
                         title_ru=f"Событие {blk['block_id']}",
                         event_ru=f"Описание {blk['block_id']}",
                         significance_ru=f"Значимость {blk['block_id']}",
                         event_kind="discovery",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(
-                                block_id=blk["block_id"], quote=blk["text"][:12]
-                            ),
-                        ),
+                        action=_text_evidence(blk["block_id"], blk["text"][:12]),
+                        participants=(),
+                        location_names=(),
+                        insert_after_block_id=None,
                     ),
                 ),
+                zero_reason_ru=None,
                 covered_source_unit_ids=(blk["source_unit_id"],),
                 complete=True,
             )
@@ -767,22 +785,22 @@ async def test_hallucinated_and_duplicate_candidate_ids_rejected(tmp_path: Path)
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(
-                    IllustrationCandidateEventDTO(
+                    IllustrationCandidateEventV2DTO(
                         event_id="ev-1",
                         title_ru=f"Событие {blk['block_id']}",
                         event_ru=f"Эпизод {blk['block_id']}",
                         significance_ru="Ключевой эпизод",
                         event_kind="encounter",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(
-                                block_id=blk["block_id"], quote=blk["text"][:10]
-                            ),
-                        ),
+                        action=_text_evidence(blk["block_id"], blk["text"][:10]),
+                        participants=(),
+                        location_names=(),
+                        insert_after_block_id=None,
                     ),
                 ),
+                zero_reason_ru=None,
                 covered_source_unit_ids=(blk["source_unit_id"],),
                 complete=True,
             )
@@ -836,7 +854,7 @@ async def test_zero_has_reason(tmp_path: Path) -> None:
         data = json.loads(req.input_text)
         assert req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES
         blk = data["blocks"][0]
-        return IllustrationCandidatesResponse(
+        return IllustrationCandidatesV2Response(
             scene_id=data["scene_id"],
             events=(),
             zero_reason_ru="Сцена содержит только краткое вступительное размышление.",
@@ -862,22 +880,22 @@ async def test_selection_below_quota(tmp_path: Path) -> None:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(
-                    IllustrationCandidateEventDTO(
+                    IllustrationCandidateEventV2DTO(
                         event_id=f"ev-{blk['block_id']}",
                         title_ru=f"Сцена {blk['block_id']}",
                         event_ru=f"Описание {blk['block_id']}",
                         significance_ru=f"Значимость {blk['block_id']}",
                         event_kind="action",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(
-                                block_id=blk["block_id"], quote=blk["text"][:10]
-                            ),
-                        ),
+                        action=_text_evidence(blk["block_id"], blk["text"][:10]),
+                        participants=(),
+                        location_names=(),
+                        insert_after_block_id=None,
                     ),
                 ),
+                zero_reason_ru=None,
                 covered_source_unit_ids=(blk["source_unit_id"],),
                 complete=True,
             )
@@ -974,7 +992,7 @@ async def test_huge_scene_splits_by_blocks_and_atomic_block_fails(tmp_path: Path
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             seen_chunks.append((data["scene_id"], [b["block_id"] for b in data["blocks"]]))
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(),
                 zero_reason_ru="Описательная часть без отдельного события.",
@@ -1023,32 +1041,33 @@ async def test_candidates_invalid_insert_after_block_id_triggers_repair_and_fail
     tmp_path: Path,
 ) -> None:
     attempts = 0
+    repairs: list[str] = []
 
     def _handler(req: LLMRequest[Any], _n: int) -> Any:
         nonlocal attempts
         attempts += 1
+        repairs.extend(message for _, message in req.repair_turns)
         data = json.loads(req.input_text)
         assert req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES
         blk0, blk1 = data["blocks"][0], data["blocks"][1]
         # Anchor is on blk1 (later block), but insert_after_block_id points to blk0 (earlier) or foreign block!
         bad_insert = blk0["block_id"] if attempts == 1 else "foreign-blk-999"
-        return IllustrationCandidatesResponse(
+        return IllustrationCandidatesV2Response(
             scene_id=data["scene_id"],
             events=(
-                IllustrationCandidateEventDTO(
+                IllustrationCandidateEventV2DTO(
                     event_id="ev-bad-ins",
                     title_ru="Плохая вставка",
                     event_ru="Событие на втором абзаце.",
                     significance_ru="Ключевой момент",
                     event_kind="action",
-                    quote_anchors=(
-                        IllustrationQuoteAnchorDTO(
-                            block_id=blk1["block_id"], quote=blk1["text"][:10]
-                        ),
-                    ),
+                    action=_text_evidence(blk1["block_id"], blk1["text"][:10]),
+                    participants=(),
+                    location_names=(),
                     insert_after_block_id=bad_insert,
                 ),
             ),
+            zero_reason_ru=None,
             covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]),
             complete=True,
         )
@@ -1069,6 +1088,7 @@ async def test_candidates_invalid_insert_after_block_id_triggers_repair_and_fail
     )
     await _drain_selection_tasks(harness)
     assert attempts == 2
+    assert len(repairs) == 1 and "insert_after_block_id" in repairs[0]
     with harness.uow.transaction() as tx:
         failed = tx.illustrations.list_scopes(
             harness.generation_id,
@@ -1087,22 +1107,22 @@ async def test_selection_default_policy_allows_two_repair_turns(tmp_path: Path) 
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(
-                    IllustrationCandidateEventDTO(
+                    IllustrationCandidateEventV2DTO(
                         event_id="ev-1",
                         title_ru=f"Событие {blk['block_id']}",
                         event_ru=f"Эпизод {blk['block_id']}",
                         significance_ru="Ключевой эпизод",
                         event_kind="encounter",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(
-                                block_id=blk["block_id"], quote=blk["text"][:10]
-                            ),
-                        ),
+                        action=_text_evidence(blk["block_id"], blk["text"][:10]),
+                        participants=(),
+                        location_names=(),
+                        insert_after_block_id=None,
                     ),
                 ),
+                zero_reason_ru=None,
                 covered_source_unit_ids=(blk["source_unit_id"],),
                 complete=True,
             )
@@ -1170,13 +1190,14 @@ async def test_candidates_receives_spoiler_free_known_entities_and_preserves_on_
             seen_inputs.append(data)
             if len(data["blocks"]) > 1:
                 # Trigger composite split to verify children inherit known_characters / known_locations
-                return IllustrationCandidatesResponse(
+                return IllustrationCandidatesV2Response(
                     scene_id=data["scene_id"],
                     events=(),
+                    zero_reason_ru=None,
                     covered_source_unit_ids=(),
                     complete=False,
                 )
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(),
                 zero_reason_ru="Тихая сцена.",
@@ -1312,7 +1333,13 @@ async def test_candidates_receives_spoiler_free_known_entities_and_preserves_on_
 
     # 1 initial composite call + 2 split child calls
     assert len(seen_inputs) == 3
-    for payload in seen_inputs:
+    for wire in seen_inputs:
+        assert {"known_characters", "known_locations", "known_entity_aliases"}.isdisjoint(wire)
+        assert "Professor McGonagall" not in json.dumps(wire)
+        assert "Future Fortress" not in json.dumps(wire)
+    scope_inputs = _candidate_scope_inputs(harness, new_gen_id)
+    assert len(scope_inputs) == 3
+    for payload in scope_inputs:
         assert "tabby cat" in payload["known_characters"]
         assert "Mr Dursley" in payload["known_characters"]
         assert "Professor McGonagall" not in payload["known_characters"]
@@ -1342,13 +1369,14 @@ async def test_candidates_known_entity_aliases_and_glossary_terms_ru_non_spoiler
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             seen_inputs.append(data)
             if len(data["blocks"]) > 1:
-                return IllustrationCandidatesResponse(
+                return IllustrationCandidatesV2Response(
                     scene_id=data["scene_id"],
                     events=(),
+                    zero_reason_ru=None,
                     covered_source_unit_ids=(),
                     complete=False,
                 )
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(),
                 zero_reason_ru="Тихая сцена.",
@@ -1499,9 +1527,17 @@ async def test_candidates_known_entity_aliases_and_glossary_terms_ru_non_spoiler
     harness.selection.plan_scopes(new_gen_id, harness.section_id)
     await _drain_selection_tasks(harness)
 
-    # 1 initial composite call + 2 split child calls all preserve clean lists + aliases + glossary_terms_ru!
+    # The parent and both split children retain the context in their summaries.
     assert len(seen_inputs) == 3
-    for payload in seen_inputs:
+    for wire in seen_inputs:
+        assert {
+            "known_characters", "known_locations", "known_entity_aliases", "glossary_terms_ru"
+        }.isdisjoint(wire)
+        assert "Future King" not in json.dumps(wire)
+        assert "Future Relic" not in json.dumps(wire)
+    scope_inputs = _candidate_scope_inputs(harness, new_gen_id)
+    assert len(scope_inputs) == 3
+    for payload in scope_inputs:
         assert payload["known_characters"] == ["Nick"]
         assert payload["known_locations"] == ["Whispering Forest"]
         assert payload["known_entity_aliases"] == {"Nick": ["the boy", "Chocolate Boy"]}
@@ -1520,20 +1556,22 @@ async def test_selection_non_composite_truncated_retry_recovers(tmp_path: Path) 
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             blk = data["blocks"][0]
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(
-                    IllustrationCandidateEventDTO(
+                    IllustrationCandidateEventV2DTO(
                         event_id=f"ev-{blk['block_id']}",
                         title_ru=f"Сцена {blk['block_id']}",
                         event_ru=f"Событие {blk['block_id']}",
                         significance_ru="Важный момент",
                         event_kind="encounter",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(block_id=blk["block_id"], quote=blk["text"][:12]),
-                        ),
+                        action=_text_evidence(blk["block_id"], blk["text"][:12]),
+                        participants=(),
+                        location_names=(),
+                        insert_after_block_id=None,
                     ),
                 ),
+                zero_reason_ru=None,
                 covered_source_unit_ids=(blk["source_unit_id"],),
                 complete=True,
             )
@@ -1594,30 +1632,29 @@ async def test_wire_id_aliases_candidates_long_ids_decode_and_repair_rewrite(
                 seen_repairs.append(req.repair_turns[0][1])
             blk = data["blocks"][0]
             if cand_calls == 1:
-                return IllustrationCandidatesResponse(
+                return IllustrationCandidatesV2Response(
                     scene_id=data["scene_id"],
                     events=(),
                     zero_reason_ru="Нет событий.",
                     covered_source_unit_ids=(),  # triggers repair naming source_unit_id
                     complete=True,
                 )
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(
-                    IllustrationCandidateEventDTO(
+                    IllustrationCandidateEventV2DTO(
                         event_id="ev-1",
                         title_ru="Момент у моста",
                         event_ru="Алиса пересекает мост.",
                         significance_ru="Ключевой переход",
                         event_kind="crossing",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(
-                                block_id=blk["block_id"], quote="Alice crossed the narrow bridge"
-                            ),
-                        ),
+                        action=_text_evidence(blk["block_id"], "Alice crossed the narrow bridge"),
+                        participants=(),
+                        location_names=(),
                         insert_after_block_id=blk["block_id"],
                     ),
                 ),
+                zero_reason_ru=None,
                 covered_source_unit_ids=(blk["source_unit_id"],),
                 complete=True,
             )
@@ -1683,30 +1720,33 @@ async def test_effective_chapter_illustration_cap_and_split_preservation(tmp_pat
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             b0, b1 = data["blocks"][0], data["blocks"][1]
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(
-                    IllustrationCandidateEventDTO(
+                    IllustrationCandidateEventV2DTO(
                         event_id="ev-a",
                         title_ru="Момент 1",
                         event_ru="Первое событие.",
                         significance_ru="Значимость 1",
                         event_kind="entry",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(block_id=b0["block_id"], quote="First paragraph"),
-                        ),
+                        action=_text_evidence(b0["block_id"], "First paragraph"),
+                        participants=(),
+                        location_names=(),
+                        insert_after_block_id=None,
                     ),
-                    IllustrationCandidateEventDTO(
+                    IllustrationCandidateEventV2DTO(
                         event_id="ev-b",
                         title_ru="Момент 2",
                         event_ru="Второе событие.",
                         significance_ru="Значимость 2",
                         event_kind="exit",
-                        quote_anchors=(
-                            IllustrationQuoteAnchorDTO(block_id=b1["block_id"], quote="Second paragraph"),
-                        ),
+                        action=_text_evidence(b1["block_id"], "Second paragraph"),
+                        participants=(),
+                        location_names=(),
+                        insert_after_block_id=None,
                     ),
                 ),
+                zero_reason_ru=None,
                 covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]),
                 complete=True,
             )
@@ -1830,7 +1870,7 @@ async def test_candidates_known_entities_scoped_to_chunk_end_pos_and_block_limit
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             seen_chunks.append(data)
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(),
                 zero_reason_ru="Тихо.",
@@ -1938,9 +1978,12 @@ async def test_candidates_known_entities_scoped_to_chunk_end_pos_and_block_limit
     harness.selection.plan_scopes(new_gen_id, harness.section_id)
     await _drain_selection_tasks(harness)
 
-    assert len(seen_chunks) >= 2
-    first_chunk = min(seen_chunks, key=lambda c: c["blocks"][0]["block_order"])
-    last_chunk = max(seen_chunks, key=lambda c: c["blocks"][-1]["block_order"])
+    wire_chunks = sorted(seen_chunks, key=lambda c: c["blocks"][0]["block_order"])
+    assert [len(chunk["blocks"]) for chunk in wire_chunks] == [64, 6]
+    assert [b["block_order"] for chunk in wire_chunks for b in chunk["blocks"]] == list(range(70))
+    assert all("known_characters" not in chunk for chunk in wire_chunks)
+    scope_inputs = _candidate_scope_inputs(harness, new_gen_id)
+    first_chunk, last_chunk = sorted(scope_inputs, key=lambda c: c["blocks"][0]["block_order"])
     assert "Latecomer" not in first_chunk["known_characters"]
     assert "Hagrid" not in first_chunk["known_characters"]
     assert "the stranger" in first_chunk["known_characters"]

@@ -112,8 +112,10 @@ class IllustrationRepository(Protocol):
         book_id: str,
         generation_id: str,
         *,
-        reason_code: str,
+        reason_code: str | None,
     ) -> bool: ...
+
+    def stop_generation_work(self, generation_id: str, *, reason_code: str) -> None: ...
 
     def upsert_scopes(
         self,

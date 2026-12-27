@@ -30,7 +30,9 @@ from linguary.domain import (
 from linguary.domain.content_plan import canonical_sha
 from linguary.domain.illustrations import (
     ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
+    LEGACY_ILLUSTRATION_POLICY_VERSION,
     IllustrationGenerationState,
+    IllustrationPolicy,
     IllustrationReasonCode,
     IllustrationRegistryKind,
     IllustrationScopeSpec,
@@ -359,7 +361,7 @@ def test_web_save_preserves_persisted_policy(application: Application, client: T
     _seed_book(application)
     settings = IllustrationSettings(enabled=True, model_reference="model-ref", model_prompts="model-prompt")
     payload = {"enabled": True, "model_reference": settings.model_reference, "model_prompts": settings.model_prompts}
-    policy = replace(settings.policy, policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY)
+    policy = replace(settings.policy, policy_version=LEGACY_ILLUSTRATION_POLICY_VERSION)
     with application.unit_of_work.transaction() as tx:
         revision = tx.illustrations.save_settings(
             "book-1", expected_revision=0, settings=replace(settings, policy=policy),
@@ -885,6 +887,7 @@ def _seed_staged_ready_book(
     book_id: str = "book-p4",
     num_sections: int = 2,
     include_front_matter: bool = False,
+    policy: IllustrationPolicy | None = None,
 ) -> tuple[CanonicalDocument, str, str]:
     from hashlib import sha256
     from linguary.application.analysis_pass_cache import encode_pass
@@ -1060,6 +1063,7 @@ def _seed_staged_ready_book(
                 max_per_chapter=3,
                 model_reference="gpt-5-mini",
                 model_prompts="gpt-5-mini",
+                policy=policy or IllustrationPolicy(),
             ),
         )
     return doc, conditions_id, source_sha
@@ -1087,6 +1091,371 @@ def _build_ready_app(tmp_path: Path) -> tuple[Application, TestClient]:
     return app, client
 
 
+@pytest.mark.parametrize("old_state", [IllustrationGenerationState.READY, IllustrationGenerationState.RUNNING])
+def test_force_new_generation_upgrades_legacy_revision(tmp_path: Path, old_state: IllustrationGenerationState) -> None:
+    import asyncio
+
+    app, client = _build_ready_app(tmp_path)
+    book_id = "book-old"
+    endpoint = f"/books/{book_id}/illustrations"
+    try:
+        doc, _, source_sha = _seed_staged_ready_book(
+            app, tmp_path, book_id=book_id, num_sections=1,
+            policy=IllustrationPolicy(policy_version=LEGACY_ILLUSTRATION_POLICY_VERSION),
+        )
+        with app.unit_of_work.transaction() as tx:
+            head = tx.illustrations.get_head(book_id)
+            assert head.settings_id is not None
+            old, _ = tx.illustrations.create_or_get_generation(
+                book_id, settings_id=head.settings_id, request_key="legacy",
+                source_sha256=source_sha, source_authority={}, requested_sections=(doc.ordered_sections[0].id,),
+            )
+            tx.illustrations.update_generation_state(book_id, old.id, state=old_state)
+        app.illustration_coordinator.recover_interrupted()
+
+        view = client.get(endpoint).json()
+        assert view["active_generation_id"] == old.id
+        assert "new_generation" in view["allowed_actions"]
+        if old_state is IllustrationGenerationState.RUNNING:
+            assert view["reason_code"] == "policy_version_unsupported"
+
+        no_generation_check = client.post(f"{endpoint}/prepare", json={
+            "force_new_generation": True, "expected_revision": 1,
+        })
+        assert no_generation_check.status_code == 422
+
+        result = client.post(f"{endpoint}/prepare", json={
+            "force_new_generation": True, "expected_revision": 1, "expected_generation_id": old.id,
+        })
+        assert result.status_code == 202
+        current = result.json()
+        assert current["settings_revision"] == 2 and current["active_generation_id"] != old.id
+        assert current["state"] == "queued"
+        with app.unit_of_work.read_transaction() as tx:
+            head = tx.illustrations.get_head(book_id)
+            gen = tx.illustrations.get_generation(book_id, current["active_generation_id"])
+            assert gen is not None and gen.settings_id == head.settings_id
+            assert head.effective_settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+            assert tx.illustrations.get_generation_policy_version(book_id, old.id) == LEGACY_ILLUSTRATION_POLICY_VERSION
+
+        assert client.get(endpoint, params={"generation_id": old.id}).json()["is_history"]
+        stale_rev = client.post(f"{endpoint}/prepare", json={
+            "force_new_generation": True, "expected_revision": 1, "expected_generation_id": old.id,
+        })
+        assert stale_rev.status_code == 409 and stale_rev.json()["detail"]["reason_code"] == "revision_conflict"
+        stale_gen = client.post(f"{endpoint}/prepare", json={
+            "force_new_generation": True, "expected_revision": 2, "expected_generation_id": old.id,
+        })
+        assert stale_gen.status_code == 409 and stale_gen.json()["detail"]["reason_code"] == "generation_conflict"
+    finally:
+        asyncio.run(app.aclose())
+
+
+def test_prepare_replaces_stale_skipped_legacy_generation(tmp_path: Path) -> None:
+    import asyncio
+
+    app, client = _build_ready_app(tmp_path)
+    book_id = "book-old-skipped"
+    endpoint = f"/books/{book_id}/illustrations"
+    try:
+        _seed_staged_ready_book(
+            app, tmp_path, book_id=book_id, num_sections=1,
+            policy=IllustrationPolicy(policy_version=LEGACY_ILLUSTRATION_POLICY_VERSION),
+        )
+        with app.unit_of_work.transaction() as tx:
+            head = tx.illustrations.get_head(book_id)
+            assert head.settings_id is not None
+            old, _ = tx.illustrations.create_or_get_generation(
+                book_id, settings_id=head.settings_id, request_key="legacy",
+                source_sha256="0" * 64, source_authority={}, requested_sections=(),
+            )
+            tx.illustrations.update_generation_state(
+                book_id, old.id, state=IllustrationGenerationState.SKIPPED, reason_code="no_content"
+            )
+
+        assert "prepare" in client.get(endpoint).json()["allowed_actions"]
+        result = client.post(f"{endpoint}/prepare", json={
+            "expected_revision": 1, "expected_generation_id": old.id,
+        })
+        assert result.status_code == 202
+        assert result.json()["settings_revision"] == 2
+        assert result.json()["active_generation_id"] != old.id
+        with app.unit_of_work.read_transaction() as tx:
+            previous = tx.illustrations.get_generation(book_id, old.id)
+            assert previous is not None and previous.state is IllustrationGenerationState.SKIPPED
+    finally:
+        asyncio.run(app.aclose())
+
+
+def test_legacy_prepare_without_force_and_retry_return_409_and_views_stay_consistent(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    from sqlalchemy import delete
+    from linguary.adapters.db.models import BookConditionsRow
+
+    app, client = _build_ready_app(tmp_path)
+    legacy_policy = IllustrationPolicy(policy_version=LEGACY_ILLUSTRATION_POLICY_VERSION)
+    try:
+        # 1. Partial READY legacy v1: non-force prepare with section_id returns 409 and does NOT expand.
+        doc1, _, sha1 = _seed_staged_ready_book(
+            app, tmp_path, book_id="book-leg-ready", num_sections=2, policy=legacy_policy
+        )
+        with app.unit_of_work.transaction() as tx:
+            sid1 = tx.illustrations.get_head("book-leg-ready").settings_id
+            assert sid1 is not None
+            g_ready, _ = tx.illustrations.create_or_get_generation(
+                "book-leg-ready", settings_id=sid1, request_key="leg-ready", source_sha256=sha1,
+                source_authority={}, requested_sections=(doc1.ordered_sections[0].id,),
+            )
+            tx.illustrations.update_generation_state(
+                "book-leg-ready", g_ready.id, state=IllustrationGenerationState.READY
+            )
+        r_expand = client.post(
+            "/books/book-leg-ready/illustrations/prepare",
+            json={
+                "expected_revision": 1,
+                "expected_generation_id": g_ready.id,
+                "section_id": doc1.ordered_sections[1].id,
+            },
+        )
+        assert r_expand.status_code == 409
+        assert r_expand.json() == {"detail": {"reason_code": "policy_version_unsupported"}}
+        with app.unit_of_work.read_transaction() as tx:
+            stored = tx.illustrations.get_generation("book-leg-ready", g_ready.id)
+            assert stored is not None and stored.requested_sections == (doc1.ordered_sections[0].id,)
+
+        # 2. Unrecovered RUNNING & FAILED(provider_error) legacy v1:
+        #    GET exposes new_generation; non-force prepare & retry return 409 without mutating DB;
+        #    force_new_generation succeeds (202).
+        for tag, state, reason in (
+            ("run", IllustrationGenerationState.RUNNING, None),
+            ("fail", IllustrationGenerationState.FAILED, IllustrationReasonCode.PROVIDER_ERROR.value),
+        ):
+            bid = f"book-leg-{tag}"
+            doc, _, sha = _seed_staged_ready_book(
+                app, tmp_path, book_id=bid, num_sections=1, policy=legacy_policy
+            )
+            with app.unit_of_work.transaction() as tx:
+                sid = tx.illustrations.get_head(bid).settings_id
+                assert sid is not None
+                gen, _ = tx.illustrations.create_or_get_generation(
+                    bid, settings_id=sid, request_key=f"leg-{tag}", source_sha256=sha,
+                    source_authority={}, requested_sections=(doc.ordered_sections[0].id,),
+                )
+                tx.illustrations.update_generation_state(bid, gen.id, state=state, reason_code=reason)
+
+            view = client.get(f"/books/{bid}/illustrations").json()
+            assert "new_generation" in view["allowed_actions"]
+            assert "prepare" not in view["allowed_actions"]
+            assert "retry" not in view["allowed_actions"]
+
+            r_prep = client.post(f"/books/{bid}/illustrations/prepare", json={"expected_revision": 1})
+            assert r_prep.status_code == 409
+            assert r_prep.json() == {"detail": {"reason_code": "policy_version_unsupported"}}
+            r_retry = client.post(
+                f"/books/{bid}/illustrations/retry",
+                json={"expected_revision": 1, "expected_generation_id": gen.id},
+            )
+            assert r_retry.status_code == 409
+            assert r_retry.json() == {"detail": {"reason_code": "policy_version_unsupported"}}
+            with app.unit_of_work.read_transaction() as tx:
+                unchanged = tx.illustrations.get_generation(bid, gen.id)
+                assert unchanged is not None and unchanged.state is state and unchanged.reason_code == reason
+
+            r_force = client.post(
+                f"/books/{bid}/illustrations/prepare",
+                json={"expected_revision": 1, "expected_generation_id": gen.id, "force_new_generation": True},
+            )
+            assert r_force.status_code == 202
+            assert r_force.json()["settings_revision"] == 2
+            assert r_force.json()["active_generation_id"] != gen.id
+
+        # 3. Stale stopped legacy v1 (source_changed on full & partial book, plus source_incompatible):
+        #    deps_compatible takes precedence over stopped; allowed_actions stay consistent.
+        for tag, req_count in (("full", 2), ("partial", 1)):
+            bid = f"book-stale-stop-{tag}"
+            doc, _, _ = _seed_staged_ready_book(
+                app, tmp_path, book_id=bid, num_sections=2, policy=legacy_policy
+            )
+            with app.unit_of_work.transaction() as tx:
+                sid = tx.illustrations.get_head(bid).settings_id
+                assert sid is not None
+                gen, _ = tx.illustrations.create_or_get_generation(
+                    bid, settings_id=sid, request_key=f"stale-{tag}", source_sha256="0" * 64,
+                    source_authority={},
+                    requested_sections=tuple(s.id for s in doc.ordered_sections[:req_count]),
+                )
+                tx.illustrations.update_generation_state(
+                    bid, gen.id, state=IllustrationGenerationState.FAILED,
+                    reason_code=IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value,
+                )
+            v = client.get(f"/books/{bid}/illustrations").json()
+            assert v["state"] == "stale"
+            assert v["reason_code"] == "source_changed"
+            assert v["is_current"] is False
+            assert v["allowed_actions"] == ["save_settings", "prepare", "refresh"]
+
+        doc_inc, _, sha_inc = _seed_staged_ready_book(
+            app, tmp_path, book_id="book-inc-stop", num_sections=1, policy=legacy_policy
+        )
+        with app.unit_of_work.transaction() as tx:
+            sid_inc = tx.illustrations.get_head("book-inc-stop").settings_id
+            assert sid_inc is not None
+            g_inc, _ = tx.illustrations.create_or_get_generation(
+                "book-inc-stop", settings_id=sid_inc, request_key="inc-stop", source_sha256=sha_inc,
+                source_authority={}, requested_sections=(doc_inc.ordered_sections[0].id,),
+            )
+            tx.illustrations.update_generation_state(
+                "book-inc-stop", g_inc.id, state=IllustrationGenerationState.FAILED,
+                reason_code=IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value,
+            )
+            tx.illustrations._session.execute(
+                delete(BookConditionsRow).where(BookConditionsRow.book_id == "book-inc-stop")
+            )
+        v_inc = client.get("/books/book-inc-stop/illustrations").json()
+        assert v_inc["state"] == "stale"
+        assert v_inc["reason_code"] == "source_incompatible"
+        assert v_inc["is_current"] is False
+        assert v_inc["allowed_actions"] == ["save_settings", "refresh"]
+    finally:
+        asyncio.run(app.aclose())
+
+
+def test_legacy_v1_read_without_policy_key_preserves_moments_and_registry(tmp_path: Path) -> None:
+    import asyncio
+    from linguary.adapters.db.illustration_models import IllustrationSettingsRow
+    from linguary.domain.illustrations import TIMELESS_POSITION_KEY
+
+    app, client = _build_ready_app(tmp_path)
+    book_id = "book-leg-read"
+    try:
+        doc, _, sha = _seed_staged_ready_book(
+            app, tmp_path, book_id=book_id, num_sections=1,
+            policy=IllustrationPolicy(policy_version=LEGACY_ILLUSTRATION_POLICY_VERSION),
+        )
+        sec0 = doc.ordered_sections[0]
+        with app.unit_of_work.transaction() as tx:
+            sid = tx.illustrations.get_head(book_id).settings_id
+            assert sid is not None
+            settings_row = tx.illustrations._session.get(IllustrationSettingsRow, sid)
+            assert settings_row is not None
+            raw_payload = dict(settings_row.payload_json)
+            raw_payload.pop("policy", None)
+            settings_row.payload_json = raw_payload
+            tx.illustrations._session.flush()
+
+            old, _ = tx.illustrations.create_or_get_generation(
+                book_id, settings_id=sid, request_key="legacy-read", source_sha256=sha,
+                source_authority={}, requested_sections=(sec0.id,),
+            )
+            (ch_scope,) = tx.illustrations.upsert_scopes(
+                old.id,
+                (
+                    IllustrationScopeSpec(
+                        stage=IllustrationScopeStage.CHAPTER,
+                        scope_key=sec0.id,
+                        section_id=sec0.id,
+                        section_order=0,
+                        section_title=sec0.title,
+                        input_sha256=canonical_sha({"s": sec0.id}),
+                    ),
+                ),
+            )
+            tx.illustrations.accept_scope(
+                ch_scope.id,
+                attempt_id=None,
+                expected_input_sha256=ch_scope.input_sha256,
+                payload={
+                    "schema_version": 1,
+                    "moments": [
+                        {
+                            "id": "m-leg-1",
+                            "scene_id": "sc-1",
+                            "title_ru": "Алиса с фонарём",
+                            "reason_ru": "Ключевой момент",
+                            "event_ru": "Алиса идёт по залу",
+                            "insert_after_block_id": sec0.blocks[0].id,
+                            "anchors": [
+                                {
+                                    "block_id": sec0.blocks[0].id,
+                                    "start": 0,
+                                    "end": 27,
+                                    "quote": "Alice walked through hall 1",
+                                }
+                            ],
+                            "prompt_en": "Monochrome ink illustration of Alice with a silver lantern.",
+                            "assumptions_ru": [],
+                            "character_descriptions": [],
+                            "location_descriptions": [],
+                        }
+                    ],
+                },
+                output_sha256=canonical_sha({"m": 1}),
+                summary={"moment_count": 1},
+            )
+            ent_payload = {
+                "entity_id": "ent:alice",
+                "canonical_name": "Alice",
+                "entity_kind": "person",
+                "aliases": ["Alice"],
+            }
+            tx.illustrations.upsert_registry_items(
+                old.id,
+                (
+                    RegistryItem(
+                        generation_id=old.id,
+                        kind=IllustrationRegistryKind.ENTITY,
+                        item_key="ent:alice",
+                        entity_id="ent:alice",
+                        position_key=TIMELESS_POSITION_KEY,
+                        is_back_applicable=False,
+                        payload=ent_payload,
+                        payload_sha256=canonical_sha(ent_payload),
+                    ),
+                ),
+            )
+            tx.illustrations.seal_registry(book_id, old.id, registry_sha256=canonical_sha({"r": 1}))
+            tx.illustrations.update_generation_state(
+                book_id, old.id, state=IllustrationGenerationState.READY
+            )
+
+        # Read active legacy generation (JSON, HTML, and registry) without any LLM calls.
+        active_json = client.get(f"/books/{book_id}/illustrations", params={"section_id": sec0.id})
+        assert active_json.status_code == 200
+        assert active_json.json()["state"] == "ready"
+        assert len(active_json.json()["selected_chapter"]["moments"]) == 1
+        assert active_json.json()["selected_chapter"]["moments"][0]["id"] == "m-leg-1"
+        active_html = client.get(
+            f"/books/{book_id}/illustrations",
+            params={"section_id": sec0.id},
+            headers={"Accept": "text/html"},
+        )
+        assert active_html.status_code == 200
+        assert "Алиса с фонарём" in active_html.text
+        reg = client.get(
+            f"/books/{book_id}/illustrations/registry", params={"generation_id": old.id}
+        )
+        assert reg.status_code == 200
+        assert len(reg.json()["items"]) == 1 and reg.json()["items"][0]["entity_id"] == "ent:alice"
+
+        # Upgrade via force_new_generation and verify historical read still returns v1 data intact.
+        upgraded = client.post(
+            f"/books/{book_id}/illustrations/prepare",
+            json={"expected_revision": 1, "expected_generation_id": old.id, "force_new_generation": True},
+        )
+        assert upgraded.status_code == 202
+        hist = client.get(
+            f"/books/{book_id}/illustrations",
+            params={"generation_id": old.id, "section_id": sec0.id},
+        )
+        assert hist.status_code == 200
+        assert hist.json()["is_history"] is True
+        assert hist.json()["selected_chapter"]["moments"][0]["id"] == "m-leg-1"
+    finally:
+        asyncio.run(app.aclose())
+
+
 def test_prepare_replay_one_generation_one_task(tmp_path: Path) -> None:
     app, client = _build_ready_app(tmp_path)
     try:
@@ -1108,7 +1477,7 @@ def test_prepare_replay_one_generation_one_task(tmp_path: Path) -> None:
             ]
             assert len(tasks) == 1
             assert tasks[0].operation_id == f"{gen_id}:a1"
-            assert tasks[0].policy_version == "illustration-v1"
+            assert tasks[0].policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
     finally:
         import asyncio
 
@@ -1238,6 +1607,41 @@ def test_prepare_on_non_content_section_returns_409(tmp_path: Path) -> None:
         asyncio.run(app.aclose())
 
 
+@pytest.mark.parametrize("state", [IllustrationGenerationState.READY, IllustrationGenerationState.FAILED])
+def test_force_new_generation_replaces_ready_or_partial_current_generation(
+    tmp_path: Path, state: IllustrationGenerationState
+) -> None:
+    import asyncio
+
+    app, client = _build_ready_app(tmp_path)
+    book_id = "book-replace"
+    endpoint = f"/books/{book_id}/illustrations"
+    try:
+        _seed_staged_ready_book(app, tmp_path, book_id=book_id, num_sections=1)
+        initial = client.post(f"{endpoint}/prepare", json={"expected_revision": 1})
+        assert initial.status_code == 202
+        gen_id = initial.json()["active_generation_id"]
+        with app.unit_of_work.transaction() as tx:
+            (scope,) = tx.illustrations.list_scopes(gen_id, stage=IllustrationScopeStage.EXTRACT)
+            tx.illustrations.accept_scope(
+                scope.id, expected_input_sha256=scope.input_sha256,
+                payload={"schema_version": 2, "mentions": [], "facts": []}, output_sha256="b" * 64, summary={},
+            )
+            tx.illustrations.update_generation_state(
+                book_id, gen_id, state=state,
+                reason_code="provider_error" if state is IllustrationGenerationState.FAILED else None,
+            )
+        assert "new_generation" in client.get(endpoint).json()["allowed_actions"]
+        result = client.post(f"{endpoint}/prepare", json={
+            "force_new_generation": True, "expected_revision": 1, "expected_generation_id": gen_id,
+        })
+        assert result.status_code == 202
+        assert result.json()["settings_revision"] == 1
+        assert result.json()["active_generation_id"] != gen_id
+    finally:
+        asyncio.run(app.aclose())
+
+
 def test_prepare_supersedes_stale_generation_and_rejects_force_new_outside_limit_409(
     tmp_path: Path,
 ) -> None:
@@ -1259,6 +1663,15 @@ def test_prepare_supersedes_stale_generation_and_rejects_force_new_outside_limit
         )
         assert bad_force.status_code == 409
         assert bad_force.json() == {"detail": {"reason_code": "generation_conflict"}}
+
+        with app.unit_of_work.transaction() as tx:
+            tx.illustrations.update_generation_state("book-stale", gen1, state=IllustrationGenerationState.RUNNING)
+        running_force = client.post(
+            "/books/book-stale/illustrations/prepare",
+            json={"expected_revision": 1, "expected_generation_id": gen1, "force_new_generation": True},
+        )
+        assert running_force.status_code == 409
+        assert running_force.json() == {"detail": {"reason_code": "generation_conflict"}}
 
         # Mark gen1 failed with call_limit_exhausted -> force_new_generation SUCCEEDS (202) and creates gen2!
         with app.unit_of_work.transaction() as tx:

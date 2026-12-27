@@ -17,7 +17,7 @@ ILLUSTRATION_STYLE_MONOCHROME_INK = "monochrome_ink"
 ILLUSTRATION_SUPPORTED_STYLES = frozenset({ILLUSTRATION_STYLE_MONOCHROME_INK})
 LEGACY_ILLUSTRATION_POLICY_VERSION = "illustration-v1"
 ILLUSTRATION_CHARACTER_ANCHORS_POLICY = "illustration-character-anchors-v1"
-ILLUSTRATION_POLICY_VERSION = LEGACY_ILLUSTRATION_POLICY_VERSION
+ILLUSTRATION_POLICY_VERSION = ILLUSTRATION_CHARACTER_ANCHORS_POLICY
 ILLUSTRATION_MODEL_MAX_LENGTH = 200
 ILLUSTRATION_MIN_PER_CHAPTER = 1
 ILLUSTRATION_MAX_PER_CHAPTER = 3
@@ -126,6 +126,7 @@ DETERMINISTIC_NON_RETRYABLE_REASONS: frozenset[str] = frozenset(
         IllustrationReasonCode.ATOMIC_INPUT_TOO_LARGE.value,
         IllustrationReasonCode.SPLIT_DEPTH_EXHAUSTED.value,
         IllustrationReasonCode.SCOPE_LIMIT_EXHAUSTED.value,
+        IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value,
     }
 )
 
@@ -613,6 +614,24 @@ class RegistryItem:
 
     def raw_payload(self) -> dict[str, Any]:
         return thaw(self.payload)
+
+
+def can_replace_illustration_generation(
+    generation: IllustrationGeneration, scopes: Sequence[IllustrationScope]
+) -> bool:
+    if generation.state is IllustrationGenerationState.READY:
+        return True
+    if generation.state is not IllustrationGenerationState.FAILED:
+        return False
+    replaceable_reasons = {
+        IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value,
+        IllustrationReasonCode.CALL_LIMIT_EXHAUSTED.value,
+        IllustrationReasonCode.SCOPE_LIMIT_EXHAUSTED.value,
+    }
+    return generation.reason_code in replaceable_reasons or any(
+        scope.state is IllustrationScopeState.ACCEPTED or scope.reason_code in replaceable_reasons
+        for scope in scopes
+    )
 
 
 def executable_scopes(scopes: Sequence[IllustrationScope]) -> list[IllustrationScope]:

@@ -9,6 +9,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -18,13 +19,11 @@ from linguary.adapters.db.unit_of_work import SqlAlchemyUnitOfWork
 from linguary.adapters.runtime.executor_lock import ExecutorLock
 from linguary.application.illustration_dto import (
     IllustrationAliasResponse,
-    IllustrationCandidatesResponse,
-    IllustrationDesignResponse,
-    IllustrationDesignTraitDTO,
-    IllustrationExtractResponse,
-    IllustrationFactScopeResponse,
-    IllustrationMentionDTO,
+    IllustrationCandidatesV2Response,
+    IllustrationExtractV2Response,
+    IllustrationMentionV2DTO,
     IllustrationSelectionResponse,
+    TextEvidenceDTO,
 )
 from linguary.application.illustrations import dispatch_scope_task
 from linguary.application.llm_dto import (
@@ -67,9 +66,12 @@ from linguary.domain import (
 )
 from linguary.domain.book_conditions import BookConditions
 from linguary.domain.illustrations import (
+    LEGACY_ILLUSTRATION_POLICY_VERSION,
     IllustrationAttemptState,
     IllustrationConflictError,
     IllustrationGenerationState,
+    IllustrationOwnershipError,
+    IllustrationPolicy,
     IllustrationReasonCode,
     IllustrationScopeSpec,
     IllustrationScopeStage,
@@ -148,26 +150,16 @@ class _StagedIllustrationFakeLLM:
                 for u in units
                 if isinstance(u, dict)
             )
-            first_blk_id = f"{request.book_id}:b0"
-            first_quote = "Alice"
-            for u in units:
-                for blk in u.get("blocks", ()):
-                    first_blk_id = str(blk.get("block_id") or blk.get("id"))
-                    txt = str(blk.get("text", ""))
-                    first_quote = "Alice" if "Alice" in txt else txt[:20]
-                    break
-                break
-            payload = IllustrationExtractResponse(
-                mentions=(
-                    IllustrationMentionDTO(
-                        mention_id="m1",
-                        name="Alice",
-                        entity_kind="person",
-                        alias_of_hint=None,
-                        quote_block_id=first_blk_id,
-                        quote=first_quote,
-                    ),
-                ),
+            mentions = tuple(
+                IllustrationMentionV2DTO(
+                    f"alice-{idx}", "Alice", "person", None,
+                    TextEvidenceDTO(block["block_id"], block["text"], "Alice", 1), None,
+                )
+                for idx, block in enumerate(block for unit in units for block in unit["blocks"])
+                if "Alice" in block["text"]
+            )
+            payload = IllustrationExtractV2Response(
+                mentions=mentions,
                 facts=(),
                 covered_source_unit_ids=unit_ids,
                 complete=True,
@@ -182,44 +174,6 @@ class _StagedIllustrationFakeLLM:
                 model="gpt-5-mini",
                 usage=usage,
             )
-        if request.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            data = _extract_json_payload(request.input_text)
-            entity = data.get("entity", {})
-            eid = str(entity.get("entity_id") or data.get("entity_id") or "ent-alice")
-            allowed_traits = data.get("allowed_traits") or ["clothing"]
-            trait_name = str(allowed_traits[0])
-            return LLMResponse(
-                payload=IllustrationDesignResponse(
-                    entity_id=eid,
-                    traits=(
-                        IllustrationDesignTraitDTO(
-                            trait=trait_name,
-                            description_ru="Тёмный дорожный плащ.",
-                            description_en="Dark travelling cloak.",
-                            assumption_ru="Предположение по контексту главы.",
-                        ),
-                    ),
-                ),
-                provider="openai_compatible",
-                model="gpt-5-mini",
-                usage=usage,
-            )
-        if request.kind is LLMResponseKind.ILLUSTRATION_FACT_SCOPE:
-            data = _extract_json_payload(request.input_text)
-            ev_id = str(data.get("event_id") or "ev-1")
-            return LLMResponse(
-                payload=IllustrationFactScopeResponse(
-                    event_id=ev_id,
-                    applicable_fact_ids=(),
-                    excluded_fact_ids=(),
-                    compact_description_ru="Алиса.",
-                    compact_description_en="Alice.",
-                    complete=True,
-                ),
-                provider="openai_compatible",
-                model="gpt-5-mini",
-                usage=usage,
-            )
         if request.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             data = _extract_json_payload(request.input_text)
             scene_id = str(data.get("scene_id") or "s1")
@@ -229,7 +183,7 @@ class _StagedIllustrationFakeLLM:
                 if isinstance(b, dict) and "source_unit_id" in b
             )
             return LLMResponse(
-                payload=IllustrationCandidatesResponse(
+                payload=IllustrationCandidatesV2Response(
                     scene_id=scene_id,
                     events=(),
                     zero_reason_ru="Спокойный эпизод без выразительной сцены.",
@@ -314,7 +268,9 @@ def _seed_book(
     return sec_id, blk_id, cond
 
 
-def _enable_illustrations(app: Any, book_id: str) -> str:
+def _enable_illustrations(
+    app: Any, book_id: str, *, policy: IllustrationPolicy | None = None
+) -> str:
     rev = app.illustrations.save_settings(
         book_id,
         expected_revision=0,
@@ -323,6 +279,7 @@ def _enable_illustrations(app: Any, book_id: str) -> str:
             max_per_chapter=2,
             model_reference="gpt-5-mini",
             model_prompts="gpt-5-mini",
+            policy=policy or IllustrationPolicy(),
         ),
     )
     return rev.id
@@ -811,6 +768,146 @@ def test_after_recovery_releases_reserved_redispaches_pending_and_completes_on_d
             ]
             assert len(b_tasks) == 1
             assert b_tasks[0].status is TaskStatus.FAILED
+    finally:
+        asyncio.run(app.aclose())
+
+
+@pytest.mark.parametrize(
+    ("stage", "task_type"),
+    [
+        (IllustrationScopeStage.EXTRACT, TaskType.PREPARE_ILLUSTRATION_REFERENCE),
+        (IllustrationScopeStage.CANDIDATES, TaskType.PREPARE_CHAPTER_ILLUSTRATIONS),
+        (IllustrationScopeStage.PROMPT, TaskType.PREPARE_CHAPTER_ILLUSTRATIONS),
+    ],
+)
+async def test_worker_stops_claimed_legacy_task_without_recovery(
+    tmp_path: Path, stage: IllustrationScopeStage, task_type: TaskType
+) -> None:
+    book_id = "book-old-task"
+    source = _make_source_epub(tmp_path)
+    fake = _StagedIllustrationFakeLLM()
+    app = _make_app(tmp_path, llm_client=fake)
+    try:
+        section_id, _, _ = _seed_book(app, book_id, source_path=source, status=BookStatus.ANALYZING)
+        settings_id = _enable_illustrations(
+            app, book_id, policy=IllustrationPolicy(policy_version=LEGACY_ILLUSTRATION_POLICY_VERSION)
+        )
+        with app.unit_of_work.transaction() as tx:
+            legacy, _ = tx.illustrations.create_or_get_generation(
+                book_id, settings_id=settings_id, request_key="legacy",
+                source_sha256=_source_sha(source), source_authority={}, requested_sections=(section_id,),
+            )
+            (scope,) = tx.illustrations.upsert_scopes(legacy.id, [
+                IllustrationScopeSpec(stage=stage, scope_key="legacy", input_sha256="a" * 64),
+            ])
+            dispatch_scope_task(
+                tx, scope, generation_id=legacy.id, book_id=book_id, task_type=task_type,
+                id_factory=lambda: "legacy-task",
+            )
+
+        finished = await app.runner.run_next()
+        assert finished is not None and finished.status is TaskStatus.SUPERSEDED
+        assert fake.calls == []
+        with app.unit_of_work.read_transaction() as tx:
+            gen = tx.illustrations.get_generation(book_id, legacy.id)
+            assert gen is not None and gen.reason_code == "policy_version_unsupported"
+            assert gen.state is IllustrationGenerationState.FAILED
+            assert gen.calls_reserved == gen.calls_sent == 0
+            assert tx.illustrations.get_head(book_id).active_generation_id == gen.id
+    finally:
+        await app.aclose()
+
+
+def test_worker_stops_legacy_generation_and_runs_explicit_replacement(tmp_path: Path) -> None:
+    book_id = "book-legacy"
+    source = _make_source_epub(tmp_path)
+    fake = _StagedIllustrationFakeLLM()
+    app = _make_app(tmp_path, llm_client=fake)
+    try:
+        section_id, block_id, _ = _seed_book(
+            app, book_id, source_path=source, status=BookStatus.ANALYZING
+        )
+        _seed_valid_narrative_pass(app, book_id, section_id, block_id)
+        fake.calls.clear()
+        settings_id = _enable_illustrations(
+            app, book_id, policy=IllustrationPolicy(policy_version=LEGACY_ILLUSTRATION_POLICY_VERSION)
+        )
+        with app.unit_of_work.transaction() as tx:
+            legacy, _ = tx.illustrations.create_or_get_generation(
+                book_id, settings_id=settings_id, request_key="legacy",
+                source_sha256=_source_sha(source), source_authority={}, requested_sections=(section_id,),
+            )
+            accepted, reserved, sent, pending = tx.illustrations.upsert_scopes(
+                legacy.id,
+                [
+                    IllustrationScopeSpec(
+                        stage=IllustrationScopeStage.EXTRACT, scope_key=key,
+                        input_sha256=str(index) * 64,
+                    )
+                    for index, key in enumerate(("accepted", "reserved", "sent", "pending"))
+                ],
+            )
+            payload = {"mentions": [], "facts": []}
+            tx.illustrations.accept_scope(
+                accepted.id, expected_input_sha256=accepted.input_sha256,
+                payload=payload, output_sha256="a" * 64, summary={},
+            )
+            attempts = {}
+            for scope in (reserved, sent, pending):
+                task = dispatch_scope_task(
+                    tx, scope, generation_id=legacy.id, book_id=book_id,
+                    task_type=TaskType.PREPARE_ILLUSTRATION_REFERENCE,
+                    id_factory=lambda: str(uuid4()),
+                )
+                if scope is pending:
+                    continue
+                tx.tasks.save(task.start())
+                attempts[scope.scope_key] = tx.illustrations.claim_scope(
+                    scope.id, expected_generation_id=legacy.id, task_id=task.id, max_calls=2048
+                )
+            tx.illustrations.mark_attempt_sent(
+                attempts["sent"].id, request_sha256="b" * 64, request_meta={}
+            )
+
+        asyncio.run(drain_tasks(app))
+        stopped = app.illustrations.get(book_id)
+        assert stopped.active_generation_id == legacy.id
+        assert stopped.state == "failed"
+        assert stopped.reason_code == "policy_version_unsupported"
+        assert "new_generation" in stopped.allowed_actions and "retry" not in stopped.allowed_actions
+        assert fake.calls == []
+
+        replacement = asyncio.run(app.illustrations.prepare(
+            book_id, expected_revision=1, expected_generation_id=legacy.id, force_new_generation=True
+        ))
+        assert replacement.active_generation_id != legacy.id and replacement.settings_revision == 2
+
+        with app.unit_of_work.transaction() as tx:
+            with pytest.raises(IllustrationOwnershipError):
+                tx.illustrations.accept_scope(
+                    sent.id, attempt_id=attempts["sent"].id, expected_input_sha256=sent.input_sha256,
+                    payload=payload, output_sha256="c" * 64, summary={},
+                )
+            for key, expected_state in (
+                ("reserved", IllustrationAttemptState.CANCELLED),
+                ("sent", IllustrationAttemptState.STALE),
+            ):
+                late = tx.illustrations.record_attempt_outcome(
+                    attempts[key].id, state=IllustrationAttemptState.FAILED, outcome=None,
+                )
+                assert late.state is expected_state
+                assert late.outcome == {"reason_code": "policy_version_unsupported"}
+            old = tx.illustrations.get_generation(book_id, legacy.id)
+            assert old is not None and (old.calls_reserved, old.calls_sent) == (0, 1)
+            saved = tx.illustrations.get_scope(accepted.id)
+            assert saved is not None and saved.payload == {"mentions": (), "facts": ()}
+            old_tasks = [task for task in tx.tasks.list_for_book(book_id) if task.operation_id.startswith(legacy.id)]
+            assert len(old_tasks) == 3 and all(task.status is TaskStatus.SUPERSEDED for task in old_tasks)
+
+        asyncio.run(drain_tasks(app))
+        current = app.illustrations.get(book_id)
+        assert current.active_generation_id == replacement.active_generation_id
+        assert current.state == "ready"
     finally:
         asyncio.run(app.aclose())
 

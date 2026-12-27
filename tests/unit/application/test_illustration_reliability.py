@@ -36,13 +36,18 @@ from linguary.application.illustration_context import (
 )
 from linguary.application.illustration_dto import (
     IllustrationCandidatesResponse,
+    IllustrationCandidatesV2Response,
     IllustrationDesignResponse,
     IllustrationDesignTraitDTO,
     IllustrationExtractResponse,
+    IllustrationExtractV2Response,
     IllustrationFactDTO,
     IllustrationFactScopeResponse,
     IllustrationMentionDTO,
+    IllustrationMentionV2DTO,
     IllustrationPromptResponse,
+    IllustrationPromptV2Response,
+    TextEvidenceDTO,
 )
 from linguary.application.illustration_reference import (
     IllustrationReference,
@@ -103,6 +108,7 @@ from linguary.domain.content_plan import canonical_sha
 from linguary.domain.name_translation import NameTranslationPolicy, NameTranslationStrategy
 from linguary.domain.illustrations import (
     ILLUSTRATION_STYLE_MONOCHROME_INK,
+    LEGACY_ILLUSTRATION_POLICY_VERSION,
     IllustrationPolicy,
     IllustrationReasonCode,
     IllustrationScope,
@@ -583,14 +589,14 @@ async def test_composite_candidates_scope_splits_after_exhausting_repair_turns(
             # Fail coverage on 4-block composite chunk (both initial + 1 repair turn),
             # then succeed on 2-block split children!
             if len(block_ids) > 2:
-                return IllustrationCandidatesResponse(
+                return IllustrationCandidatesV2Response(
                     scene_id=data["scene_id"],
                     events=(),
                     zero_reason_ru="Нет событий.",
                     covered_source_unit_ids=(block_ids[0],),
                     complete=True,
                 )
-            return IllustrationCandidatesResponse(
+            return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
                 events=(),
                 zero_reason_ru="Нет событий.",
@@ -814,17 +820,19 @@ def test_compose_monochrome_prompt_uses_name_en_and_avoids_cyrillic() -> None:
     assert _select_english_name({"canonical_name": "Незнакомец", "aliases": ["Путник"]}) is None
 
 
-def test_validate_render_response_rejects_cyrillic_in_prompt_scene_composition() -> None:
+@pytest.mark.parametrize(
+    "action",
+    ["A person named Гарри waits at the door", "Orange light fills the porch"],
+    ids=["cyrillic", "color"],
+)
+def test_validate_render_response_rejects_cyrillic_and_color_in_prompt(action: str) -> None:
     chapter = IllustrationChapter.__new__(IllustrationChapter)
     prompt_scope = _dummy_scope(
         stage=IllustrationScopeStage.PROMPT,
         state=IllustrationScopeState.RUNNING,
         summary={
             "moment_id": "m1",
-            "allowed_fact_ids": [],
-            "allowed_design_keys": [],
             "characters": [],
-            "locations": [],
         },
     )
     rev = IllustrationSettingsRevision(
@@ -835,16 +843,16 @@ def test_validate_render_response_rejects_cyrillic_in_prompt_scene_composition()
         settings=IllustrationSettings(enabled=True, model_reference="m", model_prompts="m"),
         created_at=datetime(2026, 11, 25, tzinfo=UTC),
     )
-    bad = IllustrationPromptResponse(
-        moment_id="m1",
-        scene_composition_en="Wide ink drawing of Гарри on the porch.",
-        used_fact_ids=(),
-        used_design_keys=(),
-        assumptions_ru=(),
-    )
+    bad = IllustrationPromptV2Response(action, "At the door", "On a porch", "Wide view", "Soft shadows")
     res = chapter._validate_render_response(prompt_scope, bad, rev)
     assert res.ok is False
-    assert "кириллицы" in res.repair_reason
+    assert "монохромная композиция на английском" in res.repair_reason
+
+    good = IllustrationPromptV2Response("The door opens", "Near the steps", "On a porch", "Wide view", "Soft shadows")
+    accepted = chapter._validate_render_response(prompt_scope, good, rev)
+    assert accepted.ok and accepted.payload is not None
+    assert accepted.payload["schema_version"] == 2
+    assert accepted.payload["scene_composition_en"] == "The door opens. Near the steps. On a porch. Wide view. Soft shadows."
 
 
 def test_dedupe_texts_and_semicolon_parts() -> None:
@@ -872,28 +880,21 @@ async def test_alias_pair_payload_includes_alias_of_hint_and_glossary_concept_id
     def _handler(req: LLMRequest[Any], _call_no: int) -> Any:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
-            u = data["units"][0]
-            return IllustrationExtractResponse(
+            unit, = data["units"]
+            garden, tea = unit["blocks"]
+            return IllustrationExtractV2Response(
                 mentions=(
-                    IllustrationMentionDTO(
-                        mention_id="m1",
-                        name="Petunia",
-                        entity_kind="person",
-                        alias_of_hint="Mrs Dursley",
-                        quote_block_id="b-0",
-                        quote="Petunia looked",
+                    IllustrationMentionV2DTO(
+                        "m1", "Petunia", "person", "Mrs Dursley",
+                        TextEvidenceDTO(garden["block_id"], garden["text"], "Petunia looked", 1), None,
                     ),
-                    IllustrationMentionDTO(
-                        mention_id="m2",
-                        name="Mrs Dursley",
-                        entity_kind="person",
-                        alias_of_hint=None,
-                        quote_block_id="b-1",
-                        quote="Mrs Dursley poured",
+                    IllustrationMentionV2DTO(
+                        "m2", "Mrs Dursley", "person", None,
+                        TextEvidenceDTO(tea["block_id"], tea["text"], "Mrs Dursley poured", 1), None,
                     ),
                 ),
                 facts=(),
-                covered_source_unit_ids=(u["source_unit_id"],),
+                covered_source_unit_ids=(unit["source_unit_id"],),
                 complete=True,
             )
         if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
@@ -1154,7 +1155,7 @@ async def test_composite_candidates_scope_splits_after_format_error_exhausts_rep
         block_ids = [b["source_unit_id"] for b in data["blocks"]]
         if len(block_ids) > 2:
             return LLMResponseFormatError("invalid schema on large chunk")
-        return IllustrationCandidatesResponse(
+        return IllustrationCandidatesV2Response(
             scene_id=data["scene_id"],
             events=(),
             zero_reason_ru="Нет событий.",
@@ -1353,14 +1354,17 @@ def test_resolve_appearance_with_design_fallback_suppresses_excluded_facts_and_s
     assert [t["trait"] for t in kept_guard] == ["hair"]
 
 
-def test_validate_render_response_fact_scope_and_prompt_enforce_monochrome_colors() -> None:
+def test_validate_legacy_render_response_fact_scope_and_prompt_enforce_monochrome_colors() -> None:
     chapter = IllustrationChapter.__new__(IllustrationChapter)
     rev = IllustrationSettingsRevision(
         id="rev-1",
         book_id="book-1",
         revision=1,
         settings_sha256="a" * 64,
-        settings=IllustrationSettings(enabled=True, model_reference="m", model_prompts="m"),
+        settings=IllustrationSettings(
+            enabled=True, model_reference="m", model_prompts="m",
+            policy=IllustrationPolicy(policy_version=LEGACY_ILLUSTRATION_POLICY_VERSION),
+        ),
         created_at=datetime(2026, 11, 25, tzinfo=UTC),
     )
 
