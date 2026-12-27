@@ -341,12 +341,11 @@ def test_render_unit_and_verse_stanza_print_clean_ipa_group_note_body_and_xml_la
     # 2-part note preserves <p>
     assert [p.text for p in _elements(lis[1], "p")] == ["улыбнулся", "мягко и тепло"]
 
-    # Standalone IPA group has clean print-ready typography without letter markers or (ключ) link
+    # Standalone IPA group has clean print-ready typography without prefix, letter markers, or (ключ) link
     ipa_group = lis[2]
     assert "lg-ipa-group" in _classes(ipa_group)
-    kind = next(el for el in _elements(ipa_group, "span") if "lg-kind" in _classes(el))
-    assert kind.text == "Произношение:"
-    assert "".join(ipa_group.itertext()) == "Произношение: colonel /ˈkɜːnəl/"
+    assert [el for el in _elements(ipa_group, "span") if "lg-kind" in _classes(el)] == []
+    assert "".join(ipa_group.itertext()) == "colonel /ˈkɜːnəl/"
     assert _elements(ipa_group, "a") == []
     assert [el for el in _elements(ipa_group, "span") if "lg-num" in _classes(el)] == []
     assert [a for a in _elements(host, "a") if "lg-ref-ipa" in _classes(a)] == []
@@ -403,7 +402,8 @@ def test_render_unit_and_verse_stanza_print_clean_ipa_group_note_body_and_xml_la
         )
         assert _elements(verse_host, "a") == []
         assert "(ключ)" not in "".join(verse_host.itertext())
-        assert "Произношение: Colonel /ˈkɜːnəl/" in "".join(verse_host.itertext())
+        assert "Произношение:" not in "".join(verse_host.itertext())
+        assert "Colonel /ˈkɜːnəl/" in "".join(verse_host.itertext())
         _assert_all_lang_have_xml_lang(verse_host)
 
     assert ".lg-ipa-key-link" not in _STYLESHEET
@@ -525,7 +525,8 @@ def test_untranslated_long_unit_gets_lg_unit_long_without_screen_only_clutter(
     assert [a for a in _elements(ch1, "a") if "lg-backref" in _classes(a)] == []
     assert [a for a in _elements(ch1, "a") if "lg-ipa-key-link" in _classes(a)] == []
     assert [a for a in _elements(ch1, "a") if "lg-ref-ipa" in _classes(a)] == []
-    assert "Произношение: colonel /ˈkɜːnəl/" in ch1_text
+    assert "Произношение:" not in ch1_text
+    assert "colonel /ˈkɜːnəl/" in ch1_text
     assert "↩" not in "".join(legend.itertext())
     _assert_all_lang_have_xml_lang(ch1)
     _assert_all_lang_have_xml_lang(legend)

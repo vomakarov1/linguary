@@ -47,7 +47,7 @@ _IPA_UK_NON_RHOTIC_NOTE = (
     "(car /kɑː/, bird /bɜːd/)."
 )
 _IPA_STANDALONE_NOTE = (
-    "Подсказки только произношения (без перевода) собраны в строке «Произношение:» под абзацем."
+    "Слова только с произношением (без перевода) идут отдельной строкой под абзацем."
 )
 _IPA_FALLBACK_GROUP_LABEL = "Прочие знаки"
 _PRONUNCIATION_SOURCES_LINK_LABEL = "Источники транскрипций и лицензии"
@@ -191,9 +191,6 @@ def _append_english_help_legend_example(
 
     if has_standalone_ipa:
         group_item = _sub(notes, "li", {"class": "lg-note-plain lg-ipa-group"})
-        kind = _sub(group_item, "span", {"class": "lg-kind"})
-        kind.text = "Произношение:"
-        kind.tail = " "
         ipa_item = _sub(
             group_item, "span", {"class": "lg-ipa-item", "id": "lg-legend-ex-ipa"}
         )
@@ -268,9 +265,6 @@ def _append_english_legend_example(
 
     if has_standalone_ipa:
         group_item = _sub(notes, "li", {"class": "lg-note-plain lg-ipa-group"})
-        kind = _sub(group_item, "span", {"class": "lg-kind"})
-        kind.text = "Произношение:"
-        kind.tail = " "
         ipa_item = _sub(
             group_item, "span", {"class": "lg-ipa-item", "id": "lg-legend-ex-ipa"}
         )

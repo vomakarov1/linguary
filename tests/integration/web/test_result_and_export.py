@@ -2933,7 +2933,7 @@ def test_result_block_renders_letter_ipa_markers_and_note_body_language(
         assert ipa_item.xpath('./span[@class="lg-num"]') == []
         assert ipa_item.xpath('./span[@class="lg-term"]')[0].text == "mysterious"
         assert ipa_item.xpath('./span[@class="lg-ipa"]')[0].text == "/mɪˈstɪərɪəs/"
-        assert ipa_group.text_content().strip() == "Произношение: mysterious /mɪˈstɪərɪəs/"
+        assert ipa_group.text_content().strip() == "mysterious /mɪˈstɪərɪəs/"
 
 
 def test_result_groups_renders_grouped_ipa_key_without_us_noise_for_uk_book(

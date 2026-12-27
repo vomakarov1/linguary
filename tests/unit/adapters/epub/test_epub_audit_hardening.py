@@ -321,7 +321,7 @@ def test_layout_render_lg_quote_noteref_and_safe_backlinks_no_dangling_refs() ->
     for span in li_ipa_group.iter():
         if "lg-ipa-item" in _classes(span):
             assert span.get(_EPUB_TYPE) is None
-    assert "".join(li_ipa_group.itertext()) == "Произношение: mysterious /mɪˈstɪərɪəs/"
+    assert "".join(li_ipa_group.itertext()) == "mysterious /mɪˈstɪərɪəs/"
     assert [a for a in li_ipa_group.iter() if _local(a) == "a"] == []
 
     # 4) Short unit: noteref + footnote, NO backref and NO ref-* id
@@ -371,7 +371,7 @@ def test_bilingual_legend_example_shows_standalone_ipa_and_real_speaker_format()
         el for el in doc.iter() if _local(el) == "li" and "lg-ipa-group" in _classes(el)
     ]
     assert len(ipa_group) == 1
-    assert "".join(ipa_group[0].itertext()) == "Произношение: mysterious /mɪˈstɪərɪəs/"
+    assert "".join(ipa_group[0].itertext()) == "mysterious /mɪˈstɪərɪəs/"
 
     plain_lis = [
         el

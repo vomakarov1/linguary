@@ -1189,11 +1189,11 @@ def test_ipa_form_standalone_ipa_class_label_and_css_rules() -> None:
     assert len(ipa_forms) == 1 and ipa_forms[0].text == "yawned"
     assert {"lg-note-plain", "lg-ipa-group"} <= _classes(items[1])
     kinds = [el for el in _elements(items[1], "span") if "lg-kind" in _classes(el)]
-    assert [k.text for k in kinds] == ["Произношение:"]
+    assert kinds == []
     ipa_items = [el for el in _elements(items[1], "span") if "lg-ipa-item" in _classes(el)]
     assert len(ipa_items) == 1
     assert [el for el in _elements(ipa_items[0], "span") if "lg-num" in _classes(el)] == []
-    assert "".join(items[1].itertext()) == "Произношение: colonel /ˈkɜːnəl/ (UK)"
+    assert "".join(items[1].itertext()) == "colonel /ˈkɜːnəl/ (UK)"
 
     web = (
         Path(__file__).resolve().parents[4] / "src" / "linguary" / "web" / "static" / "linguary.css"
@@ -1313,11 +1313,11 @@ def test_standalone_ipa_grouped_and_ordered_before_speaker() -> None:
     assert "Говорит Хагрид." in "".join(items[1].itertext())
 
     kinds = [el for el in _elements(items[0], "span") if "lg-kind" in _classes(el)]
-    assert [k.text for k in kinds] == ["Произношение:"]
+    assert kinds == []
     ipa_items = [el for el in _elements(items[0], "span") if "lg-ipa-item" in _classes(el)]
     assert len(ipa_items) == 3
     group_text = "".join(items[0].itertext())
-    assert group_text == "Произношение: colonel /ˈkɜːnəl/; queued /kjuːd/; draught /drɑːft/"
+    assert group_text == "colonel /ˈkɜːnəl/; queued /kjuːd/; draught /drɑːft/"
     assert "(UK)" not in group_text
 
 
@@ -1399,7 +1399,7 @@ def test_mixed_unit_monotonic_numbers_and_group_order() -> None:
     assert "blurted" in "".join(items[0].itertext())
     assert "stuff" in "".join(items[1].itertext())
     assert "lg-ipa-group" in _classes(items[2])
-    assert "".join(items[2].itertext()) == "Произношение: colonel /ˈkɜːnəl/ (UK)"
+    assert "".join(items[2].itertext()) == "colonel /ˈkɜːnəl/ (UK)"
     assert "Говорят близнецы." in "".join(items[3].itertext())
     assert refs[0].get("href") == f"#{items[0].get('id')}"
     assert refs[1].get("href") == f"#{items[1].get('id')}"
@@ -2013,7 +2013,7 @@ def test_standalone_ipa_renders_without_inline_markers_while_regular_notes_stay_
     assert "lg-ipa-group" in _classes(ipa_group)
     ipa_item = next(el for el in _elements(ipa_group, "span") if "lg-ipa-item" in _classes(el))
     assert [el for el in _elements(ipa_item, "span") if "lg-num" in _classes(el)] == []
-    assert "".join(ipa_group.itertext()) == "Произношение: mysterious /mɪˈstɪərɪəs/ (UK)"
+    assert "".join(ipa_group.itertext()) == "mysterious /mɪˈstɪərɪəs/ (UK)"
 
 
 def test_render_verse_stanza_renumbers_regular_notes_and_keeps_ipa_unmarked() -> None:
@@ -2128,7 +2128,7 @@ def test_render_verse_stanza_renumbers_regular_notes_and_keeps_ipa_unmarked() ->
         [el for el in _elements(el, "span") if "lg-num" in _classes(el)] == []
         for el in ipa_items
     )
-    assert "".join(items[2].itertext()) == "Произношение: Colonel /ˈkɜːnəl/; Queueing /ˈkjuːɪŋ/"
+    assert "".join(items[2].itertext()) == "Colonel /ˈkɜːnəl/; Queueing /ˈkjuːɪŋ/"
     assert refs[0].get("href") == f"#{items[0].get('id')}"
     assert refs[1].get("href") == f"#{items[1].get('id')}"
 

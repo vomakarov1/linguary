@@ -283,8 +283,8 @@ def test_ipa_key_document_toggles_standalone_ipa_note() -> None:
         has_standalone_ipa=True,
     )
     with_text = _text(with_standalone)
-    assert "Подсказки только произношения (без перевода)" in with_text
-    assert "Произношение:" in with_text
+    assert "Слова только с произношением (без перевода)" in with_text
+    assert "Произношение:" not in with_text
     assert "a, b, c" not in with_text
 
     without_standalone = ipa_key_document(
@@ -296,7 +296,7 @@ def test_ipa_key_document_toggles_standalone_ipa_note() -> None:
     )
     without_text = _text(without_standalone)
     assert "Здесь только знаки, которые встречаются в этой книге." in without_text
-    assert "Подсказки только произношения" not in without_text
+    assert "Слова только с произношением" not in without_text
     assert "Произношение:" not in without_text
 
 
@@ -392,6 +392,6 @@ def test_legend_document_english_help_example_has_no_translation_and_clean_ipa()
     ipa_group = next(
         li for li in _elements(ol, "li") if "lg-ipa-group" in (li.get("class") or "").split()
     )
-    assert _text(ipa_group) == "Произношение: mysterious /mɪˈstɪərɪəs/"
+    assert _text(ipa_group) == "mysterious /mɪˈstɪərɪəs/"
 
 

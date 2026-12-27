@@ -888,9 +888,6 @@ def _append_notes(
 
     if standalone_ipa:
         group_item = _sub(listing, "li", {"class": "lg-note-plain lg-ipa-group"})
-        kind = _sub(group_item, "span", {"class": "lg-kind"})
-        kind.text = "Произношение:"
-        kind.tail = " "
         last_idx = len(standalone_ipa) - 1
         for index, (numbered, _body, note_id) in enumerate(standalone_ipa):
             note = numbered.note
@@ -944,7 +941,7 @@ def _insert_markers(
 ) -> set[str]:
     """Insert superscript footnote links after each regular marked note in this slice.
 
-    Standalone IPA notes are listed under ``Произношение:`` without inline markers.
+    Standalone IPA notes are listed in a dedicated pronunciation line without inline markers.
     Returns the set of ``note_id`` values whose ``noteref`` link was emitted into ``source``.
     """
     r_start = unit.start if render_start is None else render_start

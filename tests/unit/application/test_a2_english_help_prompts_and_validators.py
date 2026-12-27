@@ -126,8 +126,9 @@ def test_english_help_translation_prompt_and_v9_pack_forward_uk_dialect() -> Non
         assert "past form of" in text
         assert "эллипсис" in text
         assert "титул" in text
-        # Mandatory russian_explanation for false_friend, wordplay, parody
+        # Mandatory concise russian_explanation for false_friend, wordplay, parody
         assert "false_friend" in text
+        assert "одной короткой фразой без воды" in text
         assert "wordplay" in text
         assert "parody" in text
         assert "russian_explanation" in text
@@ -135,6 +136,12 @@ def test_english_help_translation_prompt_and_v9_pack_forward_uk_dialect() -> Non
         # Book-neutrality
         for token in _BOOK_SPECIFIC_FORBIDDEN_TOKENS:
             assert token not in text, f"Forbidden token {token!r} in english_help_processing"
+
+    from linguary.application.prompts.translation import translation_prompt
+
+    bilingual_a2 = translation_prompt("en", "ru", "a2", scope="unit")
+    assert "В false_friend («Ложный друг.») пиши одной короткой фразой без воды" in bilingual_a2
+    assert "«„pretend“ — „притворяться, делать вид“, а не „претендовать“»" in bilingual_a2
 
     # US dialect forwards American markers; neutral omits UK-specific markers
     assert "color" in eh_us

@@ -131,11 +131,10 @@ def test_pronunciation_template_shows_one_ipa_note_per_block_without_repeat_or_a
     assert not tree.xpath('//a[@class="pronunciation-repeat"]')
     note = notes[0]
     assert {"lg-note-plain", "lg-ipa-group"} <= set((note.get("class") or "").split())
-    kind = note.xpath('./span[@class="lg-kind"]')[0]
+    assert note.xpath('./span[@class="lg-kind"]') == []
     ipa_item, = note.xpath('./span[@class="lg-ipa-item"]')
     term = ipa_item.xpath('./span[@class="lg-term"]')[0]
     ipa = ipa_item.xpath('./span[@class="lg-ipa"]')[0]
-    assert kind.text == "Произношение:"
     assert term.text == "zorp"
     assert ipa.text == "/zɔːp/"
     assert (ipa.tail or "").strip() == ""
@@ -232,7 +231,7 @@ def test_pronunciation_template_fragment_refresh(
     )
     primary = html.fromstring(primary_response.text)
     assert primary.xpath('//span[@class="lg-ipa"]')[0].text == "/zɔːp/"
-    assert "Произношение:" in primary.text_content()
+    assert "Произношение:" not in primary.text_content()
     assert "(UK)" not in primary.text_content()
     assert 'class="lg-key"' not in primary_response.text
     for _ in range(2):
@@ -1038,7 +1037,7 @@ def test_result_block_renders_ipa_form_standalone_class_and_adjacent_separator(
 
     notes_text = ["".join(li.itertext()) for li in tree.xpath('//ol[@class="lg-notes"]/li')]
     assert any("to yawn (yawned /jɔːnd/) — зевать" in item for item in notes_text)
-    assert any(item == "Произношение: colonel /ˈkɜːnəl/" for item in notes_text)
+    assert any(item == "colonel /ˈkɜːnəl/" for item in notes_text)
     assert all("(UK)" not in item for item in notes_text)
     ipa_group = tree.xpath('//ol[@class="lg-notes"]/li[contains(@class, "lg-ipa-group")]')
     assert len(ipa_group) == 1
@@ -1424,10 +1423,10 @@ def test_result_block_groups_multiple_standalone_ipa_and_orders_mixed_unit_with_
     assert items[0].xpath('./span[@class="lg-num"]')[0].text == "1"
     assert items[1].xpath('./span[@class="lg-num"]')[0].text == "3"
     assert {"lg-note-plain", "lg-ipa-group"} <= set((items[2].get("class") or "").split())
-    assert items[2].xpath('./span[@class="lg-kind"]')[0].text == "Произношение:"
+    assert items[2].xpath('./span[@class="lg-kind"]') == []
     ipa_item, = items[2].xpath('./span[@class="lg-ipa-item"]')
     assert ipa_item.xpath('./span[@class="lg-num"]') == []
-    assert items[2].text_content().strip() == "Произношение: colonel /ˈkɜːnəl/"
+    assert items[2].text_content().strip() == "colonel /ˈkɜːnəl/"
     assert "(UK)" not in items[2].text_content()
     assert "(UK)" not in items[1].text_content()
     assert "lg-note-plain" in (items[3].get("class") or "").split()
@@ -1473,14 +1472,14 @@ def test_result_block_groups_multiple_standalone_ipa_and_orders_mixed_unit_with_
     lis = page_tree.xpath('//ol[@class="lg-notes"]/li')
     assert len(lis) == 1
     assert {"lg-note-plain", "lg-ipa-group"} <= set((lis[0].get("class") or "").split())
-    assert [el.text for el in lis[0].xpath('./span[@class="lg-kind"]')] == ["Произношение:"]
+    assert lis[0].xpath('./span[@class="lg-kind"]') == []
     ipa_items = lis[0].xpath('./span[@class="lg-ipa-item"]')
     assert len(ipa_items) == 2
     assert ipa_items[0].get("id") != ipa_items[1].get("id")
     assert ipa_items[0].tail == "; "
     assert "(UK)" not in lis[0].text_content()
     assert page_tree.xpath('//a[contains(@class, "lg-ref")]') == []
-    assert lis[0].text_content().strip() == "Произношение: colonel /ˈkɜːnəl/; queue /kjuː/"
+    assert lis[0].text_content().strip() == "colonel /ˈkɜːnəl/; queue /kjuː/"
 
 
 def test_result_block_shows_variant_on_mixed_book_and_hides_on_single_variant_fragments(
@@ -1551,7 +1550,8 @@ def test_result_block_shows_variant_on_mixed_book_and_hides_on_single_variant_fr
             headers={**HTML_HEADERS, "x-linguary-fragment": "result-blocks"},
         ).text
     )
-    assert "Произношение:" in batch.text_content()
+    assert batch.xpath('//span[@class="lg-ipa"]')[0].text == "/zɔːp/"
+    assert "Произношение:" not in batch.text_content()
     assert "(UK)" not in batch.text_content()
 
 

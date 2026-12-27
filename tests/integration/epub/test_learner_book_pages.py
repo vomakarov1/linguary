@@ -70,8 +70,8 @@ def test_legend_and_ipa_key_in_spine_and_nav(tmp_path: Path) -> None:
     # Bidirectional link: ipa-key.xhtml -> pronunciation-sources.xhtml + linear="no" on sources spine itemref.
     ipa_root = _document(path, "ipa-key.xhtml")
     ipa_text = "".join(ipa_root.itertext())
-    assert "Произношение:" in ipa_text
-    assert "Подсказки только произношения (без перевода)" in ipa_text
+    assert "Слова только с произношением (без перевода)" in ipa_text
+    assert "Произношение:" not in ipa_text
     assert "a, b, c" not in ipa_text
     assert _one_link(ipa_root, "Источники транскрипций и лицензии").get(
         "href", ""
@@ -312,7 +312,7 @@ def test_ipa_key_omits_standalone_note_when_no_standalone_ipa(tmp_path: Path) ->
     ipa_root = _document(path, "ipa-key.xhtml")
     ipa_text = "".join(ipa_root.itertext())
     assert "Здесь только знаки, которые встречаются в этой книге." in ipa_text
-    assert "Подсказки только произношения" not in ipa_text
+    assert "Слова только с произношением" not in ipa_text
     assert "Произношение:" not in ipa_text
     assert verify_exported_epub(path, expected_spine=spine_hrefs(path)) == ()
 
@@ -360,7 +360,7 @@ def test_english_help_legend_and_uk_grouped_ipa_key_export_end_to_end(tmp_path: 
         if "lg-ipa-group" in set((li.get("class") or "").split())
     ]
     assert len(ipa_groups) == 1
-    assert "".join(ipa_groups[0].itertext()) == "Произношение: mysterious /mɪˈstɪərɪəs/"
+    assert "".join(ipa_groups[0].itertext()) == "mysterious /mɪˈstɪərɪəs/"
 
     ipa_root = _document(path, "ipa-key.xhtml")
     group_rows = [row for row in elements(ipa_root, "tr") if row.get("class") == "lg-key-group"]

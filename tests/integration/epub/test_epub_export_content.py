@@ -1045,14 +1045,14 @@ def pronunciation_nodes(path, tag, css_class):
 
 
 def test_pronunciation_epub_primary_and_repeat_links(tmp_path):
-    """Standalone IPA deduplicates book-wide by lemma and renders under grouped `Произношение:` without inline markers."""
+    """Standalone IPA deduplicates book-wide by lemma and renders as a clean IPA line without prefix or inline markers."""
     run, _, _ = pronunciation_export(tmp_path)
     notes = pronunciation_nodes(run.path, 'span', 'lg-ipa')
     references = pronunciation_nodes(run.path, 'a', 'lg-ref')
     assert len(notes) == 1 and references == []
     assert [node.text for _, node in notes] == ['/zɔːp/']
     kinds = pronunciation_nodes(run.path, 'span', 'lg-kind')
-    assert [node.text for _, node in kinds] == ['Произношение:']
+    assert kinds == []
 
 
 def test_pronunciation_epub_matches_web_projection(tmp_path):

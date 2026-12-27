@@ -699,8 +699,6 @@ def _assert_unit(unit_div, unit: LayoutUnit, block: DocumentBlock) -> None:
         if not numbered.note.is_standalone_ipa and numbered.note.origin != "speaker"
         for label in numbered.note.labels
     ]
-    if any(numbered.note.is_standalone_ipa for numbered in unit.notes):
-        expected_labels.append("Произношение:")
     expected_labels.extend(
         label
         for numbered in unit.notes
