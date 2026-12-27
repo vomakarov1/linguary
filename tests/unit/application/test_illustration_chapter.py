@@ -3123,12 +3123,12 @@ async def test_episodic_facts_isolated_to_current_scene(tmp_path: Path) -> None:
     def _handler(req: LLMRequest[Any], _n: int) -> Any:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
-            blk = data["blocks"][0]
-            if blk["block_id"] == "b-1":
+            b1 = next((b for b in data["blocks"] if b["block_id"] == "b-1"), None)
+            if b1 is not None:
                 return _chapter_candidates_v2(
                     req,
                     _chapter_event_v2(
-                        blk,
+                        b1,
                         event_id="ev-zoo",
                         action="Alice stood by the glass",
                         participants=("Alice",),
@@ -3574,7 +3574,7 @@ async def test_v2_chapter_grounds_participants_and_renders_their_resolved_parts(
     ]
     policy = IllustrationPolicy(
         policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
-        max_request_bytes=4450 if case == "budget" else IllustrationPolicy().max_request_bytes,
+        max_request_bytes=4850 if case == "budget" else IllustrationPolicy().max_request_bytes,
     )
     harness = _seed_book_with_registry(
         tmp_path, sections_spec=[

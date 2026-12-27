@@ -40,9 +40,11 @@ from linguary.application.illustration_source import (
     SectionManifestEntry,
 )
 from linguary.application.illustrations import (
+    advance_section_after_scope_failure,
     dispatch_scope_task,
     finalize_generation_state_in_tx,
     revoke_active_in_transaction,
+    skip_scopes_and_supersede_tasks,
     stop_unsupported_generation_in_tx,
 )
 from linguary.application.llm_rejections import finalize_response, record_rejection
@@ -89,8 +91,100 @@ from linguary.domain.llm_log import LLMCallStage
 
 _MAX_SHORTLIST = 24
 _MAX_CANDIDATE_BLOCKS_PER_CHUNK = 64
+_MAX_V2_CANDIDATE_SCENES_PER_BATCH = 8
 _MAX_KNOWN_ENTITIES_PER_KIND = 40
 _DEFAULT_ZERO_REASON_RU = "В этой главе не нашлось выразительных визуальных моментов для иллюстрации."
+
+
+def _batch_max_candidates(scene_count: int, policy: IllustrationPolicy) -> int:
+    if scene_count <= 1:
+        return policy.max_candidates_per_scene
+    return min(
+        scene_count * policy.max_candidates_per_scene,
+        max(policy.max_candidates_per_scene, policy.selection_fan_in),
+    )
+
+
+def _make_batch_scene_meta(section_id: str, batch_scenes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    if len(batch_scenes) == 1:
+        return dict(batch_scenes[0])
+    first_ord, last_ord = int(batch_scenes[0]["scene_order"]), int(batch_scenes[-1]["scene_order"])
+    return {
+        "scene_id": f"{section_id}:scenes:{first_ord}-{last_ord}",
+        "scene_order": first_ord,
+        "scene_summary": " | ".join(
+            s for sm in batch_scenes if (s := str(sm.get("scene_summary", "")).strip())
+        ),
+        "location": ", ".join(
+            dict.fromkeys(loc for sm in batch_scenes if (loc := str(sm.get("location", "")).strip()))
+        ),
+        "participants": list(
+            dict.fromkeys(str(p) for sm in batch_scenes for p in sm.get("participants", ()) if str(p).strip())
+        ),
+        "scene_start_block_id": str(batch_scenes[0]["scene_start_block_id"]),
+        "scene_end_block_id": str(batch_scenes[-1]["scene_end_block_id"]),
+        "scenes": [
+            {
+                "scene_summary": str(sm.get("scene_summary", "")),
+                "location": str(sm.get("location", "")),
+                "block_order_range": [int(sm["blocks"][0]["block_order"]), int(sm["blocks"][-1]["block_order"])],
+            }
+            for sm in batch_scenes
+            if sm.get("blocks")
+        ],
+        "batch_scenes": [
+            {
+                "scene_id": str(sm["scene_id"]),
+                "scene_order": int(sm["scene_order"]),
+                "scene_summary": str(sm.get("scene_summary", "")),
+                "location": str(sm.get("location", "")),
+                "participants": list(sm.get("participants", ())),
+                "scene_start_block_id": str(sm["scene_start_block_id"]),
+                "scene_end_block_id": str(sm["scene_end_block_id"]),
+                "block_ids": [str(b["block_id"]) for b in sm["blocks"]],
+            }
+            for sm in batch_scenes
+        ],
+    }
+
+
+def _pack_candidate_scene_batches(
+    scene_units: Sequence[dict[str, Any]],
+    *,
+    build_batch_request: Callable[[Sequence[dict[str, Any]]], LLMRequest[Any]],
+    sizer: Any,
+    target_bytes: int,
+    max_scenes: int,
+    max_blocks: int,
+) -> tuple[tuple[dict[str, Any], ...], ...]:
+    """Pack consecutive disjoint chapter scenes into bounded v2 CANDIDATES batches."""
+    batches: list[tuple[dict[str, Any], ...]] = []
+    cur: list[dict[str, Any]] = []
+    cur_blocks = 0
+    cur_bids: set[str] = set()
+    for unit in scene_units:
+        u_bids = {str(b["block_id"]) for b in unit.get("blocks", ())}
+        u_blocks = len(unit.get("blocks", ()))
+        if cur:
+            if (
+                len(cur) < max_scenes
+                and cur_blocks + u_blocks <= max_blocks
+                and cur_bids.isdisjoint(u_bids)
+                and sizer.measure(build_batch_request([*cur, unit])).size_bytes <= target_bytes
+            ):
+                cur.append(unit)
+                cur_blocks += u_blocks
+                cur_bids.update(u_bids)
+                continue
+            batches.append(tuple(cur))
+            cur, cur_blocks, cur_bids = [], 0, set()
+        if max_scenes <= 1 or u_blocks >= max_blocks or sizer.measure(build_batch_request([unit])).size_bytes > target_bytes:
+            batches.append((unit,))
+        else:
+            cur, cur_blocks, cur_bids = [unit], u_blocks, set(u_bids)
+    if cur:
+        batches.append(tuple(cur))
+    return tuple(batches)
 
 
 def _load_entity_payloads(tx: UnitOfWork, generation_id: str) -> list[dict[str, Any]]:
@@ -605,6 +699,7 @@ def _build_candidate_scope_spec(
     depth: int,
     revision: IllustrationSettingsRevision,
     route_id: str,
+    max_candidates: int | None = None,
     known_characters: Sequence[str] = (),
     known_locations: Sequence[str] = (),
     known_entity_aliases: Mapping[str, Sequence[str]] | None = None,
@@ -613,6 +708,7 @@ def _build_candidate_scope_spec(
     reusable: IllustrationScope | None = None,
 ) -> IllustrationScopeSpec:
     policy = revision.settings.policy
+    eff_max_candidates = policy.max_candidates_per_scene if max_candidates is None else max_candidates
     expected_unit_ids = [str(b["source_unit_id"]) for b in blocks_chunk]
     ordered_block_ids = [str(b["block_id"]) for b in blocks_chunk]
     request_input: dict[str, Any] = {
@@ -624,9 +720,11 @@ def _build_candidate_scope_spec(
         "participants": list(scene_meta.get("participants", ())),
         "known_characters": list(known_characters),
         "known_locations": list(known_locations),
-        "max_candidates": policy.max_candidates_per_scene,
+        "max_candidates": eff_max_candidates,
         "blocks": [thaw(b) for b in blocks_chunk],
     }
+    if isinstance(scene_meta.get("scenes"), Sequence) and scene_meta["scenes"]:
+        request_input["scenes"] = [thaw(s) for s in scene_meta["scenes"]]
     if known_entity_aliases:
         cleaned_aliases = {
             str(k): [str(a) for a in v if a is not None and str(a).strip()]
@@ -655,16 +753,19 @@ def _build_candidate_scope_spec(
             **({"registry_sha256": registry_sha256} if registry_sha256 is not None else {}),
         }
     )
+    raw_batch = scene_meta.get("batch_scenes")
+    batch_scenes = [thaw(bs) for bs in raw_batch] if isinstance(raw_batch, Sequence) and len(raw_batch) > 1 else None
     summary = {
         "depth": depth,
-        "is_composite": len(blocks_chunk) > 1,
+        "is_composite": len(blocks_chunk) > 1 or bool(batch_scenes),
         "scene_id": str(scene_meta["scene_id"]),
+        **({"batch_scenes": batch_scenes} if batch_scenes is not None else {}),
         **({"registry_sha256": registry_sha256} if registry_sha256 is not None else {}),
         "scene_start_block_id": str(scene_meta["scene_start_block_id"]),
         "scene_end_block_id": str(scene_meta["scene_end_block_id"]),
         "expected_source_unit_ids": expected_unit_ids,
         "ordered_block_ids": ordered_block_ids,
-        "max_candidates": policy.max_candidates_per_scene,
+        "max_candidates": eff_max_candidates,
         "request_input": request_input,
     }
     if reusable is not None and reusable.payload is not None and reusable.output_sha256 is not None:
@@ -692,6 +793,17 @@ def _build_candidate_scope_spec(
     )
 
 
+def _is_final_selection_scope(scope: IllustrationScope, section_id: str) -> bool:
+    return (
+        scope.scope_key == f"select:{section_id}:final"
+        or scope.summary.get("kind") == "final_selection"
+    )
+
+
+def _selection_key_prefix(section_id: str, selection_pass: int) -> str:
+    return f"select:{section_id}" if selection_pass <= 0 else f"select:{section_id}:p{selection_pass}"
+
+
 def _build_selection_scope_spec(
     *,
     section_id: str,
@@ -709,19 +821,30 @@ def _build_selection_scope_spec(
     carried_singletons: Sequence[SelectedMomentCard] = (),
     prior_shortlist: Sequence[SelectedMomentCard] = (),
     prior_zero_reasons: Sequence[str] = (),
+    glossary_terms_ru: Mapping[str, str] | None = None,
+    cand_set_sha: str | None = None,
+    selection_pass: int = 0,
     reusable: IllustrationScope | None = None,
 ) -> IllustrationScopeSpec:
     policy = revision.settings.policy
     effective_cap = (
         revision.settings.max_per_chapter if chapter_cap is None else chapter_cap
     )
-    request_input = {
+    request_input: dict[str, Any] = {
         "section_id": section_id,
         "section_title": section_title,
         "round": round_num,
         "group_cap": group_cap,
         "candidates": [_compact_card_for_selection(c) for c in cards],
     }
+    if glossary_terms_ru:
+        cleaned_gloss = {
+            str(k): str(v)
+            for k, v in glossary_terms_ru.items()
+            if k is not None and str(k).strip() and v is not None and str(v).strip()
+        }
+        if cleaned_gloss:
+            request_input["glossary_terms_ru"] = cleaned_gloss
     input_sha256 = canonical_sha(
         {
             "stage": IllustrationScopeStage.SELECTION.value,
@@ -745,6 +868,8 @@ def _build_selection_scope_spec(
         "group_idx": group_idx,
         "group_cap": group_cap,
         "effective_max_per_chapter": effective_cap,
+        **({"cand_set_sha": cand_set_sha} if cand_set_sha is not None else {}),
+        **({"selection_pass": selection_pass} if selection_pass > 0 else {}),
         "expected_candidate_ids": [c.candidate_id for c in cards],
         "cards": [c.to_dict() for c in cards],
         "carried_singletons": [c.to_dict() for c in carried_singletons],
@@ -935,126 +1060,151 @@ class IllustrationSelection:
         )
 
         specs: list[IllustrationScopeSpec] = []
-        for s_idx, scene_meta in enumerate(scene_units):
-            blocks_list = scene_meta["blocks"]
+        anchored = policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
 
-            def _make_cand_req(
-                chunk: Sequence[dict[str, Any]],
-                cur_glossary: Mapping[str, str],
-                _meta: Mapping[str, Any] = scene_meta,
-            ) -> LLMRequest[Any]:
-                payload: dict[str, Any] = {
-                    "section_id": section_id,
-                    "section_title": entry.title,
-                    "scene_id": str(_meta["scene_id"]),
-                    "scene_summary": str(_meta.get("scene_summary", "")),
-                    "location": str(_meta.get("location", "")),
-                    "participants": list(_meta.get("participants", ())),
-                    "known_characters": list(known_characters),
-                    "known_locations": list(known_locations),
-                    "max_candidates": policy.max_candidates_per_scene,
-                    "blocks": list(chunk),
-                }
-                if known_entity_aliases:
-                    payload["known_entity_aliases"] = {
-                        k: list(v) for k, v in known_entity_aliases.items()
-                    }
-                if cur_glossary:
-                    payload["glossary_terms_ru"] = dict(cur_glossary)
-                return IllustrationContext.build_for_kind(
-                    kind=LLMResponseKind.ILLUSTRATION_CANDIDATES,
-                    stage=IllustrationScopeStage.CANDIDATES,
-                    input_payload=payload,
-                    book_id=snapshot.book_id,
-                    conditions_id=snapshot.conditions_id,
-                    policy=policy,
-                )
+        def _make_cand_req(
+            chunk: Sequence[dict[str, Any]],
+            cur_glossary: Mapping[str, str],
+            meta: Mapping[str, Any],
+            *,
+            req_max: int = policy.max_candidates_per_scene,
+            kc: Sequence[str] = known_characters,
+            kl: Sequence[str] = known_locations,
+            ka: Mapping[str, Sequence[str]] = known_entity_aliases,
+        ) -> LLMRequest[Any]:
+            payload: dict[str, Any] = {
+                "section_id": section_id,
+                "section_title": entry.title,
+                "scene_id": str(meta["scene_id"]),
+                "scene_summary": str(meta.get("scene_summary", "")),
+                "location": str(meta.get("location", "")),
+                "participants": list(meta.get("participants", ())),
+                "known_characters": list(kc),
+                "known_locations": list(kl),
+                "max_candidates": req_max,
+                "blocks": list(chunk),
+            }
+            if meta.get("scenes"):
+                payload["scenes"] = [thaw(s) for s in meta["scenes"]]
+            if ka:
+                payload["known_entity_aliases"] = {k: list(v) for k, v in ka.items()}
+            if cur_glossary:
+                payload["glossary_terms_ru"] = dict(cur_glossary)
+            return IllustrationContext.build_for_kind(
+                kind=LLMResponseKind.ILLUSTRATION_CANDIDATES,
+                stage=IllustrationScopeStage.CANDIDATES,
+                input_payload=payload,
+                book_id=snapshot.book_id,
+                conditions_id=snapshot.conditions_id,
+                policy=policy,
+            )
 
-            bounded_glossary_terms_ru: dict[str, str] = {}
-            if chapter_glossary_terms_ru and blocks_list:
-                heaviest_block = max(
-                    blocks_list,
-                    key=lambda b: len(str(b.get("text", "")).encode("utf-8")),
-                )
-                bounded_glossary_terms_ru = fit_glossary_terms_to_wire_budget(
+        if anchored and len(scene_units) > 1:
+            all_blocks = [b for sm in scene_units for b in sm["blocks"]]
+            heaviest_all = (
+                max(all_blocks, key=lambda b: len(str(b.get("text", "")).encode("utf-8")))
+                if all_blocks
+                else None
+            )
+            base_glossary = (
+                fit_glossary_terms_to_wire_budget(
                     chapter_glossary_terms_ru,
-                    build_request=lambda g, _hb=heaviest_block: _make_cand_req([_hb], g),
+                    build_request=lambda g, _hb=heaviest_all: _make_cand_req([_hb], g, scene_units[0]),
                     sizer=sizer,
                     target_bytes=policy.initial_target_bytes,
                 )
-
-            def _build_req(
-                chunk: Sequence[dict[str, Any]],
-                _gloss: Mapping[str, str] = bounded_glossary_terms_ru,
-            ) -> LLMRequest[Any]:
-                return _make_cand_req(chunk, _gloss)
-
-            chunks = pack_items_by_wire_budget(
-                blocks_list,
-                build_request=_build_req,
+                if chapter_glossary_terms_ru and heaviest_all is not None
+                else {}
+            )
+            scene_batches = _pack_candidate_scene_batches(
+                scene_units,
+                build_batch_request=lambda bs: _make_cand_req(
+                    [b for sm in bs for b in sm["blocks"]],
+                    base_glossary,
+                    _make_batch_scene_meta(section_id, bs),
+                    req_max=_batch_max_candidates(len(bs), policy),
+                ),
                 sizer=sizer,
                 target_bytes=policy.initial_target_bytes,
-                max_items=_MAX_CANDIDATE_BLOCKS_PER_CHUNK,
+                max_scenes=_MAX_V2_CANDIDATE_SCENES_PER_BATCH,
+                max_blocks=_MAX_CANDIDATE_BLOCKS_PER_CHUNK,
             )
-            for c_idx, chunk in enumerate(chunks):
-                scope_key = f"cand:{section_id}:s{s_idx:03d}:p{c_idx:03d}"
-                chunk_block_orders = [
-                    int(b["block_order"])
-                    for b in chunk
-                    if b.get("block_order") is not None
+        else:
+            scene_batches = tuple((sm,) for sm in scene_units)
+
+        for b_idx, batch_scenes in enumerate(scene_batches):
+            if len(batch_scenes) > 1:
+                batch_meta = _make_batch_scene_meta(section_id, batch_scenes)
+                combined = [b for sm in batch_scenes for b in sm["blocks"]]
+                eff_max = _batch_max_candidates(len(batch_scenes), policy)
+                planned_chunks: list[tuple[str, Mapping[str, Any], Sequence[dict[str, Any]], int, Mapping[str, str]]] = [
+                    (f"cand:{section_id}:b{b_idx:03d}", batch_meta, combined, eff_max, chapter_glossary_terms_ru)
                 ]
-                chunk_end_pos = (
-                    format_position_key(entry.order, max(chunk_block_orders), 99_999_999)
-                    if chunk_block_orders
+            else:
+                sm = batch_scenes[0]
+                s_idx, blocks_list = int(sm["scene_order"]), sm["blocks"]
+                heaviest_scene_blk = (
+                    max(blocks_list, key=lambda b: len(str(b.get("text", "")).encode("utf-8")))
+                    if blocks_list
                     else None
                 )
-                chunk_known_chars, chunk_known_locs, chunk_known_aliases = (
-                    _known_entities_context_for_chapter(
-                        tx,
-                        generation.id,
-                        section_order=entry.order,
-                        max_position_key=chunk_end_pos,
-                        preloaded_entities=preloaded_entities,
+                bounded_gloss = (
+                    fit_glossary_terms_to_wire_budget(
+                        chapter_glossary_terms_ru,
+                        build_request=lambda g, _hb=heaviest_scene_blk, _sm=sm: _make_cand_req(
+                            [_hb], g, _sm
+                        ),
+                        sizer=sizer,
+                        target_bytes=policy.initial_target_bytes,
                     )
+                    if chapter_glossary_terms_ru and heaviest_scene_blk is not None
+                    else {}
+                )
+                chunks = pack_items_by_wire_budget(
+                    blocks_list,
+                    build_request=lambda ch, _g=bounded_gloss, _sm=sm: _make_cand_req(ch, _g, _sm),
+                    sizer=sizer,
+                    target_bytes=policy.initial_target_bytes,
+                    max_items=_MAX_CANDIDATE_BLOCKS_PER_CHUNK,
+                )
+                planned_chunks = [
+                    (f"cand:{section_id}:s{s_idx:03d}:p{c_idx:03d}", sm, chunk, policy.max_candidates_per_scene, bounded_gloss)
+                    for c_idx, chunk in enumerate(chunks)
+                ]
+
+            for scope_key, meta, chunk, eff_max, raw_gloss in planned_chunks:
+                orders = [int(b["block_order"]) for b in chunk if b.get("block_order") is not None]
+                end_pos = format_position_key(entry.order, max(orders), 99_999_999) if orders else None
+                kc, kl, ka = _known_entities_context_for_chapter(
+                    tx, generation.id, section_order=entry.order, max_position_key=end_pos, preloaded_entities=preloaded_entities
+                )
+                gloss = (
+                    fit_glossary_terms_to_wire_budget(
+                        raw_gloss,
+                        build_request=lambda g, _c=chunk, _m=meta, _e=eff_max, _kc=kc, _kl=kl, _ka=ka: _make_cand_req(
+                            _c, g, _m, req_max=_e, kc=_kc, kl=_kl, ka=_ka
+                        ),
+                        sizer=sizer,
+                        target_bytes=policy.initial_target_bytes,
+                    )
+                    if len(batch_scenes) > 1 and raw_gloss
+                    else raw_gloss
                 )
                 draft = _build_candidate_scope_spec(
-                    section_id=section_id,
-                    section_order=entry.order,
-                    section_title=entry.title,
-                    scope_key=scope_key,
-                    scene_meta=scene_meta,
-                    blocks_chunk=chunk,
-                    depth=0,
-                    revision=revision,
-                    route_id=route_id,
-                    known_characters=chunk_known_chars,
-                    known_locations=chunk_known_locs,
-                    known_entity_aliases=chunk_known_aliases,
-                    glossary_terms_ru=bounded_glossary_terms_ru,
-                    registry_sha256=registry_sha256,
+                    section_id=section_id, section_order=entry.order, section_title=entry.title,
+                    scope_key=scope_key, scene_meta=meta, blocks_chunk=chunk, depth=0,
+                    revision=revision, route_id=route_id, max_candidates=eff_max,
+                    known_characters=kc, known_locations=kl, known_entity_aliases=ka,
+                    glossary_terms_ru=gloss, registry_sha256=registry_sha256,
                 )
                 reusable = tx.illustrations.find_reusable_scope(
-                    generation.book_id,
-                    stage=IllustrationScopeStage.CANDIDATES,
-                    input_sha256=draft.input_sha256,
+                    generation.book_id, stage=IllustrationScopeStage.CANDIDATES, input_sha256=draft.input_sha256
                 )
-                if reusable is not None:
-                    draft = _build_candidate_scope_spec(
-                        section_id=section_id,
-                        section_order=entry.order,
-                        section_title=entry.title,
-                        scope_key=scope_key,
-                        scene_meta=scene_meta,
-                        blocks_chunk=chunk,
-                        depth=0,
-                        revision=revision,
-                        route_id=route_id,
-                        known_characters=chunk_known_chars,
-                        known_locations=chunk_known_locs,
-                        known_entity_aliases=chunk_known_aliases,
-                        glossary_terms_ru=bounded_glossary_terms_ru,
-                        registry_sha256=registry_sha256,
-                        reusable=reusable,
+                if reusable is not None and reusable.payload is not None and reusable.output_sha256 is not None:
+                    draft = replace(
+                        draft, state=IllustrationScopeState.ACCEPTED, payload=reusable.payload,
+                        output_sha256=reusable.output_sha256,
+                        summary={**draft.summary, "reused_from_scope_id": reusable.id},
                     )
                 specs.append(draft)
 
@@ -1096,9 +1246,13 @@ class IllustrationSelection:
         scopes = tx.illustrations.list_scopes(
             generation_id, stage=IllustrationScopeStage.SELECTION, section_id=section_id
         )
-        final_key = f"select:{section_id}:final"
         final_scope = next(
-            (s for s in scopes if s.scope_key == final_key and s.state is IllustrationScopeState.ACCEPTED),
+            (
+                s
+                for s in scopes
+                if s.state is IllustrationScopeState.ACCEPTED
+                and _is_final_selection_scope(s, section_id)
+            ),
             None,
         )
         if final_scope is None or final_scope.payload is None:
@@ -1208,6 +1362,20 @@ class IllustrationSelection:
                 if section_id is None:
                     return
 
+                if first_call:
+                    ch_scopes = tx.illustrations.list_scopes(
+                        gen.id, stage=IllustrationScopeStage.CHAPTER, section_id=section_id
+                    )
+                    if (
+                        scope.state is IllustrationScopeState.SKIPPED
+                        or any(s.state is IllustrationScopeState.ACCEPTED for s in ch_scopes)
+                    ):
+                        if scope.state is IllustrationScopeState.PENDING:
+                            skip_scopes_and_supersede_tasks(tx, book_id, [scope])
+                        self._supersede_task(tx, task.id)
+                        finalize_generation_state_in_tx(tx, book_id, gen.id)
+                        return
+
                 if first_call and scope.state is IllustrationScopeState.PENDING:
                     reusable = tx.illustrations.find_reusable_scope(
                         book_id, stage=scope.stage, input_sha256=scope.input_sha256
@@ -1253,12 +1421,12 @@ class IllustrationSelection:
                 except IllustrationOwnershipError:
                     return
                 except IllustrationLimitError as limit_err:
-                    tx.illustrations.fail_scope(
-                        scope.id, attempt_id=None, reason_code=limit_err.reason_code
-                    )
+                    tx.illustrations.fail_scope(scope.id, attempt_id=None, reason_code=limit_err.reason_code)
                     self._mark_task_failed(tx, task.id, limit_err.reason_code)
-                    self._refresh_generation_state(tx, book_id, gen.id, limit_err.reason_code)
-                    return
+                    notify_after = self._advance_after_candidates_failure(
+                        tx, book_id=book_id, generation_id=gen.id, scope_id=scope.id, reason_code=limit_err.reason_code
+                    )
+                    break
 
                 if gen.state is IllustrationGenerationState.QUEUED:
                     tx.illustrations.update_generation_state(
@@ -1313,15 +1481,13 @@ class IllustrationSelection:
                 client = self._runtime.client_for(revision, LLMCallStage.ILLUSTRATION_CHAPTER)
             except IllustrationError as route_err:
                 with self._uow.transaction() as tx:
-                    tx.illustrations.release_reserved_call(
-                        attempt.id, reason_code=route_err.reason_code
-                    )
-                    tx.illustrations.fail_scope(
-                        scope.id, attempt_id=None, reason_code=route_err.reason_code
-                    )
+                    tx.illustrations.release_reserved_call(attempt.id, reason_code=route_err.reason_code)
+                    tx.illustrations.fail_scope(scope.id, attempt_id=None, reason_code=route_err.reason_code)
                     self._mark_task_failed(tx, task.id, route_err.reason_code)
-                    self._refresh_generation_state(tx, book_id, generation_id, route_err.reason_code)
-                return
+                    notify_after = self._advance_after_candidates_failure(
+                        tx, book_id=book_id, generation_id=generation_id, scope_id=scope.id, reason_code=route_err.reason_code
+                    )
+                break
 
             with self._uow.transaction() as tx:
                 head = tx.illustrations.get_head(book_id)
@@ -1590,7 +1756,7 @@ class IllustrationSelection:
                 if (
                     scope.stage is IllustrationScopeStage.CANDIDATES
                     and is_composite
-                    and validation.split_eligible
+                    and (validation.split_eligible or len(scope.summary.get("batch_scenes") or ()) > 1)
                 ):
                     notify_after = self._handle_post_send_split(
                         book_id=book_id,
@@ -1792,6 +1958,12 @@ class IllustrationSelection:
         scene_start = str(scope.summary.get("scene_start_block_id", ""))
         scene_end = str(scope.summary.get("scene_end_block_id", ""))
         scene_end_idx = pos_by_block_id.get(scene_end, len(ordered_blocks) - 1)
+        scene_by_block = {
+            str(bid): bs
+            for bs in (scope.summary.get("batch_scenes") or ())
+            if isinstance(bs, Mapping)
+            for bid in bs.get("block_ids", ())
+        }
         cards: list[dict[str, Any]] = []
         seen_local_ids: set[str] = set()
 
@@ -1931,6 +2103,11 @@ class IllustrationSelection:
                     participant_names.setdefault(matches[0]["occurrence_key"], anchor.quote)
 
             seen_local_ids.add(ev.event_id)
+            matched_scene = scene_by_block.get(resolved_anchors[-1].block_id)
+            ev_scene_id = str(matched_scene["scene_id"]) if matched_scene is not None else expected_scene_id
+            ev_scene_start = str(matched_scene["scene_start_block_id"]) if matched_scene is not None else scene_start
+            ev_scene_end = str(matched_scene["scene_end_block_id"]) if matched_scene is not None else scene_end
+            ev_scene_end_idx = pos_by_block_id.get(ev_scene_end, scene_end_idx)
             insert_after_candidate = (
                 ev.insert_after_block_id.strip() if ev.insert_after_block_id else None
             )
@@ -1941,7 +2118,7 @@ class IllustrationSelection:
                     cand_idx is None
                     or insert_after_candidate not in block_lookup
                     or cand_idx < last_anchor_idx
-                    or cand_idx > scene_end_idx
+                    or cand_idx > ev_scene_end_idx
                 ):
                     return _ValidationOutcome(
                         ok=False,
@@ -1953,7 +2130,7 @@ class IllustrationSelection:
             cand_hash = canonical_sha(
                 {
                     "section_id": section_id,
-                    "scene_id": expected_scene_id,
+                    "scene_id": ev_scene_id,
                     "event_pos": event_pos,
                     "title": ev.title_ru.strip(),
                     "event": ev.event_ru.strip(),
@@ -1964,7 +2141,7 @@ class IllustrationSelection:
             card = SelectedMomentCard(
                 candidate_id=f"cand-{cand_hash}",
                 section_id=section_id,
-                scene_id=expected_scene_id,
+                scene_id=ev_scene_id,
                 title_ru=ev.title_ru.strip(),
                 event_ru=ev.event_ru.strip(),
                 significance_ru=ev.significance_ru.strip(),
@@ -1979,8 +2156,8 @@ class IllustrationSelection:
                 ),
                 participant_occurrence_keys=tuple(participant_names),
                 location_names=tuple(n.strip() for n in ev.location_names if n.strip()),
-                scene_start_block_id=scene_start,
-                scene_end_block_id=scene_end,
+                scene_start_block_id=ev_scene_start,
+                scene_end_block_id=ev_scene_end,
             )
             cards.append(card.to_dict())
 
@@ -2082,17 +2259,11 @@ class IllustrationSelection:
             return False
 
         sec_scopes = tx.illustrations.list_scopes(generation.id, section_id=section_id)
-        final_key = f"select:{section_id}:final"
         if any(
-            s.stage is IllustrationScopeStage.SELECTION
-            and s.scope_key == final_key
+            s.stage is IllustrationScopeStage.CHAPTER
             and s.state is IllustrationScopeState.ACCEPTED
             for s in sec_scopes
         ):
-            if self._on_selection_ready is not None:
-                return bool(
-                    self._on_selection_ready(tx, generation, revision, snapshot, section_id)
-                )
             return False
 
         cand_leaves = [
@@ -2101,14 +2272,56 @@ class IllustrationSelection:
             if s.stage is IllustrationScopeStage.CANDIDATES
             and s.state is not IllustrationScopeState.SPLIT
         ]
-        if not cand_leaves or any(s.state is not IllustrationScopeState.ACCEPTED for s in cand_leaves):
+        if not cand_leaves or any(
+            s.state in {IllustrationScopeState.PENDING, IllustrationScopeState.RUNNING}
+            for s in cand_leaves
+        ):
+            return False
+        accepted_cands = [s for s in cand_leaves if s.state is IllustrationScopeState.ACCEPTED]
+        has_failed_cands = any(s.state is IllustrationScopeState.FAILED for s in cand_leaves)
+        if not accepted_cands:
+            return False
+
+        cand_set_sha = canonical_sha(
+            [
+                {"scope_key": s.scope_key, "output_sha256": s.output_sha256}
+                for s in sorted(accepted_cands, key=lambda sc: sc.scope_key)
+            ]
+        )[:12]
+
+        all_sel_scopes = [s for s in sec_scopes if s.stage is IllustrationScopeStage.SELECTION]
+        active_sel_scopes = [
+            s for s in all_sel_scopes if s.state is not IllustrationScopeState.SKIPPED
+        ]
+        if active_sel_scopes and any(
+            (stored := s.summary.get("cand_set_sha")) is not None and stored != cand_set_sha
+            for s in active_sel_scopes
+        ):
+            skip_scopes_and_supersede_tasks(tx, generation.book_id, active_sel_scopes)
+            active_sel_scopes = []
+
+        if any(
+            s.state is IllustrationScopeState.ACCEPTED and _is_final_selection_scope(s, section_id)
+            for s in active_sel_scopes
+        ):
+            if self._on_selection_ready is not None:
+                return bool(
+                    self._on_selection_ready(tx, generation, revision, snapshot, section_id)
+                )
             return False
 
         sel_scopes = [
-            s
-            for s in sec_scopes
-            if s.stage is IllustrationScopeStage.SELECTION and s.scope_key != final_key
+            s for s in active_sel_scopes if not _is_final_selection_scope(s, section_id)
         ]
+        selection_pass = (
+            max(int(s.summary.get("selection_pass", 0)) for s in active_sel_scopes)
+            if active_sel_scopes
+            else (
+                max(int(s.summary.get("selection_pass", 0)) for s in all_sel_scopes) + 1
+                if all_sel_scopes
+                else 0
+            )
+        )
 
         max_per_chapter = effective_chapter_illustration_cap(
             revision.settings.max_per_chapter,
@@ -2120,7 +2333,7 @@ class IllustrationSelection:
             # Collect & deduplicate all candidate cards from accepted CANDIDATES leaves.
             raw_cards: list[SelectedMomentCard] = []
             cand_zero_reasons: list[str] = []
-            for s in sorted(cand_leaves, key=lambda sc: sc.scope_key):
+            for s in sorted(accepted_cands, key=lambda sc: sc.scope_key):
                 payload = s.payload or {}
                 for raw_c in payload.get("cards", ()):
                     raw_cards.append(SelectedMomentCard.from_dict(raw_c))
@@ -2130,6 +2343,8 @@ class IllustrationSelection:
 
             deduped, _rejected = deduplicate_candidates(raw_cards)
             if not deduped:
+                if has_failed_cands:
+                    return False
                 consolidated = "; ".join(dict.fromkeys(cand_zero_reasons)) or _DEFAULT_ZERO_REASON_RU
                 self._persist_final_selection(
                     tx,
@@ -2142,6 +2357,8 @@ class IllustrationSelection:
                         shortlist=(),
                         zero_reason_ru=consolidated,
                     ),
+                    cand_set_sha=cand_set_sha,
+                    selection_pass=selection_pass,
                 )
                 if self._on_selection_ready is not None:
                     return bool(
@@ -2163,6 +2380,8 @@ class IllustrationSelection:
                     prior_zero_reasons=cand_zero_reasons,
                     is_final_gate=True,
                     id_factory=id_factory,
+                    cand_set_sha=cand_set_sha,
+                    selection_pass=selection_pass,
                 )
             return self._schedule_selection_round(
                 tx,
@@ -2176,6 +2395,8 @@ class IllustrationSelection:
                 prior_zero_reasons=cand_zero_reasons,
                 is_final_gate=False,
                 id_factory=id_factory,
+                cand_set_sha=cand_set_sha,
+                selection_pass=selection_pass,
             )
 
         # Find highest round scheduled so far.
@@ -2260,6 +2481,8 @@ class IllustrationSelection:
         updated_shortlist = [*round_losers, *prior_shortlist][:_MAX_SHORTLIST]
 
         if not next_cards:
+            if has_failed_cands:
+                return False
             consolidated = "; ".join(dict.fromkeys(zero_reasons)) or _DEFAULT_ZERO_REASON_RU
             self._persist_final_selection(
                 tx,
@@ -2272,6 +2495,8 @@ class IllustrationSelection:
                     shortlist=(),
                     zero_reason_ru=consolidated,
                 ),
+                cand_set_sha=cand_set_sha,
+                selection_pass=selection_pass,
             )
             if self._on_selection_ready is not None:
                 return bool(
@@ -2292,6 +2517,8 @@ class IllustrationSelection:
                 prior_zero_reasons=zero_reasons,
                 is_final_gate=False,
                 id_factory=id_factory,
+                cand_set_sha=cand_set_sha,
+                selection_pass=selection_pass,
             )
 
         # Count is now in 1..max_per_chapter (and editorial gate or tournament round ran) -> diversity check!
@@ -2315,6 +2542,8 @@ class IllustrationSelection:
                 shortlist=final_shortlist,
                 zero_reason_ru=final_zero,
             ),
+            cand_set_sha=cand_set_sha,
+            selection_pass=selection_pass,
         )
         if self._on_selection_ready is not None:
             return bool(
@@ -2336,6 +2565,8 @@ class IllustrationSelection:
         prior_zero_reasons: Sequence[str],
         is_final_gate: bool,
         id_factory: Callable[[], str],
+        cand_set_sha: str | None = None,
+        selection_pass: int = 0,
     ) -> bool:
         policy = revision.settings.policy
         max_per_chapter = effective_chapter_illustration_cap(
@@ -2345,23 +2576,46 @@ class IllustrationSelection:
         )
         sizer = self._runtime.sizer_for(revision, LLMCallStage.ILLUSTRATION_CHAPTER)
         route_id = self._runtime.route_id()
-
-        def _build_group_req(group_cards: Sequence[SelectedMomentCard]) -> LLMRequest[Any]:
-            gcap = (
-                min(max_per_chapter, len(group_cards))
-                if is_final_gate
-                else max(1, min(max_per_chapter, len(group_cards) - 1))
+        sel_priority_keys = frozenset(
+            k
+            for raw in (
+                *(n for c in cards for n in (*c.participant_names, *c.location_names)),
+                *(p for sc in entry.scenes for p in (*sc.participants, sc.location)),
             )
+            if raw and (k := glossary_key(str(raw)))
+        )
+        selection_glossary_terms_ru = _collect_book_glossary_terms_ru(
+            tx, generation.book_id, generation_id=generation.id,
+            max_section_order=entry.order, priority_keys=sel_priority_keys,
+        )
+
+        def _build_group_req(
+            group_cards: Sequence[SelectedMomentCard],
+            *,
+            gcap_override: int | None = None,
+            cur_glossary: Mapping[str, str] | None = None,
+        ) -> LLMRequest[Any]:
+            gcap = (
+                gcap_override
+                if gcap_override is not None
+                else (
+                    min(max_per_chapter, len(group_cards))
+                    if is_final_gate
+                    else max(1, min(max_per_chapter, len(group_cards) - 1))
+                )
+            )
+            payload: dict[str, Any] = {
+                "section_id": entry.section_id,
+                "section_title": entry.title,
+                "round": round_num,
+                "group_cap": gcap,
+                "candidates": [_compact_card_for_selection(c) for c in group_cards],
+                **({"glossary_terms_ru": dict(cur_glossary)} if cur_glossary else {}),
+            }
             return IllustrationContext.build_for_kind(
                 kind=LLMResponseKind.ILLUSTRATION_SELECTION,
                 stage=IllustrationScopeStage.SELECTION,
-                input_payload={
-                    "section_id": entry.section_id,
-                    "section_title": entry.title,
-                    "round": round_num,
-                    "group_cap": gcap,
-                    "candidates": [_compact_card_for_selection(c) for c in group_cards],
-                },
+                input_payload=payload,
                 book_id=snapshot.book_id,
                 conditions_id=snapshot.conditions_id,
                 policy=policy,
@@ -2385,25 +2639,35 @@ class IllustrationSelection:
             if len(raw_groups) == 1:
                 g = raw_groups[0]
                 if sizer.measure(_build_group_req(g)).size_bytes > policy.max_request_bytes:
-                    self._fail_selection_atomic(tx, generation, entry, round_num)
+                    self._fail_selection_atomic(
+                        tx, generation, entry, round_num,
+                        cand_set_sha=cand_set_sha, selection_pass=selection_pass,
+                    )
                     return False
                 eval_groups = [g]
                 carried_singletons: list[SelectedMomentCard] = []
             else:
                 # Even small set <= max_per_chapter split across bytes -> check if every group has size 1.
                 if all(len(g) == 1 for g in raw_groups):
-                    self._fail_selection_atomic(tx, generation, entry, round_num)
+                    self._fail_selection_atomic(
+                        tx, generation, entry, round_num,
+                        cand_set_sha=cand_set_sha, selection_pass=selection_pass,
+                    )
                     return False
                 eval_groups = [g for g in raw_groups if len(g) >= 2]
                 carried_singletons = [g[0] for g in raw_groups if len(g) == 1]
         else:
             # Tournament round: every group having size 1 means zero progress possible -> atomic_input_too_large!
             if all(len(g) == 1 for g in raw_groups):
-                self._fail_selection_atomic(tx, generation, entry, round_num)
+                self._fail_selection_atomic(
+                    tx, generation, entry, round_num,
+                    cand_set_sha=cand_set_sha, selection_pass=selection_pass,
+                )
                 return False
             eval_groups = [g for g in raw_groups if len(g) >= 2]
             carried_singletons = [g[0] for g in raw_groups if len(g) == 1]
 
+        prefix = _selection_key_prefix(entry.section_id, selection_pass)
         specs: list[IllustrationScopeSpec] = []
         for g_idx, g_cards in enumerate(eval_groups):
             g_cap = (
@@ -2411,47 +2675,39 @@ class IllustrationSelection:
                 if (is_final_gate and len(eval_groups) == 1 and not carried_singletons)
                 else min(max_per_chapter, len(g_cards) - 1)
             )
-            scope_key = f"select:{entry.section_id}:r{round_num}:g{g_idx:03d}"
+            group_glossary = (
+                fit_glossary_terms_to_wire_budget(
+                    selection_glossary_terms_ru,
+                    build_request=lambda g, _gc=g_cards, _gcap=g_cap: _build_group_req(
+                        _gc, gcap_override=_gcap, cur_glossary=g
+                    ),
+                    sizer=sizer,
+                    target_bytes=policy.initial_target_bytes,
+                )
+                if selection_glossary_terms_ru
+                else {}
+            )
+            scope_key = f"{prefix}:r{round_num}:g{g_idx:03d}"
             draft = _build_selection_scope_spec(
-                section_id=entry.section_id,
-                section_order=entry.order,
-                section_title=entry.title,
-                scope_key=scope_key,
-                round_num=round_num,
-                group_idx=g_idx,
-                cards=g_cards,
-                group_cap=g_cap,
-                depth=0,
-                revision=revision,
-                route_id=route_id,
+                section_id=entry.section_id, section_order=entry.order, section_title=entry.title,
+                scope_key=scope_key, round_num=round_num, group_idx=g_idx, cards=g_cards,
+                group_cap=g_cap, depth=0, revision=revision, route_id=route_id,
                 chapter_cap=max_per_chapter,
                 carried_singletons=carried_singletons if g_idx == 0 else (),
                 prior_shortlist=prior_shortlist if g_idx == 0 else (),
                 prior_zero_reasons=prior_zero_reasons if g_idx == 0 else (),
+                glossary_terms_ru=group_glossary,
+                cand_set_sha=cand_set_sha,
+                selection_pass=selection_pass,
             )
             reusable = tx.illustrations.find_reusable_scope(
-                generation.book_id,
-                stage=IllustrationScopeStage.SELECTION,
-                input_sha256=draft.input_sha256,
+                generation.book_id, stage=IllustrationScopeStage.SELECTION, input_sha256=draft.input_sha256
             )
-            if reusable is not None:
-                draft = _build_selection_scope_spec(
-                    section_id=entry.section_id,
-                    section_order=entry.order,
-                    section_title=entry.title,
-                    scope_key=scope_key,
-                    round_num=round_num,
-                    group_idx=g_idx,
-                    cards=g_cards,
-                    group_cap=g_cap,
-                    depth=0,
-                    revision=revision,
-                    route_id=route_id,
-                    chapter_cap=max_per_chapter,
-                    carried_singletons=carried_singletons if g_idx == 0 else (),
-                    prior_shortlist=prior_shortlist if g_idx == 0 else (),
-                    prior_zero_reasons=prior_zero_reasons if g_idx == 0 else (),
-                    reusable=reusable,
+            if reusable is not None and reusable.payload is not None and reusable.output_sha256 is not None:
+                draft = replace(
+                    draft, state=IllustrationScopeState.ACCEPTED, payload=reusable.payload,
+                    output_sha256=reusable.output_sha256,
+                    summary={**draft.summary, "reused_from_scope_id": reusable.id},
                 )
             specs.append(draft)
 
@@ -2481,10 +2737,14 @@ class IllustrationSelection:
         generation: IllustrationGeneration,
         entry: SectionManifestEntry,
         round_num: int,
+        *,
+        cand_set_sha: str | None = None,
+        selection_pass: int = 0,
     ) -> None:
+        prefix = _selection_key_prefix(entry.section_id, selection_pass)
         spec = IllustrationScopeSpec(
             stage=IllustrationScopeStage.SELECTION,
-            scope_key=f"select:{entry.section_id}:r{round_num}:atomic_fail",
+            scope_key=f"{prefix}:r{round_num}:atomic_fail",
             input_sha256=canonical_sha(
                 {"section_id": entry.section_id, "round": round_num, "error": "atomic_input_too_large"}
             ),
@@ -2493,7 +2753,12 @@ class IllustrationSelection:
             section_title=entry.title,
             state=IllustrationScopeState.FAILED,
             reason_code=IllustrationReasonCode.ATOMIC_INPUT_TOO_LARGE.value,
-            summary={"round": round_num, "kind": "atomic_fail"},
+            summary={
+                "round": round_num,
+                "kind": "atomic_fail",
+                **({"cand_set_sha": cand_set_sha} if cand_set_sha is not None else {}),
+                **({"selection_pass": selection_pass} if selection_pass > 0 else {}),
+            },
         )
         tx.illustrations.upsert_scopes(generation.id, [spec])
         self._refresh_generation_state(
@@ -2510,6 +2775,9 @@ class IllustrationSelection:
         revision: IllustrationSettingsRevision,
         entry: SectionManifestEntry,
         selected: SelectedMoments,
+        *,
+        cand_set_sha: str | None = None,
+        selection_pass: int = 0,
     ) -> None:
         payload = {
             "schema_version": (
@@ -2521,9 +2789,10 @@ class IllustrationSelection:
             "zero_reason_ru": selected.zero_reason_ru,
         }
         output_sha = canonical_sha(payload)
+        prefix = _selection_key_prefix(entry.section_id, selection_pass)
         spec = IllustrationScopeSpec(
             stage=IllustrationScopeStage.SELECTION,
-            scope_key=f"select:{entry.section_id}:final",
+            scope_key=f"{prefix}:final",
             input_sha256=canonical_sha(
                 {
                     "section_id": entry.section_id,
@@ -2541,6 +2810,8 @@ class IllustrationSelection:
                 "kind": "final_selection",
                 "winner_count": len(selected.winners),
                 "shortlist_count": len(selected.shortlist),
+                **({"cand_set_sha": cand_set_sha} if cand_set_sha is not None else {}),
+                **({"selection_pass": selection_pass} if selection_pass > 0 else {}),
             },
         )
         tx.illustrations.upsert_scopes(generation.id, [spec])
@@ -2561,6 +2832,43 @@ class IllustrationSelection:
 
         if scope.stage is IllustrationScopeStage.CANDIDATES:
             blocks = [thaw(b) for b in req_input.get("blocks", ())]
+            known_characters = [str(n) for n in req_input.get("known_characters", ())]
+            known_locations = [str(n) for n in req_input.get("known_locations", ())]
+            raw_known_aliases = req_input.get("known_entity_aliases")
+            known_entity_aliases = (
+                {str(k): [str(a) for a in v] for k, v in raw_known_aliases.items() if isinstance(v, (list, tuple)) and v}
+                if isinstance(raw_known_aliases, Mapping)
+                else None
+            )
+            raw_glossary = req_input.get("glossary_terms_ru")
+            glossary_terms_ru = (
+                {str(k): str(v) for k, v in raw_glossary.items()}
+                if isinstance(raw_glossary, Mapping) and raw_glossary
+                else None
+            )
+            raw_batch_scenes = scope.summary.get("batch_scenes")
+            if isinstance(raw_batch_scenes, (list, tuple)) and len(raw_batch_scenes) > 1:
+                block_by_id = {str(b["block_id"]): b for b in blocks}
+                scene_dicts = [
+                    {**thaw(bs), "blocks": [block_by_id[str(bid)] for bid in bs.get("block_ids", ()) if str(bid) in block_by_id]}
+                    for bs in raw_batch_scenes if isinstance(bs, Mapping)
+                ]
+                mid_s = len(scene_dicts) // 2
+                child_specs = [
+                    _build_candidate_scope_spec(
+                        section_id=section_id, section_order=section_order, section_title=section_title,
+                        scope_key=f"{scope.scope_key}.d{depth + 1}.{idx}",
+                        scene_meta=_make_batch_scene_meta(section_id, half_scenes),
+                        blocks_chunk=half_blocks, depth=depth + 1, revision=revision, route_id=route_id,
+                        max_candidates=_batch_max_candidates(len(half_scenes), revision.settings.policy),
+                        known_characters=known_characters, known_locations=known_locations,
+                        known_entity_aliases=known_entity_aliases, glossary_terms_ru=glossary_terms_ru,
+                        registry_sha256=scope.summary.get("registry_sha256"),
+                    )
+                    for idx, half_scenes in enumerate((scene_dicts[:mid_s], scene_dicts[mid_s:]))
+                    if (half_blocks := [b for sm in half_scenes for b in sm["blocks"]])
+                ]
+                return child_specs or None
             if len(blocks) <= 1:
                 return None
             mid = len(blocks) // 2
@@ -2572,24 +2880,6 @@ class IllustrationSelection:
                 "scene_start_block_id": scope.summary.get("scene_start_block_id", ""),
                 "scene_end_block_id": scope.summary.get("scene_end_block_id", ""),
             }
-            known_characters = [str(n) for n in req_input.get("known_characters", ())]
-            known_locations = [str(n) for n in req_input.get("known_locations", ())]
-            raw_known_aliases = req_input.get("known_entity_aliases")
-            known_entity_aliases = (
-                {
-                    str(k): [str(a) for a in v]
-                    for k, v in raw_known_aliases.items()
-                    if isinstance(v, (list, tuple)) and v
-                }
-                if isinstance(raw_known_aliases, Mapping)
-                else None
-            )
-            raw_glossary = req_input.get("glossary_terms_ru")
-            glossary_terms_ru = (
-                {str(k): str(v) for k, v in raw_glossary.items()}
-                if isinstance(raw_glossary, Mapping) and raw_glossary
-                else None
-            )
             return [
                 _build_candidate_scope_spec(
                     section_id=section_id,
@@ -2631,6 +2921,12 @@ class IllustrationSelection:
                 for c in scope.summary.get("prior_shortlist", ())
             ]
             prior_zeros = [str(z) for z in scope.summary.get("prior_zero_reasons", ())]
+            raw_sel_gloss = req_input.get("glossary_terms_ru")
+            sel_gloss = (
+                {str(k): str(v) for k, v in raw_sel_gloss.items()}
+                if isinstance(raw_sel_gloss, Mapping) and raw_sel_gloss
+                else None
+            )
             eval_halves = [h for h in halves if len(h) >= 2]
             extra_singletons = [h[0] for h in halves if len(h) == 1]
             if not eval_halves:
@@ -2652,6 +2948,13 @@ class IllustrationSelection:
                     carried_singletons=([*prior_singletons, *extra_singletons] if idx == 0 else ()),
                     prior_shortlist=(prior_shortlist if idx == 0 else ()),
                     prior_zero_reasons=(prior_zeros if idx == 0 else ()),
+                    glossary_terms_ru=sel_gloss,
+                    cand_set_sha=(
+                        str(scope.summary["cand_set_sha"])
+                        if scope.summary.get("cand_set_sha") is not None
+                        else None
+                    ),
+                    selection_pass=int(scope.summary.get("selection_pass", 0)),
                 )
                 for idx, half in enumerate(eval_halves)
             ]
@@ -2684,13 +2987,10 @@ class IllustrationSelection:
                     self._mark_task_failed(
                         tx, task_id, IllustrationReasonCode.SPLIT_DEPTH_EXHAUSTED.value
                     )
-                    self._refresh_generation_state(
-                        tx,
-                        book_id,
-                        generation_id,
-                        IllustrationReasonCode.SPLIT_DEPTH_EXHAUSTED.value,
+                    return self._advance_after_candidates_failure(
+                        tx, book_id=book_id, generation_id=generation_id, scope_id=scope.id,
+                        reason_code=IllustrationReasonCode.SPLIT_DEPTH_EXHAUSTED.value,
                     )
-                    return False
                 children = self._split_children_for_scope(scope, revision, depth)
                 if children:
                     try:
@@ -2705,10 +3005,9 @@ class IllustrationSelection:
                             scope.id, attempt_id=None, reason_code=limit_err.reason_code
                         )
                         self._mark_task_failed(tx, task_id, limit_err.reason_code)
-                        self._refresh_generation_state(
-                            tx, book_id, generation_id, limit_err.reason_code
+                        return self._advance_after_candidates_failure(
+                            tx, book_id=book_id, generation_id=generation_id, scope_id=scope.id, reason_code=limit_err.reason_code
                         )
-                        return False
                     for child in created:
                         dispatch_scope_task(
                             tx,
@@ -2724,8 +3023,9 @@ class IllustrationSelection:
 
             tx.illustrations.fail_scope(scope.id, attempt_id=None, reason_code=reason_code)
             self._mark_task_failed(tx, task_id, reason_code)
-            self._refresh_generation_state(tx, book_id, generation_id, reason_code)
-            return False
+            return self._advance_after_candidates_failure(
+                tx, book_id=book_id, generation_id=generation_id, scope_id=scope.id, reason_code=reason_code
+            )
 
     def _handle_post_send_split(
         self,
@@ -2819,13 +3119,10 @@ class IllustrationSelection:
                 self._mark_task_failed(
                     tx, task_id, IllustrationReasonCode.SPLIT_DEPTH_EXHAUSTED.value
                 )
-                self._refresh_generation_state(
-                    tx,
-                    book_id,
-                    generation_id,
-                    IllustrationReasonCode.SPLIT_DEPTH_EXHAUSTED.value,
+                return self._advance_after_candidates_failure(
+                    tx, book_id=book_id, generation_id=generation_id, scope_id=scope.id,
+                    reason_code=IllustrationReasonCode.SPLIT_DEPTH_EXHAUSTED.value,
                 )
-                return False
             children = self._split_children_for_scope(scope, revision, depth)
             if not children:
                 fail_outcome = (
@@ -2851,8 +3148,9 @@ class IllustrationSelection:
                     )
                     return False
                 self._mark_task_failed(tx, task_id, fail_reason)
-                self._refresh_generation_state(tx, book_id, generation_id, fail_reason)
-                return False
+                return self._advance_after_candidates_failure(
+                    tx, book_id=book_id, generation_id=generation_id, scope_id=scope.id, reason_code=fail_reason
+                )
             try:
                 created = tx.illustrations.split_scope(
                     scope.id,
@@ -2875,8 +3173,9 @@ class IllustrationSelection:
                 except IllustrationOwnershipError:
                     return False
                 self._mark_task_failed(tx, task_id, limit_err.reason_code)
-                self._refresh_generation_state(tx, book_id, generation_id, limit_err.reason_code)
-                return False
+                return self._advance_after_candidates_failure(
+                    tx, book_id=book_id, generation_id=generation_id, scope_id=scope.id, reason_code=limit_err.reason_code
+                )
             for child in created:
                 dispatch_scope_task(
                     tx,
@@ -2925,7 +3224,27 @@ class IllustrationSelection:
                 )
                 return
             self._mark_task_failed(tx, task_id, reason_code)
-            self._refresh_generation_state(tx, book_id, generation_id, reason_code)
+            notify = self._advance_after_candidates_failure(
+                tx, book_id=book_id, generation_id=generation_id, scope_id=scope_id, reason_code=reason_code
+            )
+        if notify and self._notify_work_available is not None:
+            self._notify_work_available()
+
+    def _advance_after_candidates_failure(
+        self, tx: UnitOfWork, *, book_id: str, generation_id: str, scope_id: str, reason_code: str,
+    ) -> bool:
+        return advance_section_after_scope_failure(
+            tx,
+            book_id=book_id,
+            generation_id=generation_id,
+            scope_id=scope_id,
+            stage=IllustrationScopeStage.CANDIDATES,
+            reason_code=reason_code,
+            source_snapshot_fn=self._source.snapshot,
+            advance_fn=lambda t, g, r, sn, sid: self._advance_section(
+                t, g, r, sn, sid, id_factory=self._id_factory
+            ),
+        )
 
     def _can_continue_activation(
         self,

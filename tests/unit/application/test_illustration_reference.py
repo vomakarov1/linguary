@@ -3266,6 +3266,7 @@ async def test_v2_design_planning(tmp_path: Path, tight_budget: bool) -> None:
                 facts=(), covered_source_unit_ids=tuple(u["source_unit_id"] for u in data["units"]), complete=True,
             )
         if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            assert all(pair["entity_kind"] == "person" for pair in data["pairs"])
             return IllustrationAliasResponse(decisions=tuple(
                 IllustrationAliasDecisionDTO(pair["pair_id"], "same_entity", ()) for pair in data["pairs"]
             ))
@@ -3291,7 +3292,7 @@ async def test_v2_design_planning(tmp_path: Path, tight_budget: bool) -> None:
     with harness.uow.read_transaction() as tx:
         entities, _ = tx.illustrations.query_registry_items(generation_id, kind=IllustrationRegistryKind.ENTITY)
         by_name = {item.raw_payload()["canonical_name"]: item.raw_payload() for item in entities}
-        assert {name: entity["mention_count"] for name, entity in by_name.items()} == {"Mara": 2, "Ivo": 1, "manor": 2}
+        assert {name: entity["mention_count"] for name, entity in by_name.items()} == {"Mara": 2, "Ivo": 1}
         scope, = tx.illustrations.list_scopes(generation_id, stage=IllustrationScopeStage.DESIGN)
         assert scope.summary["entity_id"] == by_name["Mara"]["entity_id"]
         if tight_budget:
@@ -3309,3 +3310,276 @@ async def test_v2_design_planning(tmp_path: Path, tight_budget: bool) -> None:
             assert all(request.kind is not LLMResponseKind.ILLUSTRATION_DESIGN for request in harness.client.requests)
         else:
             assert scope.state is IllustrationScopeState.ACCEPTED
+
+
+async def test_v2_extract_packing_and_deterministic_glossary_person_merge(tmp_path: Path) -> None:
+    """MR 3a: v2 packs up to 6 scenes / 32 blocks / 23KB, skips locations in ALIAS, and merges glossary exact names."""
+    from dataclasses import replace
+    from linguary.domain.glossary import ConceptType, TermConcept, TermStatus, TermVariant
+
+    alias_pairs_seen: list[tuple[str, str, str]] = []
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            mentions: list[IllustrationMentionV2DTO] = []
+            for u in data["units"]:
+                for blk in u["blocks"]:
+                    text = str(blk["text"])
+                    bid = str(blk["block_id"])
+                    if "Harry Potter" in text:
+                        mentions.append(
+                            IllustrationMentionV2DTO(
+                                f"m-hp-{bid}", "Harry Potter", "person", None,
+                                TextEvidenceDTO(bid, text, "Harry Potter", 1),
+                                IllustrationFormEvidenceDTO("human", "boy", "child", TextEvidenceDTO(bid, text, "Harry Potter", 1)),
+                            )
+                        )
+                    if "the boy" in text:
+                        mentions.append(
+                            IllustrationMentionV2DTO(
+                                f"m-boy-{bid}", "the boy", "person", None,
+                                TextEvidenceDTO(bid, text, "the boy", 1), None,
+                            )
+                        )
+                    if "Mr Dursley" in text:
+                        mentions.append(
+                            IllustrationMentionV2DTO(
+                                f"m-mr-{bid}", "Mr Dursley", "person", None,
+                                TextEvidenceDTO(bid, text, "Mr Dursley", 1), None,
+                            )
+                        )
+                    if "Mrs Dursley" in text:
+                        mentions.append(
+                            IllustrationMentionV2DTO(
+                                f"m-mrs-{bid}", "Mrs Dursley", "person", None,
+                                TextEvidenceDTO(bid, text, "Mrs Dursley", 1), None,
+                            )
+                        )
+                    if "John" in text:
+                        mentions.append(
+                            IllustrationMentionV2DTO(
+                                f"m-john-{bid}", "John", "person", None,
+                                TextEvidenceDTO(bid, text, "John", 1), None,
+                            )
+                        )
+                    if "Privet Drive" in text:
+                        mentions.append(
+                            IllustrationMentionV2DTO(
+                                f"m-loc-{bid}", "Privet Drive", "location", None,
+                                TextEvidenceDTO(bid, text, "Privet Drive", 1), None,
+                            )
+                        )
+            return IllustrationExtractV2Response(
+                mentions=tuple(mentions), facts=(),
+                covered_source_unit_ids=tuple(u["source_unit_id"] for u in data["units"]),
+                complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            decisions = []
+            for p in data["pairs"]:
+                ln, rn, kind = p["left"]["name"], p["right"]["name"], p["entity_kind"]
+                alias_pairs_seen.append((kind, ln, rn))
+                verdict = "same_entity" if {ln, rn} == {"the boy", "Harry Potter"} else "different"
+                decisions.append(IllustrationAliasDecisionDTO(p["pair_id"], verdict, ()))
+            return IllustrationAliasResponse(decisions=tuple(decisions))
+        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
+            return IllustrationDesignV2Response(
+                data["form_key"],
+                (IllustrationVisualPartDTO(("silhouette",), "Slender boy", "design_assumption", (), "Силуэт"),),
+            )
+        raise AssertionError(req.kind)
+
+    # 7 scenes in ch0 (should pack into 2 EXTRACT pages: 6 scenes + 1 scene) + ch1 with anonymous "the boy".
+    ch0_blocks = [
+        (f"c0-b{i}", f"Harry Potter walked past Privet Drive as Mr Dursley and Mrs Dursley watched John in scene {i}.")
+        for i in range(7)
+    ]
+    ch1_blocks = [
+        ("c1-b0", "Harry Potter stepped inside while the boy held a lantern near John on Privet Drive."),
+    ]
+    harness = _seed_book_with_narrative(
+        tmp_path,
+        sections_blocks=[("sec-0", "Chapter 1", ch0_blocks), ("sec-1", "Chapter 2", ch1_blocks)],
+        handler=_handler,
+        policy=IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY),
+        book_id="book-mr3a-ref",
+    )
+    # Replace ch0 narrative scenes with 7 distinct scenes and add approved glossary concepts.
+    with harness.uow.transaction() as tx:
+        p0 = next(
+            p for p in tx.analyses.list_passes_for_book(harness.book_id, pass_kind=AnalysisPassKind.NARRATIVE, scope_key="")
+            if p.section_id == "sec-0"
+        )
+        enc0 = encode_pass(
+            NarrativeAnalysisResponse(
+                translation_instructions="Ровный стиль.",
+                chapter_summary="Seven scenes.",
+                scenes=tuple(
+                    QuotedSceneResponse(
+                        start_block_id=f"c0-b{i}", end_block_id=f"c0-b{i}",
+                        summary=f"Сцена {i}", location="Privet Drive", participants=("Harry Potter",),
+                    )
+                    for i in range(7)
+                ),
+            )
+        )
+        enc0["input_suggestions"] = list(p0.payload["input_suggestions"])
+        enc0["input_context"] = dict(p0.payload["input_context"])
+        tx.analyses.save_pass(replace(p0, payload=enc0, output_sha256=canonical_sha(enc0)))
+        for cid, src, ru in (
+            ("c-hp", "Harry Potter", "Гарри Поттер"),
+            ("c-mr", "Mr Dursley", "Мистер Дурсль"),
+            ("c-mrs", "Mrs Dursley", "Миссис Дурсль"),
+        ):
+            tx.glossary.save(
+                TermConcept(
+                    id=cid, book_id=harness.book_id, type=ConceptType.PERSON,
+                    canonical_source_text=src, status=TermStatus.APPROVED,
+                    variants=(TermVariant(concept_id=cid, language="ru", text=ru, status=TermStatus.APPROVED),),
+                )
+            )
+
+    ref, gen_id = _create_and_plan(harness)
+    await _drain_ref_tasks(harness, ref)
+
+    # 1. EXTRACT packed ch0's 7 scenes into 2 pages ([6, 1]) + ch1 (1 page) = 3 EXTRACT calls total!
+    extract_reqs = [r for r in harness.client.requests if r.kind is LLMResponseKind.ILLUSTRATION_EXTRACT]
+    ch0_unit_counts = [len(json.loads(r.input_text)["units"]) for r in extract_reqs if "c0-b" in r.input_text]
+    assert ch0_unit_counts == [6, 1]
+
+    # 2. ALIAS skipped all locations, skipped exact-name glossary intra-group pairs,
+    #    kept Mr vs Mrs Dursley, non-glossary John homonyms, and cross-chapter anonymous "the boy"!
+    assert all(kind == "person" for kind, _, _ in alias_pairs_seen)
+    assert not any(ln == rn == "Harry Potter" for _, ln, rn in alias_pairs_seen)
+    assert not any(ln == rn == "Mr Dursley" for _, ln, rn in alias_pairs_seen)
+    assert not any(ln == rn == "Mrs Dursley" for _, ln, rn in alias_pairs_seen)
+    assert any({ln, rn} == {"Mr Dursley", "Mrs Dursley"} for _, ln, rn in alias_pairs_seen)
+    assert any(ln == rn == "John" for _, ln, rn in alias_pairs_seen)
+    assert any({ln, rn} == {"the boy", "Harry Potter"} for _, ln, rn in alias_pairs_seen)
+
+    with harness.uow.read_transaction() as tx:
+        entities, _ = tx.illustrations.query_registry_items(gen_id, kind=IllustrationRegistryKind.ENTITY)
+        by_name = {item.raw_payload()["canonical_name"]: item.raw_payload() for item in entities}
+        assert by_name["Harry Potter"]["mention_count"] == 9  # 8 Harry Potter + 1 "the boy"
+        assert by_name["Mr Dursley"]["mention_count"] == 7
+        assert by_name["Mrs Dursley"]["mention_count"] == 7
+        # Non-glossary "John" returned "different" in ALIAS -> stayed distinct!
+        assert sum(1 for item in entities if item.raw_payload()["canonical_name"] == "John") == 8
+        # Stray location mentions returned by EXTRACT are filtered out of the v2 person-only registry.
+        assert all(item.raw_payload()["entity_kind"] == "person" for item in entities)
+
+
+async def test_v2_deterministic_person_merge_guards_non_person_concepts_alias_hints_and_shared_surnames(
+    tmp_path: Path,
+) -> None:
+    """Blocker #1 & Minor #4 regression: no false deterministic merges for non-PERSON concepts, differing alias_of_hint, or shared surnames."""
+    from linguary.application.illustration_reference import _deterministic_v2_person_merges
+    from linguary.domain.glossary import ConceptType, TermConcept, TermStatus, TermVariant
+
+    # 1. Direct unit checks on _deterministic_v2_person_merges
+    direct_mentions = [
+        {"mention_key": "m-d1", "name": "Dursley", "entity_kind": "person", "alias_of_hint": "Vernon Dursley", "position_key": "0000:0000:00000001"},
+        {"mention_key": "m-d2", "name": "Dursley", "entity_kind": "person", "alias_of_hint": "Dudley Dursley", "position_key": "0000:0001:00000001"},
+        {"mention_key": "m-w1", "name": "Weasley", "entity_kind": "person", "alias_of_hint": None, "position_key": "0000:0002:00000001"},
+        {"mention_key": "m-w2", "name": "Weasley", "entity_kind": "person", "alias_of_hint": None, "position_key": "0000:0003:00000001"},
+        {"mention_key": "m-rw1", "name": "Ron Weasley", "entity_kind": "person", "alias_of_hint": None, "position_key": "0000:0004:00000001"},
+        {"mention_key": "m-rw2", "name": "Ron Weasley", "entity_kind": "person", "alias_of_hint": "Ron Weasley", "position_key": "0000:0005:00000001"},
+    ]
+    anchors, edges = _deterministic_v2_person_merges(
+        direct_mentions,
+        glossary_links={
+            "dursley": "c-dursley",
+            "weasley": "c-weasley",
+            "ron weasley": "c-ron",
+            "fred weasley": "c-fred",
+        },
+    )
+    assert set(anchors) == {"m-rw1", "m-rw2"}
+    assert edges == [("m-rw1", "m-rw2")]
+
+    # 2. End-to-end reference pipeline check with non-PERSON glossary concepts, differing hints, shared surname, and stray location.
+    alias_pairs_seen: list[tuple[str, str]] = []
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            mentions: list[IllustrationMentionV2DTO] = []
+            for u in data["units"]:
+                for blk in u["blocks"]:
+                    bid, text = str(blk["block_id"]), str(blk["text"])
+                    if "Muggle" in text:
+                        mentions.append(IllustrationMentionV2DTO(f"m-mug-{bid}", "Muggle", "person", None, TextEvidenceDTO(bid, text, "Muggle", 1), None))
+                    if "Prefect" in text:
+                        mentions.append(IllustrationMentionV2DTO(f"m-pre-{bid}", "Prefect", "person", None, TextEvidenceDTO(bid, text, "Prefect", 1), None))
+                    if "Weasley" in text:
+                        mentions.append(IllustrationMentionV2DTO(f"m-w-{bid}", "Weasley", "person", None, TextEvidenceDTO(bid, text, "Weasley", 1), None))
+                    if "Dursley" in text:
+                        hint = "Vernon Dursley" if bid == "c0-b0" else "Dudley Dursley"
+                        mentions.append(IllustrationMentionV2DTO(f"m-d-{bid}", "Dursley", "person", hint, TextEvidenceDTO(bid, text, "Dursley", 1), None))
+                    if "Harry Potter" in text:
+                        mentions.append(IllustrationMentionV2DTO(f"m-hp-{bid}", "Harry Potter", "person", None, TextEvidenceDTO(bid, text, "Harry Potter", 1), None))
+                    if "Privet Drive" in text:
+                        mentions.append(IllustrationMentionV2DTO(f"m-loc-{bid}", "Privet Drive", "location", None, TextEvidenceDTO(bid, text, "Privet Drive", 1), None))
+            return IllustrationExtractV2Response(
+                mentions=tuple(mentions), facts=(),
+                covered_source_unit_ids=tuple(u["source_unit_id"] for u in data["units"]),
+                complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            decisions = []
+            for p in data["pairs"]:
+                alias_pairs_seen.append((p["left"]["name"], p["right"]["name"]))
+                decisions.append(IllustrationAliasDecisionDTO(p["pair_id"], "different", ()))
+            return IllustrationAliasResponse(decisions=tuple(decisions))
+        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
+            return IllustrationDesignV2Response(
+                data["form_key"],
+                (IllustrationVisualPartDTO(("silhouette",), "Dark cloak", "design_assumption", (), "Плащ"),),
+            )
+        raise AssertionError(req.kind)
+
+    harness = _seed_book_with_narrative(
+        tmp_path,
+        sections_blocks=[
+            ("sec-0", "Chapter 1", [("c0-b0", "Muggle and Prefect met Weasley, Dursley, and Harry Potter on Privet Drive.")]),
+            ("sec-1", "Chapter 2", [("c1-b0", "Another Muggle and Prefect saw Weasley, Dursley, and Harry Potter near Privet Drive.")]),
+        ],
+        handler=_handler,
+        policy=IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY),
+        book_id="book-mr3a-ref-guards",
+    )
+    with harness.uow.transaction() as tx:
+        for cid, src, ru, ctype in (
+            ("c-muggle", "Muggle", "Магл", ConceptType.FICTIONAL_CONCEPT),
+            ("c-prefect", "Prefect", "Староста", ConceptType.TERM),
+            ("c-weasley", "Weasley", "Уизли", ConceptType.PERSON),
+            ("c-ron", "Ron Weasley", "Рон Уизли", ConceptType.PERSON),
+            ("c-fred", "Fred Weasley", "Фред Уизли", ConceptType.PERSON),
+            ("c-dursley", "Dursley", "Дурсль", ConceptType.PERSON),
+            ("c-hp", "Harry Potter", "Гарри Поттер", ConceptType.PERSON),
+        ):
+            tx.glossary.save(
+                TermConcept(
+                    id=cid, book_id=harness.book_id, type=ctype,
+                    canonical_source_text=src, status=TermStatus.APPROVED,
+                    variants=(TermVariant(concept_id=cid, language="ru", text=ru, status=TermStatus.APPROVED),),
+                )
+            )
+
+    ref, gen_id = _create_and_plan(harness)
+    await _drain_ref_tasks(harness, ref)
+
+    # Only Harry Potter was deterministically merged; Muggle, Prefect, Weasley, and Dursley all went to ALIAS!
+    assert not any(ln == rn == "Harry Potter" for ln, rn in alias_pairs_seen)
+    for guarded_name in ("Muggle", "Prefect", "Weasley", "Dursley"):
+        assert any(ln == rn == guarded_name for ln, rn in alias_pairs_seen), f"{guarded_name} must go to ALIAS"
+
+    with harness.uow.read_transaction() as tx:
+        entities, _ = tx.illustrations.query_registry_items(gen_id, kind=IllustrationRegistryKind.ENTITY)
+        payloads = [item.raw_payload() for item in entities]
+        assert all(p["entity_kind"] == "person" for p in payloads)
+        assert not any(p["canonical_name"] == "Privet Drive" for p in payloads)
+        assert sum(1 for p in payloads if p["canonical_name"] == "Harry Potter") == 1
+        for guarded_name in ("Muggle", "Prefect", "Weasley", "Dursley"):
+            assert sum(1 for p in payloads if p["canonical_name"] == guarded_name) == 2

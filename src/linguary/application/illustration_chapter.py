@@ -62,9 +62,11 @@ from linguary.application.illustration_validation import (
     validate_moment,
 )
 from linguary.application.illustrations import (
+    advance_section_after_scope_failure,
     dispatch_scope_task,
     finalize_generation_state_in_tx,
     revoke_active_in_transaction,
+    skip_scopes_and_supersede_tasks,
     stop_unsupported_generation_in_tx,
 )
 from linguary.application.llm_rejections import finalize_response, record_rejection
@@ -1152,7 +1154,10 @@ class IllustrationChapter:
         if section is None:
             return False
 
-        selected = self._selection.selected_moments_in_tx(tx, generation.id, section_id)
+        try:
+            selected = self._selection.selected_moments_in_tx(tx, generation.id, section_id)
+        except IllustrationError:
+            return False
         entity_items = _load_all_registry_items(
             tx, generation.id, kind=IllustrationRegistryKind.ENTITY
         )
@@ -1160,27 +1165,12 @@ class IllustrationChapter:
         policy = revision.settings.policy
         anchored = policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
         if anchored:
-            by_occurrence: dict[str, list[Mapping[str, Any]]] = {}
-            for entity in entities:
-                for occurrence in entity.get("occurrences", ()):
-                    by_occurrence.setdefault(occurrence["occurrence_key"], []).append(entity)
-            bound_moments = []
-            for card in selected.winners:
-                participants: dict[str, Mapping[str, Any]] = {}
-                for key, name in zip(card.participant_occurrence_keys, card.participant_names, strict=True):
-                    owners = by_occurrence.get(key, ())
-                    if len(owners) != 1:
-                        tx.illustrations.fail_scope(
-                            chapter_scope.id, reason_code=IllustrationReasonCode.PARTICIPANT_UNRESOLVED.value,
-                        )
-                        finalize_generation_state_in_tx(tx, generation.book_id, generation.id)
-                        return False
-                    entity = owners[0]
-                    participants.setdefault(entity["entity_id"], {**entity, "participant_name": name})
-                bound_moments.append((card, tuple(participants.values()), ()))
-            zero_reason = selected.zero_reason_ru
-        else:
-            bound_moments, zero_reason = resolve_moments_with_shortlist_fallback(selected, entities=entities)
+            return self._advance_anchored_chapter_rendering(
+                tx, generation, revision, snapshot, section_id,
+                chapter_scope=chapter_scope, entry=entry, section=section,
+                selected=selected, entities=entities, id_factory=id_factory,
+            )
+        bound_moments, zero_reason = resolve_moments_with_shortlist_fallback(selected, entities=entities)
 
         if not bound_moments:
             plan = ChapterIllustrationPlan(
@@ -1205,7 +1195,7 @@ class IllustrationChapter:
                     k = glossary_key(raw_name)
                     if k:
                         moment_priority_keys.add(k)
-        chapter_glossary_terms_ru = {} if anchored else _collect_book_glossary_terms_ru(
+        chapter_glossary_terms_ru = _collect_book_glossary_terms_ru(
             tx,
             generation.book_id,
             generation_id=generation.id,
@@ -1214,7 +1204,7 @@ class IllustrationChapter:
         )
         block_order_by_id = {b.id: idx for idx, b in enumerate(textual_blocks(section))}
 
-        fact_scopes_all = () if anchored else tx.illustrations.list_scopes(
+        fact_scopes_all = tx.illustrations.list_scopes(
             generation.id, stage=IllustrationScopeStage.FACT_SCOPE, section_id=section_id
         )
         fact_scopes_by_key = {s.scope_key: s for s in fact_scopes_all}
@@ -1237,7 +1227,7 @@ class IllustrationChapter:
         all_registry_facts: dict[str, dict[str, Any]] = {}
 
         for card, char_entities, loc_entities in bound_moments:
-            event_pos = card.event_position_key if anchored else max(a.position_key for a in card.anchors)
+            event_pos = max(a.position_key for a in card.anchors)
             start_idx = (
                 block_order_by_id.get(card.scene_start_block_id)
                 if card.scene_start_block_id
@@ -1254,24 +1244,6 @@ class IllustrationChapter:
             seen_design_keys: set[str] = set()
             base_fallback_eids: list[str] = []
             entity_names_all: list[str] = []
-
-            if anchored:
-                try:
-                    char_apps = [
-                        _resolve_anchored_appearance(
-                            tx, generation.id, entity, card, scene_start_pos, all_registry_facts,
-                        )
-                        for entity in char_entities
-                    ]
-                except IllustrationValidationError as err:
-                    tx.illustrations.fail_scope(chapter_scope.id, reason_code=err.reason_code)
-                    finalize_generation_state_in_tx(tx, generation.book_id, generation.id)
-                    return False
-                allowed_fids = list(dict.fromkeys(fid for app in char_apps for fid in app.fact_ids))
-                scoped_appearances_by_moment[card.candidate_id] = (
-                    char_apps, [], allowed_fids, [], [], [], [],
-                )
-                continue
 
             for kind_bucket, ent_list in (("person", char_entities), ("location", loc_entities)):
                 for ent in ent_list:
@@ -1933,11 +1905,11 @@ class IllustrationChapter:
             if existing_p is None:
                 scene_loc_ru = (
                     None
-                    if anchored or loc_apps
+                    if loc_apps
                     else _resolve_scene_location_ru(entry, section_id, card.scene_id)
                 )
                 raw_anchor_quotes = [
-                    a.quote if anchored else a.quote.strip()[:240]
+                    a.quote.strip()[:240]
                     for a in card.anchors
                     if a.quote and a.quote.strip()
                 ][:3]
@@ -1981,8 +1953,8 @@ class IllustrationChapter:
                         policy=policy,
                     )
 
-                bounded_anchor_quotes: list[str] = raw_anchor_quotes if anchored else []
-                for q in (() if anchored else raw_anchor_quotes):
+                bounded_anchor_quotes: list[str] = []
+                for q in raw_anchor_quotes:
                     cand_quotes = [*bounded_anchor_quotes, q]
                     if (
                         sizer.measure(_build_prompt_probe_payload(cand_quotes, {})).size_bytes
@@ -1993,7 +1965,7 @@ class IllustrationChapter:
                         break
 
                 bounded_prompt_glossary: dict[str, str] = {}
-                if not anchored and chapter_glossary_terms_ru:
+                if chapter_glossary_terms_ru:
                     bounded_prompt_glossary = fit_glossary_terms_to_wire_budget(
                         chapter_glossary_terms_ru,
                         build_request=lambda g, _q=bounded_anchor_quotes: _build_prompt_probe_payload(
@@ -2021,14 +1993,6 @@ class IllustrationChapter:
                     revision=revision,
                     route_id=route_id,
                 )
-                if anchored and sizer.measure(_build_prompt_probe_payload(bounded_anchor_quotes, {})).size_bytes > policy.initial_target_bytes:
-                    tx.illustrations.upsert_scopes(generation.id, [replace(
-                        draft, state=IllustrationScopeState.FAILED,
-                        reason_code=IllustrationReasonCode.ATOMIC_INPUT_TOO_LARGE.value,
-                    )])
-                    pending_prompts = True
-                    finalize_generation_state_in_tx(tx, generation.book_id, generation.id)
-                    continue
                 reusable = tx.illustrations.find_reusable_scope(
                     generation.book_id,
                     stage=IllustrationScopeStage.PROMPT,
@@ -2112,9 +2076,9 @@ class IllustrationChapter:
                 if isinstance(raw_fallback_eids, (list, tuple))
                 else ()
             )
-            if anchored or (design_traits_by_key is None and (
+            if design_traits_by_key is None and (
                 "characters" in existing_p.summary or "locations" in existing_p.summary
-            )):
+            ):
                 final_chars = tuple(
                     app
                     for app in (
@@ -2150,34 +2114,18 @@ class IllustrationChapter:
                     base_fallback_entity_ids=summary_fallback_eids,
                 )
 
-            prompt_en = str(p_pay["prompt_en"])
-            assumptions = filter_non_assumption_placeholders(
-                [
-                    *(str(x) for x in p_pay.get("assumptions_ru", ())),
-                    *(a for app in (*final_chars, *final_locs) for a in app.assumptions_ru),
-                ]
-            )
-            moment = validate_moment(
-                ValidatedMoment(
-                    id=card.candidate_id,
-                    scene_id=card.scene_id,
-                    title_ru=card.title_ru,
-                    reason_ru=card.reason_ru,
-                    event_ru=card.event_ru,
-                    prompt_en=prompt_en,
-                    insert_after_block_id=insert_after,
-                    anchors=anchors,
-                    character_descriptions=final_chars,
-                    location_descriptions=final_locs,
-                    assumptions_ru=assumptions,
-                ),
+            moment = self._build_validated_moment(
+                card=card,
+                prompt_en=str(p_pay["prompt_en"]),
+                final_chars=final_chars,
+                final_locs=final_locs,
+                extra_assumptions=[str(x) for x in p_pay.get("assumptions_ru", ())],
                 snapshot=snapshot,
                 section=section,
-                scene_start_block_id=card.scene_start_block_id,
-                scene_end_block_id=card.scene_end_block_id,
                 registry=all_registry_facts,
-                event_position_key=card.event_position_key,
-                anchored_appearances=anchored,
+                anchored_appearances=False,
+                anchors=anchors,
+                insert_after=insert_after,
             )
             validated_moments.append(moment)
 
@@ -2196,6 +2144,260 @@ class IllustrationChapter:
             tx, generation, snapshot, chapter_scope, plan, id_factory=id_factory
         )
         return dispatched
+
+    def _advance_anchored_chapter_rendering(
+        self, tx: UnitOfWork, generation: IllustrationGeneration, revision: IllustrationSettingsRevision,
+        snapshot: IllustrationSourceSnapshot, section_id: str, *, chapter_scope: IllustrationScope,
+        entry: SectionManifestEntry, section: Any, selected: SelectedMoments,
+        entities: Sequence[Mapping[str, Any]], id_factory: Callable[[], str],
+    ) -> bool:
+        """Advance v2 anchored rendering with shortlist fallback and partial-moment degradation."""
+        if not selected.winners:
+            plan = ChapterIllustrationPlan(
+                section_id=section_id, generation_id=generation.id, style=revision.settings.style,
+                moments=(), zero_reason_ru=selected.zero_reason_ru or _DEFAULT_ZERO_UNRESOLVED_RU,
+            )
+            self._accept_chapter_plan(tx, generation, snapshot, chapter_scope, plan, id_factory=id_factory)
+            return False
+
+        policy = revision.settings.policy
+        sizer = self._runtime.sizer_for(revision, LLMCallStage.ILLUSTRATION_CHAPTER)
+        route_id = self._runtime.route_id()
+        by_occurrence: dict[str, list[Mapping[str, Any]]] = {}
+        for entity in entities:
+            for occurrence in entity.get("occurrences", ()):
+                by_occurrence.setdefault(occurrence["occurrence_key"], []).append(entity)
+
+        block_order_by_id = {b.id: idx for idx, b in enumerate(textual_blocks(section))}
+        min_block_gap = 2 if len(entry.block_digests) >= 12 else 0
+        prompt_by_key = {
+            s.scope_key: s
+            for s in tx.illustrations.list_scopes(generation.id, stage=IllustrationScopeStage.PROMPT, section_id=section_id)
+        }
+        all_registry_facts: dict[str, dict[str, Any]] = {}
+        has_call_budget = (generation.calls_reserved + generation.calls_sent) < policy.max_calls_per_generation
+        dispatched = False
+
+        def _prepare_candidate(card: SelectedMomentCard, *, allow_new_dispatch: bool) -> tuple[IllustrationScope | None, str | None]:
+            nonlocal dispatched
+            participants: dict[str, Mapping[str, Any]] = {}
+            for key, name in zip(card.participant_occurrence_keys, card.participant_names, strict=True):
+                owners = by_occurrence.get(key, ())
+                if len(owners) != 1:
+                    return None, IllustrationReasonCode.PARTICIPANT_UNRESOLVED.value
+                participants.setdefault(owners[0]["entity_id"], {**owners[0], "participant_name": name})
+            start_idx = block_order_by_id.get(card.scene_start_block_id) if card.scene_start_block_id else None
+            scene_start_pos = format_position_key(entry.order, start_idx if start_idx is not None else 0, 0)
+            try:
+                char_apps = [
+                    _resolve_anchored_appearance(tx, generation.id, ent, card, scene_start_pos, all_registry_facts)
+                    for ent in participants.values()
+                ]
+            except IllustrationValidationError as err:
+                return None, err.reason_code
+
+            pkey = f"prompt:{section_id}:{card.candidate_id}"
+            existing_p = prompt_by_key.get(pkey)
+            if existing_p is not None and existing_p.state in {
+                IllustrationScopeState.FAILED,
+                IllustrationScopeState.SKIPPED,
+            }:
+                return None, existing_p.reason_code or IllustrationReasonCode.MODEL_OUTPUT_INVALID.value
+            if existing_p is None:
+                draft = _build_prompt_scope_spec(
+                    section_id=section_id, section_order=entry.order, section_title=entry.title,
+                    scope_key=pkey, moment_card=card, characters=char_apps, locations=(),
+                    allowed_fact_ids=list(dict.fromkeys(fid for app in char_apps for fid in app.fact_ids)),
+                    allowed_design_keys=(),
+                    anchor_quotes=[a.quote for a in card.anchors if a.quote and a.quote.strip()][:3],
+                    revision=revision, route_id=route_id,
+                )
+                probe = IllustrationContext.build_for_kind(
+                    kind=LLMResponseKind.ILLUSTRATION_PROMPT, stage=IllustrationScopeStage.PROMPT,
+                    input_payload=draft.summary["request_input"], book_id=snapshot.book_id,
+                    conditions_id=snapshot.conditions_id, policy=policy,
+                )
+                if sizer.measure(probe).size_bytes > policy.initial_target_bytes:
+                    prompt_by_key[pkey] = tx.illustrations.upsert_scopes(
+                        generation.id, [replace(draft, state=IllustrationScopeState.FAILED, reason_code=IllustrationReasonCode.ATOMIC_INPUT_TOO_LARGE.value)]
+                    )[0]
+                    return None, IllustrationReasonCode.ATOMIC_INPUT_TOO_LARGE.value
+                reusable = tx.illustrations.find_reusable_scope(
+                    generation.book_id, stage=IllustrationScopeStage.PROMPT, input_sha256=draft.input_sha256
+                )
+                if reusable is None and not allow_new_dispatch:
+                    return None, IllustrationReasonCode.CALL_LIMIT_EXHAUSTED.value
+                if reusable is not None and reusable.payload is not None and reusable.output_sha256 is not None:
+                    draft = replace(
+                        draft, state=IllustrationScopeState.ACCEPTED, payload=reusable.payload,
+                        output_sha256=reusable.output_sha256,
+                        summary={**draft.summary, "reused_from_scope_id": reusable.id},
+                    )
+                existing_p = tx.illustrations.upsert_scopes(generation.id, [draft])[0]
+                prompt_by_key[pkey] = existing_p
+                if existing_p.state is IllustrationScopeState.PENDING:
+                    dispatch_scope_task(
+                        tx, existing_p, generation_id=generation.id,
+                        task_type=TaskType.PREPARE_CHAPTER_ILLUSTRATIONS, id_factory=id_factory, book_id=generation.book_id,
+                    )
+                    dispatched = True
+            return existing_p, None
+
+        active_entries: list[tuple[SelectedMomentCard, IllustrationScope]] = []
+        active_ids: set[str] = set()
+        rejected_ids: set[str] = set()
+        failure_reasons: list[str] = []
+        slots_needed = 0
+
+        # Pass 1: evaluate winners and any already-dispatched shortlist promotions.
+        for winner in selected.winners:
+            p_scope, err_code = _prepare_candidate(winner, allow_new_dispatch=True)
+            if p_scope is None:
+                rejected_ids.add(winner.candidate_id)
+                failure_reasons.append(err_code or IllustrationReasonCode.APPEARANCE_UNRESOLVED.value)
+                slots_needed += 1
+            else:
+                active_entries.append((winner, p_scope))
+                active_ids.add(winner.candidate_id)
+
+        for runner in selected.shortlist:
+            existing_p = prompt_by_key.get(f"prompt:{section_id}:{runner.candidate_id}")
+            if existing_p is None:
+                continue
+            if existing_p.state is IllustrationScopeState.FAILED:
+                rejected_ids.add(runner.candidate_id)
+                failure_reasons.append(existing_p.reason_code or IllustrationReasonCode.MODEL_OUTPUT_INVALID.value)
+                continue
+            if slots_needed <= 0 or any(
+                moments_conflict_diversity(runner, cur, block_order_by_id=block_order_by_id, min_block_gap=min_block_gap)
+                for cur, _ in active_entries
+            ):
+                continue
+            promoted = replace(runner, reason_ru=runner.significance_ru)
+            p_scope, err_code = _prepare_candidate(promoted, allow_new_dispatch=True)
+            if p_scope is None:
+                rejected_ids.add(runner.candidate_id)
+                failure_reasons.append(err_code or IllustrationReasonCode.APPEARANCE_UNRESOLVED.value)
+            else:
+                active_entries.append((promoted, p_scope))
+                active_ids.add(runner.candidate_id)
+                slots_needed -= 1
+
+        # Pass 2: fill remaining slots from unused shortlist respecting diversity.
+        for runner in selected.shortlist:
+            if slots_needed <= 0:
+                break
+            if runner.candidate_id in active_ids or runner.candidate_id in rejected_ids:
+                continue
+            if any(
+                moments_conflict_diversity(runner, cur, block_order_by_id=block_order_by_id, min_block_gap=min_block_gap)
+                for cur, _ in active_entries
+            ):
+                continue
+            promoted = replace(runner, reason_ru=runner.significance_ru)
+            p_scope, err_code = _prepare_candidate(promoted, allow_new_dispatch=has_call_budget)
+            if p_scope is None:
+                rejected_ids.add(runner.candidate_id)
+                failure_reasons.append(err_code or IllustrationReasonCode.APPEARANCE_UNRESOLVED.value)
+            else:
+                active_entries.append((promoted, p_scope))
+                active_ids.add(runner.candidate_id)
+                slots_needed -= 1
+
+        # Pass 3: fail only on 0 valid moments; wait for pending/running prompts; accept >=1.
+        if not active_entries:
+            fail_code = failure_reasons[0] if failure_reasons else IllustrationReasonCode.APPEARANCE_UNRESOLVED.value
+            if not any(p.state is IllustrationScopeState.FAILED for p in prompt_by_key.values()):
+                tx.illustrations.fail_scope(chapter_scope.id, reason_code=fail_code)
+            finalize_generation_state_in_tx(tx, generation.book_id, generation.id, fallback_reason=fail_code)
+            return False
+
+        if any(p.state is not IllustrationScopeState.ACCEPTED for _, p in active_entries):
+            return dispatched
+
+        active_entries.sort(key=lambda item: (item[0].event_position_key, item[0].candidate_id))
+        validated_moments = [
+            self._build_validated_moment(
+                card=card,
+                prompt_en=str((existing_p.payload or {})["prompt_en"]),
+                final_chars=tuple(
+                    IllustrationAppearance.from_dict(c) for c in existing_p.summary.get("characters", ())
+                ),
+                final_locs=(),
+                snapshot=snapshot,
+                section=section,
+                registry=all_registry_facts,
+                anchored_appearances=True,
+            )
+            for card, existing_p in active_entries
+        ]
+        plan = ChapterIllustrationPlan(
+            section_id=section_id, generation_id=generation.id, style=revision.settings.style,
+            moments=tuple(validated_moments), zero_reason_ru=None,
+        )
+        self._accept_chapter_plan(tx, generation, snapshot, chapter_scope, plan, id_factory=id_factory)
+        return dispatched
+
+    @staticmethod
+    def _build_validated_moment(
+        *,
+        card: SelectedMomentCard,
+        prompt_en: str,
+        final_chars: tuple[IllustrationAppearance, ...],
+        final_locs: tuple[IllustrationAppearance, ...],
+        snapshot: IllustrationSourceSnapshot,
+        section: Any,
+        registry: Mapping[str, Any],
+        anchored_appearances: bool,
+        extra_assumptions: Sequence[str] = (),
+        anchors: tuple[SourceAnchor, ...] | None = None,
+        insert_after: str | None = None,
+    ) -> ValidatedMoment:
+        resolved_anchors = (
+            anchors
+            if anchors is not None
+            else tuple(SourceAnchor(block_id=a.block_id, start=a.start, end=a.end, quote=a.quote) for a in card.anchors)
+        )
+        if insert_after is None:
+            try:
+                insert_after = resolve_insert_after_block_id(
+                    card.insert_after_block_id,
+                    anchors=resolved_anchors,
+                    scene_end_block_id=card.scene_end_block_id,
+                    section=section,
+                )
+            except IllustrationValidationError:
+                insert_after = resolve_insert_after_block_id(
+                    None,
+                    anchors=resolved_anchors,
+                    scene_end_block_id=card.scene_end_block_id,
+                    section=section,
+                )
+        assumptions = filter_non_assumption_placeholders(
+            [*extra_assumptions, *(a for app in (*final_chars, *final_locs) for a in app.assumptions_ru)]
+        )
+        return validate_moment(
+            ValidatedMoment(
+                id=card.candidate_id,
+                scene_id=card.scene_id,
+                title_ru=card.title_ru,
+                reason_ru=card.reason_ru,
+                event_ru=card.event_ru,
+                prompt_en=prompt_en,
+                insert_after_block_id=insert_after,
+                anchors=resolved_anchors,
+                character_descriptions=final_chars,
+                location_descriptions=final_locs,
+                assumptions_ru=assumptions,
+            ),
+            snapshot=snapshot,
+            section=section,
+            scene_start_block_id=card.scene_start_block_id,
+            scene_end_block_id=card.scene_end_block_id,
+            registry=registry,
+            event_position_key=card.event_position_key,
+            anchored_appearances=anchored_appearances,
+        )
 
     def _accept_chapter_plan(
         self,
@@ -2235,6 +2437,13 @@ class IllustrationChapter:
             summary={"moment_count": len(plan.moments)},
             pass_mirror=pass_mirror,
         )
+        pending_children = [
+            s
+            for s in tx.illustrations.list_scopes(generation.id, section_id=plan.section_id)
+            if s.stage is not IllustrationScopeStage.CHAPTER
+            and s.state is IllustrationScopeState.PENDING
+        ]
+        skip_scopes_and_supersede_tasks(tx, generation.book_id, pending_children)
         self._maybe_mark_generation_ready(tx, generation)
         finalize_generation_state_in_tx(tx, generation.book_id, generation.id)
 
@@ -2321,6 +2530,20 @@ class IllustrationChapter:
                 if section_id is None:
                     return
 
+                if first_call:
+                    ch_scopes = tx.illustrations.list_scopes(
+                        gen.id, stage=IllustrationScopeStage.CHAPTER, section_id=section_id
+                    )
+                    if (
+                        scope.state is IllustrationScopeState.SKIPPED
+                        or any(s.state is IllustrationScopeState.ACCEPTED for s in ch_scopes)
+                    ):
+                        if scope.state is IllustrationScopeState.PENDING:
+                            skip_scopes_and_supersede_tasks(tx, book_id, [scope])
+                        self._supersede_task(tx, task.id)
+                        finalize_generation_state_in_tx(tx, book_id, gen.id)
+                        return
+
                 if first_call and scope.state is IllustrationScopeState.PENDING:
                     reusable = tx.illustrations.find_reusable_scope(
                         book_id, stage=scope.stage, input_sha256=scope.input_sha256
@@ -2370,8 +2593,10 @@ class IllustrationChapter:
                         scope.id, attempt_id=None, reason_code=limit_err.reason_code
                     )
                     self._mark_task_failed(tx, task.id, limit_err.reason_code)
-                    self._refresh_generation_state(tx, book_id, gen.id, limit_err.reason_code)
-                    return
+                    notify_after = self._advance_after_prompt_failure(
+                        tx, book_id=book_id, generation_id=gen.id, scope_id=scope.id, reason_code=limit_err.reason_code
+                    )
+                    break
 
                 if gen.state is IllustrationGenerationState.QUEUED:
                     tx.illustrations.update_generation_state(
@@ -2407,13 +2632,11 @@ class IllustrationChapter:
                     self._mark_task_failed(
                         tx, task.id, IllustrationReasonCode.ATOMIC_INPUT_TOO_LARGE.value
                     )
-                    self._refresh_generation_state(
-                        tx,
-                        book_id,
-                        generation_id,
-                        IllustrationReasonCode.ATOMIC_INPUT_TOO_LARGE.value,
+                    notify_after = self._advance_after_prompt_failure(
+                        tx, book_id=book_id, generation_id=generation_id, scope_id=scope.id,
+                        reason_code=IllustrationReasonCode.ATOMIC_INPUT_TOO_LARGE.value,
                     )
-                return
+                break
 
             try:
                 client = self._runtime.client_for(revision, LLMCallStage.ILLUSTRATION_CHAPTER)
@@ -2426,8 +2649,10 @@ class IllustrationChapter:
                         scope.id, attempt_id=None, reason_code=route_err.reason_code
                     )
                     self._mark_task_failed(tx, task.id, route_err.reason_code)
-                    self._refresh_generation_state(tx, book_id, generation_id, route_err.reason_code)
-                return
+                    notify_after = self._advance_after_prompt_failure(
+                        tx, book_id=book_id, generation_id=generation_id, scope_id=scope.id, reason_code=route_err.reason_code
+                    )
+                break
 
             with self._uow.transaction() as tx:
                 head = tx.illustrations.get_head(book_id)
@@ -3001,7 +3226,27 @@ class IllustrationChapter:
                 )
                 return
             self._mark_task_failed(tx, task_id, reason_code)
-            self._refresh_generation_state(tx, book_id, generation_id, reason_code)
+            notify = self._advance_after_prompt_failure(
+                tx, book_id=book_id, generation_id=generation_id, scope_id=scope_id, reason_code=reason_code
+            )
+        if notify and self._notify_work_available is not None:
+            self._notify_work_available()
+
+    def _advance_after_prompt_failure(
+        self, tx: UnitOfWork, *, book_id: str, generation_id: str, scope_id: str, reason_code: str,
+    ) -> bool:
+        return advance_section_after_scope_failure(
+            tx,
+            book_id=book_id,
+            generation_id=generation_id,
+            scope_id=scope_id,
+            stage=IllustrationScopeStage.PROMPT,
+            reason_code=reason_code,
+            source_snapshot_fn=self._source.snapshot,
+            advance_fn=lambda t, g, r, sn, sid: self._advance_chapter_rendering(
+                t, g, r, sn, sid, id_factory=self._id_factory
+            ),
+        )
 
     def _can_continue_activation(
         self,

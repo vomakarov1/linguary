@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -16,7 +16,7 @@ from linguary.domain.errors import DomainError
 ILLUSTRATION_STYLE_MONOCHROME_INK = "monochrome_ink"
 ILLUSTRATION_SUPPORTED_STYLES = frozenset({ILLUSTRATION_STYLE_MONOCHROME_INK})
 LEGACY_ILLUSTRATION_POLICY_VERSION = "illustration-v1"
-ILLUSTRATION_CHARACTER_ANCHORS_POLICY = "illustration-character-anchors-v1"
+ILLUSTRATION_CHARACTER_ANCHORS_POLICY = "illustration-character-anchors-v2"
 ILLUSTRATION_POLICY_VERSION = ILLUSTRATION_CHARACTER_ANCHORS_POLICY
 ILLUSTRATION_MODEL_MAX_LENGTH = 200
 ILLUSTRATION_MIN_PER_CHAPTER = 1
@@ -644,6 +644,30 @@ def executable_scopes(scopes: Sequence[IllustrationScope]) -> list[IllustrationS
     ]
 
 
+def accepted_chapter_section_ids(scopes: Sequence[IllustrationScope]) -> frozenset[str]:
+    """Return section IDs whose virtual CHAPTER scope is already ACCEPTED."""
+    return frozenset(
+        s.section_id
+        for s in scopes
+        if s.stage is IllustrationScopeStage.CHAPTER
+        and s.state is IllustrationScopeState.ACCEPTED
+        and s.section_id is not None
+    )
+
+
+def is_superseded_chapter_failure(
+    scope: IllustrationScope,
+    accepted_sections: AbstractSet[str],
+) -> bool:
+    """Return True if `scope` is a FAILED child scope of an already-ACCEPTED chapter."""
+    return (
+        scope.state is IllustrationScopeState.FAILED
+        and scope.stage is not IllustrationScopeStage.CHAPTER
+        and scope.section_id is not None
+        and scope.section_id in accepted_sections
+    )
+
+
 def derive_chapter_state(
     chapter_state: IllustrationScopeState,
     chapter_reason_code: str | None,
@@ -706,8 +730,10 @@ __all__ = [
     "IllustrationValidationError",
     "RecoveredIllustrationAttempt",
     "RegistryItem",
+    "accepted_chapter_section_ids",
     "derive_chapter_state",
     "executable_scopes",
     "format_position_key",
+    "is_superseded_chapter_failure",
     "normalize_model_name",
 ]
