@@ -1796,11 +1796,30 @@ class IllustrationSelection:
         seen_local_ids: set[str] = set()
 
         occurrences_by_block: dict[str, list[Mapping[str, Any]]] = {}
+        person_entities_by_name: dict[str, list[tuple[Mapping[str, Any], str]]] = {}
         for entity in entities:
             if entity["entity_kind"] == "person":
                 for occ in entity.get("occurrences", ()):
                     if occ["block_id"] in allowed_blocks:
                         occurrences_by_block.setdefault(occ["block_id"], []).append(occ)
+                if entity.get("occurrences"):
+                    alias_positions = entity.get("alias_first_positions")
+                    default_pos = str(entity.get("first_position_key") or "")
+                    seen_norms: set[str] = set()
+                    raw_names = [entity.get("canonical_name", ""), *(entity.get("aliases") or ())]
+                    for raw_name in raw_names:
+                        if not isinstance(raw_name, str):
+                            continue
+                        norm = " ".join(raw_name.strip().casefold().split())
+                        if not norm or norm in seen_norms:
+                            continue
+                        seen_norms.add(norm)
+                        alias_pos = (
+                            str(alias_positions.get(raw_name, default_pos))
+                            if isinstance(alias_positions, Mapping)
+                            else default_pos
+                        )
+                        person_entities_by_name.setdefault(norm, []).append((entity, alias_pos))
 
         for ev in dto.events:
             if ev.event_id in seen_local_ids:
@@ -1888,10 +1907,26 @@ class IllustrationSelection:
                         and format_position_key(section_order, block_order, occ["char_end"]) <= event_pos
                     ]
                     matches = [occ for occ in containing if occ["occurrence_key"] == key] or containing
+                    if not matches:
+                        # Fallback: EXTRACT records only a subset of character mentions; if the
+                        # verbatim quote in this block unambiguously names a single registered
+                        # person entity already introduced at <= event_pos, bind to its canonical
+                        # occurrence so downstream card/anchor grounding remains exact.
+                        norm_quote = " ".join(anchor.quote.strip().casefold().split())
+                        eligible = [
+                            ent
+                            for ent, alias_pos in person_entities_by_name.get(norm_quote, ())
+                            if not alias_pos or alias_pos <= event_pos
+                        ]
+                        if len(eligible) == 1:
+                            matches = [eligible[0]["occurrences"][0]]
                     if len(matches) != 1:
                         return _ValidationOutcome(
                             ok=False, reason_code=IllustrationReasonCode.PARTICIPANT_UNRESOLVED.value,
-                            repair_reason="укажи точное упоминание участника, которое однозначно относится к персонажу",
+                            repair_reason=(
+                                f"укажи точное упоминание участника (не удалось сопоставить «{anchor.quote}»), "
+                                "которое однозначно относится к персонажу"
+                            ),
                         )
                     participant_names.setdefault(matches[0]["occurrence_key"], anchor.quote)
 

@@ -3638,3 +3638,119 @@ async def test_v2_chapter_grounds_participants_and_renders_their_resolved_parts(
     assert [p["source_name"] for p in first_input["participants"].values()] == ["Mara", "Ivo"]
     assert all("Будущий" not in r.input_text and "Future Observatory" not in r.input_text for r in requests)
     assert len(requests) == 8 and all(r.repair_turns for r in requests[1::2])
+
+
+async def test_v2_candidates_resolves_registered_person_by_name_when_block_lacks_extract_occurrence(
+    tmp_path: Path,
+) -> None:
+    """When EXTRACT recorded a person in an earlier block but not in the action block, unambiguous canonical/alias lookup <= event_pos resolves without false PARTICIPANT_UNRESOLVED."""
+    b0_id = "00000000-0000-4000-8000-000000000100"
+    b1_id = "00000000-0000-4000-8000-000000000101"
+    p0 = "Mara greeted Ivo at the tall doorway."
+    p1 = "Mara crossed the room as Ivo lit the lantern."
+
+    mara_occ = {
+        "occurrence_key": canonical_sha((b0_id, 0, 4, "person")),
+        "block_id": b0_id, "char_start": 0, "char_end": 4,
+    }
+    ivo_start = p0.index("Ivo")
+    ivo_occ = {
+        "occurrence_key": canonical_sha((b0_id, ivo_start, ivo_start + 3, "person")),
+        "block_id": b0_id, "char_start": ivo_start, "char_end": ivo_start + 3,
+    }
+    mara_pos = format_position_key(0, 0, 4)
+    ivo_pos = format_position_key(0, 0, ivo_start + 3)
+
+    mara = _entity_item("mara", "Mara")
+    mara_payload = {
+        **mara.raw_payload(), "schema_version": 2, "occurrences": [mara_occ],
+        "mention_count": 1, "first_position_key": mara_pos,
+        "forms": [{"form_key": "human", "family": "human", "age_band": "adult",
+                   "form_class_en": "woman", "known_at_position_key": mara_pos}],
+    }
+    ivo = _entity_item("ivo", "Ivo Blackwood")
+    ivo_payload = {
+        **ivo.raw_payload(), "schema_version": 2, "aliases": ["Ivo"],
+        "alias_first_positions": {"Ivo": ivo_pos, "Ivo Blackwood": ivo_pos},
+        "first_position_key": ivo_pos, "occurrences": [ivo_occ], "mention_count": 1,
+        "forms": [{"form_key": "human", "family": "human", "age_band": "adult",
+                   "form_class_en": "man", "known_at_position_key": ivo_pos}],
+    }
+
+    def card(owner: str, desc: str, cutoff: str) -> RegistryItem:
+        payload = {
+            "schema_version": 2, "entity_id": owner, "form_key": "human",
+            "family": "human", "age_band": "adult",
+            "design_cutoff_position_key": cutoff,
+            "visual_anchor_en": f"{desc}.",
+            "parts": [{"slots": ["silhouette"], "description_en": desc,
+                       "origin": "design_assumption", "fact_ids": [], "assumption_ru": "Допущение"}],
+        }
+        return RegistryItem(
+            generation_id="placeholder", kind=IllustrationRegistryKind.DESIGN,
+            item_key=f"card:{owner}:human", entity_id=owner, position_key=cutoff,
+            is_back_applicable=False, payload_sha256=canonical_sha(payload), payload=payload,
+        )
+
+    def handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            block = data["blocks"][-1]
+            quote = block["text"]
+            ev = IllustrationCandidateEventV2DTO(
+                "ev-1", "Фонарь в комнате", "Мара идёт через комнату, пока Иво зажигает фонарь.",
+                "Выразительный кадр.", "action",
+                TextEvidenceDTO(block["block_id"], quote, "Ivo lit the lantern", 1),
+                (
+                    TextEvidenceDTO(block["block_id"], quote, "Mara", 1),
+                    TextEvidenceDTO(block["block_id"], quote, "Ivo", 1),
+                ),
+                (), block["block_id"],
+            )
+            return parse_payload(
+                req.kind,
+                json.dumps(asdict(IllustrationCandidatesV2Response(
+                    data["scene_id"], (ev,), None, tuple(b["source_unit_id"] for b in data["blocks"]), True,
+                ))),
+                contract_version=req.contract_version,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return parse_payload(
+                req.kind,
+                json.dumps(asdict(IllustrationSelectionResponse(
+                    (cid,), (IllustrationSelectionReasonDTO(cid, "Ключевой кадр"),),
+                ))),
+                contract_version=req.contract_version,
+            )
+        return parse_payload(
+            req.kind,
+            json.dumps(asdict(IllustrationPromptV2Response(
+                "Subject 1 crosses while Subject 2 lights a lantern",
+                "Balanced medium shot", "Quiet room", "Eye-level", "Warm lantern glow",
+            ))),
+            contract_version=req.contract_version,
+        )
+
+    harness = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=[("sec-0", "Chapter 1", 0, [(b0_id, p0), (b1_id, p1)])],
+        registry_items_spec=[
+            replace(mara, payload=mara_payload, payload_sha256=canonical_sha(mara_payload)),
+            replace(ivo, payload=ivo_payload, payload_sha256=canonical_sha(ivo_payload)),
+            card("mara", "Slender silhouette", mara_pos),
+            card("ivo", "Broad silhouette", ivo_pos),
+        ],
+        handler=handler,
+        policy=IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY),
+    )
+    await _drain_chapter_tasks(harness)
+    with harness.uow.read_transaction() as tx:
+        gen = tx.illustrations.get_generation(harness.book_id, harness.generation_id)
+        assert gen is not None and gen.state is IllustrationGenerationState.READY, gen.reason_code
+        plan = tx.illustrations.list_scopes(
+            gen.id, stage=IllustrationScopeStage.CHAPTER, section_id="sec-0"
+        )[0].payload
+    assert plan is not None and len(plan["moments"]) == 1
+    assert "Slender silhouette." in plan["moments"][0]["prompt_en"]
+    assert "Broad silhouette." in plan["moments"][0]["prompt_en"]
