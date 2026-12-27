@@ -33,6 +33,7 @@ class FormEvidence:
     family: FormFamily | None
     age_band: AgeBand | None
     known_at: str
+    form_class_en: str | None = None
 
     def compatible_with(self, other: FormEvidence) -> bool:
         return (
@@ -40,6 +41,25 @@ class FormEvidence:
             and self.form_key == other.form_key
             and (self.age_band is None or other.age_band is None or self.age_band == other.age_band)
         )
+
+
+def format_form_label(
+    family: str | None,
+    form_class_en: str | None = None,
+    age_band: str | None = None,
+) -> str | None:
+    """Build a human-readable form label from family, English form class, and age band."""
+    fam = (family or "").strip()
+    cls = (form_class_en or "").strip()
+    age = (age_band or "").strip()
+    desc = cls or fam
+    if age and desc:
+        desc = f"{desc}, {age}"
+    elif age:
+        desc = age
+    if desc and fam and fam != desc and not desc.startswith(f"{fam},"):
+        desc = f"{fam}: {desc}"
+    return desc or None
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +72,7 @@ class CharacterCard:
 class ResolvedAppearance:
     parts: tuple[VisualPart, ...]
     form_key: str | None = None
+    form_label: str | None = None
 
     @property
     def visual_anchor_en(self) -> str:
@@ -73,18 +94,29 @@ def resolve_character_appearance(
             if previous is not None:
                 if not previous.compatible_with(form):
                     by_position[form.known_at] = None
-                elif previous.age_band is None:
-                    by_position[form.known_at] = form
+                elif previous.age_band is None or (
+                    previous.form_class_en is None and form.form_class_en is not None
+                ):
+                    by_position[form.known_at] = replace(
+                        previous,
+                        age_band=previous.age_band or form.age_band,
+                        form_class_en=previous.form_class_en or form.form_class_en,
+                    )
     positions = sorted(by_position)
     known_ages: dict[str, AgeBand] = {}
+    known_classes: dict[str, str] = {}
     for position in positions:
         form = by_position[position]
         if form is None or form.family is None:
             continue
         if form.age_band is not None:
             known_ages[form.form_key] = form.age_band
-        elif form.form_key in known_ages:
-            by_position[position] = replace(form, age_band=known_ages[form.form_key])
+        if form.form_class_en:
+            known_classes[form.form_key] = form.form_class_en
+        new_age = form.age_band or known_ages.get(form.form_key)
+        new_class = form.form_class_en or known_classes.get(form.form_key)
+        if new_age != form.age_band or new_class != form.form_class_en:
+            by_position[position] = replace(form, age_band=new_age, form_class_en=new_class)
     current = by_position[positions[-1]] if positions else None
     card = next((
         card for card in cards if current is not None and card.form.compatible_with(current)
@@ -115,9 +147,23 @@ def resolve_character_appearance(
             if part.origin == "design_assumption" and not occupied.intersection(part.slots)
         )
     resolved.sort(key=lambda part: min(VISUAL_SLOT_ORDER.index(slot) for slot in part.slots))
-    resolved_form_key = (
-        card.form.form_key
+    chosen_form = (
+        card.form
         if card is not None
-        else (current.form_key if current is not None and current.family is not None else None)
+        else (current if current is not None and current.family is not None else None)
     )
-    return ResolvedAppearance(tuple(resolved), form_key=resolved_form_key)
+    resolved_form_key = chosen_form.form_key if chosen_form is not None else None
+    resolved_form_label = (
+        format_form_label(
+            chosen_form.family,
+            chosen_form.form_class_en or (current.form_class_en if current is not None else None),
+            chosen_form.age_band or (current.age_band if current is not None else None),
+        )
+        if chosen_form is not None
+        else None
+    )
+    return ResolvedAppearance(
+        tuple(resolved),
+        form_key=resolved_form_key,
+        form_label=resolved_form_label,
+    )

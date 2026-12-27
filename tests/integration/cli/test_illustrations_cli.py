@@ -624,7 +624,6 @@ def test_cli_illustrations_v2_cards_provenance_v1_no_backfill_and_settings_prese
         IllustrationPolicy,
         IllustrationScopeSpec,
         IllustrationSettings,
-        format_position_key,
     )
 
     cfg, data_root = _write_config(tmp_path)
@@ -763,12 +762,13 @@ def test_cli_illustrations_v2_cards_provenance_v1_no_backfill_and_settings_prese
         )
     )
     try:
+        from tests.integration.illustration_card_fixtures import seed_v2_mcgonagall_fixture
+
         with app_check.unit_of_work.transaction() as tx:
             assert (
                 tx.illustrations.get_head("book-cli-cards").effective_settings.policy.policy_version
                 == LEGACY_ILLUSTRATION_POLICY_VERSION
             )
-            # Now seed an active v2 generation with two forms (human + cat) and provenance!
             rev_v2 = tx.illustrations.save_settings(
                 "book-cli-cards",
                 expected_revision=2,
@@ -789,165 +789,16 @@ def test_cli_illustrations_v2_cards_provenance_v1_no_backfill_and_settings_prese
                 source_authority={},
                 requested_sections=(sec_id,),
             )
-            ent_payload = {
-                "entity_id": "ent-mcgonagall",
-                "entity_kind": "person",
-                "canonical_name": "Professor McGonagall",
-                "glossary_translation_ru": "Профессор Макгонагалл",
-                "aliases": ["McGonagall"],
-            }
-            fact_payload = {
-                "schema_version": 2,
-                "fact_id": "f-bun",
-                "entity_id": "ent-mcgonagall",
-                "temporal_scope": "permanent",
-                "description_ru": "Тугой пучок волос",
-                "description_en": "dark hair drawn into a tight bun",
-                "slots": ["hair"],
-                "operation": "set",
-                "form_key": "human:adult",
-                "block_id": blk_id,
-                "char_start": 0,
-                "char_end": 13,
-                "quote": "Alice stepped",
-                "position_key": format_position_key(0, 0, 13),
-            }
-            card_human = {
-                "schema_version": 2,
-                "entity_id": "ent-mcgonagall",
-                "form_key": "human:adult",
-                "family": "human",
-                "age_band": "adult",
-                "form_class_en": "human",
-                "design_cutoff_position_key": format_position_key(0, 0, 13),
-                "visual_anchor_en": "dark hair drawn into a tight bun, plain dark wool robe.",
-                "parts": [
-                    {
-                        "slots": ["hair"],
-                        "description_en": "dark hair drawn into a tight bun",
-                        "origin": "source_fact",
-                        "fact_ids": ["f-bun"],
-                        "assumption_ru": None,
-                    },
-                    {
-                        "slots": ["upper", "lower"],
-                        "description_en": "plain dark wool robe",
-                        "origin": "design_assumption",
-                        "fact_ids": [],
-                        "assumption_ru": "Выбрана строгая тёмная мантия по умолчанию",
-                    },
-                ],
-            }
-            tx.illustrations.upsert_registry_items(
-                gen_v2.id,
-                [
-                    RegistryItem(
-                        generation_id=gen_v2.id,
-                        kind=IllustrationRegistryKind.ENTITY,
-                        item_key="ent-mcgonagall",
-                        entity_id="ent-mcgonagall",
-                        position_key=TIMELESS_POSITION_KEY,
-                        is_back_applicable=False,
-                        payload_sha256=canonical_sha(ent_payload),
-                        payload=ent_payload,
-                    ),
-                    RegistryItem(
-                        generation_id=gen_v2.id,
-                        kind=IllustrationRegistryKind.FACT,
-                        item_key="f-bun",
-                        entity_id="ent-mcgonagall",
-                        position_key=format_position_key(0, 0, 13),
-                        is_back_applicable=False,
-                        payload_sha256=canonical_sha(fact_payload),
-                        payload=fact_payload,
-                    ),
-                    RegistryItem(
-                        generation_id=gen_v2.id,
-                        kind=IllustrationRegistryKind.DESIGN,
-                        item_key="card:ent-mcgonagall:human:adult",
-                        entity_id="ent-mcgonagall",
-                        position_key=format_position_key(0, 0, 13),
-                        is_back_applicable=False,
-                        payload_sha256=canonical_sha(card_human),
-                        payload=card_human,
-                    ),
-                ],
-            )
-            (v2_ch,) = tx.illustrations.upsert_scopes(
-                gen_v2.id,
-                [
-                    IllustrationScopeSpec(
-                        stage=IllustrationScopeStage.CHAPTER,
-                        scope_key=sec_id,
-                        section_id=sec_id,
-                        section_order=0,
-                        section_title="Chapter 1",
-                        input_sha256="c" * 64,
-                    )
-                ],
-            )
-            tx.illustrations.accept_scope(
-                v2_ch.id,
-                attempt_id=None,
-                expected_input_sha256=v2_ch.input_sha256,
-                payload={
-                    "schema_version": 1,
-                    "moments": [
-                        {
-                            "id": "m-v2",
-                            "scene_id": "s0",
-                            "title_ru": "Сцена в зале",
-                            "reason_ru": "Ключевой кадр",
-                            "event_ru": "Профессор входит в зал",
-                            "prompt_en": "Prompt text.",
-                            "insert_after_block_id": blk_id,
-                            "anchors": [{"block_id": blk_id, "start": 0, "end": 13, "quote": "Alice stepped"}],
-                            "character_descriptions": [
-                                {
-                                    "entity_id": "ent-mcgonagall",
-                                    "name_ru": "Профессор Макгонагалл",
-                                    "description_ru": "Профессор Макгонагалл",
-                                    "description_en": "dark hair drawn into a tight bun, plain dark wool robe.",
-                                    "fact_ids": ["f-bun"],
-                                    "assumptions_ru": ["Выбрана строгая тёмная мантия по умолчанию"],
-                                    "form_key": "human:adult",
-                                    "visual_anchor_en": "dark hair drawn into a tight bun, plain dark wool robe.",
-                                    "parts": [
-                                        {
-                                            "slots": ["hair"],
-                                            "description_en": "dark hair drawn into a tight bun",
-                                            "origin": "source_fact",
-                                            "fact_ids": ["f-bun"],
-                                            "assumption_ru": None,
-                                            "sources": [
-                                                {
-                                                    "fact_id": "f-bun",
-                                                    "block_id": blk_id,
-                                                    "start": 0,
-                                                    "end": 13,
-                                                    "quote": "Alice stepped",
-                                                    "position_key": format_position_key(0, 0, 13),
-                                                }
-                                            ],
-                                        },
-                                        {
-                                            "slots": ["upper", "lower"],
-                                            "description_en": "plain dark wool robe",
-                                            "origin": "design_assumption",
-                                            "fact_ids": [],
-                                            "assumption_ru": "Выбрана строгая тёмная мантия по умолчанию",
-                                            "sources": [],
-                                        },
-                                    ],
-                                }
-                            ],
-                            "location_descriptions": [],
-                            "assumptions_ru": ["Выбрана строгая тёмная мантия по умолчанию"],
-                        }
-                    ],
-                },
-                output_sha256="d" * 64,
-                summary={"moment_count": 1},
+            bundle = seed_v2_mcgonagall_fixture(
+                tx,
+                generation_id=gen_v2.id,
+                section_id=sec_id,
+                section_title="Chapter 1",
+                block_id=blk_id,
+                quote="Alice stepped",
+                include_cat_card=False,
+                moment_form="human",
+                moment_title_ru="Сцена в зале",
             )
             tx.illustrations.update_generation_state(
                 "book-cli-cards", gen_v2.id, state=IllustrationGenerationState.READY
@@ -959,21 +810,27 @@ def test_cli_illustrations_v2_cards_provenance_v1_no_backfill_and_settings_prese
     rc = main(["--config", str(cfg), "illustrations", "registry", "book-cli-cards", "--kind", "design"])
     assert rc == 0
     reg_text = capsys.readouterr().out
-    assert "[form: human:adult]" in reg_text
-    assert "Anchor: dark hair drawn into a tight bun, plain dark wool robe." in reg_text
+    assert f"[form: {bundle.human_form_label} ({bundle.human_form_key})]" in reg_text
+    assert f"Anchor: {bundle.human_anchor}" in reg_text
     assert "[source_fact] (hair) dark hair drawn into a tight bun" in reg_text
-    assert 'source [f-bun @ book-cli-cards:blk:0:0-13]: "Alice stepped"' in reg_text
-    assert "[design_assumption] (upper+lower) plain dark wool robe — допущение: Выбрана строгая тёмная мантия по умолчанию" in reg_text
+    assert f'source [{bundle.human_fact_id} @ {blk_id}:0-13]: "Alice stepped"' in reg_text
+    assert (
+        "[design_assumption] (upper+lower) plain dark wool robe — "
+        "допущение: Выбрана строгая тёмная мантия по умолчанию"
+    ) in reg_text
 
-    # CLI show text also distinguishes source_fact from design_assumption.
+    # CLI show text also distinguishes source_fact from design_assumption and shows readable form.
     rc = main(["--config", str(cfg), "illustrations", "show", "book-cli-cards", sec_id])
     assert rc == 0
     show_text = capsys.readouterr().out
-    assert "Character: Профессор Макгонагалл [form: human:adult]" in show_text
+    assert (
+        f"Character: Профессор Макгонагалл [form: {bundle.human_form_label} ({bundle.human_form_key})]"
+        in show_text
+    )
     assert "[source_fact] (hair) dark hair drawn into a tight bun" in show_text
     assert "[design_assumption] (upper+lower) plain dark wool robe" in show_text
 
-    # CLI historical v1 registry & show JSON do NOT backfill form_key, visual_anchor_en, or parts.
+    # CLI historical v1 registry & show JSON do NOT backfill form_key, form_label, visual_anchor_en, or parts.
     rc = main(
         [
             "--config",
@@ -989,6 +846,7 @@ def test_cli_illustrations_v2_cards_provenance_v1_no_backfill_and_settings_prese
     assert rc == 0
     v1_reg = json.loads(capsys.readouterr().out)
     assert v1_reg["items"][0]["form_key"] is None
+    assert v1_reg["items"][0]["form_label"] is None
     assert v1_reg["items"][0]["visual_anchor_en"] is None
     assert v1_reg["items"][0]["parts"] == []
 
@@ -1009,5 +867,6 @@ def test_cli_illustrations_v2_cards_provenance_v1_no_backfill_and_settings_prese
     v1_show = json.loads(capsys.readouterr().out)
     v1_char = v1_show["selected_chapter"]["moments"][0]["character_descriptions"][0]
     assert v1_char["form_key"] is None
+    assert v1_char["form_label"] is None
     assert v1_char["visual_anchor_en"] is None
     assert v1_char["parts"] == []

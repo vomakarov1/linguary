@@ -537,22 +537,20 @@ def test_stopped_v1_policy_and_v2_cards_do_not_leak_into_primary_overview_or_exp
 ) -> None:
     from linguary.application.ports.epub import ExportedBook
     from linguary.application.ports.export_validation import ExportValidationReport
-    from linguary.domain.content_plan import canonical_sha
     from linguary.domain.illustrations import (
+        ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
         LEGACY_ILLUSTRATION_POLICY_VERSION,
         IllustrationGenerationState,
         IllustrationPolicy,
         IllustrationReasonCode,
-        IllustrationRegistryKind,
         IllustrationSettings,
-        RegistryItem,
-        format_position_key,
     )
+    from tests.integration.illustration_card_fixtures import seed_v2_mcgonagall_fixture
 
     db = tmp_path / "iso-v2.db"
     apply_migrations(db)
     uow = SqlAlchemyUnitOfWork.for_engine(create_database_engine(db))
-    sec_id, _ = _seed_basic_book(uow, "book-iso-v2")
+    sec_id, blk_id = _seed_basic_book(uow, "book-iso-v2")
 
     with uow.transaction() as tx:
         rev_v1 = tx.illustrations.save_settings(
@@ -580,6 +578,23 @@ def test_stopped_v1_policy_and_v2_cards_do_not_leak_into_primary_overview_or_exp
             state=IllustrationGenerationState.FAILED,
             reason_code=IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value,
         )
+        # Seed real stopped/failed/pending illustration tasks alongside v1 + v2 generations.
+        tx.tasks.add(
+            ProcessingTask(
+                id="t-v1-stopped",
+                book_id="book-iso-v2",
+                task_type=TaskType.PREPARE_ILLUSTRATION_REFERENCE,
+                scope_id="sc-v1-extract",
+                status=TaskStatus.FAILED,
+                attempts=1,
+                last_error=TaskError(
+                    type=ErrorType.PERMANENT,
+                    message=IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value,
+                ),
+                operation_id=f"{gen_v1.id}:a1",
+                policy_version=LEGACY_ILLUSTRATION_POLICY_VERSION,
+            )
+        )
         rev_v2 = tx.illustrations.save_settings(
             "book-iso-v2",
             expected_revision=1,
@@ -598,41 +613,30 @@ def test_stopped_v1_policy_and_v2_cards_do_not_leak_into_primary_overview_or_exp
             source_authority={},
             requested_sections=(sec_id,),
         )
-        card_payload = {
-            "schema_version": 2,
-            "entity_id": "ent-alice",
-            "form_key": "human:adult",
-            "family": "human",
-            "age_band": "adult",
-            "form_class_en": "human",
-            "design_cutoff_position_key": format_position_key(0, 0, 5),
-            "visual_anchor_en": "plain dark coat.",
-            "parts": [
-                {
-                    "slots": ["upper", "lower"],
-                    "description_en": "plain dark coat",
-                    "origin": "design_assumption",
-                    "fact_ids": [],
-                    "assumption_ru": "Пальто по умолчанию",
-                }
-            ],
-        }
-        tx.illustrations.upsert_registry_items(
-            gen_v2.id,
-            [
-                RegistryItem(
-                    generation_id=gen_v2.id,
-                    kind=IllustrationRegistryKind.DESIGN,
-                    item_key="card:ent-alice:human:adult",
-                    entity_id="ent-alice",
-                    position_key=format_position_key(0, 0, 5),
-                    is_back_applicable=False,
-                    payload_sha256=canonical_sha(card_payload),
-                    payload=card_payload,
-                )
-            ],
+        tx.tasks.add(
+            ProcessingTask(
+                id="t-v2-pending",
+                book_id="book-iso-v2",
+                task_type=TaskType.PREPARE_CHAPTER_ILLUSTRATIONS,
+                scope_id="sc-v2-prompt",
+                status=TaskStatus.PENDING,
+                operation_id=f"{gen_v2.id}:a1",
+                policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
+            )
+        )
+        seed_v2_mcgonagall_fixture(
+            tx,
+            generation_id=gen_v2.id,
+            section_id=sec_id,
+            section_title="Chapter 1",
+            block_id=blk_id,
+            quote="Alice stood",
+            include_cat_card=False,
+            include_chapter_scope=False,
         )
 
+    with uow.read_transaction() as tx:
+        assert len(tx.tasks.list_for_book("book-iso-v2")) == 2
     ov = book_overview(uow, "book-iso-v2")
     assert ov.progress.failures == ()
     assert ov.progress.pending_tasks == 0

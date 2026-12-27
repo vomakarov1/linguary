@@ -919,8 +919,12 @@ sup.lg-ref-sep {
   overflow-wrap: anywhere;
 }
 
-.illustration-list .status {
+.illustration-list .status,
+.illustration-moment .status {
   white-space: normal;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
 }
 
 .illustration-moment {

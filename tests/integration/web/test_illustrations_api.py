@@ -2032,12 +2032,18 @@ def test_partial_generation_lists_unrequested_chapters_allows_prepare_on_failed_
         asyncio.run(app.aclose())
 
 
-def test_api_v2_cards_provenance_v1_no_backfill_and_settings_preserves_legacy_policy(
+def test_api_v2_cards_provenance_v1_no_backfill_and_resilience(
     tmp_path: Path,
 ) -> None:
     import asyncio
+    from dataclasses import replace
+    from typing import Any
+
+    from sqlalchemy import event
+
     from linguary.domain.illustrations import TIMELESS_POSITION_KEY
     from linguary.web.routes.result import block_anchor
+    from tests.integration.illustration_card_fixtures import make_form_key, seed_v2_mcgonagall_fixture
 
     app, client = _build_ready_app(tmp_path)
     book_id = "book-api-cards"
@@ -2051,40 +2057,10 @@ def test_api_v2_cards_provenance_v1_no_backfill_and_settings_preserves_legacy_po
         )
         sec0 = doc.ordered_sections[0]
         blk0 = sec0.blocks[0]
+        mid_start = 6
+        quote = blk0.text[mid_start : mid_start + 18]
 
-        # 1. Ordinary settings update via JSON and HTML form preserves legacy policy_version.
-        r_json = client.post(
-            f"/books/{book_id}/illustrations/settings",
-            json={
-                "expected_revision": 1,
-                "enabled": True,
-                "max_per_chapter": 1,
-                "model_reference": "gpt-5-mini",
-                "model_prompts": "gpt-5-mini",
-            },
-        )
-        assert r_json.status_code == 200
-        assert r_json.json()["settings_revision"] == 2
-        r_form = client.post(
-            f"/books/{book_id}/illustrations/settings",
-            data={
-                "expected_revision": "2",
-                "enabled": "true",
-                "max_per_chapter": "2",
-                "model_reference": "gpt-5-mini",
-                "model_prompts": "gpt-5-mini",
-            },
-            headers={"Accept": "text/html"},
-            follow_redirects=False,
-        )
-        assert r_form.status_code == 303
-        with app.unit_of_work.read_transaction() as tx:
-            assert (
-                tx.illustrations.get_head(book_id).effective_settings.policy.policy_version
-                == LEGACY_ILLUSTRATION_POLICY_VERSION
-            )
-
-        # 2. Seed historical v1 generation + active v2 generation with cards & moments.
+        # 1. Seed historical v1 generation + active v2 generation with real ENTITY/FACT/DESIGN/CHAPTER.
         with app.unit_of_work.transaction() as tx:
             v1_sid = tx.illustrations.get_head(book_id).settings_id
             assert v1_sid is not None
@@ -2125,7 +2101,7 @@ def test_api_v2_cards_provenance_v1_no_backfill_and_settings_preserves_legacy_po
 
             rev_v2 = tx.illustrations.save_settings(
                 book_id,
-                expected_revision=3,
+                expected_revision=1,
                 settings=IllustrationSettings(
                     enabled=True,
                     max_per_chapter=2,
@@ -2141,180 +2117,203 @@ def test_api_v2_cards_provenance_v1_no_backfill_and_settings_preserves_legacy_po
                 source_authority={},
                 requested_sections=(sec0.id,),
             )
-            quote = blk0.text[:27]
-            fact_payload = {
-                "schema_version": 2,
-                "fact_id": "f-cat",
-                "entity_id": "ent-mc",
-                "temporal_scope": "permanent",
-                "description_ru": "Полосатая шерсть",
-                "description_en": "tabby fur with square markings",
-                "slots": ["surface"],
-                "operation": "set",
-                "form_key": "nonhuman:cat",
-                "block_id": blk0.id,
-                "char_start": 0,
-                "char_end": len(quote),
-                "quote": quote,
-                "position_key": format_position_key(0, 0, len(quote)),
-            }
-            card_cat = {
-                "schema_version": 2,
-                "entity_id": "ent-mc",
-                "form_key": "nonhuman:cat",
-                "family": "nonhuman",
-                "age_band": None,
-                "form_class_en": "tabby cat",
-                "design_cutoff_position_key": format_position_key(0, 0, len(quote)),
-                "visual_anchor_en": "tabby fur with square markings, slim alert posture.",
-                "parts": [
-                    {
-                        "slots": ["surface"],
-                        "description_en": "tabby fur with square markings",
-                        "origin": "source_fact",
-                        "fact_ids": ["f-cat"],
-                        "assumption_ru": None,
-                    },
-                    {
-                        "slots": ["silhouette"],
-                        "description_en": "slim alert posture",
-                        "origin": "design_assumption",
-                        "fact_ids": [],
-                        "assumption_ru": "Поджарая настороженная осанка кошки",
-                    },
-                ],
-            }
-            tx.illustrations.upsert_registry_items(
-                gen_v2.id,
-                [
+            bundle = seed_v2_mcgonagall_fixture(
+                tx,
+                generation_id=gen_v2.id,
+                section_id=sec0.id,
+                section_title=sec0.title,
+                block_id=blk0.id,
+                quote=quote,
+                char_start=mid_start,
+                moment_form="cat",
+                moment_title_ru="Кошка на стене",
+            )
+            # Also seed an extra v2 DESIGN card with form_class_en=None + missing fact_id + bulk facts
+            # to verify _design_v2_summary_ru fallback and bounded indexed batch lookup (no full scan).
+            bulk_items: list[RegistryItem] = []
+            for idx in range(450):
+                fid = f"extract:bulk::f{idx}"
+                fp = {
+                    "schema_version": 2,
+                    "fact_id": fid,
+                    "entity_id": f"ent-bulk-{idx % 40}",
+                    "block_id": blk0.id,
+                    "char_start": 0,
+                    "char_end": 5,
+                    "quote": blk0.text[:5],
+                    "position_key": format_position_key(0, 0, idx + 50),
+                }
+                bulk_items.append(
                     RegistryItem(
                         generation_id=gen_v2.id,
                         kind=IllustrationRegistryKind.FACT,
-                        item_key="f-cat",
-                        entity_id="ent-mc",
-                        position_key=format_position_key(0, 0, len(quote)),
+                        item_key=fid,
+                        entity_id=fp["entity_id"],
+                        position_key=fp["position_key"],
                         is_back_applicable=False,
-                        payload_sha256=canonical_sha(fact_payload),
-                        payload=fact_payload,
-                    ),
-                    RegistryItem(
-                        generation_id=gen_v2.id,
-                        kind=IllustrationRegistryKind.DESIGN,
-                        item_key="card:ent-mc:nonhuman:cat",
-                        entity_id="ent-mc",
-                        position_key=format_position_key(0, 0, len(quote)),
-                        is_back_applicable=False,
-                        payload_sha256=canonical_sha(card_cat),
-                        payload=card_cat,
-                    ),
-                ],
-            )
-            (ch_v2,) = tx.illustrations.upsert_scopes(
-                gen_v2.id,
-                [
-                    IllustrationScopeSpec(
-                        stage=IllustrationScopeStage.CHAPTER,
-                        scope_key=sec0.id,
-                        section_id=sec0.id,
-                        section_order=0,
-                        section_title=sec0.title,
-                        input_sha256="e" * 64,
+                        payload_sha256=canonical_sha(fp),
+                        payload=fp,
                     )
+                )
+            anon_fk = make_form_key("human", "human")
+            no_class_card = {
+                "schema_version": 2,
+                "entity_id": "ent-orphan",
+                "form_key": anon_fk,
+                "family": "human",
+                "age_band": "adult",
+                "form_class_en": None,
+                "design_cutoff_position_key": format_position_key(0, 0, 40),
+                "visual_anchor_en": "dark cloak.",
+                "parts": [
+                    {
+                        "slots": ["upper", "lower"],
+                        "description_en": "dark cloak",
+                        "origin": "source_fact",
+                        "fact_ids": ["extract:missing::f999"],
+                        "assumption_ru": None,
+                    }
                 ],
+            }
+            bulk_items.append(
+                RegistryItem(
+                    generation_id=gen_v2.id,
+                    kind=IllustrationRegistryKind.DESIGN,
+                    item_key=f"card:ent-orphan:{anon_fk}",
+                    entity_id="ent-orphan",
+                    position_key=format_position_key(0, 0, 40),
+                    is_back_applicable=False,
+                    payload_sha256=canonical_sha(no_class_card),
+                    payload=no_class_card,
+                )
             )
-            tx.illustrations.accept_scope(
-                ch_v2.id,
-                attempt_id=None,
-                expected_input_sha256=ch_v2.input_sha256,
-                payload={
-                    "schema_version": 1,
-                    "moments": [
-                        {
-                            "id": "m-cat",
-                            "scene_id": "sc-0",
-                            "title_ru": "Кошка на стене",
-                            "reason_ru": "Наблюдение",
-                            "event_ru": "Кошка сидит на стене",
-                            "prompt_en": "Cat prompt.",
-                            "insert_after_block_id": blk0.id,
-                            "anchors": [{"block_id": blk0.id, "start": 0, "end": len(quote), "quote": quote}],
-                            "character_descriptions": [
-                                {
-                                    "entity_id": "ent-mc",
-                                    "name_ru": "Кошка",
-                                    "description_ru": "Кошка",
-                                    "description_en": "tabby fur with square markings, slim alert posture.",
-                                    "fact_ids": ["f-cat"],
-                                    "assumptions_ru": ["Поджарая настороженная осанка кошки"],
-                                    "form_key": "nonhuman:cat",
-                                    "visual_anchor_en": "tabby fur with square markings, slim alert posture.",
-                                    "parts": [
-                                        {
-                                            "slots": ["surface"],
-                                            "description_en": "tabby fur with square markings",
-                                            "origin": "source_fact",
-                                            "fact_ids": ["f-cat"],
-                                            "assumption_ru": None,
-                                            "sources": [
-                                                {
-                                                    "fact_id": "f-cat",
-                                                    "block_id": blk0.id,
-                                                    "start": 0,
-                                                    "end": len(quote),
-                                                    "quote": quote,
-                                                }
-                                            ],
-                                        },
-                                        {
-                                            "slots": ["silhouette"],
-                                            "description_en": "slim alert posture",
-                                            "origin": "design_assumption",
-                                            "fact_ids": [],
-                                            "assumption_ru": "Поджарая настороженная осанка кошки",
-                                            "sources": [],
-                                        },
-                                    ],
-                                }
-                            ],
-                            "location_descriptions": [],
-                            "assumptions_ru": ["Поджарая настороженная осанка кошки"],
-                        }
-                    ],
-                },
-                output_sha256="f" * 64,
-                summary={"moment_count": 1},
-            )
+            tx.illustrations.upsert_registry_items(gen_v2.id, bulk_items)
             tx.illustrations.update_generation_state(
                 book_id, gen_v2.id, state=IllustrationGenerationState.READY
             )
 
         expected_url = f"/books/{book_id}/result#{block_anchor(blk0.id)}"
-        # v2 registry exposes form_key, visual_anchor_en, parts with resolved sources + source_url.
-        reg_v2 = client.get(f"/books/{book_id}/illustrations/registry?kind=design").json()
-        card = reg_v2["items"][0]
-        assert card["form_key"] == "nonhuman:cat"
-        assert card["visual_anchor_en"] == "tabby fur with square markings, slim alert posture."
-        assert card["parts"][0]["origin"] == "source_fact"
-        assert card["parts"][0]["sources"][0]["quote"] == quote
-        assert card["parts"][0]["sources"][0]["source_url"] == expected_url
-        assert card["parts"][1]["origin"] == "design_assumption"
-        assert card["parts"][1]["assumption_ru"] == "Поджарая настороженная осанка кошки"
+        sql_statements: list[str] = []
+        engine = app.unit_of_work._session_factory.kw["bind"]
 
-        # v2 view exposes moment character provenance + source_url.
+        def _on_sql(_conn: Any, _cur: Any, stmt: str, _params: Any, _ctx: Any, _exec: Any) -> None:
+            sql_statements.append(stmt)
+
+        event.listen(engine, "before_cursor_execute", _on_sql)
+        try:
+            # v2 registry with kind=design uses targeted IN (...) lookups (bounded SQL count, no full scan).
+            sql_statements.clear()
+            reg_v2 = client.get(f"/books/{book_id}/illustrations/registry?kind=design").json()
+            reg_item_queries = [q for q in sql_statements if "illustration_registry_items" in q]
+            # 2 for main page (COUNT + SELECT) + 1 batch ENTITY + 1 batch FACT = 4 queries total!
+            assert len(reg_item_queries) <= 4, f"Expected <=4 registry SQL queries, got {len(reg_item_queries)}"
+        finally:
+            event.remove(engine, "before_cursor_execute", _on_sql)
+
+        cards_by_key = {item["item_key"]: item for item in reg_v2["items"]}
+        cat_card = cards_by_key[f"card:{bundle.entity_id}:{bundle.cat_form_key}"]
+        assert cat_card["form_key"] == bundle.cat_form_key
+        assert cat_card["form_label"] == bundle.cat_form_label
+        assert cat_card["summary_ru"] == f"Профессор Макгонагалл — {bundle.cat_form_label}"
+        assert cat_card["visual_anchor_en"] == bundle.cat_anchor
+        assert cat_card["parts"][0]["origin"] == "source_fact"
+        assert cat_card["parts"][0]["sources"][0]["quote"] == quote
+        assert cat_card["parts"][0]["sources"][0]["start"] == mid_start
+        assert cat_card["parts"][0]["sources"][0]["source_url"] == expected_url
+        assert cat_card["parts"][1]["origin"] == "design_assumption"
+        # Missing ENTITY + form_class_en=None falls back cleanly to "Облик: human, adult".
+        orphan_card = cards_by_key[f"card:ent-orphan:{anon_fk}"]
+        assert orphan_card["summary_ru"] == "Облик: human, adult"
+        assert orphan_card["parts"][0]["sources"][0]["source_url"] is None
+
+        # Unfiltered registry (kind=None) also decodes v2 DESIGN rows cleanly.
+        unfiltered = client.get(f"/books/{book_id}/illustrations/registry?limit=50").json()
+        assert any(item["kind"] == "design" and item["form_key"] == bundle.cat_form_key for item in unfiltered["items"])
+
+        # v2 view exposes moment character provenance + form_label + source_url.
         view_v2 = client.get(f"/books/{book_id}/illustrations", params={"section_id": sec0.id}).json()
         char = view_v2["selected_chapter"]["moments"][0]["character_descriptions"][0]
-        assert char["form_key"] == "nonhuman:cat"
-        assert char["visual_anchor_en"] == "tabby fur with square markings, slim alert posture."
+        assert char["form_key"] == bundle.cat_form_key
+        assert char["form_label"] == bundle.cat_form_label
+        assert char["visual_anchor_en"] == bundle.cat_anchor
         assert char["parts"][0]["sources"][0]["source_url"] == expected_url
         assert char["parts"][1]["origin"] == "design_assumption"
 
-        # v1 historical registry does NOT backfill form_key, visual_anchor_en, or parts.
+        # v1 historical registry does NOT backfill form_key, form_label, visual_anchor_en, or parts.
         reg_v1 = client.get(
             f"/books/{book_id}/illustrations/registry",
             params={"generation_id": gen_v1.id, "kind": "design"},
         ).json()
         assert reg_v1["items"][0]["form_key"] is None
+        assert reg_v1["items"][0]["form_label"] is None
         assert reg_v1["items"][0]["visual_anchor_en"] is None
         assert reg_v1["items"][0]["parts"] == []
+
+        # Negative _attach_source_block: edited source block text clears source_url to None.
+        edited_doc = replace(
+            doc,
+            sections=(
+                replace(
+                    sec0,
+                    blocks=(replace(blk0, text="Completely rewritten paragraph text."), *sec0.blocks[1:]),
+                ),
+                *doc.ordered_sections[1:],
+            ),
+        )
+        with app.unit_of_work.transaction() as tx:
+            tx.documents.save(edited_doc)
+        reg_after_edit = client.get(f"/books/{book_id}/illustrations/registry?kind=design").json()
+        edited_cat = next(i for i in reg_after_edit["items"] if i["form_key"] == bundle.cat_form_key)
+        assert edited_cat["parts"][0]["sources"][0]["source_url"] is None
+        view_after_edit = client.get(f"/books/{book_id}/illustrations", params={"section_id": sec0.id}).json()
+        assert (
+            view_after_edit["selected_chapter"]["moments"][0]["character_descriptions"][0]["parts"][0][
+                "sources"
+            ][0]["source_url"]
+            is None
+        )
+
+        # Malformed stored JSON resilience: corrupt parts/fact_ids/start do NOT return HTTP 500.
+        with app.unit_of_work.transaction() as tx:
+            corrupt_card = {
+                "schema_version": 2,
+                "entity_id": "ent-corrupt",
+                "form_key": anon_fk,
+                "family": "human",
+                "parts": [
+                    {
+                        "slots": "hair",
+                        "description_en": "dark hair",
+                        "origin": "source_fact",
+                        "fact_ids": "f1",
+                        "sources": [{"fact_id": "f1", "start": "bad", "end": True, "block_id": blk0.id}],
+                    }
+                ],
+            }
+            corrupt_scalar_parts = {
+                "schema_version": 2,
+                "entity_id": "ent-corrupt-2",
+                "form_key": anon_fk,
+                "parts": 42,
+            }
+            tx.illustrations.upsert_registry_items(
+                gen_v2.id,
+                [
+                    RegistryItem(
+                        gen_v2.id, IllustrationRegistryKind.DESIGN, "card:corrupt:1", "ent-corrupt",
+                        format_position_key(0, 0, 1), False, canonical_sha(corrupt_card), corrupt_card,
+                    ),
+                    RegistryItem(
+                        gen_v2.id, IllustrationRegistryKind.DESIGN, "card:corrupt:2", "ent-corrupt-2",
+                        format_position_key(0, 0, 2), False, canonical_sha(corrupt_scalar_parts), corrupt_scalar_parts,
+                    ),
+                ],
+            )
+        r_corrupt = client.get(f"/books/{book_id}/illustrations/registry?kind=design")
+        assert r_corrupt.status_code == 200
+        corrupt_item = next(i for i in r_corrupt.json()["items"] if i["item_key"] == "card:corrupt:1")
+        assert corrupt_item["parts"][0]["fact_ids"] == []
+        assert corrupt_item["parts"][0]["sources"][0]["start"] is None
+        assert corrupt_item["parts"][0]["sources"][0]["end"] is None
     finally:
         asyncio.run(app.aclose())

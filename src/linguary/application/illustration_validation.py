@@ -265,6 +265,26 @@ def _appearance_reflected_in_prompt(desc_clean: str, prompt_lower: str) -> bool:
     return all(_clause_covered_in_text(clause, prompt_lower) for clause in clauses)
 
 
+def _as_sequence(raw: Any) -> tuple[Any, ...]:
+    return tuple(raw) if isinstance(raw, (list, tuple)) else ()
+
+
+def _safe_optional_int(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        try:
+            return int(stripped)
+        except ValueError:
+            return None
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class IllustrationVisualPartSource:
     """Textual fact provenance backing a visual part."""
@@ -290,14 +310,18 @@ class IllustrationVisualPartSource:
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> IllustrationVisualPartSource:
         raw_block, raw_pos = raw.get("block_id"), raw.get("position_key")
-        raw_start = raw.get("start") if raw.get("start") is not None else raw.get("char_start")
-        raw_end = raw.get("end") if raw.get("end") is not None else raw.get("char_end")
+        start = _safe_optional_int(raw.get("start"))
+        if start is None:
+            start = _safe_optional_int(raw.get("char_start"))
+        end = _safe_optional_int(raw.get("end"))
+        if end is None:
+            end = _safe_optional_int(raw.get("char_end"))
         raw_quote = raw.get("quote")
         return cls(
             fact_id=str(raw["fact_id"]),
             block_id=str(raw_block).strip() or None if raw_block is not None else None,
-            start=int(raw_start) if raw_start is not None else None,
-            end=int(raw_end) if raw_end is not None else None,
+            start=start,
+            end=end,
             quote=str(raw_quote) if raw_quote is not None else None,
             position_key=str(raw_pos).strip() or None if raw_pos is not None else None,
         )
@@ -331,14 +355,14 @@ class IllustrationAppearancePart:
             str(raw_assumption).strip() or None if raw_assumption is not None else None
         )
         return cls(
-            slots=tuple(str(slot) for slot in (raw.get("slots") or ())),
+            slots=tuple(str(slot) for slot in _as_sequence(raw.get("slots"))),
             description_en=str(raw.get("description_en", "")),
-            origin=str(raw.get("origin", "")),
-            fact_ids=tuple(str(fid) for fid in (raw.get("fact_ids") or ())),
+            origin=str(raw.get("origin") or "").strip(),
+            fact_ids=tuple(str(fid) for fid in _as_sequence(raw.get("fact_ids"))),
             assumption_ru=assumption_ru,
             sources=tuple(
                 IllustrationVisualPartSource.from_dict(src)
-                for src in (raw.get("sources") or ())
+                for src in _as_sequence(raw.get("sources"))
                 if isinstance(src, Mapping) and src.get("fact_id") is not None
             ),
         )
@@ -356,6 +380,7 @@ class IllustrationAppearance:
     assumptions_ru: tuple[str, ...] = ()
     name_en: str | None = None
     form_key: str | None = None
+    form_label: str | None = None
     visual_anchor_en: str | None = None
     parts: tuple[IllustrationAppearancePart, ...] = ()
 
@@ -372,6 +397,8 @@ class IllustrationAppearance:
             payload["name_en"] = self.name_en
         if self.form_key is not None:
             payload["form_key"] = self.form_key
+        if self.form_label is not None:
+            payload["form_label"] = self.form_label
         if self.visual_anchor_en is not None:
             payload["visual_anchor_en"] = self.visual_anchor_en
         if self.parts:
@@ -384,11 +411,13 @@ class IllustrationAppearance:
         name_en = str(raw_name_en).strip() or None if raw_name_en is not None else None
         raw_form_key = raw.get("form_key")
         form_key = str(raw_form_key).strip() or None if raw_form_key is not None else None
+        raw_form_label = raw.get("form_label")
+        form_label = str(raw_form_label).strip() or None if raw_form_label is not None else None
         raw_anchor = raw.get("visual_anchor_en")
         visual_anchor_en = str(raw_anchor).strip() or None if raw_anchor is not None else None
         parts = tuple(
             IllustrationAppearancePart.from_dict(part)
-            for part in (raw.get("parts") or ())
+            for part in _as_sequence(raw.get("parts"))
             if isinstance(part, Mapping)
         )
         return cls(
@@ -396,10 +425,11 @@ class IllustrationAppearance:
             name_ru=str(raw["name_ru"]),
             description_ru=str(raw["description_ru"]),
             description_en=str(raw["description_en"]),
-            fact_ids=tuple(str(fid) for fid in (raw.get("fact_ids") or ())),
-            assumptions_ru=tuple(str(a) for a in (raw.get("assumptions_ru") or ())),
+            fact_ids=tuple(str(fid) for fid in _as_sequence(raw.get("fact_ids"))),
+            assumptions_ru=tuple(str(a) for a in _as_sequence(raw.get("assumptions_ru"))),
             name_en=name_en,
             form_key=form_key,
+            form_label=form_label,
             visual_anchor_en=visual_anchor_en,
             parts=parts,
         )

@@ -47,20 +47,22 @@ def test_new_age_or_ambiguous_form_does_not_inherit_the_earlier_card() -> None:
 
 
 def test_nonhuman_cat_form_uses_only_cat_card_and_reports_cat_form_key() -> None:
-    cat = FormEvidence("nonhuman:cat", "nonhuman", None, "01")
-    human = FormEvidence("human:adult", "human", "adult", "02")
+    cat = FormEvidence("d636907b71cd0248", "nonhuman", None, "01", form_class_en="tabby cat")
+    human = FormEvidence("8692ca455d3bcfaf", "human", "adult", "02", form_class_en="woman")
     cat_part = VisualPart(("surface",), "Tabby fur with square markings", "source_fact", ("f-cat",))
     human_part = VisualPart(("hair",), "Tight dark bun", "source_fact", ("f-bun",))
     human_robe = VisualPart(("upper", "lower"), "Plain dark robe", "design_assumption", (), "Тёмная мантия")
     cat_card = CharacterCard(cat, (cat_part,))
     human_card = CharacterCard(human, (human_part, human_robe))
-    facts = [("01", "nonhuman:cat", cat_part), ("02", "human:adult", human_part)]
+    facts = [("01", cat.form_key, cat_part), ("02", human.form_key, human_part)]
 
     as_cat = resolve_character_appearance((cat, human), (cat_card, human_card), facts, event_position="01")
     as_human = resolve_character_appearance((cat, human), (cat_card, human_card), facts, event_position="02")
 
-    assert as_cat.form_key == "nonhuman:cat"
+    assert as_cat.form_key == cat.form_key
+    assert as_cat.form_label == "nonhuman: tabby cat"
     assert as_cat.parts == (cat_part,)
     assert "bun" not in as_cat.visual_anchor_en and "robe" not in as_cat.visual_anchor_en
-    assert as_human.form_key == "human:adult"
+    assert as_human.form_key == human.form_key
+    assert as_human.form_label == "human: woman, adult"
     assert as_human.parts == (human_part, human_robe)

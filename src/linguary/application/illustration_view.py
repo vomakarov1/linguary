@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from linguary.application.context_builder import textual_blocks
 from linguary.application.illustration_validation import (
@@ -21,6 +21,7 @@ from linguary.domain import (
     TaskStatus,
     TaskType,
 )
+from linguary.domain.illustration_appearance import format_form_label
 from linguary.domain.illustrations import (
     DEFAULT_ILLUSTRATION_POLICY,
     ILLUSTRATION_POLICY_VERSION,
@@ -150,6 +151,7 @@ class IllustrationAppearanceView:
     fact_ids: tuple[str, ...]
     assumptions_ru: tuple[str, ...]
     form_key: str | None = None
+    form_label: str | None = None
     visual_anchor_en: str | None = None
     parts: tuple[IllustrationAppearancePart, ...] = ()
 
@@ -238,6 +240,7 @@ class IllustrationRegistryItemView:
     summary_ru: str
     details: Mapping[str, Any]
     form_key: str | None = None
+    form_label: str | None = None
     visual_anchor_en: str | None = None
     parts: tuple[IllustrationAppearancePart, ...] = ()
 
@@ -588,7 +591,7 @@ def _decode_visual_parts(
             raw_sources = parsed.sources
         elif facts_by_id is not None and parsed.fact_ids:
             raw_sources = tuple(
-                IllustrationVisualPartSource.from_dict({"fact_id": fid, **fact})
+                IllustrationVisualPartSource.from_dict({**fact, "fact_id": fid})
                 if (fact := facts_by_id.get(fid)) is not None
                 else IllustrationVisualPartSource(fact_id=fid)
                 for fid in parsed.fact_ids
@@ -620,6 +623,7 @@ def _decode_appearance(
         fact_ids=parsed.fact_ids,
         assumptions_ru=parsed.assumptions_ru,
         form_key=parsed.form_key,
+        form_label=parsed.form_label,
         visual_anchor_en=parsed.visual_anchor_en,
         parts=parts,
     )
@@ -738,22 +742,36 @@ def _entity_display_name(payload: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _entity_form_class_by_key(payload: Mapping[str, Any]) -> dict[str, str]:
+    raw_forms = payload.get("forms")
+    if not isinstance(raw_forms, (list, tuple)):
+        return {}
+    result: dict[str, str] = {}
+    for form in raw_forms:
+        if not isinstance(form, Mapping):
+            continue
+        fk = form.get("form_key")
+        fc = form.get("form_class_en")
+        if isinstance(fk, str) and fk.strip() and isinstance(fc, str) and fc.strip():
+            result.setdefault(fk.strip(), fc.strip())
+    return result
+
+
 def _design_v2_summary_ru(
     item: RegistryItem,
     entity_name: str | None,
     form_key: str | None,
+    form_label: str | None = None,
 ) -> str:
-    family = str(item.payload.get("family") or "").strip()
-    form_class = str(item.payload.get("form_class_en") or "").strip()
-    age_band = str(item.payload.get("age_band") or "").strip()
-    form_desc = form_class or family
-    if age_band and form_desc:
-        form_desc = f"{form_desc}, {age_band}"
-    elif age_band:
-        form_desc = age_band
-    if form_desc and family and family != form_desc and not form_desc.startswith(f"{family},"):
-        form_desc = f"{family}: {form_desc}"
-    label = form_desc or form_key
+    label = (
+        form_label
+        or format_form_label(
+            str(item.payload.get("family") or ""),
+            str(item.payload.get("form_class_en") or ""),
+            str(item.payload.get("age_band") or ""),
+        )
+        or form_key
+    )
     if entity_name and label:
         return f"{entity_name} — {label}"
     if entity_name:
@@ -771,6 +789,7 @@ def _load_registry_lookup(
     needed_keys: set[str],
     existing_rows: tuple[RegistryItem, ...],
     key_fn: Callable[[RegistryItem], str],
+    lookup_by: Literal["item_key", "entity_id"] = "item_key",
     entity_id: str | None = None,
 ) -> dict[str, Mapping[str, Any]]:
     found: dict[str, Mapping[str, Any]] = {
@@ -778,7 +797,29 @@ def _load_registry_lookup(
         for row in existing_rows
         if row.kind is kind and key_fn(row) in needed_keys
     }
-    if not needed_keys or needed_keys <= found.keys():
+    missing = needed_keys - found.keys()
+    if not missing:
+        return found
+    batch_fn = getattr(tx.illustrations, "list_registry_items_by_keys", None)
+    if callable(batch_fn):
+        if lookup_by == "entity_id":
+            fetched = batch_fn(
+                generation_id,
+                kind=kind,
+                entity_ids=tuple(missing),
+                entity_id=entity_id,
+            )
+        else:
+            fetched = batch_fn(
+                generation_id,
+                kind=kind,
+                item_keys=tuple(missing),
+                entity_id=entity_id,
+            )
+        for row in fetched:
+            k = key_fn(row)
+            if k in missing:
+                found[k] = row.payload
         return found
     scan_offset = 0
     while True:
@@ -797,6 +838,19 @@ def _load_registry_lookup(
         if not page or scan_offset >= scan_total or needed_keys <= found.keys():
             break
     return found
+
+
+def _load_block_texts(
+    tx: UnitOfWork,
+    book_id: str,
+    block_ids: set[str],
+) -> dict[str, str]:
+    if not block_ids:
+        return {}
+    targeted = getattr(tx.documents, "get_block_texts", None)
+    if callable(targeted):
+        return dict(targeted(book_id, tuple(block_ids)))
+    return _block_map(tx.documents.get(book_id))
 
 
 def build_illustration_view(
@@ -1341,15 +1395,30 @@ def build_illustration_registry_view(
         blocks_by_id: dict[str, str] = {}
         facts_by_id: dict[str, Mapping[str, Any]] = {}
         entity_names_by_id: dict[str, str] = {}
+        entity_form_classes: dict[tuple[str, str], str] = {}
         if v2_design_rows:
             needed_entity_ids = {row.entity_id for row in v2_design_rows}
-            needed_fact_ids = {
-                str(fid)
-                for row in v2_design_rows
-                for part in (row.payload.get("parts") or ())
-                if isinstance(part, Mapping)
-                for fid in (part.get("fact_ids") or ())
-            }
+            needed_fact_ids: set[str] = set()
+            needed_block_ids: set[str] = set()
+            for row in v2_design_rows:
+                raw_parts = row.payload.get("parts")
+                if not isinstance(raw_parts, (list, tuple)):
+                    continue
+                for part in raw_parts:
+                    if not isinstance(part, Mapping):
+                        continue
+                    raw_fids = part.get("fact_ids")
+                    if isinstance(raw_fids, (list, tuple)):
+                        for fid in raw_fids:
+                            if fid is not None:
+                                needed_fact_ids.add(str(fid))
+                    raw_sources = part.get("sources")
+                    if isinstance(raw_sources, (list, tuple)):
+                        for src in raw_sources:
+                            if isinstance(src, Mapping):
+                                raw_bid = src.get("block_id")
+                                if raw_bid is not None and str(raw_bid).strip():
+                                    needed_block_ids.add(str(raw_bid).strip())
             entity_payloads = _load_registry_lookup(
                 tx,
                 target_generation.id,
@@ -1357,13 +1426,15 @@ def build_illustration_registry_view(
                 needed_keys=needed_entity_ids,
                 existing_rows=rows,
                 key_fn=lambda r: r.entity_id,
+                lookup_by="entity_id",
                 entity_id=entity_id,
             )
             for eid, ent_payload in entity_payloads.items():
                 if (name := _entity_display_name(ent_payload)) is not None:
                     entity_names_by_id[eid] = name
+                for fk, fc in _entity_form_class_by_key(ent_payload).items():
+                    entity_form_classes[(eid, fk)] = fc
             if needed_fact_ids:
-                blocks_by_id = _block_map(tx.documents.get(book_id))
                 facts_by_id = _load_registry_lookup(
                     tx,
                     target_generation.id,
@@ -1371,14 +1442,29 @@ def build_illustration_registry_view(
                     needed_keys=needed_fact_ids,
                     existing_rows=rows,
                     key_fn=lambda r: r.item_key,
+                    lookup_by="item_key",
                     entity_id=entity_id,
                 )
+                for fact_payload in facts_by_id.values():
+                    raw_bid = fact_payload.get("block_id")
+                    if raw_bid is not None and str(raw_bid).strip():
+                        needed_block_ids.add(str(raw_bid).strip())
+            if needed_block_ids:
+                blocks_by_id = _load_block_texts(tx, book_id, needed_block_ids)
 
         items_list: list[IllustrationRegistryItemView] = []
         for row in rows:
             if row.kind is IllustrationRegistryKind.DESIGN and row.payload.get("schema_version") == 2:
                 raw_form = row.payload.get("form_key")
                 form_key = str(raw_form).strip() or None if raw_form is not None else None
+                form_class_en = str(row.payload.get("form_class_en") or "").strip() or (
+                    entity_form_classes.get((row.entity_id, form_key)) if form_key else None
+                )
+                form_label = format_form_label(
+                    str(row.payload.get("family") or ""),
+                    form_class_en,
+                    str(row.payload.get("age_band") or ""),
+                )
                 raw_anchor = row.payload.get("visual_anchor_en")
                 visual_anchor_en = (
                     str(raw_anchor).strip() or None if raw_anchor is not None else None
@@ -1387,10 +1473,11 @@ def build_illustration_registry_view(
                     row.payload.get("parts"), blocks_by_id, facts_by_id=facts_by_id
                 )
                 summary_ru = _design_v2_summary_ru(
-                    row, entity_names_by_id.get(row.entity_id), form_key
+                    row, entity_names_by_id.get(row.entity_id), form_key, form_label
                 )
             else:
                 form_key = None
+                form_label = None
                 visual_anchor_en = None
                 parts = ()
                 summary_ru = _registry_summary_ru(row)
@@ -1403,6 +1490,7 @@ def build_illustration_registry_view(
                     summary_ru=summary_ru,
                     details=_sanitize_details(row.payload),
                     form_key=form_key,
+                    form_label=form_label,
                     visual_anchor_en=visual_anchor_en,
                     parts=parts,
                 )

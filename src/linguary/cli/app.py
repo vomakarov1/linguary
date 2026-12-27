@@ -1365,9 +1365,21 @@ def _diagnostics(args: argparse.Namespace) -> int:
         asyncio.run(application.aclose())
 
 
+def _format_form_suffix(form_key: str | None, form_label: str | None) -> str:
+    if not form_key:
+        return ""
+    if form_label and form_label != form_key:
+        return f" [form: {form_label} ({form_key})]"
+    return f" [form: {form_key}]"
+
+
 def _print_visual_parts(parts: Sequence[Any], *, indent: str) -> None:
     for part in parts:
-        origin_label = "source_fact" if part.origin == "source_fact" else "design_assumption"
+        origin_label = (
+            part.origin
+            if part.origin in {"source_fact", "design_assumption"}
+            else (part.origin or "unknown")
+        )
         slots = "+".join(part.slots)
         line = f"{indent}* [{origin_label}] ({slots}) {part.description_en}"
         if part.origin == "design_assumption" and part.assumption_ru:
@@ -1408,7 +1420,7 @@ def _print_illustration_view(view: Any, *, as_json: bool) -> None:
             print(f"- {moment.title_ru}: {moment.prompt_en}")
             for char in moment.character_descriptions:
                 if char.form_key or char.visual_anchor_en or char.parts:
-                    form_suffix = f" [form: {char.form_key}]" if char.form_key else ""
+                    form_suffix = _format_form_suffix(char.form_key, char.form_label)
                     anchor = char.visual_anchor_en or char.description_en
                     print(f"  Character: {char.name_ru}{form_suffix} — {anchor}")
                     _print_visual_parts(char.parts, indent="    ")
@@ -1581,7 +1593,7 @@ def _illustrations_registry(args: argparse.Namespace) -> int:
                 print(f"Book: {dto.book_id}")
                 print(f"Items: {len(dto.items)}/{dto.pagination.total}")
                 for item in dto.items:
-                    form_suffix = f" [form: {item.form_key}]" if item.form_key else ""
+                    form_suffix = _format_form_suffix(item.form_key, item.form_label)
                     print(f"- [{item.kind}] {item.item_key}{form_suffix}: {item.summary_ru}")
                     if item.visual_anchor_en:
                         print(f"  Anchor: {item.visual_anchor_en}")

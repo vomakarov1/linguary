@@ -553,6 +553,7 @@ class IllustrationAppearanceResponse(BaseModel):
     fact_ids: list[str]
     assumptions_ru: list[str]
     form_key: str | None = None
+    form_label: str | None = None
     visual_anchor_en: str | None = None
     parts: list[IllustrationVisualPartResponse] = Field(default_factory=list)
 
@@ -665,6 +666,7 @@ class IllustrationViewResponse(BaseModel):
                                 fact_ids=list(c.fact_ids),
                                 assumptions_ru=list(c.assumptions_ru),
                                 form_key=c.form_key,
+                                form_label=c.form_label,
                                 visual_anchor_en=c.visual_anchor_en,
                                 parts=_visual_parts_response(view.book_id, c.parts),
                             )
@@ -679,6 +681,7 @@ class IllustrationViewResponse(BaseModel):
                                 fact_ids=list(loc.fact_ids),
                                 assumptions_ru=list(loc.assumptions_ru),
                                 form_key=loc.form_key,
+                                form_label=loc.form_label,
                                 visual_anchor_en=loc.visual_anchor_en,
                                 parts=_visual_parts_response(view.book_id, loc.parts),
                             )
@@ -789,6 +792,7 @@ class IllustrationRegistryItemResponse(BaseModel):
     summary_ru: str
     details: dict[str, Any]
     form_key: str | None = None
+    form_label: str | None = None
     visual_anchor_en: str | None = None
     parts: list[IllustrationVisualPartResponse] = Field(default_factory=list)
 
@@ -817,6 +821,7 @@ class IllustrationRegistryResponse(BaseModel):
                     summary_ru=item.summary_ru,
                     details=dict(item.details),
                     form_key=item.form_key,
+                    form_label=item.form_label,
                     visual_anchor_en=item.visual_anchor_en,
                     parts=_visual_parts_response(view.book_id, item.parts),
                 )

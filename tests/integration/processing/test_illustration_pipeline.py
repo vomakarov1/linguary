@@ -595,6 +595,7 @@ def test_cancellation_and_restart_retains_accepted_parts(tmp_path: Path) -> None
 
 def test_v2_character_anchors_end_to_end_forms_override_unresolved_participant_budget_and_export(
     tmp_path: Path,
+    capsys: Any,
 ) -> None:
     from linguary.application.illustration_dto import (
         IllustrationCandidateEventV2DTO,
@@ -605,21 +606,19 @@ def test_v2_character_anchors_end_to_end_forms_override_unresolved_participant_b
         IllustrationSelectionReasonDTO,
         IllustrationVisualPartDTO,
     )
+    from linguary.cli.app import main as cli_main
+    from linguary.composition.illustration_runtime import IllustrationWireSizer
     from linguary.domain.illustrations import IllustrationReasonCode, IllustrationRegistryKind
+    from linguary.web.app import create_app
 
     class _AnchorE2EFakeLLM:
         supports_staged_analysis = True
 
         def __init__(self) -> None:
             self.requests: list[LLMRequest[Any]] = []
-            self.max_input_bytes: int = 0
 
         async def generate(self, request: LLMRequest[Any]) -> LLMResponse[Any]:
             self.requests.append(request)
-            req_bytes = len(request.instructions.encode("utf-8")) + len(
-                request.input_text.encode("utf-8")
-            )
-            self.max_input_bytes = max(self.max_input_bytes, req_bytes)
             usage = TokenUsage(prompt_tokens=30, completion_tokens=30)
 
             if request.kind is LLMResponseKind.CHAPTER_ANALYSIS_NARRATIVE:
@@ -1028,9 +1027,19 @@ def test_v2_character_anchors_end_to_end_forms_override_unresolved_participant_b
         assert gen_id is not None
         asyncio.run(drain_tasks(app))
 
-        # 1. Verify wire request budget G-006 on every sent request.
-        assert fake_llm.requests
-        assert fake_llm.max_input_bytes <= 24576
+        # 1. Verify exact HTTP wire request budget G-006 on every sent illustration request.
+        ill_requests = [
+            req
+            for req in fake_llm.requests
+            if req.stage in {LLMCallStage.ILLUSTRATION_REFERENCE, LLMCallStage.ILLUSTRATION_CHAPTER}
+        ]
+        assert ill_requests
+        wire_sizer = IllustrationWireSizer(
+            settings=app.settings.llm,
+            include_openrouter_provider=False,
+        )
+        max_wire_bytes = max(wire_sizer.measure(req).size_bytes for req in ill_requests)
+        assert max_wire_bytes <= 24576
 
         # 2. Verify registry cards (AC-001, AC-002, AC-007, AC-008/009 provenance).
         reg = app.illustrations.get_registry(
@@ -1041,6 +1050,8 @@ def test_v2_character_anchors_end_to_end_forms_override_unresolved_participant_b
         cat_card = cards_by_family["nonhuman"]
         human_card = cards_by_family["human"]
         assert cat_card.form_key != human_card.form_key
+        assert cat_card.form_label == "nonhuman: tabby cat"
+        assert human_card.form_label is not None and "human" in human_card.form_label
         assert cat_card.visual_anchor_en is not None
         assert human_card.visual_anchor_en is not None
         assert "McGonagall" not in cat_card.visual_anchor_en
@@ -1070,7 +1081,9 @@ def test_v2_character_anchors_end_to_end_forms_override_unresolved_participant_b
         assert "striped tabby coat" in cat_moment.prompt_en
         assert "tight dark bun" not in cat_moment.prompt_en
         assert "plain dark wool robe" not in cat_moment.prompt_en
-        assert cat_moment.character_descriptions[0].form_key == cat_card.form_key
+        cat_char = cat_moment.character_descriptions[0]
+        assert cat_char.form_key == cat_card.form_key
+        assert cat_char.form_label == "nonhuman: tabby cat"
 
         # AC-003 & AC-005: human prompt 1 includes verbatim fact + assumption; prompt 2 repeats unchanged
         # fact verbatim while applicable cloak fact overrides the incompatible robe assumption (AC-004)!
@@ -1079,15 +1092,153 @@ def test_v2_character_anchors_end_to_end_forms_override_unresolved_participant_b
         assert "hair drawn into a tight dark bun" in hum_after.prompt_en
         assert "heavy tartan travelling cloak" in hum_after.prompt_en
         assert "plain dark wool robe" not in hum_after.prompt_en
+        hum_before_char = hum_before.character_descriptions[0]
+        assert hum_before_char.form_label == human_card.form_label
+        assert any(
+            src.source_block_id == f"{book_id}:b1"
+            and src.quote is not None
+            and src.start is not None
+            and src.end is not None
+            for p in hum_before_char.parts
+            for src in p.sources
+        )
         hum_after_char = hum_after.character_descriptions[0]
         assert hum_after_char.form_key == human_card.form_key
+        assert hum_after_char.form_label == human_card.form_label
         assert hum_after_char.visual_anchor_en == hum_after_char.description_en
         assert all(p.origin == "source_fact" and p.sources for p in hum_after_char.parts)
         assert all(p.origin != "design_assumption" for p in hum_after_char.parts)
+        assert any(
+            src.source_block_id == f"{book_id}:b2"
+            and src.quote is not None
+            and "cloak" in src.quote.casefold()
+            for p in hum_after_char.parts
+            for src in p.sources
+        )
 
-        # 4. Verify ordinary book overview & EPUB export remain unaffected by failed ch4 illustration.
+        # 4. Verify real pipeline DB renders cleanly through Web HTTP JSON/HTML and CLI show/registry.
+        web_app = create_app(application=app, run_background_worker=False)
+        with TestClient(web_app, base_url="http://127.0.0.1:8000") as client:
+            html_resp = client.get(
+                f"/books/{book_id}/illustrations?section_id={book_id}-ch2&registry_kind=design",
+                headers={"Accept": "text/html"},
+            )
+            assert html_resp.status_code == 200
+            assert f'data-form-key="{cat_card.form_key}"' in html_resp.text
+            assert f'data-form-key="{human_card.form_key}"' in html_resp.text
+            assert "nonhuman: tabby cat" in html_resp.text
+            assert "Факт из текста" in html_resp.text
+            assert "Художественное допущение" in html_resp.text
+            assert f"/books/{book_id}/result#" in html_resp.text
+
+            api_reg = client.get(f"/books/{book_id}/illustrations/registry?kind=design").json()
+            assert len(api_reg["items"]) == 2
+            assert {item["form_key"] for item in api_reg["items"]} == {
+                cat_card.form_key,
+                human_card.form_key,
+            }
+
+        cfg_path = tmp_path / "cli-e2e.toml"
+        cfg_path.write_text(
+            f'[storage]\ndata_root = "{(tmp_path / "data").as_posix()}"\n'
+            '[llm]\napi_key = "fake-e2e-key"\nmodel = "gpt-5-mini"\n',
+            encoding="utf-8",
+        )
+        assert cli_main(["--config", str(cfg_path), "illustrations", "registry", book_id, "--kind", "design"]) == 0
+        cli_reg_out = capsys.readouterr().out
+        assert f"({cat_card.form_key})" in cli_reg_out
+        assert "nonhuman: tabby cat" in cli_reg_out
+        assert "[source_fact]" in cli_reg_out
+        assert "[design_assumption]" in cli_reg_out
+
+        assert cli_main(["--config", str(cfg_path), "illustrations", "show", book_id, f"{book_id}-ch2"]) == 0
+        cli_show_out = capsys.readouterr().out
+        assert f"({human_card.form_key})" in cli_show_out
+        assert "[source_fact]" in cli_show_out
+        assert "[design_assumption]" in cli_show_out
+
+        # 5. Verify ordinary book overview & EPUB export remain unaffected by failed ch4 illustration.
         ov = book_overview(app.unit_of_work, book_id)
         assert ov.progress.failures == ()
         assert ov.progress.pending_tasks == 0
+
+        class _FakeWriter:
+            def write(self, request: Any) -> Any:
+                Path(request.target_path).write_bytes(b"PK\x03\x04exported")
+                return ExportedBook(path=request.target_path, warnings=())
+
+        class _FakeValidator:
+            def validate(self, _request: Any) -> Any:
+                return ExportValidationReport(available=False, unavailable_reason="stub")
+
+        out_epub = tmp_path / "anchors-export.epub"
+        exported = ExportBook(
+            unit_of_work=app.unit_of_work,
+            writer=_FakeWriter(),  # type: ignore[arg-type]
+            validator=_FakeValidator(),  # type: ignore[arg-type]
+        )(
+            ExportBookCommand(
+                book_id=book_id,
+                target_path=str(out_epub),
+                mode=ExportMode.STRUCTURE_ONLY,
+            )
+        )
+        assert exported.book_id == book_id
+        assert out_epub.exists()
+
+        # 6. Verify stale pre-MR3 (MR 2c) CHAPTER cache lacking `parts` is NOT reused blindly,
+        # while the accepted PROMPT LLM output IS reused (0 extra PROMPT LLM calls).
+        from sqlalchemy import update
+        from linguary.adapters.db.illustration_models import IllustrationScopeRow
+        from linguary.domain.book_conditions import thaw
+
+        with app.unit_of_work.read_transaction() as tx:
+            ch2_scopes = tx.illustrations.list_scopes(
+                gen_id, stage=IllustrationScopeStage.CHAPTER, section_id=f"{book_id}-ch2"
+            )
+            assert len(ch2_scopes) == 1
+            ch2_scope = ch2_scopes[0]
+            assert ch2_scope.payload is not None
+            stripped = thaw(ch2_scope.payload)
+            for moment in stripped["moments"]:
+                for c in moment["character_descriptions"]:
+                    c.pop("parts", None)
+                    c.pop("form_key", None)
+                    c.pop("form_label", None)
+                    c.pop("visual_anchor_en", None)
+        with app.unit_of_work._session_factory() as session:
+            session.execute(
+                update(IllustrationScopeRow)
+                .where(IllustrationScopeRow.id == ch2_scope.id)
+                .values(payload_json=stripped)
+            )
+            session.commit()
+
+        prompt_calls_before = sum(
+            1 for req in fake_llm.requests if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT
+        )
+        prep2 = asyncio.run(
+            app.illustrations.prepare(
+                book_id,
+                expected_revision=1,
+                expected_generation_id=gen_id,
+                section_id=f"{book_id}-ch2",
+                force_new_generation=True,
+            )
+        )
+        assert prep2.active_generation_id not in (None, gen_id)
+        asyncio.run(drain_tasks(app))
+
+        prompt_calls_after = sum(
+            1 for req in fake_llm.requests if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT
+        )
+        assert prompt_calls_after == prompt_calls_before
+        rebuilt_ch2 = app.illustrations.get(book_id, section_id=f"{book_id}-ch2").selected_chapter
+        assert rebuilt_ch2 is not None and rebuilt_ch2.state == "ready"
+        rebuilt_char = rebuilt_ch2.moments[0].character_descriptions[0]
+        assert rebuilt_char.form_key == human_card.form_key
+        assert rebuilt_char.form_label == human_card.form_label
+        assert rebuilt_char.parts
+        assert any(p.origin == "source_fact" and p.sources for p in rebuilt_char.parts)
     finally:
         asyncio.run(app.aclose())
