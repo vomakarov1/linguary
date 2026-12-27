@@ -16,6 +16,7 @@ from decimal import Decimal
 from hashlib import sha256
 from uuid import uuid4
 
+from linguary.adapters.config.settings import proxy_secrets
 from linguary.application.diagnostics import (
     bounded_body,
     diagnostics_for,
@@ -54,6 +55,7 @@ class LoggingLLMClient(LLMClient):
     debug_payloads: bool = False
     pricing: TokenPricing | None = None
     on_logged: LoggedObserver | None = None
+    secrets: tuple[str, ...] = ()
     _observation_failed: bool = field(default=False, init=False, repr=False)
 
     async def generate[PayloadT: LLMPayload](
@@ -210,7 +212,10 @@ class LoggingLLMClient(LLMClient):
             if usage_details:
                 metadata['usage_details'] = usage_details
         if request.repair_instructions:
-            metadata['repair_instructions'] = list(request.repair_instructions)
+            metadata['repair_instructions'] = [
+                bounded_body(instr, max_bytes=policy.max_body_bytes, secrets=secrets)[0]
+                for instr in request.repair_instructions
+            ]
         if self.debug_payloads and policy.bodies_enabled:
             if request.repair_instructions:
                 raw_input = (
@@ -305,30 +310,60 @@ class LoggingLLMClient(LLMClient):
         return (self.clock or _utc_now)()
 
     def _secrets(self) -> tuple[str, ...]:
-        """Collects API key and proxy secrets from wrapped clients for redaction."""
+        """Collects API key and proxy secrets from explicit config and wrapped clients for redaction."""
         collected: list[str] = []
-        seen: set[int] = set()
-        current: object = self.inner
-        for _ in range(8):
-            if current is None or id(current) in seen:
-                break
-            seen.add(id(current))
+        for token in self.secrets:
+            if isinstance(token, str) and token:
+                collected.append(token)
+                stripped = token.strip()
+                if stripped and stripped != token:
+                    collected.append(stripped)
+        seen_ids: set[int] = set()
+        stack: list[object] = [self.inner]
+        while stack and len(seen_ids) < 64:
+            current = stack.pop()
+            if current is None:
+                continue
+            obj_id = id(current)
+            if obj_id in seen_ids:
+                continue
+            seen_ids.add(obj_id)
             if callable(getattr(type(current), "__getattr__", None)):
-                break
+                continue
             proxy_tokens = getattr(current, "_proxy_secrets", None)
-            if isinstance(proxy_tokens, tuple):
+            if isinstance(proxy_tokens, (tuple, list, set, frozenset)):
                 collected.extend(
                     token for token in proxy_tokens if isinstance(token, str) and token
                 )
-            settings = getattr(current, "_settings", None)
-            api_key = getattr(settings, "api_key", None)
-            if isinstance(api_key, str) and api_key.strip():
-                collected.append(api_key)
-                stripped = api_key.strip()
-                if stripped != api_key:
-                    collected.append(stripped)
-            current = getattr(current, "inner", None)
+            collected.extend(settings_secrets(current))
+            for attr in ("inner", "_inner", "_parent", "_settings", "_client", "_default"):
+                child = getattr(current, attr, None)
+                if child is not None and id(child) not in seen_ids:
+                    stack.append(child)
+            for mapping_attr in ("_clients", "_stages"):
+                mapping = getattr(current, mapping_attr, None)
+                if isinstance(mapping, Mapping):
+                    for child in mapping.values():
+                        if child is not None and id(child) not in seen_ids:
+                            stack.append(child)
         return tuple(dict.fromkeys(collected))
+
+
+def settings_secrets(settings: object) -> tuple[str, ...]:
+    """Extracts API key and proxy credential tokens from an LLM settings object."""
+    if settings is None or callable(getattr(type(settings), "__getattr__", None)):
+        return ()
+    collected: list[str] = []
+    api_key = getattr(settings, "api_key", None)
+    if isinstance(api_key, str) and api_key.strip():
+        collected.append(api_key)
+        stripped = api_key.strip()
+        if stripped != api_key:
+            collected.append(stripped)
+    proxy_url = getattr(settings, "proxy_url", None)
+    if isinstance(proxy_url, str) and proxy_url.strip():
+        collected.extend(proxy_secrets(proxy_url))
+    return tuple(dict.fromkeys(collected))
 
 
 def _bound_if_needed(
@@ -370,4 +405,4 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-__all__ = ["LoggingLLMClient"]
+__all__ = ["LoggingLLMClient", "settings_secrets"]

@@ -838,6 +838,19 @@ def test_normalize_display_note_apostrophes_paired_quotes_and_gloss_period() -> 
     assert ru_units[0].notes[1].note.body == ("тестовая помета",)
     assert ru_units[0].notes[2].note.term == "Dursleys’"
 
+    # MAJ-6 regression: single-word quoted speech with punctuation & dialect elisions before possessive s'
+    from linguary.application.layout.units import _normalize_english_apostrophes
+
+    assert _normalize_english_apostrophes("'Hello,' he said.") == "'Hello,' he said."
+    assert (
+        _normalize_english_apostrophes("I saw 'im at the Dursleys' house.")
+        == "I saw ’im at the Dursleys’ house."
+    )
+    assert (
+        _normalize_english_apostrophes("'Cause he went to the Dursleys' house.")
+        == "’Cause he went to the Dursleys’ house."
+    )
+
     # Non-Russian (`en` / `None`) returns notes completely unchanged, including `one's`.
     for lang in ("en", None):
         other_units = block_units(

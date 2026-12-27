@@ -180,7 +180,10 @@ _A2_SUMMARY_CLAUSE_START_BEFORE_DET_RE = re.compile(
     re.IGNORECASE,
 )
 _A2_SUMMARY_CLAUSE_SPLIT_RE = re.compile(
-    r"[,;:\u2014\u2013]|(?<![A-Za-z-])(?:and|but|or|so|because|when|while|that|which|who|where)(?![A-Za-z-])",
+    r"[,;:\u2014\u2013]|(?<![A-Za-z-])(?:"
+    r"and|but|or|so|because|when|while|that|which|who|where|"
+    r"until|before|after|if|as|since|though|although|unless|whether"
+    r")(?![A-Za-z-])",
     re.IGNORECASE,
 )
 _A2_SUMMARY_PAST_VERB_RE = re.compile(
@@ -267,7 +270,14 @@ _PREDICATIVE_ONLY_ED_ADJECTIVES = frozenset({
     "horrified", "terrified", "relieved", "pleased", "amazed", "excited",
     "confused", "embarrassed", "disappointed", "interested", "satisfied",
     "married", "dressed", "armed", "masked", "hooded", "cloaked", "bearded",
+    "scared", "worried", "surprised", "frightened", "shocked", "puzzled",
+    "annoyed", "thrilled", "amused", "depressed", "trapped", "alarmed",
+    "astonished", "bewildered", "delighted", "disturbed", "dazed", "startled",
+    "troubled", "wounded", "injured", "relaxed", "stressed", "frustrated",
+    "disgusted", "locked", "closed",
 })
+_PREDICATIVE_IRREGULAR_ADJECTIVES = frozenset({"lost", "stuck"})
+_A2_LINKING_AMBIGUOUS_VERBS = frozenset({"looks", "seems", "feels", "stays"})
 _PREDICATIVE_FOLLOWING_PREPS = frozenset({"of", "with", "by", "about", "at", "in", "to", "for"})
 _A2_SUMMARY_PRESENT_BASE_VERBS = (
     "have|do|go|find|arrive|tell|try|meet|ask|take|give|learn|discover|"
@@ -397,12 +407,17 @@ def _has_ungrammatical_present_for(sentence: str) -> bool:
     return False
 
 
-def _has_finite_past_predicate(fragment: str, *, from_end: bool = False) -> bool:
+def _has_finite_past_predicate(
+    fragment: str,
+    *,
+    from_end: bool = False,
+    linking_verb: bool = False,
+) -> bool:
     """Whether `fragment` contains a finite past-tense predicate in the same clause.
 
     Filters out attributive `-ed` participles after prepositions, determiners, or
     transitive verbs before nouns (e.g. `on closed doors`, `scared children`, `locked room`)
-    and pure predicative `-ed` adjectives without an object (e.g. `looks tired`).
+    and pure predicative `-ed` adjectives without an object (e.g. `looks tired`, `looks scared`).
     """
     if from_end:
         same_clause = _A2_SUMMARY_CLAUSE_SPLIT_RE.split(fragment)[-1]
@@ -419,10 +434,23 @@ def _has_finite_past_predicate(fragment: str, *, from_end: bool = False) -> bool
         ):
             continue
         lower_word = past_match.group(0).casefold()
+        after_word = same_clause[past_match.end():]
+        next_match = re.match(r"\s+([A-Za-z]+)", after_word)
+        is_predicative_tail = (
+            next_match is None
+            or next_match.group(1).casefold() in _PREDICATIVE_FOLLOWING_PREPS
+        )
         if lower_word in _A2_IRREGULAR_PAST_SET:
             if (
                 lower_word in _A2_IRREGULAR_NOUN_AMBIGUOUS
                 and _A2_IRREGULAR_NOUN_GUARD_BEFORE_RE.search(before) is not None
+            ):
+                continue
+            if (
+                linking_verb
+                and not before.strip()
+                and lower_word in _PREDICATIVE_IRREGULAR_ADJECTIVES
+                and is_predicative_tail
             ):
                 continue
             return True
@@ -432,8 +460,6 @@ def _has_finite_past_predicate(fragment: str, *, from_end: bool = False) -> bool
             or _A2_TRANSITIVE_PRESENT_BEFORE_RE.search(before) is not None
         ):
             continue
-        after_word = same_clause[past_match.end():]
-        next_match = re.match(r"\s+([A-Za-z]+)", after_word)
         prev_word_match = _PREVIOUS_WORD_RE.search(before)
         preceded_by_modifier = (
             not before.strip()
@@ -450,9 +476,10 @@ def _has_finite_past_predicate(fragment: str, *, from_end: bool = False) -> bool
                 and not (next_tok.endswith("ly") and len(next_tok) > 3)
             ):
                 continue
-        if lower_word in _PREDICATIVE_ONLY_ED_ADJECTIVES and (
-            next_match is None or next_match.group(1).casefold() in _PREDICATIVE_FOLLOWING_PREPS
-        ):
+        if (
+            lower_word in _PREDICATIVE_ONLY_ED_ADJECTIVES
+            or (linking_verb and not before.strip())
+        ) and is_predicative_tail:
             continue
         return True
     return False
@@ -467,6 +494,7 @@ def _is_plural_noun_use(word: str, prefix: str, after: str) -> bool:
         return True
     if _A2_SUMMARY_DIRECT_DET_BEFORE_RE.search(prefix) is not None:
         return True
+    is_linking = word in _A2_LINKING_AMBIGUOUS_VERBS
     prev_word_match = _PREVIOUS_WORD_RE.search(prefix)
     if prev_word_match is not None:
         prev_raw = prev_word_match.group(1)
@@ -476,7 +504,7 @@ def _is_plural_noun_use(word: str, prefix: str, after: str) -> bool:
         if (
             not is_proper_noun
             and prev_lower in _PLURAL_NOUN_PRE_MODIFIERS
-            and _has_finite_past_predicate(after)
+            and _has_finite_past_predicate(after, linking_verb=is_linking)
         ):
             return True
     mod_match = _A2_SUMMARY_MODIFIED_DET_BEFORE_RE.search(prefix)
@@ -485,7 +513,7 @@ def _is_plural_noun_use(word: str, prefix: str, after: str) -> bool:
     before_det = mod_match.group("before")
     if _A2_SUMMARY_CLAUSE_START_BEFORE_DET_RE.search(before_det) is None:
         return True
-    return _has_finite_past_predicate(after)
+    return _has_finite_past_predicate(after, linking_verb=is_linking)
 
 
 def _strip_direct_quotes_for_tense(text: str) -> str:

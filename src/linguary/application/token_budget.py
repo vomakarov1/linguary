@@ -114,6 +114,18 @@ def narrative_max_fragment_blocks_for(
     return min(effective_max_fragment_blocks, max(20, output_budget_32k // 650))
 
 
+def legacy_narrative_max_fragment_blocks_for(
+    llm_parameters: Mapping[str, Any],
+    *,
+    extract_scene_visual_facts: bool = False,
+) -> int:
+    """Pre-WS-5.1 narrative fragment ceiling for backward compatibility with saved passes."""
+    effective_max_fragment_blocks, output_budget_32k = _fragment_budget_inputs(llm_parameters)
+    if not extract_scene_visual_facts:
+        return min(effective_max_fragment_blocks, 85, max(35, output_budget_32k // 400))
+    return min(effective_max_fragment_blocks, max(20, output_budget_32k // 650))
+
+
 def pedagogical_max_fragment_blocks_for(
     llm_parameters: Mapping[str, Any],
     *,
@@ -171,6 +183,7 @@ __all__ = [
     "REASONING_EFFORT_MIN_TOKENS",
     "REASONING_EFFORT_RESERVE_PCT",
     "effective_output_token_budget_for",
+    "legacy_narrative_max_fragment_blocks_for",
     "narrative_max_fragment_blocks_for",
     "pedagogical_max_fragment_blocks_for",
     "recommended_unit_max_completion_tokens",

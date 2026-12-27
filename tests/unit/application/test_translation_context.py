@@ -104,7 +104,7 @@ def test_scene_group_note_budgets_preserve_required_help_and_chapter_total(
         ContentPlan, Difficulty, HelpEvidence, RequiredPoint, Scene, SourceAnchor,
     )
 
-    blocks = make_blocks(4, text="Echo" + "x" * 396)
+    blocks = make_blocks(4, text="Echo " + "a " * 197 + "b")
     section = make_section(blocks)
     whole = make_unit(blocks, treatments=(BlockTreatment.READ_AS_IS,) * 4)
     scenes = (
@@ -351,7 +351,10 @@ def test_notes_budget_at_least_one() -> None:
 
 
 def test_translation_input_states_notes_budget() -> None:
-    blocks = make_blocks(8)
+    blocks = make_blocks(
+        8,
+        text="It is a truth universally acknowledged. " + ("word " * 225).strip(),
+    )
     section = make_section(blocks)
     unit = make_unit(blocks[:2], treatments=(BlockTreatment.TRANSLATE, BlockTreatment.TRANSLATE))
     builder = ContextBuilder(language_notes_per_chapter=8)

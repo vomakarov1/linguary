@@ -9,7 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 from linguary.adapters.config.settings import LLMSettings
-from linguary.adapters.llm.logging import LoggingLLMClient
+from linguary.adapters.llm.logging import LoggingLLMClient, settings_secrets
 from linguary.adapters.llm.rate_limit import RateLimitedLLMClient
 from linguary.application.book_conditions import ConditionsError
 from linguary.application.correction_dto import (
@@ -298,6 +298,7 @@ class CorrectionRuntimeResolver:
                 logged = LoggingLLMClient(
                     inner=inner, unit_of_work=self.service.uow, provider=llm.provider, model=snapshot.model,
                     debug_payloads=llm.debug_llm_payloads, on_logged=self.on_logged, pricing=pricing,
+                    secrets=settings_secrets(llm),
                 )
                 client = CorrectionProvenanceClient(
                     RateLimitedLLMClient(inner=logged, limiter=self.limiter), self.service,

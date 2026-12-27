@@ -552,6 +552,175 @@ async def test_logging_llm_client_redacts_secrets_and_truncates_attempt1_input_t
     assert meta["request_original_bytes"] == len(raw_input.encode("utf-8"))
 
 
+@pytest.mark.asyncio
+async def test_logging_llm_client_redacts_secrets_through_production_wrapper_chain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MAJ-1 regression: ConfiguredLLMClient.client_for + RateLimitedLLMClient redacts input_text, repair_instructions, and response body."""
+    from linguary.adapters.llm.rate_limit import RateLimitedLLMClient
+    from linguary.composition.llm import ConfiguredLLMClient
+
+    uow = _InMemoryDiagnosticsUoW()
+    Diagnostics(
+        uow, policy=DiagnosticsPolicy(bodies_enabled=True, max_body_bytes=4096)  # type: ignore[arg-type]
+    )
+    api_secret = "sk-live-prod-chain-secret-777"
+    proxy_pass = "proxy-chain-pass-888"
+    url_secret = "repair-url-pass-999"
+    settings = LLMSettings(
+        model="gpt-test",
+        api_key=api_secret,
+        proxy_mode="custom",
+        proxy_url=f"http://proxyuser:{proxy_pass}@127.0.0.1:8888",
+    )
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "gpt-test",
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "blocks": [
+                                        {
+                                            "source_block_id": "b1",
+                                            "treatment": "READ_AS_IS",
+                                            "translated_text": None,
+                                            "glossary_hints": [],
+                                        }
+                                    ],
+                                    "language_notes": [
+                                        {
+                                            "source_block_id": "b1",
+                                            "original_excerpt": "echo",
+                                            "translated_excerpt": None,
+                                            "note": f"leaked {api_secret} and {proxy_pass}",
+                                        }
+                                    ],
+                                }
+                            )
+                        }
+                    }
+                ],
+            },
+        )
+
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *_a, **_kw: real_async_client(transport=httpx.MockTransport(handler)),
+    )
+
+    configured = ConfiguredLLMClient(settings)
+    try:
+        bound = configured.client_for("gpt-test")
+        rate_limited = RateLimitedLLMClient(inner=bound, requests_per_minute=None)
+        # Deliberately omit explicit `secrets=` so `_secrets()` traversal itself is exercised.
+        client = LoggingLLMClient(
+            inner=rate_limited,
+            unit_of_work=uow,  # type: ignore[arg-type]
+            provider="openai_compatible",
+            model="gpt-test",
+            id_factory=lambda: "call-prod-chain",
+            clock=lambda: datetime(2026, 12, 27, tzinfo=UTC),
+            debug_payloads=True,
+        )
+
+        # Even before `_connected()` initializes `_clients`, `_secrets()` must find both API key and proxy credentials.
+        discovered = client._secrets()
+        assert api_secret in discovered
+        assert proxy_pass in discovered
+
+        req = replace(
+            LLMRequest.for_translation(
+                instructions="Translate",
+                input_text=f"Paragraph with {api_secret} and {proxy_pass}",
+            ).with_logging(book_id="book-1", stage=LLMCallStage.TRANSLATION_UNIT),
+            attempt=2,
+            repair_instructions=(
+                f"Fix b1 without leaking {api_secret}, {proxy_pass}, or https://alice:{url_secret}@example.com/v1",
+            ),
+        )
+        resp = await client.generate(req)
+    finally:
+        await configured.aclose()
+
+    meta = uow.metadata["call-prod-chain"]
+    stored_input = meta["input_text"]
+    stored_repairs = meta["repair_instructions"]
+    stored_body = uow.bodies["call-prod-chain"]
+
+    assert isinstance(stored_input, str)
+    assert isinstance(stored_repairs, list) and len(stored_repairs) == 1
+    assert isinstance(stored_body, str)
+    assert isinstance(resp.raw_content, str)
+
+    for forbidden in (api_secret, proxy_pass, url_secret):
+        assert forbidden not in stored_input
+        assert forbidden not in stored_repairs[0]
+        assert forbidden not in stored_body
+        assert forbidden not in resp.raw_content
+    assert "[REDACTED]" in stored_input
+    assert "[REDACTED]" in stored_repairs[0]
+    assert "[REDACTED]" in stored_body
+
+    # Non-pre-redacted response (body_meta=None) wrapped behind ConfiguredLLMClient also gets scrubbed by LoggingLLMClient.
+    class _UnredactedWrapper:
+        def __init__(self, parent: ConfiguredLLMClient) -> None:
+            self._parent = parent
+
+        async def generate(self, _request):
+            return LLMResponse(
+                payload=object(),
+                provider="custom",
+                model="gpt-test",
+                raw_content=f"raw body {api_secret} {proxy_pass}",
+                body_meta=None,
+            )
+
+    raw_client = LoggingLLMClient(
+        inner=_UnredactedWrapper(ConfiguredLLMClient(settings)),  # type: ignore[arg-type]
+        unit_of_work=uow,  # type: ignore[arg-type]
+        provider="custom",
+        model="gpt-test",
+        id_factory=lambda: "call-unredacted-body",
+        clock=lambda: datetime(2026, 12, 27, tzinfo=UTC),
+        debug_payloads=True,
+    )
+    raw_resp = await raw_client.generate(req)
+    assert raw_resp.raw_content is not None
+    assert api_secret not in raw_resp.raw_content
+    assert proxy_pass not in raw_resp.raw_content
+    assert "[REDACTED]" in raw_resp.raw_content
+
+    # Cyclic wrappers must not cause infinite recursion in `_secrets()`.
+    class _CyclicA:
+        def __init__(self) -> None:
+            self.inner: object = None
+            self._settings = settings
+
+    class _CyclicB:
+        def __init__(self, a: _CyclicA) -> None:
+            self._inner = a
+
+    cyc_a = _CyclicA()
+    cyc_b = _CyclicB(cyc_a)
+    cyc_a.inner = cyc_b
+    cyclic_client = LoggingLLMClient(
+        inner=cyc_b,  # type: ignore[arg-type]
+        unit_of_work=uow,  # type: ignore[arg-type]
+        provider="fake",
+        model="gpt-test",
+    )
+    cyclic_secrets = cyclic_client._secrets()
+    assert api_secret in cyclic_secrets
+    assert proxy_pass in cyclic_secrets
+
+
 def test_composition_facades_and_view_schema_reexports() -> None:
     from linguary.composition import system_facade, view_schemas
     from linguary.web import illustration_schemas, schemas

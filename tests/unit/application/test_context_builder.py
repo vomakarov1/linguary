@@ -673,7 +673,8 @@ def test_analysis_requires_natural_character_speech() -> None:
 
 
 def test_candidate_profile_and_fragment_byr_budgets():
-    section = make_analysis_section(section_id='section-1', title='Chapter', order=0, texts=FRAGMENTED_TEXTS)
+    texts = tuple(f"{line} " + ("word " * 140).strip() for line in FRAGMENTED_TEXTS)
+    section = make_analysis_section(section_id='section-1', title='Chapter', order=0, texts=texts)
     document = make_analysis_document((section,))
     builder = ContextBuilder(content_plan_profile='content-plan-v3', language_notes_per_chapter=3)
     fragments = plan_fragments(textual_blocks(section), max_blocks=1)

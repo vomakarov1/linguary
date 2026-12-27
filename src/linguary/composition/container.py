@@ -57,7 +57,7 @@ from linguary.adapters.epub import (
 )
 from linguary.adapters.epub.pronunciation_notices import load_pronunciation_source_notices
 from linguary.adapters.llm import LoggingLLMClient, RateLimitedLLMClient
-from linguary.adapters.llm.logging import LoggedObserver
+from linguary.adapters.llm.logging import LoggedObserver, settings_secrets
 from linguary.domain.llm_log import LLMCallStage, TokenPricing
 from linguary.domain.name_translation import NameTranslationPolicy
 from linguary.domain.book_conditions import thaw
@@ -562,7 +562,8 @@ def build_application(
             inner = llm_client if llm_client is not None else quality_configured.client_for(route.model)
             quality_clients[key] = RateLimitedLLMClient(inner=LoggingLLMClient(
                 inner=inner, unit_of_work=unit_of_work, provider=app_settings.llm.provider,
-                model=route.model, debug_payloads=app_settings.llm.debug_llm_payloads, on_logged=on_logged, pricing=route),
+                model=route.model, debug_payloads=app_settings.llm.debug_llm_payloads, on_logged=on_logged, pricing=route,
+                secrets=settings_secrets(app_settings.llm)),
                 limiter=rate_limiter)
         return quality_clients[key]
     quality_review = QualityReviewService(unit_of_work, task_queue, quality_client_for, load_quality_routes(quality_settings) if quality_routes is None else quality_routes)
@@ -735,6 +736,7 @@ def _logged_client(
         model=model_name or settings.llm.model or "not_configured",
         debug_payloads=settings.llm.debug_llm_payloads,
         on_logged=on_logged,
+        secrets=settings_secrets(settings.llm),
         pricing=(
             TokenPricing(
                 input_per_mtok=Decimal(str(settings.llm.input_price_per_mtok)),

@@ -39,7 +39,10 @@ from linguary.application.errors import ApplicationError
 from linguary.application.llm_dto import NarrativeAnalysisResponse
 from linguary.application.ports.language_detection import LanguageDetector
 from linguary.application.ports.persistence import BookRecord, UnitOfWork
-from linguary.application.token_budget import narrative_max_fragment_blocks_for
+from linguary.application.token_budget import (
+    legacy_narrative_max_fragment_blocks_for,
+    narrative_max_fragment_blocks_for,
+)
 from linguary.domain import (
     AnalysisPassKind,
     AnalysisPassResult,
@@ -489,6 +492,13 @@ class IllustrationSource:
         max_fragment_blocks = narrative_max_fragment_blocks_for(
             llm_params, extract_scene_visual_facts=extract_visual
         )
+        legacy_max_fragment_blocks: int | None = None
+        if not extract_visual:
+            legacy_cap = legacy_narrative_max_fragment_blocks_for(
+                llm_params, extract_scene_visual_facts=False
+            )
+            if legacy_cap != max_fragment_blocks:
+                legacy_max_fragment_blocks = legacy_cap
         model_deps = _pass_model_dependencies(payload)
 
         context_builder = ContextBuilder(
@@ -631,6 +641,7 @@ class IllustrationSource:
                 default_seed=default_seed,
                 default_prompts_version=prompts_version,
                 max_fragment_blocks=max_fragment_blocks,
+                legacy_max_fragment_blocks=legacy_max_fragment_blocks,
                 model_deps=model_deps,
                 fallback_conditions_id=conditions.id,
             )
@@ -820,6 +831,7 @@ class IllustrationSource:
         default_seed: bool,
         default_prompts_version: int,
         max_fragment_blocks: int,
+        legacy_max_fragment_blocks: int | None = None,
         model_deps: Mapping[str, Any],
         fallback_conditions_id: str,
     ) -> tuple[Scene, ...] | None:
@@ -893,7 +905,19 @@ class IllustrationSource:
                 max_fragment_blocks=max_fragment_blocks,
             )
             if computed_sha != saved.input_sha256:
-                return None
+                if legacy_max_fragment_blocks is None:
+                    return None
+                legacy_sha = context_builder.narrative_input_sha256(
+                    document,
+                    section,
+                    eff.accumulated,
+                    eff.user_decisions,
+                    suggestions,
+                    model_dependencies=model_deps,
+                    max_fragment_blocks=legacy_max_fragment_blocks,
+                )
+                if legacy_sha != saved.input_sha256:
+                    return None
             prompts_ver = input_ctx["prompts_version"]
             enforce_v7 = type(prompts_ver) is int and prompts_ver >= 7
             mandatory_facts = glossary_context_constraints(concepts)
@@ -927,17 +951,25 @@ class IllustrationSource:
                     verified_narratives_by_section=verified_narratives,
                     fallback_conditions_id=fallback_conditions_id,
                 )
-                computed_sha = context_builder.narrative_input_sha256(
-                    document,
-                    section,
-                    eff.accumulated,
-                    (),
-                    (),
-                    model_dependencies=model_deps,
-                    max_fragment_blocks=max_fragment_blocks,
+                candidate_caps = (
+                    (max_fragment_blocks,)
+                    if legacy_max_fragment_blocks is None
+                    else (max_fragment_blocks, legacy_max_fragment_blocks)
                 )
-                if computed_sha == saved.input_sha256:
-                    matched_eff = eff
+                for cap in candidate_caps:
+                    computed_sha = context_builder.narrative_input_sha256(
+                        document,
+                        section,
+                        eff.accumulated,
+                        (),
+                        (),
+                        model_dependencies=model_deps,
+                        max_fragment_blocks=cap,
+                    )
+                    if computed_sha == saved.input_sha256:
+                        matched_eff = eff
+                        break
+                if matched_eff is not None:
                     break
             if matched_eff is None:
                 return None

@@ -134,6 +134,34 @@ def test_previously_apostrophes_handles_phrases_without_breaking_dialect_or_sing
         _normalize_english_apostrophes("'Scuse me, an 'undred miles.")
         == "’Scuse me, an ’undred miles."
     )
+    # MAJ-6 regressions: single-word quoted speech with punctuation and dialect elisions before possessive s'
+    assert _normalize_english_apostrophes("'Hello,' he said.") == "'Hello,' he said."
+    assert _normalize_english_apostrophes("'Wait!' she cried.") == "'Wait!' she cried."
+    assert _normalize_english_apostrophes("'Wait…' he whispered.") == "'Wait…' he whispered."
+    assert (
+        _normalize_english_apostrophes("I saw 'im at the Dursleys' house.")
+        == "I saw ’im at the Dursleys’ house."
+    )
+    assert (
+        _normalize_english_apostrophes("'Cause he went to the Dursleys' house.")
+        == "’Cause he went to the Dursleys’ house."
+    )
+    assert (
+        _normalize_english_apostrophes("He took 'is coat from the Dursleys' house.")
+        == "He took ’is coat from the Dursleys’ house."
+    )
+    assert (
+        _normalize_english_apostrophes("Tell 'er I'm goin' home.")
+        == "Tell ’er I’m goin’ home."
+    )
+    assert (
+        _normalize_english_apostrophes("He said 'is that true' yesterday.")
+        == "He said ‘is that true’ yesterday."
+    )
+    assert (
+        _normalize_english_apostrophes("He said 'old friends' are best.")
+        == "He said ‘old friends’ are best."
+    )
 
 
 def test_ipa_key_link_nested_chapter_and_none_and_legend_backref() -> None:

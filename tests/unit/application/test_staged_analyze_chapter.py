@@ -662,8 +662,9 @@ async def test_late_pedagogical_split_preserves_parent_note_budget(stored_book):
     # so two such notes are not asked to share one group.
     lead = 'Holmes opens the door. '
     noted = {0, 1, 2, 3, 9, 10, 13, 14}
+    filler = ('word ' * 900)[: 4500 - len(lead)]
     section = make_analysis_section(texts=tuple(
-        lead + 'x' * (4500 - len(lead) if index in noted else 0)
+        lead + (filler if index in noted else '')
         for index in range(18)
     ))
     with uow.transaction() as tx:

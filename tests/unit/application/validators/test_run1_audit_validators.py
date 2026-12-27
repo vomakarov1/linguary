@@ -68,7 +68,8 @@ def test_a2_summary_plural_nouns_and_present_simple_guards() -> None:
     s_read_past = "He had read the old letter at No. 4 Privet Drive and had woken early."
     s_read_pp = "He has read the old letter and has woken early."
     s_obj_plural = "He heard loud whispers in the dark."
-    for ok in (s1, s4, s_read_past, s_read_pp, s_obj_plural):
+    s_trans_looks = "The strange looks worried him."
+    for ok in (s1, s4, s_read_past, s_read_pp, s_obj_plural, s_trans_looks):
         validate_a2_summary(
             ok,
             source_texts=(ok,),
@@ -83,6 +84,14 @@ def test_a2_summary_plural_nouns_and_present_simple_guards() -> None:
         "Harry looks tired.",
         "The boy watches scared children.",
         "The old man looks tired.",
+        "The boy looks scared.",
+        "The boy looks worried.",
+        "The boy looks surprised.",
+        "The boy looks lost.",
+        "The boy looks worried about his friend.",
+        "He ran and looks scared.",
+        "He opened the door and knocks until someone answered.",
+        "He sat down and reads after the bell rang.",
         "Harry knocks to let Ron in.",
         "Harry opened the door and knocks on closed doors.",
         "Harry picks a red rose.",
@@ -399,13 +408,13 @@ def test_translate_explanation_forbids_glossary_hint_live_but_allows_saved_db() 
 
 def test_mixed_script_allows_nested_quotes_and_language_py_has_no_hp_literal() -> None:
     valid_notes = (
-        "Здесь прозвище «мальчик „the boy who lived“» звучит торжественно.",
-        'Здесь прозвище «мальчик "the boy who lived"» звучит торжественно.',
-        "Здесь прозвище «мальчик ‘the boy who lived’» звучит торжественно.",
-        "Здесь прозвище «мальчик “the boy who lived”» звучит торжественно.",
+        ("мальчик „the boy who lived“", "Здесь прозвище «мальчик „the boy who lived“» звучит торжественно."),
+        ('мальчик "the boy who lived"', 'Здесь прозвище «мальчик "the boy who lived"» звучит торжественно.'),
+        ("мальчик ‘the boy who lived’", "Здесь прозвище «мальчик ‘the boy who lived’» звучит торжественно."),
+        ("мальчик “the boy who lived”", "Здесь прозвище «мальчик “the boy who lived”» звучит торжественно."),
     )
-    for note_text in valid_notes:
-        assert _has_cyrillic_in_english_quote(note_text) is False
+    for inner, note_text in valid_notes:
+        assert _has_cyrillic_in_english_quote(inner, allow_nested=True) is False
         payload = TranslationResultResponse(
             blocks=(
                 BlockResultResponse(
@@ -419,8 +428,9 @@ def test_mixed_script_allows_nested_quotes_and_language_py_has_no_hp_literal() -
         assert note_language_leak_violation(payload, target_language="ru") is None
 
     # Mixed script INSIDE a nested quote MUST STILL BE REJECTED:
-    bad_nested = "Здесь прозвище «мальчик „the boy who lived и кот“» звучит странно."
-    assert _has_cyrillic_in_english_quote(bad_nested) is True
+    bad_nested_inner = "мальчик „the boy who lived и кот“"
+    bad_nested = f"Здесь прозвище «{bad_nested_inner}» звучит странно."
+    assert _has_cyrillic_in_english_quote(bad_nested_inner, allow_nested=True) is True
     bad_payload = TranslationResultResponse(
         blocks=(
             BlockResultResponse(
@@ -432,6 +442,24 @@ def test_mixed_script_allows_nested_quotes_and_language_py_has_no_hp_literal() -
         language_notes=(LanguageNoteResponse("b1", "boy who lived", bad_nested),),
     )
     assert note_language_leak_violation(bad_payload, target_language="ru") is not None
+
+    # MAJ-5 regression: Cyrillic nested inside English outer quotes ("..." / “...”) or English «...» MUST BE REJECTED:
+    for leaked_note in (
+        'Фраза "the boy ‘выжил’ here" означает чудо.',
+        'Фраза “the boy "выжил" here” означает чудо.',
+        "Фраза «the boy ‘выжил’ here» означает чудо.",
+    ):
+        leaked_payload = TranslationResultResponse(
+            blocks=(
+                BlockResultResponse(
+                    source_block_id="b1",
+                    treatment=BlockTreatment.TRANSLATE,
+                    translated_text="Обычный русский перевод.",
+                ),
+            ),
+            language_notes=(LanguageNoteResponse("b1", "the boy here", leaked_note),),
+        )
+        assert note_language_leak_violation(leaked_payload, target_language="ru") is not None, leaked_note
 
     # Book-neutral compound -Кто epithet check in language.py:
     lang_src = Path("src/linguary/application/validators/language.py").read_text(encoding="utf-8")

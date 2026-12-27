@@ -220,12 +220,10 @@ def chapter_note_limit(section: DocumentSection, per_chapter: int) -> int:
     body_blocks = sum(1 for block in blocks if block.type is not BlockType.HEADING)
     effective_blocks = body_blocks if body_blocks > 0 else len(blocks)
     base_limit = scaled_chapter_note_limit(effective_blocks, per_chapter)
-    if per_chapter >= 6 and 4 <= effective_blocks <= 35:
+    if 4 <= effective_blocks <= 35:
         chapter_words = sum(len(block.text.split()) for block in blocks)
-        chapter_chars = sum(len(block.text) for block in blocks)
-        effective_words = max(chapter_words, chapter_chars // 6)
-        if 80 <= effective_words < 2_200:
-            density_cap = max(2, math.ceil(effective_words / 250))
+        if chapter_words < 2_200:
+            density_cap = max(2, math.ceil(chapter_words / 250))
             return min(base_limit, density_cap)
     return base_limit
 

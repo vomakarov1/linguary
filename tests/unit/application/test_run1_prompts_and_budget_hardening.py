@@ -261,3 +261,55 @@ def test_short_chapter_note_limit_and_a2_corridors() -> None:
     assert "GRINGOTTS" not in guidance_early
     assert "68–76%" in guidance_mid and "1–12 слов" in guidance_mid
     assert "58–66%" in guidance_late and "1–12 слов" in guidance_late
+
+
+def test_chapter_note_limit_is_monotonic_in_words_and_per_chapter() -> None:
+    """MAJ-3 regression: chapter_note_limit has no downward jumps in word count or per_chapter."""
+
+    def _section_with_words(block_count: int, total_words: int) -> DocumentSection:
+        base, rem = divmod(total_words, block_count)
+        blocks = tuple(
+            DocumentBlock(
+                f"m{i}",
+                "sec-mono",
+                BlockType.PARAGRAPH,
+                i,
+                " ".join(["word"] * (base + (1 if i < rem else 0))),
+                SourceReference("mono.xhtml", f"p[{i + 1}]"),
+            )
+            for i in range(block_count)
+        )
+        return DocumentSection("sec-mono", "book-1", "Ch", 0, "mono.xhtml", blocks)
+
+    # 1. Exact MAJ-3 counterexamples: 70 vs 80 words (10 blocks, per_chapter=8) must both be 2 (never 8 -> 2).
+    assert chapter_note_limit(_section_with_words(10, 70), per_chapter=8) == 2
+    assert chapter_note_limit(_section_with_words(10, 80), per_chapter=8) == 2
+
+    # 2. Exact MAJ-3 counterexample: 16 blocks / 288 words, per_chapter=5 vs 8 must both be 2 (never 5 -> 2).
+    sec_288 = _section_with_words(16, 288)
+    assert chapter_note_limit(sec_288, per_chapter=5) == 2
+    assert chapter_note_limit(sec_288, per_chapter=8) == 2
+
+    # 3. Monotonicity across word counts for fixed block counts and per_chapter values.
+    word_samples = (10, 40, 70, 80, 120, 250, 297, 500, 501, 750, 1000, 1500, 2000, 2199, 2200, 2600)
+    for block_count in (4, 10, 16, 35):
+        for per_chapter in (2, 5, 8, 12):
+            limits = [
+                chapter_note_limit(_section_with_words(block_count, words), per_chapter=per_chapter)
+                for words in word_samples
+            ]
+            assert limits == sorted(limits), (
+                f"Non-monotonic in words for blocks={block_count}, per_chapter={per_chapter}: {limits}"
+            )
+
+    # 4. Monotonicity across per_chapter for short, medium, and long chapters.
+    per_chapter_samples = (0, 1, 2, 3, 4, 5, 6, 8, 12, 20)
+    for sec in (
+        _section_with_words(10, 70),
+        sec_288,
+        _section_with_words(16, 297),
+        _section_with_words(16, 1500),
+        _section_with_words(60, 2500),
+    ):
+        limits = [chapter_note_limit(sec, per_chapter=pc) for pc in per_chapter_samples]
+        assert limits == sorted(limits), f"Non-monotonic in per_chapter: {limits}"

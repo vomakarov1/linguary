@@ -72,3 +72,16 @@ def test_note_language_leak_allows_spaced_plus_formula_with_cyrillic_ending(
 )
 def test_note_language_leak_rejects_non_formula_plus_leaks(note_text: str) -> None:
     assert _check_note(note_text) is not None
+
+
+@pytest.mark.parametrize(
+    "note_text",
+    [
+        pytest.param('Фраза "the boy ‘выжил’ here" означает чудо.', id="straight-double-with-single-cyrillic"),
+        pytest.param('Фраза “the boy "выжил" here” означает чудо.', id="curly-double-with-straight-cyrillic"),
+    ],
+)
+def test_note_language_leak_rejects_nested_cyrillic_inside_english_quotes(
+    note_text: str,
+) -> None:
+    assert _check_note(note_text) is not None

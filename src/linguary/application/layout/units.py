@@ -44,7 +44,7 @@ _STRAIGHT_SINGLE_QUOTED_PHRASE_RE = re.compile(
     r"(?<![A-Za-z0-9])'([^\s'\n][^'\n]*\s[^'\n]*[^\s'\n])'(?![A-Za-z0-9])"
 )
 _REMAINING_ENGLISH_APOSTROPHE_RE = re.compile(
-    r"(?P<quoted>(?<![A-Za-z])'[A-Za-z’]+(?:-[A-Za-z’]+)*')"
+    r"(?P<quoted>(?<![A-Za-z0-9])'[A-Za-z’]+(?:-[A-Za-z’]+)*[.,!?;:…]*'(?![A-Za-z0-9]))"
     r"|(?P<apos>(?<=[A-Za-z]s)'(?!\w)|(?<=[A-Za-z]in)'(?!\w)|(?<![A-Za-z0-9])'(?=[A-Za-z]))",
     re.IGNORECASE,
 )
@@ -59,6 +59,17 @@ _LEADING_CONTRACTION_STEMS = frozenset(
         "t",
         "scuse",
         "em",
+        "im",
+        "er",
+        "ere",
+        "ave",
+        "ad",
+        "ome",
+        "cause",
+        "bout",
+        "round",
+        "cept",
+        "nough",
         "undred",
         "undreds",
         "cos",
@@ -88,6 +99,34 @@ _LEADING_CONTRACTION_STEMS = frozenset(
         "ungry",
         "eard",
         "eavy",
+    }
+)
+_AMBIGUOUS_LEADING_CONTRACTION_STEMS = frozenset({"is", "old", "at", "as"})
+_CLOSING_POSSESSIVE_OR_ING_RE = re.compile(r"(?:[A-Za-z]s|[A-Za-z]in)$", re.IGNORECASE)
+_FOLLOWING_WORD_RE = re.compile(r"\s+([A-Za-z]+)")
+_NON_POSSESSIVE_FOLLOWERS = frozenset(
+    {
+        "and",
+        "or",
+        "but",
+        "is",
+        "are",
+        "was",
+        "were",
+        "has",
+        "have",
+        "had",
+        "in",
+        "on",
+        "at",
+        "to",
+        "for",
+        "with",
+        "of",
+        "from",
+        "said",
+        "asked",
+        "replied",
     }
 )
 _LEADING_WORD_RE = re.compile(r"[A-Za-z]+")
@@ -638,8 +677,21 @@ def _is_russian(target_language: str | None) -> bool:
 def _replace_quoted_phrase(match: re.Match[str]) -> str:
     inner = match.group(1)
     first_word = _LEADING_WORD_RE.match(inner)
-    if first_word is not None and first_word.group(0).lower() in _LEADING_CONTRACTION_STEMS:
+    stem = first_word.group(0).lower() if first_word is not None else ""
+    if stem in _LEADING_CONTRACTION_STEMS:
         return match.group(0)
+    if (
+        stem in _AMBIGUOUS_LEADING_CONTRACTION_STEMS
+        and _CLOSING_POSSESSIVE_OR_ING_RE.search(inner) is not None
+    ):
+        if inner.lower().endswith("in"):
+            return match.group(0)
+        next_word = _FOLLOWING_WORD_RE.match(match.string[match.end() :])
+        if (
+            next_word is not None
+            and next_word.group(1).lower() not in _NON_POSSESSIVE_FOLLOWERS
+        ):
+            return match.group(0)
     return f"‘{inner}’"
 
 

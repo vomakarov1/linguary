@@ -1647,7 +1647,7 @@ def _register_candidate_short_names(
                     key=lambda item: (_doc_count(item[0]), -matches.index(item)),
                 )
         else:
-            # Synthesize a dominant first-name short form (e.g. `Harry Potter` -> `Harry` / `Гарри`)
+            # Synthesize a dominant first-name short form (e.g. `Thomas Blackwood` -> `Thomas` / `Томас`)
             # when no single-word candidate exists, the first name is unique across all PERSON entries,
             # and standalone non-possessive mentions dominate full-name mentions in story text.
             if document is None or len(en_words) < 2:

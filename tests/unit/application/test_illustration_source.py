@@ -1437,3 +1437,115 @@ async def test_stage3_narrative_max_fragment_blocks_and_legacy_vs_new_book_condi
         assert snap_legacy.compatible is True
         assert snap_legacy.ready is True
         assert snap_legacy.reason_code is None
+
+
+async def test_illustration_source_accepts_pre_pr_legacy_narrative_sha_and_rejects_real_drift(
+    tmp_path: Path,
+) -> None:
+    """MAJ-2 regression: pre-PR DBs saved with legacy max_fragment_blocks=81 stay ready without NARRATIVE_MISSING, while real text/condition drift is still rejected."""
+    from linguary.application.token_budget import legacy_narrative_max_fragment_blocks_for
+
+    assert legacy_narrative_max_fragment_blocks_for({}, extract_scene_visual_facts=False) == 81
+    assert narrative_max_fragment_blocks_for({}, extract_scene_visual_facts=False) == 140
+    assert legacy_narrative_max_fragment_blocks_for({}, extract_scene_visual_facts=True) == 50
+
+    uow = _make_uow(tmp_path)
+    section = _make_doc("book-pre-pr").ordered_sections[0]
+    _, doc, cond, _ = _seed_book_and_conditions(
+        uow,
+        tmp_path,
+        book_id="book-pre-pr",
+        doc=_make_doc("book-pre-pr", sections=(section,)),
+    )
+    assert cond.payload["checks"]["extract_scene_visual_facts"] is False
+
+    llm = _StagedFakeLLM([_narrative_reply(section.ordered_blocks[0]), _pedagogical_reply()])
+    analyzer = _build_analyzer(uow, llm, cond)
+    await analyzer(AnalyzeChapterCommand("book-pre-pr", "sec-1"))
+
+    # Rewrite saved NARRATIVE pass input_sha256 to the exact pre-PR digest (max_fragment_blocks=81).
+    cb = ContextBuilder(
+        content_plan_profile="content-plan-v3",
+        prompt_templates=cond.payload["prompt_templates"],
+        reader_level="b1",
+        extract_scene_visual_facts=False,
+    )
+    models = cond.payload.get("models", {})
+    params = cond.payload.get("llm_parameters", {})
+    route = cond.payload.get("route", {})
+    model_deps = dict(
+        model=models.get("analysis_passes", {}).get("narrative")
+        or models.get("analysis")
+        or params.get("analysis_model")
+        or params.get("model", ""),
+        provider=route.get("provider", params.get("provider", "")),
+        base_url=route.get("base_url", ""),
+        temperature=params.get("temperature"),
+        max_output_tokens=params.get("max_output_tokens"),
+    )
+    legacy_sha = cb.narrative_input_sha256(
+        doc,
+        section,
+        (),
+        (),
+        (),
+        model_dependencies=model_deps,
+        max_fragment_blocks=81,
+    )
+    current_sha = cb.narrative_input_sha256(
+        doc,
+        section,
+        (),
+        (),
+        (),
+        model_dependencies=model_deps,
+        max_fragment_blocks=140,
+    )
+    assert legacy_sha != current_sha
+
+    with uow.transaction() as tx:
+        saved = tx.analyses.list_passes_for_book(
+            "book-pre-pr", pass_kind=AnalysisPassKind.NARRATIVE, scope_key=""
+        )[0]
+        assert saved.input_sha256 == current_sha
+        tx.analyses.save_pass(replace(saved, input_sha256=legacy_sha))
+
+    # 1. Valid pre-PR pass with input_context and max_fragment_blocks=81 is accepted.
+    with uow.read_transaction() as tx:
+        snap = _make_source().snapshot(tx, "book-pre-pr")
+        assert snap.compatible is True
+        assert snap.ready is True
+        assert snap.reason_code is None
+
+    # 2. Valid pre-PR v1 pass WITHOUT input_context and max_fragment_blocks=81 is also accepted.
+    with uow.transaction() as tx:
+        saved = tx.analyses.list_passes_for_book(
+            "book-pre-pr", pass_kind=AnalysisPassKind.NARRATIVE, scope_key=""
+        )[0]
+        payload_no_ctx = dict(saved.payload)
+        payload_no_ctx.pop("input_context", None)
+        tx.analyses.save_pass(
+            replace(
+                saved,
+                input_sha256=legacy_sha,
+                output_sha256=canonical_sha(payload_no_ctx),
+                payload=payload_no_ctx,
+            )
+        )
+    with uow.read_transaction() as tx:
+        snap_v1 = _make_source().snapshot(tx, "book-pre-pr")
+        assert snap_v1.compatible is True
+        assert snap_v1.ready is True
+        assert snap_v1.reason_code is None
+
+    # 3. Real drift (changed block text in document) MUST still be rejected with NARRATIVE_MISSING.
+    drifted_block = replace(section.ordered_blocks[0], text="Completely altered chapter prose.")
+    drifted_section = replace(section, blocks=(drifted_block,))
+    drifted_doc = replace(doc, sections=(drifted_section,))
+    with uow.transaction() as tx:
+        tx.documents.save(drifted_doc)
+    with uow.read_transaction() as tx:
+        snap_drifted = _make_source().snapshot(tx, "book-pre-pr")
+        assert snap_drifted.compatible is True
+        assert snap_drifted.ready is False
+        assert snap_drifted.reason_code == IllustrationReasonCode.NARRATIVE_MISSING.value
