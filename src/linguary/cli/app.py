@@ -40,6 +40,7 @@ from linguary.application.book_conditions import ConditionsError
 from linguary.application.book_overview import book_overview
 from linguary.application.errors import ApplicationError
 from linguary.application.use_cases.approve_glossary import (
+    GlossaryBatchOperation,
     GlossaryDecision,
     GlossaryDecisionCommand,
     GlossaryNoteCommand,
@@ -70,6 +71,16 @@ from linguary.domain.illustrations import (
     IllustrationSettings,
     IllustrationValidationError,
     normalize_model_name,
+)
+
+
+_ILLUSTRATION_TASK_TYPES: frozenset[TaskType] = frozenset({
+    TaskType.PREPARE_ILLUSTRATION_REFERENCE,
+    TaskType.PREPARE_CHAPTER_ILLUSTRATIONS,
+})
+_ILLUSTRATION_TASK_STATUS_ORDER: tuple[str, ...] = (
+    TaskStatus.PENDING.value, TaskStatus.RUNNING.value, TaskStatus.FAILED.value,
+    TaskStatus.SUCCEEDED.value, TaskStatus.SUPERSEDED.value,
 )
 
 
@@ -359,6 +370,18 @@ def _parser() -> argparse.ArgumentParser:
     glossary_note.add_argument("--json", dest="json_output", action="store_true")
     glossary_note.set_defaults(handler=_glossary_note)
 
+    glossary_apply = glossary_actions.add_parser(
+        "apply", parents=[common_parent],
+        help="apply a batch of glossary decisions and notes from a JSON file or stdin",
+    )
+    glossary_apply.add_argument("book_id")
+    glossary_apply.add_argument(
+        "--file", dest="file_path", required=True,
+        help="path to JSON file with batch operations, or '-' to read from stdin",
+    )
+    glossary_apply.add_argument("--json", dest="json_output", action="store_true")
+    glossary_apply.set_defaults(handler=_glossary_apply)
+
     corrections = subparsers.add_parser(
         "corrections", parents=[common_parent], help="inspect and resolve chapter correction candidates"
     )
@@ -581,16 +604,29 @@ def _status(args: argparse.Namespace) -> int:
             tasks = tx.tasks.list_for_book(args.book_id)
         tasks_by_type_and_status: dict[str, dict[str, int]] = {}
         tasks_by_status: dict[str, int] = {}
+        primary_tasks_by_status: dict[str, int] = {}
+        illustration_tasks: dict[str, int] = {
+            **{status: 0 for status in _ILLUSTRATION_TASK_STATUS_ORDER},
+            "total": 0,
+        }
         for task in tasks:
             type_bucket = tasks_by_type_and_status.setdefault(task.task_type.value, {})
             status_key = task.status.value
             type_bucket[status_key] = type_bucket.get(status_key, 0) + 1
             tasks_by_status[status_key] = tasks_by_status.get(status_key, 0) + 1
+            if task.task_type in _ILLUSTRATION_TASK_TYPES:
+                illustration_tasks[status_key] = illustration_tasks.get(status_key, 0) + 1
+                illustration_tasks["total"] += 1
+            else:
+                primary_tasks_by_status[status_key] = (
+                    primary_tasks_by_status.get(status_key, 0) + 1
+                )
         tasks_summary = {
             task_type: dict(sorted(counts.items()))
             for task_type, counts in sorted(tasks_by_type_and_status.items())
         }
         sorted_by_status = dict(sorted(tasks_by_status.items()))
+        sorted_primary_by_status = dict(sorted(primary_tasks_by_status.items()))
         title = overview.book.metadata.title
         correction_mode = getattr(overview, "correction_mode", None)
         correction_mode_source = getattr(overview, "correction_mode_source", None)
@@ -621,9 +657,11 @@ def _status(args: argparse.Namespace) -> int:
                 "blocks": blocks_payload,
                 "tasks": tasks_summary,
                 "tasks_by_status": sorted_by_status,
+                "primary_tasks_by_status": sorted_primary_by_status,
                 "pending_tasks": overview.progress.pending_tasks,
                 "running_tasks": overview.progress.running_tasks,
                 "failed_tasks": len(overview.progress.failures),
+                "illustration_tasks": illustration_tasks,
                 "awaiting_human": overview.pending_corrections,
                 "warnings": overview.warning_count,
             }
@@ -672,6 +710,13 @@ def _status(args: argparse.Namespace) -> int:
                 print(f"- {task_type}: {counts_text}")
         else:
             print("Tasks: none")
+        if illustration_tasks["total"] > 0:
+            ill_counts = ", ".join(
+                f"{st}={illustration_tasks[st]}"
+                for st in _ILLUSTRATION_TASK_STATUS_ORDER
+                if illustration_tasks[st] > 0
+            )
+            print(f"Illustrations tasks: {ill_counts} (total={illustration_tasks['total']})")
         return 0
     finally:
         asyncio.run(application.aclose())
@@ -887,19 +932,17 @@ def _worker(args: argparse.Namespace) -> int:
         try:
             if args.once:
                 tasks = await drain_tasks(application)
-                ill_types = {
-                    TaskType.PREPARE_ILLUSTRATION_REFERENCE,
-                    TaskType.PREPARE_CHAPTER_ILLUSTRATIONS,
-                }
                 primary_failed = [
                     task
                     for task in tasks
-                    if task.last_error is not None and task.task_type not in ill_types
+                    if task.last_error is not None
+                    and task.task_type not in _ILLUSTRATION_TASK_TYPES
                 ]
                 illustration_failed = [
                     task
                     for task in tasks
-                    if task.last_error is not None and task.task_type in ill_types
+                    if task.last_error is not None
+                    and task.task_type in _ILLUSTRATION_TASK_TYPES
                 ]
                 print(f"Tasks finished: {len(tasks)}")
                 print(f"Tasks failed: {len(primary_failed)}")
@@ -1019,6 +1062,7 @@ def _glossary_list(args: argparse.Namespace) -> int:
                         "concept_id": item.concept_id,
                         "source_text": item.source_text,
                         "type": item.concept_type.value,
+                        "translation": _review_item_translation(item),
                         "suggested_translation": item.suggested_translation,
                         "requires_review": item.requires_review,
                         "is_decided": item.is_decided,
@@ -1030,6 +1074,7 @@ def _glossary_list(args: argparse.Namespace) -> int:
                         "model_doubts": item.model_doubts,
                         "confidence": item.confidence,
                         "mention_count": item.mention_count,
+                        "note": item.note,
                         "suggested_note": item.suggested_note,
                         "spellings": list(item.spellings),
                     }
@@ -1063,9 +1108,11 @@ def _glossary_list(args: argparse.Namespace) -> int:
             else:
                 state = "suggested"
             flag = " [review]" if item.requires_review and not item.is_decided else ""
+            translation = _review_item_translation(item)
+            note_suffix = _format_glossary_note_suffix(item.note)
             print(
-                f"- {item.concept_id}: {item.source_text} -> {item.suggested_translation} "
-                f"({state}){flag}"
+                f"- {item.concept_id}: {item.source_text} -> {translation} "
+                f"({state}){flag}{note_suffix}"
             )
         return 0
     finally:
@@ -1107,6 +1154,26 @@ def _concept_translation(concept: Any) -> str:
     if variants:
         return variants[0].text
     return ""
+
+
+def _review_item_translation(item: Any) -> str:
+    """Active translation text for a glossary review item."""
+    decision = getattr(item, "decision", None)
+    if decision is not None:
+        decided = _concept_translation(decision)
+        if decided:
+            return decided
+    return item.suggested_translation
+
+
+def _format_glossary_note_suffix(note: str, *, max_chars: int = 80) -> str:
+    """Compact single-line suffix for displaying an active glossary note."""
+    compact = " ".join(note.split())
+    if not compact:
+        return ""
+    if len(compact) > max_chars:
+        compact = f"{compact[: max_chars - 1].rstrip()}…"
+    return f" — {compact}"
 
 
 def _glossary_decide(args: argparse.Namespace) -> int:
@@ -1216,6 +1283,125 @@ def _glossary_note(args: argparse.Namespace) -> int:
         print(f"Note: {concept.note}")
         if book_status is not None:
             print(f"Book status: {book_status}")
+        return 0
+    finally:
+        asyncio.run(application.aclose())
+
+
+def _optional_str_field(entry: Mapping[str, Any], field: str, *, index: int) -> str | None:
+    value = entry.get(field)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ApplicationError(
+            f"элемент #{index} пакета глоссария: поле {field!r} должно быть строкой"
+        )
+    return value
+
+
+def _parse_glossary_batch_operations(
+    book_id: str, payload: Any
+) -> tuple[GlossaryBatchOperation, ...]:
+    """Parses JSON batch payload (list or `{'items': [...]}`) into glossary commands."""
+    if isinstance(payload, list):
+        raw_items = payload
+    elif isinstance(payload, Mapping) and isinstance(payload.get("items"), list):
+        raw_items = payload["items"]
+    else:
+        raise ApplicationError("пакет глоссария должен быть JSON-списком или объектом с полем 'items'")
+    valid_decisions = {member.value for member in GlossaryDecision}
+    operations: list[GlossaryBatchOperation] = []
+    for index, raw in enumerate(raw_items):
+        if not isinstance(raw, Mapping):
+            raise ApplicationError(f"элемент #{index} пакета глоссария должен быть JSON-объектом")
+        raw_action = raw.get("action")
+        if not isinstance(raw_action, str) or not raw_action.strip():
+            raise ApplicationError(f"элемент #{index} пакета глоссария: отсутствует строковое поле 'action'")
+        action = raw_action.strip()
+        concept_id = _optional_str_field(raw, "concept_id", index=index)
+        source_text = _optional_str_field(raw, "source_text", index=index)
+        if not (concept_id and concept_id.strip()) and not (source_text and source_text.strip()):
+            raise ApplicationError(
+                f"элемент #{index} пакета глоссария: укажите 'concept_id' или 'source_text'"
+            )
+        translation = _optional_str_field(raw, "translation", index=index)
+        raw_type = _optional_str_field(raw, "type", index=index)
+        note = _optional_str_field(raw, "note", index=index)
+        if action == "note":
+            if note is None:
+                raise ApplicationError(
+                    f"элемент #{index} пакета глоссария: для действия 'note' требуется строковое поле 'note'"
+                )
+            if translation is not None or raw_type is not None:
+                raise ApplicationError(
+                    f"элемент #{index} пакета глоссария: действие 'note' не принимает поля 'translation' или 'type'"
+                )
+            operations.append(
+                GlossaryNoteCommand(book_id=book_id, concept_id=concept_id, source_text=source_text, note=note)
+            )
+            continue
+        if action not in valid_decisions:
+            raise ApplicationError(f"элемент #{index} пакета глоссария: недопустимое действие {action!r}")
+        try:
+            concept_type = ConceptType(raw_type) if raw_type is not None else None
+        except ValueError as error:
+            raise ApplicationError(
+                f"элемент #{index} пакета глоссария: недопустимый тип понятия {raw_type!r}"
+            ) from error
+        operations.append(
+            GlossaryDecisionCommand(
+                book_id=book_id, decision=GlossaryDecision(action), source_text=source_text,
+                concept_id=concept_id, translation=translation, type=concept_type, note=note,
+            )
+        )
+    return tuple(operations)
+
+
+def _glossary_apply(args: argparse.Namespace) -> int:
+    """Apply a batch of glossary decisions and notes atomically from JSON or stdin."""
+    raw_text = (
+        sys.stdin.read()
+        if args.file_path == "-"
+        else Path(args.file_path).expanduser().read_text(encoding="utf-8")
+    )
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as error:
+        raise ApplicationError(f"некорректный JSON в пакете глоссария: {error}") from error
+    operations = _parse_glossary_batch_operations(args.book_id, payload)
+    application = _application(args)
+    try:
+        concepts = application.approve_glossary.apply_batch(args.book_id, operations)
+        review = application.approve_glossary.review(args.book_id)
+        pending_remaining = len(review.awaiting_decision)
+        book_status = review.book_status.value if review.book_status is not None else None
+        if args.json_output:
+            print(json.dumps({
+                "book_id": args.book_id,
+                "applied_count": len(concepts),
+                "pending_remaining": pending_remaining,
+                "book_status": book_status,
+                "items": [
+                    {
+                        "concept_id": c.id, "source_text": c.canonical_source_text,
+                        "type": c.type.value, "status": c.status.value,
+                        "translation": _concept_translation(c), "note": c.note,
+                    }
+                    for c in concepts
+                ],
+            }, ensure_ascii=False))
+            return 0
+        print(f"Book: {args.book_id}")
+        print(f"Applied: {len(concepts)}")
+        print(f"Pending remaining: {pending_remaining}")
+        if book_status is not None:
+            print(f"Book status: {book_status}")
+        for concept in concepts:
+            note_suffix = _format_glossary_note_suffix(concept.note)
+            print(
+                f"- {concept.id}: {concept.canonical_source_text} -> "
+                f"{_concept_translation(concept)} ({concept.status.value}){note_suffix}"
+            )
         return 0
     finally:
         asyncio.run(application.aclose())
