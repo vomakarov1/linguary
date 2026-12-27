@@ -26,6 +26,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from linguary.domain.book_conditions import thaw
+from linguary.domain.glossary import _comparable_translation
 
 from linguary.application.analysis_merge import (
     _collect_glossary_fact_conflicts,
@@ -131,8 +132,21 @@ class GlossaryNoteCommand:
     """Editing translation note for a single glossary item (PRD § 11)."""
 
     book_id: str
-    concept_id: str
-    note: str
+    concept_id: str | None = None
+    note: str = ""
+    source_text: str | None = None
+
+    def __post_init__(self) -> None:
+        has_source = bool(self.source_text and self.source_text.strip())
+        has_concept = bool(self.concept_id and self.concept_id.strip())
+        if not has_source and not has_concept:
+            raise GlossaryReviewError(
+                "команда пометы глоссария должна содержать source_text или concept_id"
+            )
+
+
+#: Single operation accepted by `ApproveGlossary.apply_batch`.
+type GlossaryBatchOperation = GlossaryDecisionCommand | GlossaryNoteCommand
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,35 +220,7 @@ class ApproveGlossary:
                 conditions=conditions,
                 document=document,
             )
-            if command.source_text is not None and command.source_text.strip():
-                item = review.item_for(command.source_text)
-                if item is None:
-                    raise GlossaryNotFoundError(
-                        f"в глоссарии книги {command.book_id} нет элемента "
-                        f"{command.source_text!r}"
-                    )
-                if (
-                    command.concept_id is not None
-                    and command.concept_id != item.concept_id
-                ):
-                    raise GlossaryNotFoundError(
-                        f"в глоссарии книги {command.book_id} нет понятия "
-                        f"{command.concept_id!r}"
-                    )
-            else:
-                concept_id = (command.concept_id or "").strip()
-                item = (
-                    review.item_for_concept(command.concept_id or "")
-                    or review.item_for_concept(concept_id)
-                )
-                if item is None:
-                    raise GlossaryNotFoundError(
-                        f"в глоссарии книги {command.book_id} нет понятия "
-                        f"{command.concept_id!r}"
-                    )
-                command = replace(
-                    command, source_text=item.source_text, concept_id=item.concept_id
-                )
+            item, command = _resolve_decision_item(review, command)
             concept = self._decide(item, command, book=book)
             transaction.glossary.save(concept)
             _drop_superseded(transaction, item)
@@ -318,6 +304,81 @@ class ApproveGlossary:
             )
         return concepts
 
+    def apply_batch(
+        self, book_id: str, operations: Iterable[GlossaryBatchOperation]
+    ) -> tuple[TermConcept, ...]:
+        """Applies decision and note operations atomically in a single transaction."""
+        batch = tuple(operations)
+        with self._unit_of_work.transaction() as transaction:
+            book = _book(transaction, book_id)
+            _ensure_editable(book)
+            analyses = transaction.analyses.list_for_book(book_id)
+            work = getattr(transaction, "work", None)
+            conditions = work.latest_conditions(book_id) if work is not None else None
+            document = transaction.documents.get(book_id)
+            count_mentions = mention_counter(document) if document is not None else None
+            review_kwargs: dict[str, Any] = dict(
+                confidence_threshold=self._glossary_confidence_threshold,
+                min_mentions=self._glossary_review_min_mentions,
+                min_chapters=self._glossary_review_min_chapters,
+                analyses=analyses,
+                count_mentions=count_mentions,
+                conditions=conditions,
+                document=document,
+            )
+            review = _load_review(transaction, book_id, **review_kwargs)
+            items_list = list(review.items)
+            index_by_key = {glossary_key(it.source_text): i for i, it in enumerate(items_list)}
+            current_review = review
+            concepts: list[TermConcept] = []
+            superseded_ids: list[str] = []
+            seen_superseded: set[str] = set()
+            resolved_keys: list[str] = []
+
+            for op in batch:
+                if not isinstance(op, (GlossaryDecisionCommand, GlossaryNoteCommand)):
+                    raise GlossaryReviewError(f"неподдерживаемая операция глоссария: {type(op).__name__}")
+                if op.book_id != book_id:
+                    raise GlossaryReviewError(
+                        f"операция пакетного обновления относится к книге {op.book_id!r}, а не к {book_id!r}"
+                    )
+                if isinstance(op, GlossaryDecisionCommand):
+                    item, resolved_cmd = _resolve_decision_item(current_review, op)
+                    concept = self._decide(item, resolved_cmd, book=book)
+                    drop_superseded = item.superseded_decisions
+                    resolved_keys.append(item.source_text)
+                else:
+                    item = _resolve_item(
+                        current_review, book_id=book_id, source_text=op.source_text, concept_id=op.concept_id
+                    )
+                    concept = self._with_note(item, op.note.strip(), book=book)
+                    drop_superseded = item.superseded_decisions if item.decision is None else ()
+                    if item.decision is None:
+                        resolved_keys.append(item.source_text)
+
+                concepts.append(concept)
+                for old in drop_superseded:
+                    if old.id not in seen_superseded:
+                        seen_superseded.add(old.id)
+                        superseded_ids.append(old.id)
+                idx = index_by_key[glossary_key(item.source_text)]
+                items_list[idx] = replace(
+                    item,
+                    concept_id=concept.id,
+                    decision=concept,
+                    superseded_decisions=() if drop_superseded else item.superseded_decisions,
+                )
+                current_review = replace(current_review, items=tuple(items_list))
+
+            for concept in concepts:
+                transaction.glossary.save(concept)
+            for old_id in superseded_ids:
+                transaction.glossary.delete(old_id)
+            _complete_review_if_ready(
+                transaction, book, **review_kwargs, review=review, resolved_keys=resolved_keys
+            )
+        return tuple(concepts)
+
     def set_note(self, command: GlossaryNoteCommand) -> TermConcept:
         """Updates translation note for an item without modifying the decision itself.
 
@@ -352,12 +413,12 @@ class ApproveGlossary:
                 conditions=conditions,
                 document=document,
             )
-            item = review.item_for_concept(command.concept_id)
-            if item is None:
-                raise GlossaryNotFoundError(
-                    f"в глоссарии книги {command.book_id} нет понятия "
-                    f"{command.concept_id!r}"
-                )
+            item = _resolve_item(
+                review,
+                book_id=command.book_id,
+                source_text=command.source_text,
+                concept_id=command.concept_id,
+            )
             concept = self._with_note(item, command.note.strip(), book=book)
             transaction.glossary.save(concept)
             if item.decision is None:
@@ -435,10 +496,12 @@ class ApproveGlossary:
         concept_id = item.decision.id if item.decision is not None else (
             command.concept_id or self._id_factory()
         )
+        concept_type = _concept_type(item, command)
+        translation = _translation(item, command, language=book.target_language)
         return TermConcept(
             id=concept_id,
             book_id=book.id,
-            type=_concept_type(item, command),
+            type=concept_type,
             canonical_source_text=item.source_text,
             status=status,
             note=_decision_note(item, command),
@@ -446,7 +509,7 @@ class ApproveGlossary:
                 TermVariant(
                     concept_id=concept_id,
                     language=book.target_language,
-                    text=_translation(item, command, language=book.target_language),
+                    text=translation,
                     status=status,
                 ),
             ),
@@ -749,6 +812,36 @@ def _concept_type(
     return command.type or item.concept_type
 
 
+def _resolve_item(
+    review: GlossaryReview, *, book_id: str, source_text: str | None, concept_id: str | None
+) -> GlossaryReviewItem:
+    """Resolves a glossary item by source text or concept ID."""
+    if source_text is not None and source_text.strip():
+        item = review.item_for(source_text)
+        if item is None:
+            raise GlossaryNotFoundError(f"в глоссарии книги {book_id} нет элемента {source_text!r}")
+        if concept_id is not None and concept_id != item.concept_id:
+            raise GlossaryNotFoundError(f"в глоссарии книги {book_id} нет понятия {concept_id!r}")
+        return item
+    cleaned_id = (concept_id or "").strip()
+    item = review.item_for_concept(concept_id or "") or review.item_for_concept(cleaned_id)
+    if item is None:
+        raise GlossaryNotFoundError(f"в глоссарии книги {book_id} нет понятия {concept_id!r}")
+    return item
+
+
+def _resolve_decision_item(
+    review: GlossaryReview, command: GlossaryDecisionCommand
+) -> tuple[GlossaryReviewItem, GlossaryDecisionCommand]:
+    """Resolves a review item for a decision command and normalizes ID-only commands."""
+    item = _resolve_item(
+        review, book_id=command.book_id, source_text=command.source_text, concept_id=command.concept_id
+    )
+    if not (command.source_text and command.source_text.strip()):
+        command = replace(command, source_text=item.source_text, concept_id=item.concept_id)
+    return item, command
+
+
 def _decision_note(item: GlossaryReviewItem, command: GlossaryDecisionCommand) -> str:
     """Translation note after user decision.
 
@@ -756,13 +849,21 @@ def _decision_note(item: GlossaryReviewItem, command: GlossaryDecisionCommand) -
     the previous decision's note, or for the first decision — the note suggested by chapters:
     approving an item with a shown note implies agreeing with it. Skipping an item
     without a decision does not preserve the suggested note: user did not confirm it,
-    and it should not pass to processing.
+    and it should not pass to processing. Correcting an undecided item to a different
+    translation without an explicit note clears the model's suggested note because it may
+    contradict the user's new translation (e.g., grammatical gender of a replaced phrase).
     """
     if command.note is not None:
         return command.note.strip()
     if item.decision is not None:
         return item.decision.note
     if command.decision is GlossaryDecision.SKIP:
+        return ""
+    if (
+        command.decision is GlossaryDecision.CORRECT
+        and _comparable_translation(command.translation or "")
+        != _comparable_translation(item.suggested_translation)
+    ):
         return ""
     return item.suggested_note
 
@@ -815,6 +916,7 @@ __all__ = [
     "DECISION_STATUSES",
     "EDITABLE_STATUSES",
     "ApproveGlossary",
+    "GlossaryBatchOperation",
     "GlossaryDecision",
     "GlossaryDecisionCommand",
     "GlossaryNoteCommand",

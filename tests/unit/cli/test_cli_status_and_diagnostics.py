@@ -295,3 +295,138 @@ def test_status_unknown_book_exits_nonzero(tmp_path: Path, capsys: pytest.Captur
     assert code == 1
     detail = json.loads(captured.err)
     assert detail["detail"]["reason_code"] == "error"
+
+
+def test_status_separates_primary_and_illustration_tasks_on_sqlite_book(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """MR2: `status --json` keeps primary BookProgress isolated while transparently reporting illustration_tasks."""
+    import asyncio
+    from linguary.adapters.config import load_settings
+    from linguary.composition import build_application
+    from linguary.domain import ErrorType, ProcessingTask, TaskError
+
+    config = _write_config(tmp_path)
+    assert main(["--config", str(config), "import", str(FIXTURE_EPUB), "--book-id", "book-ill-status"]) == 0
+    assert main(["--config", str(config), "worker", "--once"]) == 0
+    capsys.readouterr()
+
+    # Without illustration tasks: illustration_tasks totals 0 and text omits `Illustrations tasks:`.
+    assert main(["status", "book-ill-status", "--config", str(config)]) == 0
+    text_before = capsys.readouterr().out
+    assert "Illustrations tasks:" not in text_before
+
+    assert main(["status", "book-ill-status", "--config", str(config), "--json"]) == 0
+    json_before = json.loads(capsys.readouterr().out)
+    assert json_before["primary_tasks_by_status"] == {"succeeded": 1}
+    assert json_before["illustration_tasks"] == {
+        "pending": 0,
+        "running": 0,
+        "failed": 0,
+        "succeeded": 0,
+        "superseded": 0,
+        "total": 0,
+    }
+
+    # Seed active/failed/superseded illustration tasks alongside primary tasks in SQLite.
+    app = build_application(settings=load_settings(config_path=str(config)))
+    try:
+        with app.unit_of_work.transaction() as tx:
+            tx.tasks.add(
+                ProcessingTask(
+                    id="t-prim-pend",
+                    book_id="book-ill-status",
+                    task_type=TaskType.ANALYZE_CHAPTER,
+                    scope_id="sec-1",
+                    status=TaskStatus.PENDING,
+                )
+            )
+            tx.tasks.add(
+                ProcessingTask(
+                    id="t-ill-pend",
+                    book_id="book-ill-status",
+                    task_type=TaskType.PREPARE_CHAPTER_ILLUSTRATIONS,
+                    scope_id="sc-pend",
+                    status=TaskStatus.PENDING,
+                    operation_id="g1:a1",
+                    policy_version="illustration-character-anchors",
+                )
+            )
+            tx.tasks.add(
+                ProcessingTask(
+                    id="t-ill-run",
+                    book_id="book-ill-status",
+                    task_type=TaskType.PREPARE_CHAPTER_ILLUSTRATIONS,
+                    scope_id="sc-run",
+                    status=TaskStatus.RUNNING,
+                    attempts=1,
+                    operation_id="g1:a1",
+                    policy_version="illustration-character-anchors",
+                )
+            )
+            tx.tasks.add(
+                ProcessingTask(
+                    id="t-ill-fail",
+                    book_id="book-ill-status",
+                    task_type=TaskType.PREPARE_CHAPTER_ILLUSTRATIONS,
+                    scope_id="sc-fail",
+                    status=TaskStatus.FAILED,
+                    attempts=1,
+                    last_error=TaskError(type=ErrorType.TRANSIENT, message="provider_error"),
+                    operation_id="g1:a1",
+                    policy_version="illustration-character-anchors",
+                )
+            )
+            tx.tasks.add(
+                ProcessingTask(
+                    id="t-ill-ok",
+                    book_id="book-ill-status",
+                    task_type=TaskType.PREPARE_ILLUSTRATION_REFERENCE,
+                    scope_id="sc-ok",
+                    status=TaskStatus.SUCCEEDED,
+                    attempts=1,
+                    operation_id="g1:a1",
+                    policy_version="illustration-character-anchors",
+                )
+            )
+            tx.tasks.add(
+                ProcessingTask(
+                    id="t-ill-sup",
+                    book_id="book-ill-status",
+                    task_type=TaskType.PREPARE_ILLUSTRATION_REFERENCE,
+                    scope_id="sc-sup",
+                    status=TaskStatus.SUPERSEDED,
+                    operation_id="g0:a1",
+                    policy_version="illustration-v1",
+                )
+            )
+    finally:
+        asyncio.run(app.aclose())
+
+    assert main(["status", "book-ill-status", "--config", str(config), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    # Primary pipeline counters remain strictly isolated from illustration tasks.
+    assert payload["pending_tasks"] == 1
+    assert payload["running_tasks"] == 0
+    assert payload["failed_tasks"] == 0
+    assert payload["primary_tasks_by_status"] == {"pending": 1, "succeeded": 1}
+    assert payload["illustration_tasks"] == {
+        "pending": 1,
+        "running": 1,
+        "failed": 1,
+        "succeeded": 1,
+        "superseded": 1,
+        "total": 5,
+    }
+    for st in ("pending", "running", "failed", "succeeded", "superseded"):
+        assert payload["tasks_by_status"].get(st, 0) == (
+            payload["primary_tasks_by_status"].get(st, 0) + payload["illustration_tasks"][st]
+        )
+
+    assert main(["status", "book-ill-status", "--config", str(config)]) == 0
+    text_after = capsys.readouterr().out
+    assert (
+        "Illustrations tasks: pending=1, running=1, failed=1, succeeded=1, superseded=1 (total=5)"
+        in text_after
+    )
+

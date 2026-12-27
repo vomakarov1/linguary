@@ -1567,6 +1567,221 @@ def test_start_processing_auto_promotes_exempt_key_entities_with_empty_note_and_
     assert tuple(e.source_text for e in run.glossary_snapshot.mandatory_entries) == ("Alice",)
 
 
+def test_correct_clears_stale_suggested_note_only_when_undecided_and_translation_changes() -> None:
+    """MR2: `correct` without `--note` drops model suggested_note when translation changes."""
+    uow_changed = glossary_book(
+        make_analysis_candidate(
+            source_text="Privet Drive",
+            type=ConceptType.PLACE,
+            suggested_translation="Привит-драйв",
+            note="мужской род",
+        )
+    )
+    corrected = approve(uow_changed)(
+        GlossaryDecisionCommand(
+            book_id=BOOK_ID,
+            source_text="Privet Drive",
+            decision=GlossaryDecision.CORRECT,
+            translation="Тисовая улица",
+        )
+    )
+    assert corrected.note == ""
+
+    # Same translation (only --type changed): keep model suggested_note.
+    uow_type_only = glossary_book(
+        make_analysis_candidate(
+            source_text="Privet Drive",
+            type=ConceptType.PERSON,
+            suggested_translation="Привит-драйв",
+            note="мужской род",
+        )
+    )
+    retyped = approve(uow_type_only)(
+        GlossaryDecisionCommand(
+            book_id=BOOK_ID,
+            source_text="Privet Drive",
+            decision=GlossaryDecision.CORRECT,
+            translation="  привит-драйв ",
+            type=ConceptType.PLACE,
+        )
+    )
+    assert retyped.type is ConceptType.PLACE
+    assert retyped.note == "мужской род"
+
+    # Explicit note always wins on correct.
+    uow_explicit = glossary_book(
+        make_analysis_candidate(
+            source_text="Privet Drive",
+            type=ConceptType.PLACE,
+            suggested_translation="Привит-драйв",
+            note="мужской род",
+        )
+    )
+    with_note = approve(uow_explicit)(
+        GlossaryDecisionCommand(
+            book_id=BOOK_ID,
+            source_text="Privet Drive",
+            decision=GlossaryDecision.CORRECT,
+            translation="Тисовая улица",
+            note="женский род",
+        )
+    )
+    assert with_note.note == "женский род"
+
+    # Accept / lock on undecided item preserve suggested_note.
+    uow_lock = glossary_book(
+        make_analysis_candidate(
+            source_text="Privet Drive",
+            type=ConceptType.PLACE,
+            suggested_translation="Привит-драйв",
+            note="мужской род",
+        )
+    )
+    locked = approve(uow_lock)(command(GlossaryDecision.LOCK, source_text="Privet Drive"))
+    assert locked.note == "мужской род"
+
+    # Existing user decision's note is preserved on subsequent correct without note.
+    uow_existing = glossary_book(
+        make_analysis_candidate(
+            source_text="Privet Drive",
+            type=ConceptType.PLACE,
+            suggested_translation="Привит-драйв",
+            note="мужской род",
+        )
+    )
+    approve(uow_existing)(
+        GlossaryDecisionCommand(
+            book_id=BOOK_ID,
+            source_text="Privet Drive",
+            decision=GlossaryDecision.CORRECT,
+            translation="Тисовая улица",
+            note="женский род, улица",
+        )
+    )
+    re_corrected = approve(uow_existing)(
+        GlossaryDecisionCommand(
+            book_id=BOOK_ID,
+            source_text="Privet Drive",
+            decision=GlossaryDecision.CORRECT,
+            translation="Бирючиновая улица",
+        )
+    )
+    assert re_corrected.note == "женский род, улица"
+
+
+def test_apply_batch_updates_in_order_loads_review_once_and_rolls_back_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MR2: `apply_batch` applies sequential decisions/notes atomically in one transaction."""
+    import linguary.application.use_cases.approve_glossary as ag_module
+
+    load_calls = 0
+    orig_load = ag_module._load_review
+
+    def spy_load(*args, **kwargs):
+        nonlocal load_calls
+        load_calls += 1
+        return orig_load(*args, **kwargs)
+
+    monkeypatch.setattr(ag_module, "_load_review", spy_load)
+
+    uow = glossary_book(
+        make_analysis_candidate(
+            source_text="Mr. Bennet",
+            suggested_translation="мистер Беннет",
+            note="мужской род",
+        ),
+        make_analysis_candidate(
+            source_text="Longbourn",
+            type=ConceptType.PLACE,
+            suggested_translation="Лонгборн",
+            note="мужской род",
+        ),
+        hint_candidate(),
+    )
+
+    # Atomic rejection: valid op #1 followed by unknown op #2 writes nothing and keeps status.
+    with pytest.raises(GlossaryNotFoundError):
+        approve(uow).apply_batch(
+            BOOK_ID,
+            (
+                GlossaryDecisionCommand(
+                    book_id=BOOK_ID,
+                    source_text="Mr. Bennet",
+                    decision=GlossaryDecision.CORRECT,
+                    translation="мистер Беннетт",
+                ),
+                GlossaryDecisionCommand(
+                    book_id=BOOK_ID,
+                    source_text="Unknown Character",
+                    decision=GlossaryDecision.ACCEPT,
+                ),
+            ),
+        )
+    assert uow.glossary.list_for_book(BOOK_ID) == ()
+    assert uow.books.get(BOOK_ID).status is BookStatus.GLOSSARY_REVIEW
+
+    # Book mismatch in an operation is rejected atomically.
+    with pytest.raises(GlossaryReviewError, match="книге"):
+        approve(uow).apply_batch(
+            BOOK_ID,
+            (
+                GlossaryDecisionCommand(
+                    book_id="other-book",
+                    source_text="Mr. Bennet",
+                    decision=GlossaryDecision.ACCEPT,
+                ),
+            ),
+        )
+    assert uow.glossary.list_for_book(BOOK_ID) == ()
+
+    # Sequential ops: note -> correct preserves user note; correct -> lock preserves corrected text;
+    # review is loaded once and book transitions to READY_TO_PROCESS.
+    load_calls = 0
+    concepts = approve(uow).apply_batch(
+        BOOK_ID,
+        (
+            GlossaryNoteCommand(
+                book_id=BOOK_ID,
+                source_text="Mr. Bennet",
+                note="ироничный отец",
+            ),
+            GlossaryDecisionCommand(
+                book_id=BOOK_ID,
+                source_text="Mr. Bennet",
+                decision=GlossaryDecision.CORRECT,
+                translation="мистер Беннетт",
+            ),
+            GlossaryDecisionCommand(
+                book_id=BOOK_ID,
+                concept_id="candidate-analysis-1-Longbourn",
+                decision=GlossaryDecision.CORRECT,
+                translation="поместье Лонгборн",
+            ),
+            GlossaryDecisionCommand(
+                book_id=BOOK_ID,
+                concept_id="candidate-analysis-1-Longbourn",
+                decision=GlossaryDecision.LOCK,
+            ),
+        ),
+    )
+
+    assert load_calls == 1
+    assert len(concepts) == 4
+    review = approve(uow).review(BOOK_ID)
+    bennet = review.item_for("Mr. Bennet")
+    longbourn = review.item_for("Longbourn")
+    assert bennet is not None and bennet.decision is not None
+    assert bennet.decision.variant_for("ru").text == "мистер Беннетт"
+    assert bennet.decision.note == "ироничный отец"
+    assert longbourn is not None and longbourn.decision is not None
+    assert longbourn.decision.status is TermStatus.LOCKED
+    assert longbourn.decision.variant_for("ru").text == "поместье Лонгборн"
+    assert longbourn.decision.note == ""  # stale suggested_note cleared on changed translation
+    assert uow.books.get(BOOK_ID).status is BookStatus.READY_TO_PROCESS
+
+
+
 
 
 
