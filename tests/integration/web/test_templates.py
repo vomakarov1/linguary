@@ -567,11 +567,16 @@ def test_glossary_screen_shows_other_spellings_of_the_item(
 def test_glossary_page_marks_model_doubts(
     client: TestClient, application: Application
 ) -> None:
-    candidate = glossary_candidate(model_flagged_review=True)
+    candidate = glossary_candidate(
+        concept_type=ConceptType.TERM,
+        source_text="parlour trick",
+        suggested_translation="салонный фокус",
+        model_flagged_review=True,
+    )
     scenario = store_book(
         application,
         chapters=(
-            ("Mr. Bennet appeared once.",),
+            ("That parlour trick appeared once.",),
             ("Elizabeth walked through the garden.",),
             ("Jane read the letter quietly.",),
             ("The carriage arrived at dusk.",),

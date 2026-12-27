@@ -9,9 +9,14 @@ from urllib.parse import urlsplit
 
 from fastapi import Request
 
-from linguary.adapters.config import AppSettings
-from linguary.adapters.config.settings import SUPPORTED_READER_LEVELS, proxy_secrets
-from linguary.adapters.config.system_settings import SystemSettingsUpdate, SystemSettingsValidationError, UNSET
+from linguary.composition.system_facade import (
+    SUPPORTED_READER_LEVELS,
+    UNSET,
+    AppSettings,
+    SystemSettingsUpdate,
+    SystemSettingsValidationError,
+    proxy_secrets,
+)
 from linguary.web import labels
 from linguary.web.schemas import SafeSettingsFormValues
 

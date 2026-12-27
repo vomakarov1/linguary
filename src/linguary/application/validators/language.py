@@ -50,13 +50,16 @@ _SO_SIBILANT_VOWEL = re.compile(
     re.IGNORECASE,
 )
 
-#: Indeclinable `Сам-Знаешь-Кто` kept in nominative after a Russian preposition.
-_INDECLINABLE_YOU_KNOW_WHO = re.compile(
+#: Compound Russian epithet ending in `-Кто` kept in nominative after a Russian preposition.
+_INDECLINABLE_COMPOUND_KTO_EPITHET = re.compile(
     r"(?<![А-ЯЁа-яё-])"
-    r"(?:о|об|обо|от|ото|к|ко|с|со|у|про|для|без|безо|из-за|из|против|"
+    r"(?i:о|об|обо|от|ото|к|ко|с|со|у|про|для|без|безо|из-за|из|против|"
     r"перед|передо|над|надо|под|подо|после|вместо|кроме|ради|вокруг|"
-    r"возле|около|на|за|до|при|по|в|во)"
-    r"\s+сам-знаешь-кто(?![А-ЯЁа-яё-])",
+    r"возле|около|на|за|до|при|по|в|во|между|рядом\s+с)"
+    r"\s+([А-ЯЁ][а-яё]+(?:-[А-ЯЁ][а-яё]+)*-Кто)(?![А-ЯЁа-яё-])"
+)
+_INDECLINABLE_NOTE_RE = re.compile(
+    r"не\s+склоня\w*|несклоняем\w*|неизменяем\w*",
     re.IGNORECASE,
 )
 
@@ -127,7 +130,7 @@ def translation_quality_warnings(
     - hyphenated typo `что-бы`;
     - `со` before `[зсжш][аеёиоуыэюя]` (preserving consonant clusters like `со зла`, `со знанием`);
     - calque initial `Х. <Surname>` when canonical glossary entry maps `H*` to `Г*`;
-    - indeclinable `Сам-Знаешь-Кто` after Russian prepositions;
+    - compound Russian `-Кто` epithets left undeclined after Russian prepositions;
     - drift from `mandatory_glossary` when `source_text` appears in the block's original text.
     """
     if _language_key(target_language) != "ru":
@@ -169,11 +172,15 @@ def translation_quality_warnings(
                 add(
                     f"блок {block_id}: предлог «со » перед шипящей/свистящей с гласной ({so_match.group(1)!r})"
                 )
-            indec_match = _INDECLINABLE_YOU_KNOW_WHO.search(text)
-            if indec_match is not None:
-                add(
-                    f"блок {block_id}: несклоняемое «Сам-Знаешь-Кто» после предлога ({indec_match.group(0)!r})"
-                )
+            for indec_match in _INDECLINABLE_COMPOUND_KTO_EPITHET.finditer(text):
+                if not _is_explicitly_indeclinable_in_glossary(
+                    indec_match.group(1),
+                    mandatory_glossary,
+                ):
+                    add(
+                        f"блок {block_id}: несклоняемое составное прозвище «{indec_match.group(1)}» "
+                        f"после предлога ({indec_match.group(0)!r})"
+                    )
             glued_match = _GLUED_SENTENCE_PUNCT.search(text)
             if glued_match is not None:
                 add(
@@ -198,6 +205,24 @@ def translation_quality_warnings(
                     add(glossary_warning)
 
     return tuple(warnings)
+
+
+def _is_explicitly_indeclinable_in_glossary(
+    epithet: str,
+    mandatory_glossary: Sequence[GlossarySnapshotEntry],
+) -> bool:
+    """Whether `mandatory_glossary` explicitly marks `epithet` as indeclinable."""
+    target = epithet.casefold()
+    for entry in mandatory_glossary:
+        if not entry.note or not _INDECLINABLE_NOTE_RE.search(entry.note):
+            continue
+        cleaned = _PARENS.sub(" ", entry.translation)
+        alternatives = (
+            part.strip().casefold() for part in cleaned.split("/") if part.strip()
+        )
+        if target in alternatives:
+            return True
+    return False
 
 
 def _translated_source_text(

@@ -23,7 +23,10 @@ from linguary.adapters.llm import FakeLLMClient, FakeReply
 from linguary.adapters.runtime.task_store import SqliteTaskStore
 from linguary.application.context_builder import ContextBuilder, snapshot_prompt_templates
 from linguary.application.retry_policy import RetryPolicy
-from linguary.application.token_budget import narrative_max_fragment_blocks_for
+from linguary.application.token_budget import (
+    narrative_max_fragment_blocks_for,
+    pedagogical_max_fragment_blocks_for,
+)
 from linguary.application.use_cases.analyze_chapter import (
     DEFAULT_MAX_NARRATIVE_FRAGMENT_CHARS,
     DEFAULT_MAX_NARRATIVE_FRAGMENT_WEIGHT,
@@ -111,7 +114,7 @@ def _make_analyzer(
 
 
 def test_pedagogical_max_fragment_blocks_bilingual_and_english_help() -> None:
-    """Bilingual pedagogical scales up to 100 blocks (//320, floor 45); english_help remains capped at 32."""
+    """Bilingual pedagogical scales up to 150 blocks (//210, floor 45); english_help scales up to 100 (//330, floor 30)."""
     uow = FakeUnitOfWork(
         document=make_analysis_document((make_analysis_section(texts=("Hello world.",)),)),
         book=make_book_record(),
@@ -122,17 +125,23 @@ def test_pedagogical_max_fragment_blocks_bilingual_and_english_help() -> None:
         _make_analyzer(
             uow, client, english_help=False, max_fragment_blocks=160, max_output_tokens=32_768
         )._pedagogical_max_fragment_blocks()
-        == 100
+        == 150
     )
     assert (
         _make_analyzer(
             uow, client, english_help=False, max_fragment_blocks=160, max_output_tokens=25_600
         )._pedagogical_max_fragment_blocks()
-        == 80
+        == 121
     )
     assert (
         _make_analyzer(
             uow, client, english_help=False, max_fragment_blocks=160, max_output_tokens=10_000
+        )._pedagogical_max_fragment_blocks()
+        == 47
+    )
+    assert (
+        _make_analyzer(
+            uow, client, english_help=False, max_fragment_blocks=160, max_output_tokens=8_000
         )._pedagogical_max_fragment_blocks()
         == 45
     )
@@ -147,21 +156,30 @@ def test_pedagogical_max_fragment_blocks_bilingual_and_english_help() -> None:
         _make_analyzer(
             uow, client, english_help=True, max_fragment_blocks=160, max_output_tokens=32_768
         )._pedagogical_max_fragment_blocks()
-        == 32
+        == 99
     )
     assert (
         _make_analyzer(
             uow, client, english_help=True, max_fragment_blocks=160, max_output_tokens=10_000
         )._pedagogical_max_fragment_blocks()
-        == 24
+        == 30
     )
+    for eh in (False, True):
+        for max_output in (8_000, 10_000, 25_600, 32_768, 100_000):
+            analyzer = _make_analyzer(
+                uow, client, english_help=eh, max_fragment_blocks=160, max_output_tokens=max_output
+            )
+            assert analyzer._pedagogical_max_fragment_blocks() == pedagogical_max_fragment_blocks_for(
+                {"max_fragment_blocks": 160, "max_output_tokens": max_output},
+                english_help=eh,
+            )
     assert DEFAULT_MAX_NARRATIVE_FRAGMENT_CHARS == 32_000
     assert DEFAULT_MAX_NARRATIVE_FRAGMENT_WEIGHT == 48_000
     assert DEFAULT_MAX_PEDAGOGICAL_FRAGMENT_WEIGHT == 48_000
 
 
 def test_narrative_max_fragment_blocks_stays_synced_with_token_budget() -> None:
-    """_narrative_max_fragment_blocks stays 81 at 32K and matches token_budget to prevent SHA drift."""
+    """_narrative_max_fragment_blocks stays 140 at 32K and matches token_budget to prevent SHA drift."""
     uow = FakeUnitOfWork(
         document=make_analysis_document((make_analysis_section(texts=("Hello world.",)),)),
         book=make_book_record(),
@@ -191,7 +209,7 @@ def test_narrative_max_fragment_blocks_stays_synced_with_token_budget() -> None:
             max_output_tokens=32_768,
             extract_scene_visual_facts=False,
         )._narrative_max_fragment_blocks()
-        == 81
+        == 140
     )
 
 
@@ -240,7 +258,7 @@ async def test_bilingual_180_block_chapter_splits_into_two_pedagogical_fragments
         )(COMMAND)
         assert result_180.analysis.is_complete
         assert client_180.pedagogical_sizes == [90, 90]
-        assert client_180.narrative_sizes == [60, 60, 60]
+        assert client_180.narrative_sizes == [90, 90]
     finally:
         engine_180.dispose()
 

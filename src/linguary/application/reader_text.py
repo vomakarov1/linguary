@@ -27,7 +27,9 @@ A2_SUMMARY_HARD_MAX_SENTENCE_WORDS = 26
 _A2_SUMMARY_MIN_ANCHOR_STEMS = 4
 _DEFAULT_A2_WARNING_MAX_WORDS = 15
 _TITLE_PERIOD = re.compile(r'\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St)\.', re.IGNORECASE)
+_ABBREV_PERIOD = re.compile(r'\b(?:(?:e\.g|i\.e)\.|No\.(?=\s*\d))', re.IGNORECASE)
 _INITIAL_PERIOD = re.compile(r'\b[A-Z]\.')
+_ELLIPSIS_LOWER_RE = re.compile(r'\.{3}(?=\s*([^\W\d_]))')
 _APOSTROPHES = str.maketrans({'\u2019': "'", '\u2018': "'", '\u02bc': "'", '`': "'"})
 _A2_PRESENT_SIMPLE_DURATION_VERB = re.compile(
     r'\b(live|lives|stay|stays|work|works|know|knows)\b',
@@ -84,7 +86,15 @@ _A2_IRREGULAR_PAST = (
     r"was|were|went|came|saw|had|did|made|took|gave|found|left|kept|met|felt|"
     r"told|said|got|became|began|held|ran|sat|stood|slept|spoke|wrote|built|"
     r"bought|brought|caught|taught|thought|knew|heard|lost|sent|spent|grew|"
-    r"flew|drew|drove|rode|rose|fell|broke|chose|ate|drank|sang|swam|won|hid"
+    r"flew|drew|drove|rode|fell|broke|chose|ate|drank|sang|swam|won|hid|"
+    r"woke|hung|dug|bit|fed|bled|fled|slid|shone|swore|dealt|meant|burnt|"
+    r"learnt|dreamt|knelt|crept|wept|swept|leapt|wove|shrank|rang|sprang|"
+    r"stole|froze|forgave|forbade|trod|tore|wore|blew|withdrew|stung|swung|"
+    r"clung|flung|wrung|struck|stuck|spun|shook|threw|forgot|paid|laid|lit|"
+    r"led|shot"
+)
+_A2_IRREGULAR_PAST_SET = frozenset(_A2_IRREGULAR_PAST.split("|")) | frozenset(
+    {"could", "would", "might", "should"}
 )
 _A2_THAT_SUBJECT_PAST_VERB = re.compile(
     r"\b[Tt]hat\s+"
@@ -111,6 +121,7 @@ _A2_SUMMARY_PP_V3 = (
     r"had|begun|become|run|sat|stood|slept|built|bought|taught|sent|spent|grown|"
     r"flown|drawn|driven|ridden|risen|fallen|chosen|eaten|drunk|sung|swum|won|"
     r"hidden|shown|shaken|thrown|worn|held|paid|laid|understood|"
+    r"woken|read|put|cut|shut|hit|hurt|set|let|beat|burst|cast|cost|split|spread|"
     rf"{_A2_SUMMARY_NON_PARTICIPLE_ED}[a-z]{{3,}}ed)\b"
 )
 _A2_SUMMARY_PP_AFTER_RE = re.compile(
@@ -169,14 +180,95 @@ _A2_SUMMARY_CLAUSE_START_BEFORE_DET_RE = re.compile(
     re.IGNORECASE,
 )
 _A2_SUMMARY_CLAUSE_SPLIT_RE = re.compile(
-    r"[,;:\u2014\u2013]|\b(?:and|but|or|so|because|when|while|that|which|who|where)\b",
+    r"[,;:\u2014\u2013]|(?<![A-Za-z-])(?:and|but|or|so|because|when|while|that|which|who|where)(?![A-Za-z-])",
     re.IGNORECASE,
 )
 _A2_SUMMARY_PAST_VERB_RE = re.compile(
-    rf"\b(?:was|were|had|did|could|would|might|should|shone|{_A2_IRREGULAR_PAST}|"
+    rf"\b(?:could|would|might|should|{_A2_IRREGULAR_PAST}|"
     rf"{_A2_SUMMARY_NON_PARTICIPLE_ED}[a-z]{{2,}}ed)\b",
     re.IGNORECASE,
 )
+_PLURAL_NOUN_PRE_MODIFIERS = frozenset({
+    # Articles / determiners / quantifiers
+    "the", "a", "an", "some", "many", "few", "several", "all", "both",
+    "his", "her", "their", "its", "my", "our", "your", "these", "those",
+    "no", "more", "other",
+    # Prepositions
+    "of", "with", "from", "about", "by", "for", "into", "on", "in", "at",
+    "through", "under", "over", "between", "without",
+    # Listing conjunctions
+    "and", "or",
+    # Descriptive adjectives
+    "strange", "loud", "soft", "quiet", "dark", "small", "big", "old", "new",
+    "sudden", "angry", "sharp", "heavy", "light", "low", "high", "faint",
+    "distant", "wild", "cold", "warm", "bright", "deep", "quick", "slow",
+    "short", "long", "hard", "secret", "magic", "magical", "bad", "good",
+    "sad", "happy", "kind", "cruel", "tiny", "huge", "thin", "thick", "wet",
+    "dry", "empty", "full", "open", "closed", "broken", "silent", "weird",
+    "odd", "unusual", "mysterious",
+})
+_PREVIOUS_WORD_RE = re.compile(r"\b([A-Za-z]+)\s+$")
+_INFINITIVE_TO_BEFORE_RE = re.compile(r"\bto\s+$", re.IGNORECASE)
+_POSSESSIVE_BEFORE_RE = re.compile(r"'s\s+$", re.IGNORECASE)
+_A2_PARTICIPLE_PRECEDER_RE = re.compile(
+    r"\b(?:in|on|at|of|with|without|from|into|onto|through|under|over|"
+    r"between|by|for|about|near|behind|beside|around|across|against|"
+    r"toward|towards|after|before|during|some|many|few|several|all|both|"
+    r"two|three|no|any|every|each|another|more|other|very|so|too|quite|"
+    r"really|half|well|newly|badly)\s+$",
+    re.IGNORECASE,
+)
+_A2_IRREGULAR_NOUN_GUARD_BEFORE_RE = re.compile(
+    r"\b(?:in|on|at|of|with|without|from|into|for|about|no|any|one|every|"
+    r"each|another|little|well|half|brightly|dimly|poorly|newly)\s+$",
+    re.IGNORECASE,
+)
+_A2_IRREGULAR_NOUN_AMBIGUOUS = frozenset({"bit", "shot", "lit", "left"})
+_A2_TRANSITIVE_PRESENT_BEFORE_RE = re.compile(
+    rf"\b(?:{_A2_SUMMARY_PRESENT_3SG_VERBS})\s+$",
+    re.IGNORECASE,
+)
+_NON_NOUN_FOLLOWERS_AFTER_PAST_VERB = frozenset({
+    # Determiners & quantifiers
+    "the", "a", "an", "this", "that", "these", "those", "my", "your", "his",
+    "her", "its", "our", "their", "some", "many", "few", "several", "all",
+    "both", "each", "every", "either", "neither", "no", "any", "another",
+    "other", "more", "most", "much", "one", "two", "three", "four", "five",
+    "six", "seven", "eight", "nine", "ten",
+    # Pronouns
+    "me", "him", "us", "them", "it", "you", "himself", "herself", "themselves",
+    "myself", "ourselves", "itself", "yourself", "someone", "somebody",
+    "something", "anyone", "anybody", "anything", "everyone", "everybody",
+    "everything", "nobody", "nothing",
+    # Prepositions & particles
+    "in", "on", "at", "to", "into", "onto", "from", "with", "without", "by",
+    "for", "of", "off", "out", "up", "down", "over", "under", "through",
+    "around", "about", "across", "along", "behind", "beside", "between",
+    "near", "against", "toward", "towards", "away", "back", "inside",
+    "outside", "above", "below", "past", "before", "after", "during",
+    "until", "till", "since", "as", "like",
+    # Conjunctions
+    "and", "but", "or", "so", "yet", "if", "whether", "when", "while",
+    "where", "because", "although", "though", "unless",
+    # Common adverbs / predicatives after finite past verbs
+    "not", "never", "always", "often", "sometimes", "soon", "then", "now",
+    "here", "there", "again", "still", "already", "just", "only", "even",
+    "also", "too", "very", "quite", "rather", "almost", "nearly", "hard",
+    "fast", "well", "early", "late", "long", "loud", "soft", "quiet",
+    "together", "alone", "apart", "forward", "backward", "backwards",
+    "upstairs", "downstairs", "home", "open", "shut", "free", "ready",
+    "alive", "dead", "empty", "full", "dark", "cold", "warm", "hot",
+    "silent", "safe", "clear", "close", "far", "high", "low", "wrong",
+    "right", "true", "real", "strange", "odd", "weird", "bad", "good",
+    "sad", "happy", "angry", "afraid", "scared", "tired", "hungry", "sick",
+})
+_PREDICATIVE_ONLY_ED_ADJECTIVES = frozenset({
+    "tired", "bored", "ashamed", "crowded", "exhausted", "stunned",
+    "horrified", "terrified", "relieved", "pleased", "amazed", "excited",
+    "confused", "embarrassed", "disappointed", "interested", "satisfied",
+    "married", "dressed", "armed", "masked", "hooded", "cloaked", "bearded",
+})
+_PREDICATIVE_FOLLOWING_PREPS = frozenset({"of", "with", "by", "about", "at", "in", "to", "for"})
 _A2_SUMMARY_PRESENT_BASE_VERBS = (
     "have|do|go|find|arrive|tell|try|meet|ask|take|give|learn|discover|"
     "run|help|want|need|know|think|live|work|see|hear|say|get|make|come|"
@@ -217,15 +309,21 @@ class ReaderTextError(ResultValidationError):
         self.detail = detail
         details = tuple(item for item in (kind, block_id, detail) if item)
         suffix = f" ({', '.join(details)})" if details else ''
+        has_block = bool(block_id)
+        safe_message = (
+            ' '.join(f'{reason_code}: {detail}'.split())[:240]
+            if detail
+            else ' '.join(f'{reason_code}: Учебный текст требует повторной генерации'.split())[:240]
+        )
         super().__init__(
             'Учебный текст требует повторной генерации: ' + reason_code + suffix,
             violation=Violation(
                 reason_code,
                 'reader_text',
-                scope='local' if block_id else 'unknown',
-                block_ids=(block_id,) if block_id else (),
+                scope='local' if has_block else 'unit',
+                block_ids=(block_id,) if has_block else (),
                 artifact_kinds=(kind,) if kind else (),
-                safe_message='Учебный текст требует повторной генерации',
+                safe_message=safe_message,
             ),
         )
 
@@ -256,9 +354,14 @@ def _outside_quotes(body, protected_quotes):
 
 
 def _split_sentences(paragraph: str) -> list[str]:
-    """Split text into sentences without treating titles or initials as boundaries."""
+    """Split text into sentences without treating titles, abbreviations, initials, or mid-sentence ellipses as boundaries."""
     protected = _TITLE_PERIOD.sub(lambda match: match.group(0).replace('.', '\0'), paragraph)
+    protected = _ABBREV_PERIOD.sub(lambda match: match.group(0).replace('.', '\0'), protected)
     protected = _INITIAL_PERIOD.sub(lambda match: match.group(0).replace('.', '\0'), protected)
+    protected = _ELLIPSIS_LOWER_RE.sub(
+        lambda match: '\0\0\0' if match.group(1).islower() else match.group(0),
+        protected,
+    )
     return [part.replace('\0', '.') for part in re.split(r'[.!?]+', protected) if part.strip()]
 
 
@@ -294,16 +397,62 @@ def _has_ungrammatical_present_for(sentence: str) -> bool:
     return False
 
 
-def _has_past_verb_in_clause(text: str, *, from_end: bool = False) -> bool:
+def _has_finite_past_predicate(fragment: str, *, from_end: bool = False) -> bool:
+    """Whether `fragment` contains a finite past-tense predicate in the same clause.
+
+    Filters out attributive `-ed` participles after prepositions, determiners, or
+    transitive verbs before nouns (e.g. `on closed doors`, `scared children`, `locked room`)
+    and pure predicative `-ed` adjectives without an object (e.g. `looks tired`).
+    """
     if from_end:
-        same_clause = _A2_SUMMARY_CLAUSE_SPLIT_RE.split(text)[-1]
+        same_clause = _A2_SUMMARY_CLAUSE_SPLIT_RE.split(fragment)[-1]
     else:
-        same_clause = _A2_SUMMARY_CLAUSE_SPLIT_RE.split(text, maxsplit=1)[0]
+        same_clause = _A2_SUMMARY_CLAUSE_SPLIT_RE.split(fragment, maxsplit=1)[0]
     for past_match in _A2_SUMMARY_PAST_VERB_RE.finditer(same_clause):
         if past_match.start() > 0 and same_clause[past_match.start() - 1] == "-":
             continue
-        prefix = same_clause[:past_match.start()]
-        if _A2_DETERMINER_BEFORE.search(prefix):
+        before = same_clause[:past_match.start()]
+        if (
+            _A2_DETERMINER_BEFORE.search(before) is not None
+            or _INFINITIVE_TO_BEFORE_RE.search(before) is not None
+            or _POSSESSIVE_BEFORE_RE.search(before) is not None
+        ):
+            continue
+        lower_word = past_match.group(0).casefold()
+        if lower_word in _A2_IRREGULAR_PAST_SET:
+            if (
+                lower_word in _A2_IRREGULAR_NOUN_AMBIGUOUS
+                and _A2_IRREGULAR_NOUN_GUARD_BEFORE_RE.search(before) is not None
+            ):
+                continue
+            return True
+        # Regular `-ed` token: reject attributive / predicative participle uses.
+        if (
+            _A2_PARTICIPLE_PRECEDER_RE.search(before) is not None
+            or _A2_TRANSITIVE_PRESENT_BEFORE_RE.search(before) is not None
+        ):
+            continue
+        after_word = same_clause[past_match.end():]
+        next_match = re.match(r"\s+([A-Za-z]+)", after_word)
+        prev_word_match = _PREVIOUS_WORD_RE.search(before)
+        preceded_by_modifier = (
+            not before.strip()
+            or (
+                prev_word_match is not None
+                and prev_word_match.group(1).casefold() in _PLURAL_NOUN_PRE_MODIFIERS
+            )
+        )
+        if preceded_by_modifier and next_match is not None:
+            next_tok = next_match.group(1)
+            if (
+                next_tok[0].islower()
+                and next_tok not in _NON_NOUN_FOLLOWERS_AFTER_PAST_VERB
+                and not (next_tok.endswith("ly") and len(next_tok) > 3)
+            ):
+                continue
+        if lower_word in _PREDICATIVE_ONLY_ED_ADJECTIVES and (
+            next_match is None or next_match.group(1).casefold() in _PREDICATIVE_FOLLOWING_PREPS
+        ):
             continue
         return True
     return False
@@ -312,19 +461,31 @@ def _has_past_verb_in_clause(text: str, *, from_end: bool = False) -> bool:
 def _is_plural_noun_use(word: str, prefix: str, after: str) -> bool:
     if word not in _A2_SUMMARY_AMBIGUOUS_PLURAL_NOUNS:
         return False
+    if _has_finite_past_predicate(prefix, from_end=True):
+        return True
     if _A2_SUMMARY_PLURAL_OR_PREP_BEFORE_RE.search(prefix) is not None:
         return True
     if _A2_SUMMARY_DIRECT_DET_BEFORE_RE.search(prefix) is not None:
         return True
-    if _has_past_verb_in_clause(prefix, from_end=True):
-        return True
+    prev_word_match = _PREVIOUS_WORD_RE.search(prefix)
+    if prev_word_match is not None:
+        prev_raw = prev_word_match.group(1)
+        prev_lower = prev_raw.casefold()
+        before_prev = prefix[:prev_word_match.start()]
+        is_proper_noun = prev_raw[0].isupper() and bool(before_prev.strip())
+        if (
+            not is_proper_noun
+            and prev_lower in _PLURAL_NOUN_PRE_MODIFIERS
+            and _has_finite_past_predicate(after)
+        ):
+            return True
     mod_match = _A2_SUMMARY_MODIFIED_DET_BEFORE_RE.search(prefix)
     if mod_match is None:
         return False
     before_det = mod_match.group("before")
     if _A2_SUMMARY_CLAUSE_START_BEFORE_DET_RE.search(before_det) is None:
         return True
-    return _has_past_verb_in_clause(after)
+    return _has_finite_past_predicate(after)
 
 
 def _strip_direct_quotes_for_tense(text: str) -> str:

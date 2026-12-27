@@ -86,10 +86,12 @@ def render_cover_image(
 
 
 def _is_long_unit(block: DocumentBlock, unit: LayoutUnit) -> bool:
-    """Whether a translated reading unit is tall enough to allow internal page breaks."""
-    if unit.translation is None or not unit.translation.strip():
-        return False
-    plain_translation = strip_inline_italics(unit.translation)
+    """Whether a reading unit is tall enough to allow internal page breaks."""
+    plain_translation = (
+        strip_inline_italics(unit.translation)
+        if unit.translation and unit.translation.strip()
+        else ""
+    )
     notes_chars = sum(
         len(numbered.note.term or "")
         + len(numbered.note.ipa or "")
@@ -366,6 +368,7 @@ def render_verse_stanza(
     source_language: str,
     target_language: str,
     show_ipa_variant: bool = True,
+    ipa_key_href: str | None = None,
 ) -> None:
     """Render a contiguous multi-block verse stanza as one or more ``div.lg-unit.lg-poem`` chunks."""
     if not stanza:
@@ -380,6 +383,7 @@ def render_verse_stanza(
             source_language=source_language,
             target_language=target_language,
             show_ipa_variant=show_ipa_variant,
+            ipa_key_href=ipa_key_href,
         )
         return
 
@@ -503,6 +507,7 @@ def render_verse_stanza(
                 target_language=target_language,
                 show_ipa_variant=show_ipa_variant,
                 emitted_ref_ids=emitted_ref_ids,
+                ipa_key_href=ipa_key_href,
             )
 
 
@@ -516,6 +521,7 @@ def render_unit(
     target_language: str,
     show_ipa_variant: bool = True,
     compact: bool = False,
+    ipa_key_href: str | None = None,
 ) -> None:
     """Append one reading unit to ``host``."""
     classes = ["lg-unit"]
@@ -583,6 +589,7 @@ def render_unit(
             target_language=target_language,
             show_ipa_variant=show_ipa_variant,
             emitted_ref_ids=emitted_ref_ids,
+            ipa_key_href=ipa_key_href,
         )
 
 
@@ -793,7 +800,7 @@ def _append_regular_note_item(
         and note.ipa_form.strip().casefold() != note.term.strip().casefold()
     )
     if note.term:
-        term = _sub(item, "span", {"class": "lg-term", "lang": source_language})
+        term = _sub(item, "span", {"class": "lg-term", **_lang_attrs(source_language)})
         term.text = note.term
         if has_ipa_form:
             term.tail = " ("
@@ -802,7 +809,9 @@ def _append_regular_note_item(
         if note.ipa:
             if has_ipa_form:
                 ipa_form_el = _sub(
-                    item, "span", {"class": "lg-ipa-form", "lang": source_language}
+                    item,
+                    "span",
+                    {"class": "lg-ipa-form", **_lang_attrs(source_language)},
                 )
                 ipa_form_el.text = note.ipa_form
                 ipa_form_el.tail = " "
@@ -820,7 +829,9 @@ def _append_regular_note_item(
     elif note.ipa:
         if note.ipa_form and note.ipa_form.strip():
             ipa_form_el = _sub(
-                item, "span", {"class": "lg-ipa-form", "lang": source_language}
+                item,
+                "span",
+                {"class": "lg-ipa-form", **_lang_attrs(source_language)},
             )
             ipa_form_el.text = note.ipa_form.strip()
             ipa_form_el.tail = " "
@@ -836,12 +847,22 @@ def _append_regular_note_item(
         else None
     )
     previous: etree._Element | None = None
-    for piece in body:
-        paragraph = _sub(item, "p", _lang_attrs(body_lang) if body_lang is not None else None)
-        _append_text(paragraph, piece)
-        if previous is not None:
-            previous.tail = " — "
-        previous = paragraph
+    if len(body) == 1:
+        body_attrs = {"class": "lg-note-body"}
+        if body_lang is not None:
+            body_attrs.update(_lang_attrs(body_lang))
+        span = _sub(item, "span", body_attrs)
+        _append_text(span, body[0])
+        previous = span
+    else:
+        for piece in body:
+            paragraph = _sub(
+                item, "p", _lang_attrs(body_lang) if body_lang is not None else None
+            )
+            _append_text(paragraph, piece)
+            if previous is not None:
+                previous.tail = " — "
+            previous = paragraph
     if backref_id is not None:
         if previous is not None:
             previous.tail = " "
@@ -869,6 +890,7 @@ def _append_notes(
     target_language: str,
     show_ipa_variant: bool = True,
     emitted_ref_ids: Mapping[str, str | None] | None = None,
+    ipa_key_href: str | None = None,
 ) -> None:
     """One list: regular notes, grouped standalone IPA, then speaker notes."""
     listing = _sub(
@@ -908,6 +930,7 @@ def _append_notes(
         kind.text = "Произношение:"
         kind.tail = " "
         last_idx = len(standalone_ipa) - 1
+        last_entry_el: etree._Element | None = None
         for index, (numbered, _body, note_id) in enumerate(standalone_ipa):
             note = numbered.note
             entry_el = _sub(
@@ -920,7 +943,9 @@ def _append_notes(
                 number.tail = " "
             if note.term:
                 term = _sub(
-                    entry_el, "span", {"class": "lg-term", "lang": source_language}
+                    entry_el,
+                    "span",
+                    {"class": "lg-term", **_lang_attrs(source_language)},
                 )
                 term.text = note.term
                 if note.ipa:
@@ -932,6 +957,20 @@ def _append_notes(
                     pronunciation.tail = f" ({note.variant.upper()})"
             if index < last_idx:
                 entry_el.tail = "; "
+            last_entry_el = entry_el
+        if ipa_key_href is not None:
+            if last_entry_el is not None:
+                last_entry_el.tail = " "
+            key_link = _sub(
+                group_item,
+                "a",
+                {
+                    "class": "lg-ipa-key-link",
+                    "href": ipa_key_href,
+                    "title": "Ключ к знакам транскрипции",
+                },
+            )
+            key_link.text = "(ключ)"
 
     for numbered, body, note_id in speakers:
         _append_regular_note_item(

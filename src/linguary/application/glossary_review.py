@@ -29,6 +29,7 @@ from dataclasses import dataclass, replace
 import re
 
 from linguary.application.chapter_instructions import note_respecting_glossary
+from linguary.application.context_builder import textual_blocks
 from linguary.application.errors import ApplicationError
 from linguary.domain import (
     BookStatus,
@@ -45,6 +46,7 @@ from linguary.domain import (
     spellings_by_preference,
     translations_conflict,
 )
+from linguary.domain.content_plan import ContextFact
 from linguary.domain.glossary import _comparable_translation
 from linguary.domain.name_translation import NameTranslationPolicy
 
@@ -97,6 +99,55 @@ _PERSON_NAME_STOPWORDS: frozenset[str] = frozenset(
 )
 _PERSON_TOKEN_RE = re.compile(r"^[a-z\u00c0-\u024fа-яё]+(?:['-][a-z\u00c0-\u024fа-яё]+)*$")
 _TRANSLATION_WORD_RE = re.compile(r"[a-z\u00c0-\u024fа-яё]+(?:-[a-z\u00c0-\u024fа-яё]+)*")
+_NOTE_MALE_GENDER_RE = re.compile(r"\bмужск(?:ой|ого|ом)\s+род\w*", re.IGNORECASE)
+_NOTE_FEMALE_GENDER_RE = re.compile(r"\bженск(?:ий|ого|ом)\s+род\w*", re.IGNORECASE)
+_COMMON_ENGLISH_SURNAME_WORDS: frozenset[str] = frozenset(
+    {
+        "black",
+        "white",
+        "green",
+        "brown",
+        "grey",
+        "gray",
+        "wood",
+        "stone",
+        "hill",
+        "long",
+        "short",
+        "small",
+        "little",
+        "young",
+        "old",
+        "rose",
+        "bill",
+        "page",
+        "mark",
+        "frank",
+        "grace",
+        "joy",
+        "hope",
+        "cross",
+        "king",
+        "queen",
+        "prince",
+        "knight",
+        "cook",
+        "baker",
+        "smith",
+        "miller",
+        "taylor",
+    }
+)
+_SENTENCE_START_BEFORE_TOKEN_RE = re.compile(
+    r"(?:^|[.!?…][\"'”’»)\]]*\s+)[\s\"'“‘«(\[]*$"
+)
+_ABBREV_TITLE_BEFORE_TOKEN_RE = re.compile(
+    r"\b(?:Mr|Mrs|Ms|Dr|St)\.\s+$", re.IGNORECASE
+)
+_DOT_TITLE_WORDS: frozenset[str] = frozenset({"mr", "mrs", "ms", "dr", "st"})
+_SURFACE_WORD_RE = re.compile(
+    r"[A-Za-z\u00c0-\u024fА-Яа-яЁё]+(?:['’-][A-Za-z\u00c0-\u024fА-Яа-яЁё]+)*"
+)
 _SINGULAR_PLURAL_MERGE_TYPES: frozenset[ConceptType] = frozenset(
     {
         ConceptType.TERM,
@@ -308,7 +359,7 @@ class GlossaryReview:
             "total_items": len(self.items),
             "approved_explicit": sum(1 for item in self.items if item.decision is not None),
             "auto_approved_by_policy": sum(
-                1 for item in self.items if item.decision is None and item.exempt_type_review
+                1 for item in self.items if item.is_auto_mandatory
             ),
             "awaiting_decision": sum(1 for item in self.items if item.awaits_decision),
             "model_flagged_review": sum(1 for item in self.items if item.model_flagged_review),
@@ -349,14 +400,29 @@ def build_glossary_review(
                 if not is_non_story(section) and not section.is_notes_only
             )
     grouped: dict[str, list[GlossaryCandidate]] = {}
+    context_facts: list[ContextFact] = []
     for analysis in analyses:
         for candidate in analysis.glossary_candidates:
             grouped.setdefault(glossary_key(candidate.source_text), []).append(candidate)
+        if analysis.content_plan is not None and analysis.content_plan.context_facts:
+            context_facts.extend(analysis.content_plan.context_facts)
     decided: dict[str, list[TermConcept]] = {}
     for concept in decisions:
         decided.setdefault(glossary_key(concept.canonical_source_text), []).append(concept)
-    person_merged_keys = _merge_person_alias_groups(grouped, decided)
+    person_merged_keys = _merge_person_alias_groups(
+        grouped, decided, context_facts=context_facts
+    )
     singular_plural_merged_keys = _merge_singular_plural_groups(grouped, decided)
+    doc_block_texts = (
+        tuple(
+            block.text
+            for section in document.ordered_sections
+            for block in textual_blocks(section)
+        )
+        if document is not None
+        else None
+    )
+    person_extra_tokens = _unique_person_extra_tokens(grouped, decided)
     items = (
         _review_item(
             group,
@@ -378,6 +444,8 @@ def build_glossary_review(
                 if key in person_merged_keys
                 else ("singular_plural" if key in singular_plural_merged_keys else None)
             ),
+            extra_person_tokens=person_extra_tokens.get(key, ()),
+            doc_block_texts=doc_block_texts,
         )
         for key, group in grouped.items()
     )
@@ -453,6 +521,30 @@ def _title_gender(title: str | None) -> str | None:
     return None
 
 
+def _note_gender(note: str) -> str | None:
+    if not note or not note.strip():
+        return None
+    has_male = _NOTE_MALE_GENDER_RE.search(note) is not None
+    has_female = _NOTE_FEMALE_GENDER_RE.search(note) is not None
+    if has_male == has_female:
+        return None
+    return "male" if has_male else "female"
+
+
+def _context_fact_genders(context_facts: Sequence[ContextFact]) -> dict[str, set[str]]:
+    genders_by_key: dict[str, set[str]] = {}
+    for fact in context_facts:
+        if fact.kind != "gender" or fact.certainty == "unknown":
+            continue
+        value = (fact.value or "").strip().casefold()
+        if value not in {"male", "female"}:
+            continue
+        subject_key = glossary_key(fact.subject_anchor.quote)
+        if subject_key:
+            genders_by_key.setdefault(subject_key, set()).add(value)
+    return genders_by_key
+
+
 def _can_merge_decisions(
     keys: Sequence[str],
     decided: dict[str, list[TermConcept]],
@@ -491,6 +583,8 @@ def _absorb_alias_keys(
 def _merge_person_alias_groups(
     grouped: dict[str, list[GlossaryCandidate]],
     decided: dict[str, list[TermConcept]],
+    *,
+    context_facts: Sequence[ContextFact] = (),
 ) -> set[str]:
     """Conservatively merge PERSON alias groups (`Title Last` / `Title First` / `Short` with `First Last`)."""
     key_order = {key: idx for idx, key in enumerate(grouped)}
@@ -638,9 +732,40 @@ def _merge_person_alias_groups(
             inferred_gender[target_key] = next(iter(genders))
 
     # Pass 3: Atomic gender-disambiguated `Title Last` inside multi-first-name surnames
-    # (e.g. `Mr Dursley` -> `Vernon Dursley` ONLY when every `First Last` of that surname
-    # has a known title-inferred gender and exactly one matches the title's gender).
+    # (e.g. `Mrs Smith` -> `Jane Smith` ONLY when every `First Last` of that surname
+    # has a known gender from title, candidate.note, or gender context_facts and
+    # exactly one matches the title's gender).
     parsed_map = _collect_parsed()
+    cf_genders = _context_fact_genders(context_facts)
+    pass3_first_counts: Counter[str] = Counter()
+    pass3_surnames: set[str] = set()
+    for parsed in parsed_map.values():
+        if parsed.first is not None:
+            pass3_first_counts[parsed.first] += 1
+            pass3_surnames.add(parsed.surname)
+        elif parsed.kind == 2 and parsed.title not in _FIRST_NAME_TITLES:
+            pass3_surnames.add(parsed.surname)
+    for key, parsed in parsed_map.items():
+        if key in inferred_gender:
+            continue
+        found_genders: set[str] = set()
+        for candidate in grouped[key]:
+            note_g = _note_gender(candidate.note)
+            if note_g is not None:
+                found_genders.add(note_g)
+        if cf_genders:
+            lookup_keys = {key, *(glossary_key(c.source_text) for c in grouped[key])}
+            if (
+                parsed.first is not None
+                and pass3_first_counts[parsed.first] == 1
+                and parsed.first not in pass3_surnames
+            ):
+                lookup_keys.add(parsed.first)
+            for lookup in lookup_keys:
+                found_genders.update(cf_genders.get(lookup, ()))
+        if len(found_genders) == 1:
+            inferred_gender[key] = next(iter(found_genders))
+
     by_surname = {}
     for key, parsed in parsed_map.items():
         by_surname.setdefault(parsed.surname, []).append((key, parsed))
@@ -763,9 +888,10 @@ def glossary_snapshot(
     Decisions are conveyed to the model by status: user decisions as `approved` (accepted
     or edited) and `locked` — mandatory translation directives; skipped items (`suggested`) —
     optional hints. Key entities exempted from manual review by `NameTranslationPolicy`
-    (`is_auto_mandatory`) are promoted to `approved` with an empty note when `promote_exempt`
-    is enabled so their canonical translation is enforced without propagating unreviewed model
-    notes into `glossary_context_constraints`. Remaining items without a decision enter the
+    (`is_auto_mandatory`) are promoted to `approved` while keeping their `note` with
+    `note_verified=False` when `promote_exempt` is enabled so their canonical translation
+    and model guidance remain available without propagating unreviewed model notes into
+    `glossary_context_constraints`. Remaining items without a decision enter the
     snapshot as hints with the model's suggested translation.
     """
     return GlossarySnapshot(
@@ -858,6 +984,193 @@ def candidates_with_decisions(
     )
 
 
+def _person_token_spans_in_text(
+    token: str,
+    text: str,
+    *,
+    pattern: re.Pattern[str] | None = None,
+    guard_sentence_start: bool | None = None,
+) -> list[tuple[int, int]]:
+    """Case-sensitive occurrences of a single-word PERSON token in `text`."""
+    cleaned = token.strip()
+    if not cleaned:
+        return []
+    compiled = (
+        pattern
+        if pattern is not None
+        else re.compile(rf"(?<![A-Za-z’']){re.escape(cleaned)}(?![A-Za-z’'])")
+    )
+    check_start = (
+        cleaned.casefold() in _COMMON_ENGLISH_SURNAME_WORDS
+        if guard_sentence_start is None
+        else guard_sentence_start
+    )
+    spans: list[tuple[int, int]] = []
+    for match in compiled.finditer(text):
+        if check_start:
+            prefix = text[: match.start()]
+            if (
+                _SENTENCE_START_BEFORE_TOKEN_RE.search(prefix) is not None
+                and _ABBREV_TITLE_BEFORE_TOKEN_RE.search(prefix) is None
+            ):
+                continue
+        spans.append((match.start(), match.end()))
+    return spans
+
+
+def _count_person_token_mentions(token: str, block_texts: Iterable[str]) -> int:
+    """Count case-sensitive occurrences of a single-word PERSON token across blocks.
+
+    For tokens in `_COMMON_ENGLISH_SURNAME_WORDS` (e.g. `Black`, `Green`, `Wood`),
+    occurrences at sentence start are ignored so common capitalized words do not inflate counts.
+    """
+    cleaned = token.strip()
+    if not cleaned:
+        return 0
+    pattern = re.compile(rf"(?<![A-Za-z’']){re.escape(cleaned)}(?![A-Za-z’'])")
+    guard_sentence_start = cleaned.casefold() in _COMMON_ENGLISH_SURNAME_WORDS
+    return sum(
+        len(
+            _person_token_spans_in_text(
+                cleaned,
+                text,
+                pattern=pattern,
+                guard_sentence_start=guard_sentence_start,
+            )
+        )
+        for text in block_texts
+    )
+
+
+def _spelling_raw_pattern(spelling: str) -> re.Pattern[str] | None:
+    parts = spelling.strip().split()
+    if not parts:
+        return None
+    regex_parts: list[str] = []
+    for part in parts:
+        stripped_dot = part.rstrip(".")
+        if stripped_dot.casefold() in _DOT_TITLE_WORDS:
+            regex_parts.append(re.escape(stripped_dot) + r"\.?")
+        else:
+            escaped = re.escape(part).replace(r"\'", "['’]").replace("’", "['’]")
+            regex_parts.append(escaped)
+    return re.compile(r"(?<!\w)" + r"\s+".join(regex_parts) + r"(?!\w)", re.IGNORECASE)
+
+
+def _count_mentions_with_person_tokens(
+    spellings: Sequence[str],
+    extra_person_tokens: Sequence[str],
+    block_texts: Sequence[str],
+) -> int:
+    """Non-overlapping count of spellings plus case-sensitive unique PERSON tokens."""
+    spelling_patterns = tuple(
+        pattern
+        for spelling in spellings
+        if (pattern := _spelling_raw_pattern(spelling)) is not None
+    )
+    token_specs = tuple(
+        (
+            token,
+            re.compile(rf"(?<![A-Za-z’']){re.escape(token)}(?![A-Za-z’'])"),
+            token.casefold() in _COMMON_ENGLISH_SURNAME_WORDS,
+        )
+        for token in extra_person_tokens
+        if token.strip()
+    )
+    total = 0
+    for text in block_texts:
+        spans: list[tuple[int, int]] = []
+        for pattern in spelling_patterns:
+            for match in pattern.finditer(text):
+                spans.append((match.start(), match.end()))
+        for token, pattern, guard_start in token_specs:
+            spans.extend(
+                _person_token_spans_in_text(
+                    token,
+                    text,
+                    pattern=pattern,
+                    guard_sentence_start=guard_start,
+                )
+            )
+        spans.sort(key=lambda span: (span[0], -(span[1] - span[0])))
+        end = -1
+        for start, stop in spans:
+            if start >= end:
+                total += 1
+                end = stop
+    return total
+
+
+def _surface_token_for_key(spellings: Sequence[str], target_key: str) -> str:
+    """Recover preferred case-sensitive surface spelling for a normalized PERSON token."""
+    fallback: str | None = None
+    for spelling in spellings:
+        for word in _SURFACE_WORD_RE.findall(spelling):
+            if glossary_key(word) != target_key:
+                continue
+            if word[:1].isupper() and not word.isupper():
+                return word
+            if fallback is None:
+                fallback = word
+    if fallback is not None and not fallback.isupper() and not fallback.islower():
+        return fallback
+    return target_key.capitalize()
+
+
+def _unique_person_extra_tokens(
+    grouped: dict[str, list[GlossaryCandidate]],
+    decided: dict[str, list[TermConcept]],
+) -> dict[str, tuple[str, ...]]:
+    """Map multi-word PERSON group keys to unique single-word first/surname surface tokens."""
+    person_keys = [
+        key
+        for key, group in grouped.items()
+        if _group_concept_type(group, decided.get(key, ())) is ConceptType.PERSON
+    ]
+    token_groups: dict[str, set[str]] = {}
+    for key in person_keys:
+        tokens_in_group: set[str] = set()
+        for candidate in grouped[key]:
+            for raw_word in _SURFACE_WORD_RE.findall(candidate.source_text):
+                tok = glossary_key(raw_word)
+                if (
+                    len(tok) >= 3
+                    and not tok.endswith("'s")
+                    and tok not in _PERSON_TITLES
+                    and tok not in _PERSON_NAME_STOPWORDS
+                ):
+                    tokens_in_group.add(tok)
+        for tok in tokens_in_group:
+            token_groups.setdefault(tok, set()).add(key)
+
+    result: dict[str, tuple[str, ...]] = {}
+    for key in person_keys:
+        parsed = _parse_person_key(key)
+        if parsed is None or parsed.kind not in {0, 1, 2}:
+            continue
+        group = grouped[key]
+        existing_spelling_keys = {glossary_key(c.source_text) for c in group}
+        preferred_spellings = spellings_by_preference(
+            (c.source_text, c.confidence) for c in group
+        )
+        candidate_tokens = [
+            tok
+            for tok in (parsed.first, parsed.surname)
+            if tok is not None
+            and len(tok) >= 3
+            and tok not in _PERSON_TITLES
+            and tok not in _PERSON_NAME_STOPWORDS
+            and tok not in existing_spelling_keys
+            and token_groups.get(tok) == {key}
+        ]
+        if candidate_tokens:
+            result[key] = tuple(
+                _surface_token_for_key(preferred_spellings, tok)
+                for tok in dict.fromkeys(candidate_tokens)
+            )
+    return result
+
+
 def _review_item(
     group: Sequence[GlossaryCandidate],
     *,
@@ -871,6 +1184,8 @@ def _review_item(
     conditions_id: str | None = None,
     canonical_key: str | None = None,
     merge_kind: str | None = None,
+    extra_person_tokens: Sequence[str] = (),
+    doc_block_texts: Sequence[str] | None = None,
 ) -> GlossaryReviewItem:
     """Review item constructed from mentions of a source text across chapters.
 
@@ -933,12 +1248,6 @@ def _review_item(
         if total_chapters is not None
         else min_chapters
     )
-    mention_count = 0 if count_mentions is None else count_mentions(spellings)
-    chapter_count = len({candidate.analysis_id for candidate in group})
-    is_frequent = count_mentions is None or (
-        mention_count >= min_mentions
-        or chapter_count >= effective_min_chapters
-    )
     decision, superseded = _chosen_decision(decisions, shown=spellings[0])
     concept_type = next(
         (
@@ -947,6 +1256,27 @@ def _review_item(
             if candidate.type.always_requires_review
         ),
         leading.type,
+    )
+    effective_type = decision.type if decision is not None else concept_type
+    if count_mentions is None:
+        mention_count = 0
+    else:
+        mention_count = count_mentions(spellings)
+        if (
+            extra_person_tokens
+            and doc_block_texts is not None
+            and effective_type is ConceptType.PERSON
+        ):
+            mention_count = max(
+                mention_count,
+                _count_mentions_with_person_tokens(
+                    spellings, extra_person_tokens, doc_block_texts
+                ),
+            )
+    chapter_count = len({candidate.analysis_id for candidate in group})
+    is_frequent = count_mentions is None or (
+        mention_count >= min_mentions
+        or chapter_count >= effective_min_chapters
     )
     model_flagged = any(candidate.model_flagged_review for candidate in group)
     observations = tuple(
@@ -1244,8 +1574,9 @@ def _snapshot_entry(
                 translation=item.suggested_translation,
                 type=item.type,
                 status=TermStatus.APPROVED,
-                note="",
+                note=item.note,
                 aliases=aliases,
+                note_verified=False,
             )
         return GlossarySnapshotEntry(
             source_text=item.source_text,

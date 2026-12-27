@@ -529,6 +529,7 @@ def to_run_row(run: ProcessingRun, created_at: datetime) -> ProcessingRunRow:
                 "status": entry.status.value,
                 "note": entry.note,
                 **({"aliases": list(entry.aliases)} if entry.aliases else {}),
+                **({"note_verified": False} if entry.note_verified is False else {}),
             }
             for entry in run.glossary_snapshot.entries
         ],
@@ -557,6 +558,7 @@ def to_run(row: ProcessingRunRow) -> ProcessingRun:
                     status=TermStatus(entry["status"]),
                     note=entry.get("note", ""),
                     aliases=tuple(entry.get("aliases") or ()),
+                    note_verified=bool(entry.get("note_verified", True)),
                 )
                 for entry in row.glossary_snapshot_json
             )

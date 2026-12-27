@@ -80,6 +80,7 @@ _QUOTE_NOTE_WHITELIST = re.compile(
 #: Marked quotation / italic / code spans inside notes.
 _MARKED_SPAN = re.compile(
     r"«([^«»\n]+)»"
+    r"|„([^„“”\n]+)[“”]"
     r'|"([^"\n]+)"'
     r"|“([^“”\n]+)”"
     r"|(?<!\w)‘((?:[^’\n]|(?<=\w)’(?=\w))+)’(?!\w)"
@@ -87,6 +88,14 @@ _MARKED_SPAN = re.compile(
     r"|\*([^*\n]+)\*"
     r"|(?<!\w)_([^_\n]+)_(?!\w)"
     r"|`([^`\n]+)`"
+)
+
+#: Nested quotation spans of 4 styles allowed inside outer Russian quotes `«…»`.
+_NESTED_QUOTE_SPAN = re.compile(
+    r"„([^„“”\n]+)[“”]"
+    r"|“([^“”\n]+)”"
+    r'|"([^"\n]+)"'
+    r"|(?<!\w)‘((?:[^’\n]|’(?=\w))+)’(?!\w)"
 )
 
 #: Parenthetical glosses and grammar/formula tails (`+ инфинитив`, `P + 1-го`) allowed inside quoted patterns.
@@ -257,6 +266,16 @@ def _note_text_leak(
 
 def _has_cyrillic_in_english_quote(inner: str) -> bool:
     """Whether a quoted/italicized English phrase of >= 2 words contains leaked Cyrillic."""
+    nested_matches = list(_NESTED_QUOTE_SPAN.finditer(inner))
+    if nested_matches:
+        for nested_match in nested_matches:
+            nested_inner = next(
+                (group for group in nested_match.groups() if group is not None),
+                "",
+            )
+            if _has_cyrillic_in_english_quote(nested_inner):
+                return True
+        inner = _NESTED_QUOTE_SPAN.sub(" ", inner)
     cleaned = _PARENTHETICAL_GLOSS.sub(" ", inner)
     cleaned = _FORMULA_CYRILLIC_TAIL.sub(" ", cleaned)
     cleaned = _QUOTE_NOTE_WHITELIST.sub(" ", cleaned)

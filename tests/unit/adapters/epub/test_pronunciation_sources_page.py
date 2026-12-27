@@ -76,7 +76,7 @@ def test_pronunciation_sources_document_full_verified_notices_structure() -> Non
     assert "pronunciation-sources.json" in code_texts
     assert "en_UK.txt" in code_texts
     assert "en_US.txt" in code_texts
-    assert "LICENSES.txt" in code_texts
+    assert "LICENSES.txt" not in code_texts
     assert "ipacards" in code_texts
     assert "CREDITS" in code_texts
 
@@ -127,6 +127,10 @@ def test_pronunciation_sources_document_full_verified_notices_structure() -> Non
     assert "`show w'" in licenses_text
 
     full_text = _text(parsed)
+    assert "LICENSES.txt" not in full_text
+    assert "поставляются в том же каталоге" not in full_text
+    assert "display_ipa" in full_text
+    assert "Для проверки" in full_text
     for phrase in (
         "GPL-3.0",
         "MIT",

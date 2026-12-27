@@ -1627,7 +1627,11 @@ def _term_tails(unit: etree._Element) -> list[tuple[str, str | None]]:
             if _local(item) != "li":
                 continue
             term = _child(item, "lg-term")
-            if term is None or not any(_local(child) == "p" for child in item):
+            if term is None or not any(
+                _local(child) == "p"
+                or (_local(child) == "span" and _has_class(child, "lg-note-body"))
+                for child in item
+            ):
                 continue
             found.append((term.text or "", term.tail))
     return found

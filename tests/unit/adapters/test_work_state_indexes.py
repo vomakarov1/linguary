@@ -250,7 +250,8 @@ async def test_logging_llm_client_and_diagnostics_deduplicate_bounded_body(
         stage=LLMCallStage.TRANSLATION_UNIT,
     )
     await client.generate(request)
-    assert calls == 1
+    # WS-7.2: response body + attempt-1 input_text are each bounded once in LoggingLLMClient.
+    assert calls == 2
 
     calls = 0
     stored_records["call-direct"] = {

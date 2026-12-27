@@ -22,13 +22,20 @@ from uuid import uuid4
 
 import uvicorn
 
-from linguary.adapters.config import (
+from linguary.composition import build_application, drain_tasks, run_worker
+from linguary.composition.system_facade import (
     CONFIG_PATH_VARIABLE,
     SUPPORTED_READER_LEVELS,
     SettingsError,
     load_settings,
+    read_source_language_tag,
 )
-from linguary.adapters.epub.inline import read_source_language_tag
+from linguary.composition.view_schemas import (
+    EpubCheckConfigResponse,
+    IllustrationRegistryResponse,
+    IllustrationViewResponse,
+    LLMConfigResponse,
+)
 from linguary.application.book_conditions import ConditionsError
 from linguary.application.book_overview import book_overview
 from linguary.application.errors import ApplicationError
@@ -47,7 +54,6 @@ from linguary.application.use_cases.resolve_correction_candidate import (
 )
 from linguary.application.use_cases.restart_translation import RestartTranslationCommand
 from linguary.application.use_cases.retry_task import RetryTaskCommand
-from linguary.composition import build_application, drain_tasks, run_worker
 from linguary.domain import (
     BookStatus,
     ConceptType,
@@ -65,11 +71,6 @@ from linguary.domain.illustrations import (
     IllustrationValidationError,
     normalize_model_name,
 )
-from linguary.web.illustration_schemas import (
-    IllustrationRegistryResponse,
-    IllustrationViewResponse,
-)
-from linguary.web.schemas import EpubCheckConfigResponse, LLMConfigResponse
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -287,6 +288,11 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="show only unresolved items requiring review",
     )
+    glossary_list.add_argument(
+        "--flagged",
+        action="store_true",
+        help="show only items flagged for review by the model",
+    )
     glossary_list.add_argument("--json", dest="json_output", action="store_true")
     glossary_list.set_defaults(handler=_glossary_list)
 
@@ -398,6 +404,16 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("book_id")
         if action == "show":
             command.add_argument("call_id")
+            command.add_argument(
+                "--pretty",
+                action="store_true",
+                help="pretty-print JSON output with indentation",
+            )
+            command.add_argument(
+                "--decode-body",
+                action="store_true",
+                help="parse JSON string body into body_parsed without dropping body",
+            )
         if action == "purge":
             command.add_argument("--call-id")
         command.set_defaults(handler=_diagnostics)
@@ -969,7 +985,8 @@ def _glossary_list(args: argparse.Namespace) -> int:
         items = [
             item
             for item in review.items
-            if not args.pending_only or (item.requires_review and not item.is_decided)
+            if (not args.pending_only or (item.requires_review and not item.is_decided))
+            and (not getattr(args, "flagged", False) or item.model_flagged_review)
         ]
         pending_count = sum(
             1 for item in review.items if item.requires_review and not item.is_decided
@@ -1009,6 +1026,12 @@ def _glossary_list(args: argparse.Namespace) -> int:
                         "decision": (
                             item.decision.status.value if item.decision is not None else None
                         ),
+                        "model_flagged_review": item.model_flagged_review,
+                        "model_doubts": item.model_doubts,
+                        "confidence": item.confidence,
+                        "mention_count": item.mention_count,
+                        "suggested_note": item.suggested_note,
+                        "spellings": list(item.spellings),
                     }
                     for item in items
                 ],
@@ -1035,8 +1058,10 @@ def _glossary_list(args: argparse.Namespace) -> int:
                 state = item.decision.status.value
             elif item.is_auto_mandatory:
                 state = "auto_mandatory"
-            else:
+            elif item.awaits_decision:
                 state = "pending"
+            else:
+                state = "suggested"
             flag = " [review]" if item.requires_review and not item.is_decided else ""
             print(
                 f"- {item.concept_id}: {item.source_text} -> {item.suggested_translation} "
@@ -1354,12 +1379,25 @@ def _diagnostics(args: argparse.Namespace) -> int:
     try:
         service = application.diagnostics
         if args.diagnostics_action == 'list':
-            value = service.list(args.book_id)
+            value: Any = service.list(args.book_id)
         elif args.diagnostics_action == 'show':
             value = service.read(args.book_id, args.call_id)
+            if getattr(args, 'decode_body', False) and isinstance(value, Mapping):
+                body = value.get('body')
+                if isinstance(body, str):
+                    try:
+                        parsed_body = json.loads(body)
+                    except json.JSONDecodeError:
+                        parsed_body = None
+                    else:
+                        if isinstance(parsed_body, (dict, list)):
+                            value = {**value, 'body_parsed': parsed_body}
         else:
             value = dict(purged=service.purge(args.book_id, call_id=args.call_id))
-        print(json.dumps(value, ensure_ascii=False))
+        if getattr(args, 'pretty', False):
+            print(json.dumps(value, ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps(value, ensure_ascii=False))
         return 0
     finally:
         asyncio.run(application.aclose())

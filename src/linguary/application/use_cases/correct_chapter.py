@@ -3019,15 +3019,18 @@ class CorrectChapterV2(CorrectChapter):
                     tx.work.transition_attempt(attempt.id, 'accepted', expected_state='validated')
                     for candidate in live:
                         verdict = verdicts[candidate.candidate_id]
+                        review_payload = dict(asdict(verdict), artifact_revision_id=artifact)
                         if candidate.candidate_id in accepted_ids:
                             state = 'auto_applied'
                         elif candidate.candidate_id in rejected_ids:
                             state = 'auto_rejected'
+                            review_payload['auto_rejected'] = True
+                            review_payload['auto_rejected_reason'] = 'error_not_supported'
                         else:
                             state = 'awaiting_human'
                         tx.work.record_correction_verdict(candidate.candidate_id,
                             proposal_sha256=candidate.proposal_sha256, input_sha256=candidate.input_sha256,
-                            review_attempt_id=attempt.id, review=dict(asdict(verdict), artifact_revision_id=artifact),
+                            review_attempt_id=attempt.id, review=review_payload,
                             state=state)
                     updated_bindings = {}
                     for candidate, result in zip(accepted, results, strict=True):

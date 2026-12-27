@@ -1,0 +1,217 @@
+"""Regression tests for Run 1 pronunciation hardening (WS-3)."""
+
+from __future__ import annotations
+
+import pytest
+
+from linguary.application.layout.ipa_reference import IPA_REFERENCE, ipa_symbol_display
+from linguary.application.llm_dto import (
+    PronunciationAnchorResponse,
+    PronunciationCandidateResponse,
+    PronunciationContextResponse,
+)
+from linguary.application.ports.pronunciation import SourceEntry, SourceLookupResult
+from linguary.application.validators.pronunciation import (
+    _LEXICON_HOMOGRAPH_STOPLIST,
+    verify_candidates,
+)
+from linguary.domain.pronunciation import PronunciationEvidence
+from linguary.domain.pronunciation_normalize import (
+    ipa_sanity_issues,
+    normalize_display_ipa,
+    phonetic_difficulty_score,
+)
+
+
+def test_uk_display_errata_and_sanity_issues_phototactics() -> None:
+    errata_cases = (
+        ("wˈɒns", "once", "/wʌns/"),
+        ("fˈəʊtəɡɹˌæf", "photograph", "/ˈfəʊtəɡrɑːf/"),
+        ("fˈəʊtəɡɹˌæfs", "photographs", "/ˈfəʊtəɡrɑːfs/"),
+        ("hˈɛvili", "heavily", "/ˈhɛvɪli/"),
+        ("ˈæŋʃəs", "anxious", "/ˈæŋkʃəs/"),
+        ("ˈæŋʃəsli", "anxiously", "/ˈæŋkʃəsli/"),
+    )
+    for raw, form, expected in errata_cases:
+        normalized = normalize_display_ipa(raw, variant="uk", form=form)
+        assert normalized == expected, (raw, form)
+        assert ipa_sanity_issues(normalized, variant="uk") == ()
+
+    # UK errata must not overwrite US pronunciations.
+    assert normalize_display_ipa("/ˈfoʊtəˌɡɹæf/", variant="us", form="photograph") == "/ˈfoʊtəˌɡræf/"
+    # `unusually` remains untouched (NG-7 / test_pronunciation_normalize.py:156).
+    assert normalize_display_ipa("/ʌnjˈuːʒuːəli/", variant="uk", form="unusually") == "/ʌnˈjuːʒuːəli/"
+
+    assert "voiceless_voiced_cluster" in ipa_sanity_issues("/lɑːfd/", variant="uk")
+    assert "voiceless_voiced_cluster" in ipa_sanity_issues("/pɜːsd/", variant="uk")
+    assert "voiceless_voiced_cluster" in ipa_sanity_issues("/kætz/", variant="us")
+    assert "voiceless_voiced_cluster" in ipa_sanity_issues("/lɑːfz/", variant="uk")
+    assert "voiceless_voiced_cluster" in ipa_sanity_issues("/mɒθz/", variant="uk")
+    # Multi-word / comma-separated transcriptions are checked per token without duplicate codes.
+    multi_issues = ipa_sanity_issues("/lɑːfd, pɜːsd/", variant="uk")
+    assert multi_issues.count("voiceless_voiced_cluster") == 1
+
+    assert "uk_nonfinal_tense_i" in ipa_sanity_issues("/ˈhɛvili/", variant="uk")
+    assert "uk_nonfinal_tense_i" not in ipa_sanity_issues("/ˈhɛvili/", variant="us")
+    # Valid RP -iz/-id, word-final -i, and prevocalic -i- MUST NOT trigger uk_nonfinal_tense_i.
+    for ok_ipa in (
+        "/ˈtæpɪstriz/",
+        "/ˈrɑːzbəriz/",
+        "/ˈdɛpjutiz/",
+        "/ˈwʌrid/",
+        "/ˈhæpi/",
+        "/ˈkjʊəriəs/",
+    ):
+        assert "uk_nonfinal_tense_i" not in ipa_sanity_issues(ok_ipa, variant="uk"), ok_ipa
+
+
+def test_phonetic_difficulty_score_calibration_uk_and_us() -> None:
+    assert phonetic_difficulty_score("ruins", "/ˈruːɪnz/") == 0
+    assert phonetic_difficulty_score("ruin", "/ˈruːɪn/") == 0
+    # Real `ui` opacity stays intact.
+    assert phonetic_difficulty_score("biscuit", "/ˈbɪskɪt/") >= 3
+    assert phonetic_difficulty_score("build", "/bɪld/") >= 3
+    assert phonetic_difficulty_score("guitar", "/ɡɪˈtɑː/") >= 5
+    assert phonetic_difficulty_score("circuit", "/ˈsɜːkɪt/") >= 3
+
+    for word, ipa in (
+        ("tortoise", "/ˈtɔːtəs/"),
+        ("business", "/ˈbɪznəs/"),
+        ("heard", "/hɜːd/"),
+        ("heard", "/hɝd/"),
+        ("heart", "/hɑːt/"),
+        ("clothes", "/kləʊðz/"),
+        ("clothes", "/kloʊðz/"),
+        ("guess", "/ɡɛs/"),
+        ("doughnut", "/ˈdəʊnʌt/"),
+        ("thought", "/θɔːt/"),
+        ("enough", "/ɪˈnʌf/"),
+    ):
+        assert phonetic_difficulty_score(word, ipa) >= 5, (word, ipa)
+
+    # US /hɑrt/ has len("heart") - len("hɑrt") == 1 -> score 3 (opaque +3 only).
+    assert phonetic_difficulty_score("heart", "/hɑrt/") == 3
+    assert phonetic_difficulty_score("bowl", "/bəʊl/") >= 3
+    assert phonetic_difficulty_score("bowl", "/boʊl/") >= 3
+    assert phonetic_difficulty_score("owl", "/aʊl/") >= 3
+    assert phonetic_difficulty_score("busy", "/ˈbɪzi/") >= 3
+    assert phonetic_difficulty_score("guest", "/ɡɛst/") >= 3
+    assert phonetic_difficulty_score("guide", "/ɡaɪd/") >= 3
+
+
+def test_homograph_stoplist_and_ipa_key_i_descriptions() -> None:
+    expected_homographs = (
+        "minute",
+        "minutes",
+        "wound",
+        "wounds",
+        "lead",
+        "leads",
+        "leading",
+        "close",
+        "closes",
+        "closing",
+        "read",
+        "reads",
+        "dove",
+        "doves",
+        "sow",
+        "sows",
+        "bow",
+        "bows",
+        "tear",
+        "tears",
+        "tearing",
+        "wind",
+        "winds",
+        "winding",
+        "live",
+        "lives",
+        "living",
+        "rowing",
+        "bass",
+        "polish",
+        "desert",
+        "deserts",
+        "present",
+        "presents",
+        "object",
+        "objects",
+        "record",
+        "records",
+        "refuse",
+        "produce",
+        "subject",
+        "subjects",
+        "conduct",
+        "content",
+        "contract",
+        "rebel",
+        "invalid",
+        "console",
+        "august",
+    )
+    for word in expected_homographs:
+        assert word in _LEXICON_HOMOGRAPH_STOPLIST, word
+
+    by_sym = {s.symbol: s for s in IPA_REFERENCE}
+    assert "US" in by_sym["i"].description
+    assert "перед гласным" in by_sym["i"].description
+    uk_ex, uk_desc = ipa_symbol_display(by_sym["i"], ipa_variants=frozenset({"uk"}))
+    assert uk_ex == "happy /ˈhæpi/"
+    assert "перед гласным" in uk_desc
+    assert "US" not in uk_desc
+    us_ex, us_desc = ipa_symbol_display(by_sym["i"], ipa_variants=frozenset({"us"}))
+    assert us_ex == "happy /ˈhæpi/"
+    assert "перед гласным" in us_desc
+    assert "UK" not in us_desc
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("word", ["minutes", "wounds", "leads", "closes", "tearing", "august"])
+async def test_verify_candidates_rejects_new_single_entry_lexicon_homographs(word: str) -> None:
+    sha = "a" * 40
+    entry = SourceEntry(
+        form=word,
+        ipa="tɛst",
+        variant="uk",
+        sense=None,
+        grammatical_form=None,
+        evidence=PronunciationEvidence(
+            source_id="ipa-dict",
+            source_version=f"ipa-dict@{sha}:parser-1",
+            entry_id=f"en_UK.txt:1:{word}",
+            sense_id=None,
+            part_of_speech=None,
+            dictionary_form=word,
+            dictionary_ipa="tɛst",
+            attribution="IPA-Dict",
+            kind="lexicon_form",
+            license_id="GPL-3.0",
+            source_uri=f"https://raw.githubusercontent.com/open-dict-data/ipa-dict/{sha}/data/en_UK.txt",
+        ),
+    )
+
+    class _SingleEntrySource:
+        configured = True
+
+        async def lookup(self, form: str, variant: str) -> SourceLookupResult:
+            if form == word and variant == "uk":
+                return SourceLookupResult.found((entry,))
+            return SourceLookupResult.missing()
+
+    candidate = PronunciationCandidateResponse(
+        anchor=PronunciationAnchorResponse(block_id="b1", quote=word),
+        form=word,
+        context=PronunciationContextResponse(None, None, None, is_proper_name=False),
+        selection_reason="unpredictable_spelling",
+    )
+    selection = await verify_candidates(
+        [candidate],
+        source=_SingleEntrySource(),
+        texts={"b1": f"The {word} stayed clear."},
+        variant="uk",
+        scope_id="run-1",
+    )
+    assert selection.accepted == ()
+    assert [skip.reason for skip in selection.skipped] == ["missing_or_ambiguous"]

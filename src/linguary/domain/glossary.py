@@ -209,9 +209,10 @@ def compute_requires_review(
 ) -> bool:
     """Whether the candidate requires user attention (PRD § 12).
 
-    Frequent concept type or model flag requires review; low confidence and translation
-    conflicts require review regardless of frequency. By default, a concept is considered
-    frequent so that single-chapter behavior remains unchanged.
+    Frequent concept type or model flag requires review; low confidence, translation
+    conflicts, and model-flagged named entities (`always_requires_review`) require review
+    regardless of frequency. By default, a concept is considered frequent so that
+    single-chapter behavior remains unchanged.
     """
     if not isfinite(confidence_threshold) or not 0.0 <= confidence_threshold <= 1.0:
         raise GlossaryError(
@@ -219,6 +220,7 @@ def compute_requires_review(
         )
     return (
         (is_frequent and ((type.always_requires_review and not exempt_type_review) or model_flagged_review))
+        or (type.always_requires_review and model_flagged_review)
         or confidence < confidence_threshold
         or has_translation_conflict
     )

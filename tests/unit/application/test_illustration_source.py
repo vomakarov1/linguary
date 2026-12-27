@@ -1360,12 +1360,12 @@ async def test_stage3_narrative_max_fragment_blocks_and_legacy_vs_new_book_condi
 ) -> None:
     """Stage 3: narrative_max_fragment_blocks_for defaults to extract_scene_visual_facts=False; IllustrationSource handles both legacy (missing key -> True) and new (False) BookConditions."""
     # 1. Pure budget formula checks.
-    assert narrative_max_fragment_blocks_for({}) == 81
-    assert narrative_max_fragment_blocks_for({}, extract_scene_visual_facts=False) == 81
+    assert narrative_max_fragment_blocks_for({}) == 140
+    assert narrative_max_fragment_blocks_for({}, extract_scene_visual_facts=False) == 140
     assert narrative_max_fragment_blocks_for({}, extract_scene_visual_facts=True) == 50
-    assert narrative_max_fragment_blocks_for({"max_output_tokens": 10_000}) == 35
+    assert narrative_max_fragment_blocks_for({"max_output_tokens": 10_000}) == 43
     assert narrative_max_fragment_blocks_for({"max_output_tokens": 10_000}, extract_scene_visual_facts=True) == 20
-    assert narrative_max_fragment_blocks_for({"max_output_tokens": 100_000}) == 85
+    assert narrative_max_fragment_blocks_for({"max_output_tokens": 100_000}) == 140
 
     # 2. New BookConditions with explicit extract_scene_visual_facts=False -> snapshot ready=True (0 NARRATIVE_MISSING).
     new_dir = tmp_path / "new"

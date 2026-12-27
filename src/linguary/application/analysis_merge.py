@@ -8352,6 +8352,8 @@ def glossary_context_constraints(concepts):
     for concept in concepts:
         if not concept.status.is_user_decision:
             continue
+        if not getattr(concept, "note_verified", True):
+            continue
         gender = _extract_gender(getattr(concept, "note", ""))
         if gender is not None:
             source = getattr(concept, "canonical_source_text", None) or concept.source_text

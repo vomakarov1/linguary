@@ -16,12 +16,15 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Body, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 
-from linguary.adapters.config import LLMSettings
-from linguary.adapters.config.settings import OPENAI_COMPATIBLE_PROVIDER, proxy_secrets
-from linguary.adapters.db.system_settings import SettingsRevisionConflict
-from linguary.adapters.config.system_settings import SystemSettingsValidationError
-from linguary.adapters.llm.connection_check import test_llm_connection
-from linguary.adapters.llm.openai_compatible import safe_detail
+from linguary.composition.system_facade import (
+    OPENAI_COMPATIBLE_PROVIDER,
+    LLMSettings,
+    SettingsRevisionConflict,
+    SystemSettingsValidationError,
+    proxy_secrets,
+    safe_detail,
+    test_llm_connection,
+)
 from linguary.composition.system_settings import SettingsClosingError
 
 from linguary.web import labels

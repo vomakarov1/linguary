@@ -9,7 +9,7 @@ from pathlib import Path
 from analysis_fakes import make_analysis_candidate, make_chapter_analysis
 
 from linguary.application.glossary_review import build_glossary_review, glossary_snapshot
-from linguary.domain import TermConcept, TermStatus, TermVariant
+from linguary.domain import ConceptType, TermConcept, TermStatus, TermVariant
 from linguary.domain.name_translation import (
     NameTranslationAssessment,
     NameTranslationEvidence,
@@ -46,6 +46,7 @@ def _review(case, *, legacy=False):
             ))
         candidate = make_analysis_candidate(
             source_text=case['source'], suggested_translation=chapter_form,
+            type=ConceptType(case.get('type', 'person')),
             analysis_id=analysis_id, confidence=0.9,
             model_flagged_review=case.get('flagged', False),
         )

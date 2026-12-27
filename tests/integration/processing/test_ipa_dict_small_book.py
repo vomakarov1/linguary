@@ -23,8 +23,8 @@ from test_book_conditions import store_imported
 from test_pronunciation_selection import analysis_reply, candidate, processing_reply, regenerate
 
 
-TEXTS = ('the colonel joined the queue by the quay.', 'I read by the queue. Xyzzy saw the queue.')
-TRANSLATIONS = ('Полковник встал в очередь у причала.', 'Я читал у очереди. Икси увидел очередь.')
+TEXTS = ('the colonel joined the queue.', 'I read by the queue near the quay. Xyzzy saw the queue.')
+TRANSLATIONS = ('Полковник встал в очередь.', 'Я читал у очереди возле причала. Икси увидел очередь.')
 EXPECTED = {
     'uk': {'colonel': 'kˈɜːnəl', 'queue': 'kjˈuː', 'quay': 'kˈiː'},
     'us': {'colonel': 'ˈkɝnəɫ', 'queue': 'ˈkju'},

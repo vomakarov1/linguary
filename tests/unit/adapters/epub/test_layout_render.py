@@ -1000,27 +1000,29 @@ def test_unnumbered_note_gets_lg_note_plain_class_and_css_rules() -> None:
 
 
 def test_long_unit_class_by_volume_and_sentence_count_and_css_rules() -> None:
-    """WP7/WP1.2: translated units with visual volume > 450 get .lg-unit-long; short 4-sentence units do not."""
+    """WP7/WP1.2/WS-6: units (translated or untranslated) with visual volume > 450 get .lg-unit-long; short units do not."""
     short_block = _block("One sentence here.", block_id="b-short", order=0)
+    untranslated_short = _block("Short untranslated text.", block_id="b-untr-short", order=1)
     untranslated_long = _block(
         "One. Two. Three. Four. " + "Long enough text. " * 30,
         block_id="b-untr",
-        order=1,
+        order=2,
     )
-    volume_block = _block("A" * 160, block_id="b-vol", order=2)
-    notes_push_block = _block("B" * 140, block_id="b-notes", order=3)
+    volume_block = _block("A" * 160, block_id="b-vol", order=3)
+    notes_push_block = _block("B" * 140, block_id="b-notes", order=4)
     four_sent_block = _block(
         "One short sentence. Two short ones. Three now! Four at last?",
         block_id="b-4s",
-        order=4,
+        order=5,
     )
     abbrev_three_sent = _block(
         "Mr. Dursley sat down. Mrs. Dursley stood up. Harry blinked.",
         block_id="b-3s",
-        order=5,
+        order=6,
     )
     blocks = (
         short_block,
+        untranslated_short,
         untranslated_long,
         volume_block,
         notes_push_block,
@@ -1041,6 +1043,7 @@ def test_long_unit_class_by_volume_and_sentence_count_and_css_rules() -> None:
             section,
             {
                 short_block.id: (_unit(short_block, translation="Одно предложение."),),
+                untranslated_short.id: (_unit(untranslated_short, translation=None),),
                 untranslated_long.id: (_unit(untranslated_long, translation=None),),
                 volume_block.id: (_unit(volume_block, translation="П" * 300),),  # 160 + 300 = 460 > 450
                 notes_push_block.id: (
@@ -1056,13 +1059,14 @@ def test_long_unit_class_by_volume_and_sentence_count_and_css_rules() -> None:
         ),
     )
     units = _units(root)
-    assert len(units) == 6
+    assert len(units) == 7
     assert "lg-unit-long" not in _classes(units[0])
     assert "lg-unit-long" not in _classes(units[1])
     assert "lg-unit-long" in _classes(units[2])
     assert "lg-unit-long" in _classes(units[3])
-    assert "lg-unit-long" not in _classes(units[4])
+    assert "lg-unit-long" in _classes(units[4])
     assert "lg-unit-long" not in _classes(units[5])
+    assert "lg-unit-long" not in _classes(units[6])
 
     web = (
         Path(__file__).resolve().parents[4] / "src" / "linguary" / "web" / "static" / "linguary.css"
@@ -1891,13 +1895,17 @@ def test_body_language_and_xml_lang_on_notes_source_and_translation() -> None:
     kind_span = next(el for el in _elements(items[0], "span") if "lg-kind" in _classes(el))
     assert kind_span.text == "Игра слов."
     assert kind_span.get("lang") is None
-    en_p = _elements(items[0], "p")[0]
-    assert en_p.get("lang") == "en"
-    assert en_p.get(_XML_LANG) == "en"
+    en_body = next(
+        el for el in _elements(items[0], "span") if "lg-note-body" in _classes(el)
+    )
+    assert en_body.get("lang") == "en"
+    assert en_body.get(_XML_LANG) == "en"
 
-    ru_p = _elements(items[1], "p")[0]
-    assert ru_p.get("lang") is None
-    assert ru_p.get(_XML_LANG) is None
+    ru_body = next(
+        el for el in _elements(items[1], "span") if "lg-note-body" in _classes(el)
+    )
+    assert ru_body.get("lang") is None
+    assert ru_body.get(_XML_LANG) is None
 
     # Verse stanza branch also sets both `lang` and `xml:lang` on `.lg-src`, `.lg-tr`, and `ol.lg-notes`.
     l1 = _block("Line one", block_id="v1", block_type=BlockType.POEM, order=0)

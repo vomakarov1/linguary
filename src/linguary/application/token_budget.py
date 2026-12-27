@@ -1,4 +1,4 @@
-"""Adaptive output token budget and narrative fragment sizing calculations."""
+"""Adaptive output token budget and analysis fragment sizing calculations."""
 
 from __future__ import annotations
 
@@ -63,12 +63,7 @@ def effective_output_token_budget_for(
     )
 
 
-def narrative_max_fragment_blocks_for(
-    llm_parameters: Mapping[str, Any],
-    *,
-    extract_scene_visual_facts: bool = False,
-) -> int:
-    """Pure equivalent of `AnalyzeChapter._narrative_max_fragment_blocks()` from saved conditions."""
+def _fragment_budget_inputs(llm_parameters: Mapping[str, Any]) -> tuple[int, int]:
     raw_max_fragment = llm_parameters.get("max_fragment_blocks")
     raw_max_output = llm_parameters.get("max_output_tokens")
     raw_effort = llm_parameters.get("reasoning_effort")
@@ -104,9 +99,31 @@ def narrative_max_fragment_blocks_for(
         reasoning_effort=effort,
         reasoning_max_tokens=reasoning_max,
     )
+    return effective_max_fragment_blocks, output_budget_32k
+
+
+def narrative_max_fragment_blocks_for(
+    llm_parameters: Mapping[str, Any],
+    *,
+    extract_scene_visual_facts: bool = False,
+) -> int:
+    """Pure equivalent of `AnalyzeChapter._narrative_max_fragment_blocks()` from saved conditions."""
+    effective_max_fragment_blocks, output_budget_32k = _fragment_budget_inputs(llm_parameters)
     if not extract_scene_visual_facts:
-        return min(effective_max_fragment_blocks, 85, max(35, output_budget_32k // 400))
+        return min(effective_max_fragment_blocks, 140, max(35, output_budget_32k // 230))
     return min(effective_max_fragment_blocks, max(20, output_budget_32k // 650))
+
+
+def pedagogical_max_fragment_blocks_for(
+    llm_parameters: Mapping[str, Any],
+    *,
+    english_help: bool = False,
+) -> int:
+    """Pure equivalent of `AnalyzeChapter._pedagogical_max_fragment_blocks()` from saved conditions."""
+    effective_max_fragment_blocks, output_budget_32k = _fragment_budget_inputs(llm_parameters)
+    if not english_help:
+        return min(effective_max_fragment_blocks, 150, max(45, output_budget_32k // 210))
+    return min(effective_max_fragment_blocks, 100, max(30, output_budget_32k // 330))
 
 
 def recommended_unit_max_completion_tokens(
@@ -155,5 +172,6 @@ __all__ = [
     "REASONING_EFFORT_RESERVE_PCT",
     "effective_output_token_budget_for",
     "narrative_max_fragment_blocks_for",
+    "pedagogical_max_fragment_blocks_for",
     "recommended_unit_max_completion_tokens",
 ]

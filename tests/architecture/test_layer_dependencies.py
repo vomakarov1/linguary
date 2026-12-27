@@ -12,6 +12,7 @@ import pytest
 from import_rules import (
     ADAPTERS_RULE,
     APPLICATION_RULE,
+    CLI_RULE,
     COMPOSITION_RULE,
     DOMAIN_RULE,
     PACKAGE_ROOT,
@@ -30,7 +31,7 @@ INNER_RULES = (DOMAIN_RULE, APPLICATION_RULE)
 
 #: Outer layers: third-party libraries are permitted, but dependencies on peer
 #: layers or inward dependencies from more inner layers are forbidden.
-OUTER_RULES = (ADAPTERS_RULE, COMPOSITION_RULE, WEB_RULE)
+OUTER_RULES = (ADAPTERS_RULE, COMPOSITION_RULE, WEB_RULE, CLI_RULE)
 
 
 def source_module(source: str) -> SourceModule:
@@ -117,10 +118,34 @@ def test_rules_detect_violation(source: str) -> None:
             id="web-imports-cli",
         ),
         pytest.param(
+            WEB_RULE,
+            "linguary.web",
+            "from linguary.adapters.config import load_settings\n",
+            id="web-imports-adapters",
+        ),
+        pytest.param(
+            CLI_RULE,
+            "linguary.cli",
+            "from linguary.web.schemas import LLMConfigResponse\n",
+            id="cli-imports-web",
+        ),
+        pytest.param(
+            CLI_RULE,
+            "linguary.cli",
+            "from linguary.adapters.config import load_settings\n",
+            id="cli-imports-adapters",
+        ),
+        pytest.param(
             COMPOSITION_RULE,
             "linguary.composition",
             "from linguary.web.app import create_app\n",
             id="composition-imports-web",
+        ),
+        pytest.param(
+            COMPOSITION_RULE,
+            "linguary.composition",
+            "from linguary.cli.app import main\n",
+            id="composition-imports-cli",
         ),
     ],
 )
