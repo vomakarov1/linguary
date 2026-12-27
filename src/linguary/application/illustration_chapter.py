@@ -853,12 +853,16 @@ class IllustrationChapter:
         id_factory: Callable[[], str] | None = None,
     ) -> bool:
         """Plan `CHAPTER` scopes and start candidate extraction for requested chapters."""
-        if stop_unsupported_generation_in_tx(tx, generation):
+        revision = tx.illustrations.get_settings(generation.book_id, generation.settings_id)
+        if stop_unsupported_generation_in_tx(
+            tx,
+            generation,
+            policy_version=revision.settings.policy.policy_version if revision is not None else None,
+        ):
             return False
         factory = id_factory or self._id_factory
         if generation.registry_sha256 is None:
             return False
-        revision = tx.illustrations.get_settings(generation.book_id, generation.settings_id)
         if revision is None or not revision.settings.enabled:
             return False
         if not revision.settings.model_prompts:
@@ -2197,9 +2201,15 @@ class IllustrationChapter:
                             reason_code=IllustrationReasonCode.STALE_ATTEMPT.value,
                         )
                     return
-                if stop_unsupported_generation_in_tx(tx, gen):
-                    return
                 revision = tx.illustrations.get_settings(book_id, gen.settings_id)
+                if stop_unsupported_generation_in_tx(
+                    tx,
+                    gen,
+                    policy_version=(
+                        revision.settings.policy.policy_version if revision is not None else None
+                    ),
+                ):
+                    return
                 if (
                     revision is None
                     or head.settings_id != revision.id
@@ -2363,7 +2373,9 @@ class IllustrationChapter:
                     except IllustrationOwnershipError:
                         pass
                     return
-                if stop_unsupported_generation_in_tx(tx, gen):
+                if stop_unsupported_generation_in_tx(
+                    tx, gen, policy_version=revision.settings.policy.policy_version
+                ):
                     return
                 try:
                     tx.illustrations.mark_attempt_sent(
@@ -2542,6 +2554,9 @@ class IllustrationChapter:
                 elif cur_rev is None or not cur_rev.settings.enabled:
                     stale_reason = IllustrationReasonCode.CHANNEL_DISABLED.value
                 elif cur_rev.settings.policy.policy_version != ILLUSTRATION_POLICY_VERSION:
+                    stop_unsupported_generation_in_tx(
+                        tx, gen, policy_version=cur_rev.settings.policy.policy_version
+                    )
                     stale_reason = IllustrationReasonCode.STALE_ATTEMPT.value
                 else:
                     cur_snap = self._source.snapshot(tx, book_id)

@@ -973,12 +973,12 @@ def build_illustration_view(
                 if viewed_generation is not None and viewed_generation.reason_code
                 else IllustrationReasonCode.SETTINGS_CHANGED.value
             )
-        elif stopped:
-            state = "failed"
-            reason_code = IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value
         elif viewed_generation is not None and not deps_compatible:
             state = "stale"
             reason_code = stale_reason
+        elif stopped:
+            state = "failed"
+            reason_code = IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value
         elif not effective_settings.enabled:
             state = "disabled"
             reason_code = IllustrationReasonCode.CHANNEL_DISABLED.value
@@ -1051,9 +1051,15 @@ def build_illustration_view(
                     actions.append("retry")
             if (
                 viewed_generation is not None
-                and (is_current or stopped)
+                and is_current
                 and source_compatible
-                and can_replace_illustration_generation(viewed_generation, scopes)
+                and (
+                    can_replace_illustration_generation(viewed_generation, scopes)
+                    or (
+                        legacy_generation
+                        and viewed_generation.state is not IllustrationGenerationState.SKIPPED
+                    )
+                )
             ):
                 actions.append("new_generation")
         actions.append("refresh")

@@ -79,7 +79,12 @@ class IllustrationCoordinator:
         if gen is None or gen.state is IllustrationGenerationState.REVOKED:
             return False
 
-        if stop_unsupported_generation_in_tx(tx, gen):
+        policy_version = (
+            head.effective_settings.policy.policy_version
+            if head.settings_id == gen.settings_id
+            else None
+        )
+        if stop_unsupported_generation_in_tx(tx, gen, policy_version=policy_version):
             return False
 
         snapshot = self._source.snapshot(

@@ -202,10 +202,20 @@ def finalize_generation_state_in_tx(
     return gen.state is IllustrationGenerationState.FAILED
 
 
-def stop_unsupported_generation_in_tx(tx: UnitOfWork, gen: IllustrationGeneration) -> bool:
+def stop_unsupported_generation_in_tx(
+    tx: UnitOfWork,
+    gen: IllustrationGeneration,
+    *,
+    policy_version: str | None = None,
+) -> bool:
     """Return whether the policy is unsupported, stopping active unfinished work in place."""
     repo = tx.illustrations
-    if repo.get_generation_policy_version(gen.book_id, gen.id) == ILLUSTRATION_POLICY_VERSION:
+    effective_policy = (
+        policy_version
+        if policy_version is not None
+        else repo.get_generation_policy_version(gen.book_id, gen.id)
+    )
+    if effective_policy == ILLUSTRATION_POLICY_VERSION:
         return False
     reason = IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value
     if (
@@ -245,6 +255,10 @@ def revoke_active_in_transaction(
 
 
 def _supersede_generation_tasks(tx: UnitOfWork, book_id: str, generation_id: str) -> None:
+    bulk_supersede = getattr(tx.tasks, "supersede_for_book_operation", None)
+    if callable(bulk_supersede):
+        bulk_supersede(book_id, task_types=ILLUSTRATION_TASK_TYPES, operation_id=generation_id)
+        return
     prefix = f"{generation_id}:"
     for task in tx.tasks.list_for_book(book_id):
         if task.task_type not in ILLUSTRATION_TASK_TYPES:
@@ -402,7 +416,19 @@ class IllustrationService:
                 if head.active_generation_id is not None
                 else None
             )
-            unsupported = active_gen is not None and stop_unsupported_generation_in_tx(tx, active_gen)
+            active_policy_version = (
+                (
+                    head.effective_settings.policy.policy_version
+                    if head.settings_id == active_gen.settings_id
+                    else tx.illustrations.get_generation_policy_version(book_id, active_gen.id)
+                )
+                if active_gen is not None
+                else None
+            )
+            unsupported = (
+                active_gen is not None
+                and active_policy_version != ILLUSTRATION_POLICY_VERSION
+            )
 
             target_sections = (
                 (section_id,) if section_id is not None else tuple(snapshot.content_section_ids)
@@ -423,12 +449,24 @@ class IllustrationService:
             )
 
             if active_gen is not None and unsupported:
-                if force_new_generation and not is_stale and active_gen.state is IllustrationGenerationState.SKIPPED:
+                if not force_new_generation and not is_stale:
+                    raise IllustrationConflictError(
+                        IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED,
+                        "версия подготовки иллюстраций устарела; создайте новое поколение",
+                    )
+                if (
+                    force_new_generation
+                    and not is_stale
+                    and active_gen.state is IllustrationGenerationState.SKIPPED
+                ):
                     raise IllustrationConflictError(
                         IllustrationReasonCode.GENERATION_CONFLICT,
                         "активное поколение пока нельзя заменить",
                     )
-                need_new_generation = force_new_generation or is_stale
+                stop_unsupported_generation_in_tx(
+                    tx, active_gen, policy_version=active_policy_version
+                )
+                need_new_generation = True
             elif active_gen is not None:
                 if is_stale:
                     if expected_generation_id is not None and expected_generation_id != active_gen.id:
@@ -441,7 +479,17 @@ class IllustrationService:
                     )
                     need_new_generation = True
                 elif force_new_generation:
-                    scopes = tx.illustrations.list_scopes(active_gen.id)
+                    if active_gen.state is IllustrationGenerationState.READY:
+                        scopes: tuple[IllustrationScope, ...] = ()
+                    else:
+                        list_summaries_fn = getattr(
+                            tx.illustrations, "list_scope_summaries", None
+                        )
+                        scopes = (
+                            list_summaries_fn(active_gen.id)
+                            if callable(list_summaries_fn)
+                            else tx.illustrations.list_scopes(active_gen.id)
+                        )
                     if not can_replace_illustration_generation(active_gen, scopes):
                         raise IllustrationConflictError(
                             IllustrationReasonCode.GENERATION_CONFLICT,
@@ -622,7 +670,12 @@ class IllustrationService:
                         f"глава {section_id} не найдена",
                     )
 
-            if tx.illustrations.get_generation_policy_version(book_id, gen.id) != ILLUSTRATION_POLICY_VERSION:
+            gen_policy_version = (
+                head.effective_settings.policy.policy_version
+                if head.settings_id == gen.settings_id
+                else tx.illustrations.get_generation_policy_version(book_id, gen.id)
+            )
+            if gen_policy_version != ILLUSTRATION_POLICY_VERSION:
                 raise IllustrationConflictError(
                     IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED,
                     "версия подготовки иллюстраций устарела; создайте новое поколение",

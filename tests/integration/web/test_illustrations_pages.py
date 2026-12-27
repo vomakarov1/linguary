@@ -1166,3 +1166,92 @@ def test_illustrations_prepare_on_stale_omits_return_generation_id_and_alias_ver
             assert "same_entity" not in r_alias.text
     finally:
         asyncio.run(app.aclose())
+
+
+def test_illustrations_stopped_legacy_page_and_html_force_new_generation_form(
+    tmp_path: Path,
+) -> None:
+    from linguary.domain.illustrations import (
+        ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
+        LEGACY_ILLUSTRATION_POLICY_VERSION,
+        IllustrationPolicy,
+    )
+
+    app = _make_v3_app(tmp_path)
+    try:
+        sec_ids, _ = _seed_v3_book(app, tmp_path, "book-leg-html", chapter_count=1)
+        rev = app.illustrations.save_settings(
+            "book-leg-html",
+            expected_revision=0,
+            settings=IllustrationSettings(
+                enabled=True,
+                max_per_chapter=2,
+                model_reference="gpt-5-mini",
+                model_prompts="gpt-5-mini",
+                policy=IllustrationPolicy(policy_version=LEGACY_ILLUSTRATION_POLICY_VERSION),
+            ),
+        )
+        with app.unit_of_work.transaction() as tx:
+            old, _ = tx.illustrations.create_or_get_generation(
+                "book-leg-html",
+                settings_id=rev.id,
+                request_key="leg-html",
+                source_sha256=_epub_sha(tmp_path, "book-leg-html"),
+                source_authority={},
+                requested_sections=tuple(sec_ids),
+            )
+            tx.illustrations.update_generation_state(
+                "book-leg-html",
+                old.id,
+                state=IllustrationGenerationState.FAILED,
+                reason_code=IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value,
+            )
+
+        web = create_app(application=app, run_background_worker=False)
+        with TestClient(web, base_url="http://127.0.0.1:8000") as client:
+            page = client.get("/books/book-leg-html/illustrations", headers=HTML_HEADERS)
+            assert page.status_code == 200
+            assert ILLUSTRATION_REASON_LABELS["policy_version_unsupported"] in page.text
+            tree = html.fromstring(page.text)
+            assert tree.xpath('//form[contains(@action, "/illustrations/retry")]') == []
+            force_forms = tree.xpath(
+                '//form[.//input[@name="force_new_generation" and @value="true"]]'
+            )
+            assert len(force_forms) == 1
+            assert force_forms[0].xpath('.//input[@name="expected_generation_id"]/@value') == [old.id]
+            assert force_forms[0].xpath('.//input[@name="return_generation_id"]') == []
+
+            # Wrong expected_generation_id from HTML form returns 404/409 error page.
+            bad_submit = client.post(
+                "/books/book-leg-html/illustrations/prepare",
+                data={
+                    "expected_revision": "1",
+                    "expected_generation_id": "nonexistent-gen",
+                    "force_new_generation": "true",
+                },
+                headers=HTML_HEADERS,
+                follow_redirects=False,
+            )
+            assert bad_submit.status_code == 404
+
+            # Valid HTML form submission redirects 303 and upgrades book to v2 generation.
+            ok_submit = client.post(
+                "/books/book-leg-html/illustrations/prepare",
+                data={
+                    "expected_revision": "1",
+                    "expected_generation_id": old.id,
+                    "force_new_generation": "true",
+                    "return_offset": "0",
+                    "return_limit": "20",
+                },
+                headers=HTML_HEADERS,
+                follow_redirects=False,
+            )
+            assert ok_submit.status_code == 303
+            with app.unit_of_work.read_transaction() as tx:
+                head = tx.illustrations.get_head("book-leg-html")
+                assert head.revision_number == 2
+                assert head.active_generation_id not in (None, old.id)
+                assert head.effective_settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+    finally:
+        asyncio.run(app.aclose())

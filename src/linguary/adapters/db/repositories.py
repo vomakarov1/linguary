@@ -912,6 +912,41 @@ class SqlAlchemyTaskRepository:
         ).all()
         return tuple(mapping.to_task(row) for row in rows)
 
+    def supersede_for_book_operation(
+        self,
+        book_id: str,
+        *,
+        task_types: Iterable[TaskType],
+        operation_id: str,
+    ) -> int:
+        """Bulk-supersede pending/running/failed tasks for a generation operation."""
+        type_values = tuple(t.value for t in task_types)
+        if not type_values:
+            return 0
+        prefix = f"{operation_id}:"
+        result = self._session.execute(
+            update(ProcessingTaskRow)
+            .where(
+                ProcessingTaskRow.book_id == book_id,
+                ProcessingTaskRow.task_type.in_(type_values),
+                ProcessingTaskRow.status.in_(
+                    (TaskStatus.PENDING.value, TaskStatus.RUNNING.value, TaskStatus.FAILED.value)
+                ),
+                or_(
+                    ProcessingTaskRow.operation_id == operation_id,
+                    ProcessingTaskRow.operation_id.startswith(prefix, autoescape=True),
+                ),
+            )
+            .values(
+                status=TaskStatus.SUPERSEDED.value,
+                error_type=None,
+                error_message=None,
+                error_detail=None,
+            )
+        )
+        self._session.flush()
+        return int(typing_cast(CursorResult[Any], result).rowcount or 0)
+
     def list_for_scope(
         self, book_id: str, task_type: TaskType, scope_id: str
     ) -> tuple[ProcessingTask, ...]:
