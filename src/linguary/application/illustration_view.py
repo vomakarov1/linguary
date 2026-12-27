@@ -35,9 +35,11 @@ from linguary.domain.illustrations import (
     IllustrationScopeState,
     IllustrationSettings,
     RegistryItem,
+    accepted_chapter_section_ids,
     can_replace_illustration_generation,
     derive_chapter_state,
     executable_scopes,
+    is_superseded_chapter_failure,
 )
 
 _REFERENCE_STAGES = frozenset(
@@ -1135,11 +1137,22 @@ def build_illustration_view(
         )
 
         # Compute top-level state and reason_code per DTO-01 priority rules.
+        accepted_sections = accepted_chapter_section_ids(scopes)
         failed_scope = next(
-            (s for s in exec_scopes if s.state is IllustrationScopeState.FAILED),
+            (
+                s
+                for s in exec_scopes
+                if s.state is IllustrationScopeState.FAILED
+                and not is_superseded_chapter_failure(s, accepted_sections)
+            ),
             None,
         ) or next(
-            (s for s in scopes if s.state is IllustrationScopeState.FAILED),
+            (
+                s
+                for s in scopes
+                if s.state is IllustrationScopeState.FAILED
+                and not is_superseded_chapter_failure(s, accepted_sections)
+            ),
             None,
         )
         has_running = any(s.state is IllustrationScopeState.RUNNING for s in exec_scopes)
@@ -1230,7 +1243,11 @@ def build_illustration_view(
                         actions.append("prepare")
             if viewed_generation is not None and is_current:
                 max_calls = effective_settings.policy.max_calls_per_generation
-                has_retryable = any(s.is_retryable_failure for s in exec_scopes)
+                has_retryable = any(
+                    s.is_retryable_failure
+                    and not is_superseded_chapter_failure(s, accepted_sections)
+                    for s in exec_scopes
+                )
                 if (
                     not legacy_generation
                     and not stopped

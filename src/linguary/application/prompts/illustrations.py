@@ -52,6 +52,7 @@ _STAGE_INSTRUCTIONS: Mapping[IllustrationScopeStage, str] = {
     IllustrationScopeStage.SELECTION: (
         "Отбери наиболее сильные и визуально разнообразные моменты главы из переданных candidates (уникальные candidate_id, не более group_cap).\n"
         "- Для каждого выбранного candidate_id верни {candidate_id, reason_ru} в selection_reasons_ru; в rejected_reasons_ru указывай только переданные невыбранные candidate_id в формате {candidate_id, reason_ru} на русском языке.\n"
+        "- В reason_ru и zero_reason_ru строго соблюдай термины и имена из glossary_terms_ru.\n"
         "- Если достойных кандидатов нет — верни selected_candidate_ids=[], selection_reasons_ru=[] и непустую zero_reason_ru."
     ),
     IllustrationScopeStage.PROMPT: (
@@ -68,11 +69,12 @@ _STAGE_INSTRUCTIONS: Mapping[IllustrationScopeStage, str] = {
 
 _V2_STAGE_INSTRUCTIONS: Mapping[IllustrationScopeStage, str] = {
     IllustrationScopeStage.EXTRACT: (
-        "Извлеки визуальные упоминания персонажей и мест и подтверждённые ими факты. "
-        "Используй только переданные блоки. У каждого evidence укажи block_id, дословную уникальную "
-        "quote из блока, минимальный дословный evidence_text внутри quote и номер его вхождения "
-        "внутри quote, начиная с 1. Для упоминания evidence_text — само обозначение, для факта — "
-        "доказательная фраза целиком. Копируй name из evidence_text. Указывай alias_of_hint только при текстовой опоре. "
+        'Извлеки визуальные упоминания только персонажей (entity_kind="person"; локации не извлекай) '
+        "и подтверждённые ими факты. Используй только переданные блоки. У каждого evidence укажи "
+        "block_id, дословную уникальную quote из блока, минимальный дословный evidence_text внутри "
+        "quote и номер его вхождения внутри quote, начиная с 1. Для упоминания evidence_text — само "
+        "обозначение, для факта — доказательная фраза целиком. Копируй name из evidence_text. "
+        "Указывай alias_of_hint только при текстовой опоре. "
         "Для подтверждённых обликов укажи отдельное evidence, family, общий класс формы без имени "
         "и явно известный age_band; при отсутствии доказательства верни form=null. "
         "Каждый факт ссылается на mention_id из ответа. Описывай только внешность без имён и сюжета. "
@@ -83,11 +85,14 @@ _V2_STAGE_INSTRUCTIONS: Mapping[IllustrationScopeStage, str] = {
         "При complete=true перечисли все source_unit_id, включая блоки без фактов."
     ),
     IllustrationScopeStage.CANDIDATES: (
-        "Выбери зрительно выразительные действия из blocks. Укажи action и всех видимых participants "
-        "как точные опоры: block_id, дословная уникальная quote, минимальный evidence_text в ней и "
-        "номер вхождения evidence_occurrence (с 1). Для участника приведи его обозначение из текста "
-        "не позже конца действия. Верни scene_id, не более max_candidates событий, при complete=true "
-        "перечисли все source_unit_id, включая блоки без событий."
+        "Выбери зрительно выразительные действия из blocks, учитывая контекст сцены (scene_summary, "
+        "location, scenes) и known_characters; при нескольких сценах отбирай сильные моменты из "
+        "разных сцен. Укажи action и всех видимых participants как точные опоры: block_id, дословная "
+        "уникальная quote, минимальный evidence_text в ней и номер вхождения evidence_occurrence "
+        "(с 1). Для участника приведи его обозначение из текста не позже конца действия. "
+        "В title_ru, event_ru и significance_ru строго соблюдай glossary_terms_ru и не используй "
+        "имена, раскрытые после якоря действия. Верни scene_id из запроса, не более max_candidates "
+        "событий, при complete=true перечисли все source_unit_id, включая блоки без событий."
     ),
     IllustrationScopeStage.PROMPT: (
         "Пиши по-английски только действие, расположение участников, место, ракурс и освещение "

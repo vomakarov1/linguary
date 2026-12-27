@@ -1005,9 +1005,21 @@ class IllustrationContext:
             if policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY else None
         )
         if v2_instructions and stage is IllustrationScopeStage.CANDIDATES:
-            input_payload = {
+            v2_cand_payload: dict[str, Any] = {
                 k: input_payload[k] for k in ("scene_id", "max_candidates", "blocks")
             }
+            for opt_key in (
+                "scene_summary",
+                "location",
+                "scenes",
+                "known_characters",
+                "known_entity_aliases",
+                "glossary_terms_ru",
+            ):
+                val = input_payload.get(opt_key)
+                if val:
+                    v2_cand_payload[opt_key] = val
+            input_payload = v2_cand_payload
         if v2_instructions and stage is IllustrationScopeStage.PROMPT:
             input_payload = {
                 "action_evidence": input_payload["anchor_quotes"],

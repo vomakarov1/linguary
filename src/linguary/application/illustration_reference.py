@@ -6,7 +6,7 @@ import asyncio
 import re
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 from uuid import uuid4
@@ -213,6 +213,9 @@ _MAX_EXTRACT_TARGET_BYTES = 12_288
 _MAX_EXTRACT_BLOCKS_PER_PAGE = 16
 _MAX_EXTRACT_SCENE_UNITS_PER_PAGE = 2
 _MAX_EXTRACT_BLOCK_UNITS_PER_PAGE = 16
+_MAX_V2_EXTRACT_BLOCKS_PER_PAGE = 32
+_MAX_V2_EXTRACT_SCENE_UNITS_PER_PAGE = 6
+_MAX_V2_EXTRACT_BLOCK_UNITS_PER_PAGE = 32
 
 
 def _pack_extract_section_units(
@@ -340,11 +343,77 @@ def _is_anonymous_person_descriptor(name: str) -> bool:
     return True
 
 
+def _deterministic_v2_person_merges(
+    mentions: Sequence[Mapping[str, Any]],
+    *,
+    glossary_links: Mapping[str, str],
+    ambiguous_glossary_keys: AbstractSet[str] = frozenset(),
+    person_token_concepts: Mapping[str, AbstractSet[str]] | None = None,
+    fact_counts: Mapping[str, int] | None = None,
+) -> tuple[dict[str, str], list[tuple[str, str]]]:
+    """Deterministically merge exact-name person mentions sharing an unambiguous PERSON glossary concept."""
+    token_concepts: Mapping[str, AbstractSet[str]]
+    if person_token_concepts is not None:
+        token_concepts = person_token_concepts
+    else:
+        derived: dict[str, set[str]] = defaultdict(set)
+        for gk, cid in glossary_links.items():
+            if not cid:
+                continue
+            for tok in normalize_name_token(gk).split():
+                derived[tok].add(cid)
+        token_concepts = derived
+
+    buckets: dict[tuple[str, str], list[Mapping[str, Any]]] = defaultdict(list)
+    for mention in mentions:
+        if str(mention.get("entity_kind", "")) != "person":
+            continue
+        raw_name = str(mention.get("name", "")).strip()
+        if not raw_name or _is_anonymous_person_descriptor(raw_name):
+            continue
+        gkey = glossary_key(raw_name)
+        if not gkey or gkey in ambiguous_glossary_keys:
+            continue
+        concept_id = glossary_links.get(gkey)
+        if not concept_id:
+            continue
+        norm = normalize_name_token(raw_name)
+        if not norm:
+            continue
+        norm_tokens = norm.split()
+        if len(norm_tokens) == 1 and (token_concepts.get(norm_tokens[0], set()) - {concept_id}):
+            continue
+        hint = mention.get("alias_of_hint")
+        if isinstance(hint, str) and hint.strip() and normalize_name_token(hint) != norm:
+            continue
+        buckets[(concept_id, norm)].append(mention)
+
+    def _rank(m: Mapping[str, Any]) -> tuple[int, str, str]:
+        mk = str(m["mention_key"])
+        cnt = fact_counts.get(mk, 0) if fact_counts else 0
+        return (-cnt, str(m.get("position_key") or ""), mk)
+
+    pre_merged_anchors: dict[str, str] = {}
+    same_edges: list[tuple[str, str]] = []
+    for group_key in sorted(buckets):
+        members = sorted(buckets[group_key], key=_rank)
+        if len(members) < 2:
+            continue
+        anchor = str(members[0]["mention_key"])
+        pre_merged_anchors[anchor] = anchor
+        for member in members[1:]:
+            mk = str(member["mention_key"])
+            pre_merged_anchors[mk] = anchor
+            same_edges.append((anchor, mk) if anchor < mk else (mk, anchor))
+    return pre_merged_anchors, same_edges
+
+
 def build_alias_candidate_pairs(
     mentions: Sequence[Mapping[str, Any]],
     *,
     glossary_links: Mapping[str, str] | None = None,
     fact_counts: Mapping[str, int] | None = None,
+    pre_merged_anchors: Mapping[str, str] | None = None,
 ) -> tuple[tuple[str, str], ...]:
     """Deterministically generate candidate `(mention_a, mention_b)` pairs via linear blocking.
 
@@ -354,6 +423,7 @@ def build_alias_candidate_pairs(
     Same name is NEVER automatic identity.
     """
     links = glossary_links or {}
+    pre_merged = pre_merged_anchors or {}
     sorted_mentions = sorted(mentions, key=lambda m: str(m["mention_key"]))
 
     def _rep_rank(m: Mapping[str, Any]) -> tuple[int, str, str]:
@@ -374,29 +444,35 @@ def build_alias_candidate_pairs(
     reps: dict[tuple[str, str], list[str]] = {}
     for gkey, members in groups.items():
         ranked = sorted(members, key=_rep_rank)
-        k = len(ranked)
+        intra_keys = list(
+            dict.fromkeys(pre_merged.get(str(m["mention_key"]), str(m["mention_key"])) for m in ranked)
+        )
+        k = len(intra_keys)
         if k <= _EXACT_GROUP_CLIQUE_MAX:
             for i in range(k):
-                a = str(ranked[i]["mention_key"])
+                a = intra_keys[i]
                 for j in range(i + 1, k):
-                    b = str(ranked[j]["mention_key"])
+                    b = intra_keys[j]
                     if a != b:
                         pairs.add((a, b) if a < b else (b, a))
         else:
-            anchor = str(ranked[0]["mention_key"])
+            anchor = intra_keys[0]
             for i in range(1, k):
-                b = str(ranked[i]["mention_key"])
+                b = intra_keys[i]
                 if anchor != b:
                     pairs.add((anchor, b) if anchor < b else (b, anchor))
             for i in range(1, k - 1):
-                a = str(ranked[i]["mention_key"])
-                b = str(ranked[i + 1]["mention_key"])
+                a = intra_keys[i]
+                b = intra_keys[i + 1]
                 if a != b:
                     pairs.add((a, b) if a < b else (b, a))
 
-        base_reps = [str(m["mention_key"]) for m in ranked[:_CROSS_GROUP_REPS_MAX]]
+        base_reps = [
+            pre_merged.get(str(m["mention_key"]), str(m["mention_key"]))
+            for m in ranked[:_CROSS_GROUP_REPS_MAX]
+        ]
         hint_reps = [
-            str(m["mention_key"])
+            pre_merged.get(str(m["mention_key"]), str(m["mention_key"]))
             for m in ranked
             if isinstance(m.get("alias_of_hint"), str) and m["alias_of_hint"].strip()
         ]
@@ -442,12 +518,12 @@ def build_alias_candidate_pairs(
         if not _is_anonymous_person_descriptor(mname):
             continue
         sec_ord, blk_ord = parsed
-        mkey = str(mention["mention_key"])
+        mkey = pre_merged.get(str(mention["mention_key"]), str(mention["mention_key"]))
         mnorm = normalize_name_token(mname)
         others = [
-            (0 if o_tier >= 1 else 1, abs(o_blk - blk_ord), okey, o_norm)
+            (0 if o_tier >= 1 else 1, abs(o_blk - blk_ord), pre_merged.get(okey, okey), o_norm)
             for okey, o_blk, o_tier, o_norm in persons_by_section[sec_ord]
-            if okey != mkey and (o_tier >= 1 or o_norm != mnorm)
+            if pre_merged.get(okey, okey) != mkey and (o_tier >= 1 or o_norm != mnorm)
         ]
         others.sort()
         seen_neighbor_norms: set[str] = set()
@@ -1166,15 +1242,30 @@ class IllustrationReference:
                 policy=policy,
             )
 
-        extract_target_bytes = min(policy.initial_target_bytes, _MAX_EXTRACT_TARGET_BYTES)
+        anchored = policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+        extract_target_bytes = (
+            policy.initial_target_bytes
+            if anchored
+            else min(policy.initial_target_bytes, _MAX_EXTRACT_TARGET_BYTES)
+        )
+        max_blocks_per_page = (
+            _MAX_V2_EXTRACT_BLOCKS_PER_PAGE if anchored else _MAX_EXTRACT_BLOCKS_PER_PAGE
+        )
         pages: list[tuple[dict[str, Any], ...]] = []
         for section_units in section_unit_groups:
             has_scenes = any(u.get("scene_id") is not None for u in section_units)
-            max_units = (
-                _MAX_EXTRACT_SCENE_UNITS_PER_PAGE
-                if has_scenes
-                else _MAX_EXTRACT_BLOCK_UNITS_PER_PAGE
-            )
+            if anchored:
+                max_units = (
+                    _MAX_V2_EXTRACT_SCENE_UNITS_PER_PAGE
+                    if has_scenes
+                    else _MAX_V2_EXTRACT_BLOCK_UNITS_PER_PAGE
+                )
+            else:
+                max_units = (
+                    _MAX_EXTRACT_SCENE_UNITS_PER_PAGE
+                    if has_scenes
+                    else _MAX_EXTRACT_BLOCK_UNITS_PER_PAGE
+                )
             pages.extend(
                 _pack_extract_section_units(
                     section_units,
@@ -1182,7 +1273,7 @@ class IllustrationReference:
                     sizer=sizer,
                     target_bytes=extract_target_bytes,
                     max_units=max_units,
-                    max_blocks=_MAX_EXTRACT_BLOCKS_PER_PAGE,
+                    max_blocks=max_blocks_per_page,
                 )
             )
         specs: list[IllustrationScopeSpec] = []
@@ -2621,6 +2712,9 @@ class IllustrationReference:
         alias_leaves = [s for s in alias_scopes if s.state is not IllustrationScopeState.SPLIT]
 
         glossary_links: dict[str, str] = {}
+        person_glossary_links: dict[str, str] = {}
+        ambiguous_person_glossary_keys: set[str] = set()
+        person_token_concepts: dict[str, set[str]] = defaultdict(set)
         glossary_source_keys: set[str] = set()
         approved_glossary_keys: set[str] = set()
         glossary_repo = getattr(tx, "glossary", None)
@@ -2632,6 +2726,14 @@ class IllustrationReference:
                     continue
                 glossary_links[ckey] = concept.id
                 glossary_source_keys.add(ckey)
+                raw_type = getattr(concept, "type", None)
+                concept_type = str(getattr(raw_type, "value", raw_type) or "").casefold()
+                if concept_type == "person":
+                    if ckey in person_glossary_links and person_glossary_links[ckey] != concept.id:
+                        ambiguous_person_glossary_keys.add(ckey)
+                    person_glossary_links[ckey] = concept.id
+                    for tok in normalize_name_token(concept.canonical_source_text).split():
+                        person_token_concepts[tok].add(concept.id)
                 raw_concept_status = getattr(concept, "status", None)
                 concept_status = str(getattr(raw_concept_status, "value", raw_concept_status) or "")
                 ru_var = concept.variant_for("ru")
@@ -2649,8 +2751,27 @@ class IllustrationReference:
         fact_counts = Counter(
             str(f["subject_mention_key"]) for f in facts if f.get("subject_mention_key")
         )
+        alias_mentions = (
+            [m for m in mentions if str(m.get("entity_kind", "")) == "person"]
+            if anchored
+            else mentions
+        )
+        pre_merged_anchors, deterministic_same_edges = (
+            _deterministic_v2_person_merges(
+                alias_mentions,
+                glossary_links=person_glossary_links,
+                ambiguous_glossary_keys=ambiguous_person_glossary_keys,
+                person_token_concepts=person_token_concepts,
+                fact_counts=fact_counts,
+            )
+            if anchored
+            else ({}, [])
+        )
         candidate_pairs = build_alias_candidate_pairs(
-            mentions, glossary_links=glossary_links, fact_counts=fact_counts
+            alias_mentions,
+            glossary_links=person_glossary_links if anchored else glossary_links,
+            fact_counts=fact_counts,
+            pre_merged_anchors=pre_merged_anchors,
         )
         if candidate_pairs and not alias_scopes:
             mention_by_key = {str(m["mention_key"]): m for m in mentions}
@@ -2785,7 +2906,7 @@ class IllustrationReference:
 
         # All alias decisions are accepted (or none needed) -> build complete verdict graph.
         pair_meta_by_id: dict[str, tuple[str, str]] = {}
-        same_edges: list[tuple[str, str]] = []
+        same_edges: list[tuple[str, str]] = list(deterministic_same_edges)
         diff_edges: list[tuple[str, str]] = []
         alias_decision_items: list[RegistryItem] = []
 
@@ -2828,9 +2949,10 @@ class IllustrationReference:
                     )
                 )
 
-        mention_by_key = {str(m["mention_key"]): m for m in mentions}
+        registry_mentions = alias_mentions if anchored else mentions
+        mention_by_key = {str(m["mention_key"]): m for m in registry_mentions}
         clusters = resolve_verdict_graph_clusters(
-            [str(m["mention_key"]) for m in mentions],
+            [str(m["mention_key"]) for m in registry_mentions],
             same_edges=same_edges,
             diff_edges=diff_edges,
         )

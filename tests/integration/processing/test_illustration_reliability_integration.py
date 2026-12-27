@@ -580,7 +580,7 @@ async def test_wp2_parallel_pending_scope_holds_chapter_queued_until_last_finish
         raise AssertionError(f"unexpected {req.kind}")
 
     _engine, uow, _src, _rt, ref, ch, _coord, svc, book_id, rev = _setup_two_chapter_app(
-        tmp_path, _handler, sec0_scenes=2
+        tmp_path, _handler, sec0_scenes=9
     )
     view0 = await svc.prepare(book_id, expected_revision=rev.revision, section_id="sec-0")
     gen_id = view0.active_generation_id
@@ -1274,7 +1274,7 @@ async def test_wp4_end_to_end_state_change_locations_anchored_participants_and_p
         )
         planned_input = candidate_scope.summary["request_input"]
         assert "Professor McGonagall" in planned_input["known_characters"]
-        assert set(planned_input["known_locations"]) == {"Privet Drive", "number four, Privet Drive"}
+        assert not planned_input["known_locations"]
         assert candidate_scope.payload is not None
         card, = candidate_scope.payload["cards"]
         assert tuple(card["location_names"]) == ("Privet Drive",)
@@ -1808,13 +1808,19 @@ async def test_wp2_end_to_end_anonymous_blocking_canonical_priority_aliases_and_
         {ln, rn} == {"the boy", "Nick"} for ln, rn in alias_pairs_seen
     )
 
-    # 2. v2 CANDIDATES wire omits entity/glossary lists while scope summaries retain clean non-spoiler context!
-    for wire in candidates_wire_inputs.values():
-        assert {
-            "known_characters",
-            "known_entity_aliases",
-            "glossary_terms_ru",
-        }.isdisjoint(wire)
+    # 2. v2 CANDIDATES wire carries spoiler-free entity/glossary context matching scope summaries!
+    assert candidates_wire_inputs["sec-0"]["known_characters"] == ["Nick"]
+    assert candidates_wire_inputs["sec-0"]["known_entity_aliases"] == {
+        "Nick": ["the boy", "Chocolate Boy"]
+    }
+    assert candidates_wire_inputs["sec-0"]["glossary_terms_ru"] == {"Nick": "Ник"}
+    assert "The McGill" not in candidates_wire_inputs["sec-0"]["glossary_terms_ru"]
+    assert "Nick" in candidates_wire_inputs["sec-1"]["known_characters"]
+    assert "The McGill" in candidates_wire_inputs["sec-1"]["known_characters"]
+    assert candidates_wire_inputs["sec-1"]["glossary_terms_ru"] == {
+        "Nick": "Ник",
+        "The McGill": "Макгилл",
+    }
     with uow.read_transaction() as tx:
         candidates_inputs = {
             scope.section_id: thaw(scope.summary["request_input"])
@@ -1846,5 +1852,1102 @@ async def test_wp2_end_to_end_anonymous_blocking_canonical_priority_aliases_and_
     assert prompt_inputs["sec-1"]["participants"]["Subject 1"]["source_name"] == "Nick"
     assert "Chocolate smudge on chin" in ch2_moment.prompt_en
     assert "Chocolate Boy" not in ch2_moment.prompt_en
+
+
+async def test_mr3a_six_chapter_v2_call_reduction_ge_2x_and_glossary_compliance(
+    tmp_path: Path,
+) -> None:
+    """MR 3a benchmark: honest 6-chapter fixture (42 scenes, 18 chars, 10 locs) drops LLM calls >=2x & obeys glossary."""
+    from collections import Counter
+    from math import ceil
+
+    from linguary.application.illustration_anchors import format_position_key
+    from linguary.application.illustration_context import IllustrationContext
+    from linguary.application.illustration_reference import (
+        _MAX_EXTRACT_BLOCKS_PER_PAGE,
+        _MAX_EXTRACT_SCENE_UNITS_PER_PAGE,
+        _MAX_EXTRACT_TARGET_BYTES,
+        _pack_extract_section_units,
+        _section_extract_units,
+        build_alias_candidate_pairs,
+    )
+    from linguary.domain import glossary_key
+    from linguary.domain.glossary import ConceptType, TermConcept, TermStatus, TermVariant
+
+    db = tmp_path / "mr3a_six_ch.db"
+    apply_migrations(db)
+    uow = SqlAlchemyUnitOfWork.for_engine(create_database_engine(db))
+    book_id = "book-mr3a-6ch"
+    source_sha = "7" * 64
+    conditions_id = "77777777-7777-4777-8777-777777777777"
+
+    recurring_chars: list[tuple[str, str]] = [
+        ("Harry Potter", "Гарри Поттер"),
+        ("Albus Dumbledore", "Альбус Дамблдор"),
+        ("Professor McGonagall", "Профессор Макгонагалл"),
+        ("Rubeus Hagrid", "Рубеус Хагрид"),
+        ("Mr Dursley", "Мистер Дурсль"),
+        ("Mrs Dursley", "Миссис Дурсль"),
+        ("Dudley Dursley", "Дадли Дурсль"),
+        ("Ron Weasley", "Рон Уизли"),
+        ("Hermione Granger", "Гермиона Грейнджер"),
+        ("Draco Malfoy", "Драко Малфой"),
+        ("Severus Snape", "Северус Снейп"),
+        ("Quirinus Quirrell", "Квиринус Квиррелл"),
+    ]
+    minor_chars = [
+        "Mrs Figg", "Piers Polkiss", "Dedalus Diggle",
+        "Madam Malkin", "Garrick Ollivander", "Griphook",
+    ]
+    locations = [
+        "Privet Drive", "Leaky Cauldron", "Diagon Alley", "Gringotts", "Platform Nine",
+        "Hogwarts Express", "Great Hall", "Cupboard", "London Zoo", "Stone Hut",
+    ]
+    glossary_ru = dict(recurring_chars)
+
+    sections: list[DocumentSection] = []
+    narratives: dict[str, NarrativeAnalysisResponse] = {}
+    scenes_per_chapter = 7
+    blocks_per_scene = 4
+
+    for ch in range(6):
+        sec_id = f"sec-{ch}"
+        sec_blocks: list[DocumentBlock] = []
+        sec_scenes: list[QuotedSceneResponse] = []
+        b_ord = 0
+        for sc in range(scenes_per_chapter):
+            c1 = recurring_chars[(ch * 2 + sc) % len(recurring_chars)][0]
+            c2 = recurring_chars[(ch * 2 + sc + 1) % len(recurring_chars)][0]
+            minor = minor_chars[(ch + sc) % len(minor_chars)]
+            loc = locations[(ch * 3 + sc) % len(locations)]
+            start_bid = f"{sec_id}-b{b_ord}"
+            for local_b in range(blocks_per_scene):
+                bid = f"{sec_id}-b{b_ord}"
+                if local_b == 0:
+                    extra = " Nearby, the boy adjusted his glasses." if c1 == "Harry Potter" and sc == 0 else ""
+                    text = (
+                        f"In {loc}, {c1}, an adult traveler, met {c2}, a quiet scholar, "
+                        f"under the tall arches of {loc} during chapter {ch + 1} scene {sc + 1}.{extra}"
+                    )
+                elif local_b == 1:
+                    text = (
+                        f"{c1} lifted a brass lantern while {c2} pointed toward the old doorway "
+                        f"where {minor} paused beside the stone steps of {loc}."
+                    )
+                elif local_b == 2:
+                    text = (
+                        f"Rain tapped against the windows of {loc} as {c1} unfolded a sealed letter "
+                        f"and spoke softly to {c2} about the journey ahead."
+                    )
+                else:
+                    text = (
+                        f"Shadows lengthened across {loc} while {c1} and {c2} stepped forward "
+                        f"into the dim corridor together."
+                    )
+                sec_blocks.append(
+                    DocumentBlock(
+                        id=bid, section_id=sec_id, type=BlockType.PARAGRAPH, order=b_ord,
+                        text=text, source_reference=SourceReference(f"Text/ch{ch}.xhtml", f"p[{b_ord}]"),
+                        support_status=SupportStatus.SUPPORTED,
+                    )
+                )
+                b_ord += 1
+            sec_scenes.append(
+                QuotedSceneResponse(
+                    start_block_id=start_bid, end_block_id=f"{sec_id}-b{b_ord - 1}",
+                    summary=f"Сцена {sc + 1} в {loc}", location=loc,
+                    participants=(c1, c2),
+                )
+            )
+        sections.append(
+            DocumentSection(
+                id=sec_id, document_id=book_id, title=f"Chapter {ch + 1}", order=ch,
+                source_resource_path=f"Text/ch{ch}.xhtml", blocks=tuple(sec_blocks),
+            )
+        )
+        narratives[sec_id] = NarrativeAnalysisResponse(
+            translation_instructions="Естественный русский.",
+            chapter_summary=f"Chapter {ch + 1} summary.",
+            scenes=tuple(sec_scenes),
+        )
+
+    doc = CanonicalDocument(
+        id=book_id, metadata=BookMetadata(title="Six Chapter Novel"),
+        source_language="en", target_language="ru", sections=tuple(sections),
+    )
+    app_settings = AppSettings(
+        llm=LLMSettings(
+            provider="openai_compatible", base_url="https://api.openai.com/v1",
+            model="gpt-5-mini", api_key="k", staged_analysis=True,
+        ),
+        checks=CheckSettings(sequential_analysis=False),
+        reading=ReadingSettings(reader_level="b1", name_translation_strategy="sound"),
+        storage=StorageSettings(data_root=str(tmp_path / "data")),
+    )
+    epub_six = tmp_path / "six.epub"
+    epub_six.write_bytes(b"fake-epub")
+    book = BookRecord(
+        id=book_id, metadata=doc.metadata, source_language="en", target_language="ru",
+        status=BookStatus.GLOSSARY_REVIEW, source_epub_path=str(epub_six),
+        created_at=datetime(2026, 12, 27, tzinfo=UTC),
+    )
+    cond_payload = conditions_payload(book, app_settings, revision=1, profile="content-plan-v3")
+    cond_payload["source_sha256"] = source_sha
+    prompts_version = int(cond_payload["versions"]["prompts"])
+    ctx_builder = ContextBuilder(
+        content_plan_profile="content-plan-v3",
+        name_translation_policy=NameTranslationPolicy(version=1, strategy=NameTranslationStrategy.SOUND),
+        reader_level="b1",
+    )
+    model_deps = _pass_model_dependencies(cond_payload)
+    max_frag = narrative_max_fragment_blocks_for(cond_payload["llm_parameters"])
+
+    with uow.transaction() as tx:
+        tx.books.add(book)
+        tx.documents.save(doc)
+        tx.work.add_conditions(
+            BookConditions(id=conditions_id, book_id=book_id, revision=1, payload=cond_payload, created_at=datetime(2026, 12, 27, tzinfo=UTC))
+        )
+        for idx, (src, ru) in enumerate(recurring_chars):
+            tx.glossary.save(
+                TermConcept(
+                    id=f"c-{idx}", book_id=book_id, type=ConceptType.PERSON,
+                    canonical_source_text=src, status=TermStatus.APPROVED,
+                    variants=(TermVariant(concept_id=f"c-{idx}", language="ru", text=ru, status=TermStatus.APPROVED),),
+                )
+            )
+        for sec in sections:
+            enc = encode_pass(narratives[sec.id])
+            enc["input_suggestions"] = []
+            enc["input_context"] = {
+                "schema_version": 1, "sequential_analysis": False, "parallel_batch": False,
+                "seed_active": False, "user_decisions": [], "nonbinding_suggestions": [],
+                "prompts_version": prompts_version,
+            }
+            in_sha = ctx_builder.narrative_input_sha256(
+                doc, sec, (), (), (), model_dependencies=model_deps, max_fragment_blocks=max_frag
+            )
+            tx.analyses.save_pass(
+                AnalysisPassResult(
+                    id=f"pass-{sec.id}", book_id=book_id, section_id=sec.id,
+                    pass_kind=AnalysisPassKind.NARRATIVE, scope_key="",
+                    input_sha256=in_sha, output_sha256=canonical_sha(enc),
+                    conditions_id=conditions_id, attempt_id=None, payload=enc,
+                )
+            )
+
+    calls_by_kind: Counter[LLMResponseKind] = Counter()
+    alias_pairs_seen: list[tuple[str, str, str]] = []
+    cand_wire_inputs: list[dict[str, Any]] = []
+    sel_wire_inputs: list[dict[str, Any]] = []
+    all_extracted_v1_like_mentions: list[dict[str, Any]] = []
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        calls_by_kind[req.kind] += 1
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            mentions: list[IllustrationMentionV2DTO] = []
+            for unit in data["units"]:
+                for blk in unit["blocks"]:
+                    text, bid = str(blk["text"]), str(blk["block_id"])
+                    if int(blk["block_order"]) % blocks_per_scene == 0:
+                        for name, _ in recurring_chars:
+                            if name in text:
+                                form = IllustrationFormEvidenceDTO(
+                                    "human", "person", "adult", TextEvidenceDTO(bid, text, name, 1)
+                                )
+                                mentions.append(
+                                    IllustrationMentionV2DTO(
+                                        f"m-{len(mentions)}-{bid}", name, "person", None,
+                                        TextEvidenceDTO(bid, text, name, 1), form,
+                                    )
+                                )
+                        if "the boy" in text:
+                            mentions.append(
+                                IllustrationMentionV2DTO(
+                                    f"m-boy-{bid}", "the boy", "person", None,
+                                    TextEvidenceDTO(bid, text, "the boy", 1), None,
+                                )
+                            )
+                    elif int(blk["block_order"]) % blocks_per_scene == 1:
+                        for m_name in minor_chars:
+                            if m_name in text:
+                                mentions.append(
+                                    IllustrationMentionV2DTO(
+                                        f"m-min-{len(mentions)}-{bid}", m_name, "person", None,
+                                        TextEvidenceDTO(bid, text, m_name, 1), None,
+                                    )
+                                )
+            return IllustrationExtractV2Response(
+                mentions=tuple(mentions), facts=(),
+                covered_source_unit_ids=tuple(u["source_unit_id"] for u in data["units"]),
+                complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            decisions = []
+            for p in data["pairs"]:
+                ln, rn, kind = p["left"]["name"], p["right"]["name"], p["entity_kind"]
+                alias_pairs_seen.append((kind, ln, rn))
+                verdict = (
+                    "same_entity"
+                    if (ln == rn or {ln, rn} == {"the boy", "Harry Potter"})
+                    else "different"
+                )
+                decisions.append(IllustrationAliasDecisionDTO(p["pair_id"], verdict, ()))
+            return IllustrationAliasResponse(decisions=tuple(decisions))
+        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
+            return IllustrationDesignV2Response(
+                data["form_key"],
+                (IllustrationVisualPartDTO(("silhouette",), "Crisp dark coat", "design_assumption", (), "Силуэт"),),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            cand_wire_inputs.append(data)
+            gloss = data.get("glossary_terms_ru", {})
+            events = []
+            # Pick up to max_candidates blocks from distinct scenes (first block of each 4-block scene).
+            for blk in data["blocks"]:
+                if int(blk["block_order"]) % blocks_per_scene != 0:
+                    continue
+                if len(events) >= int(data["max_candidates"]):
+                    break
+                text, bid = str(blk["text"]), str(blk["block_id"])
+                p_names = sorted((n for n, _ in recurring_chars if n in text), key=text.index)[:2]
+                ru_p1 = gloss.get(p_names[0], p_names[0])
+                ru_p2 = gloss.get(p_names[1], p_names[1])
+                events.append(
+                    IllustrationCandidateEventV2DTO(
+                        event_id=f"ev-{bid}",
+                        title_ru=f"Встреча: {ru_p1} и {ru_p2}",
+                        event_ru=f"{ru_p1} встречает {ru_p2} под арками.",
+                        significance_ru=f"Важная встреча {ru_p1}.",
+                        event_kind="encounter",
+                        action=TextEvidenceDTO(bid, text, f"met {p_names[1]}", 1),
+                        participants=tuple(TextEvidenceDTO(bid, text, n, 1) for n in p_names),
+                        location_names=(),
+                        insert_after_block_id=bid,
+                    )
+                )
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"], events=tuple(events), zero_reason_ru=None,
+                covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]),
+                complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            sel_wire_inputs.append(data)
+            gloss = data.get("glossary_terms_ru", {})
+            cands = data["candidates"]
+            chosen = cands[: data["group_cap"]]
+            reasons = []
+            for c in chosen:
+                p0 = c["participant_names"][0]
+                ru_p0 = gloss.get(p0, p0)
+                reasons.append(IllustrationSelectionReasonDTO(c["candidate_id"], f"Яркий момент с {ru_p0}."))
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=tuple(c["candidate_id"] for c in chosen),
+                selection_reasons_ru=tuple(reasons),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
+            return IllustrationPromptV2Response(
+                action_en="Subject 1 and Subject 2 meet under tall stone arches.",
+                staging_en="Balanced two-figure staging in the foreground.",
+                setting_en="Dim arched hall with rain-streaked windows.",
+                camera_en="Medium eye-level shot.",
+                lighting_en="Crisp ink crosshatching and lantern glow.",
+            )
+        raise AssertionError(req.kind)
+
+    source = IllustrationSource(language_detector=Py3LangidDetector(), source_digest_fn=lambda _p: source_sha)
+    runtime = _LoggedStubRuntime(uow, _handler, debug_payloads=False)
+
+    async def _noop_sleep(_: float) -> None:
+        return None
+
+    ch_svc = IllustrationChapter(uow, source=source, runtime=runtime, sleep_fn=_noop_sleep)
+    ref_svc = IllustrationReference(uow, source=source, runtime=runtime, sleep_fn=_noop_sleep, plan_chapter_scopes=ch_svc.plan_chapter_scopes)
+    coord = IllustrationCoordinator(uow, source=source, plan_reference_scopes=ref_svc.plan_scopes, plan_chapter_scopes=ch_svc.plan_chapter_scopes)
+    svc = IllustrationService(
+        uow, provider_ready_fn=runtime.is_provider_ready, default_model_fn=runtime.default_model,
+        source_snapshot_fn=source.snapshot, reconcile_in_tx_fn=coord.reconcile_in_transaction,
+    )
+    rev = svc.save_settings(
+        book_id, expected_revision=0,
+        settings=IllustrationSettings(enabled=True, max_per_chapter=3, model_reference="gpt-5-mini", model_prompts="gpt-5-mini"),
+    )
+    view0 = await svc.prepare(book_id, expected_revision=rev.revision)
+    assert view0.active_generation_id is not None
+    await _drain(uow, book_id, ref_svc, ch_svc)
+
+    final_view = svc.get(book_id)
+    assert final_view.state == "ready"
+
+    # Compute exact old-profile baseline call count on the IDENTICAL 6-chapter book & mentions!
+    with uow.read_transaction() as tx:
+        snap = source.snapshot(tx, book_id)
+        policy = rev.settings.policy
+        sizer = runtime.sizer_for(rev, LLMCallStage.ILLUSTRATION_REFERENCE)
+        old_extract_calls = 0
+        for entry, sec in zip(snap.entries, sections, strict=True):
+            units = _section_extract_units(entry, sec)
+            old_pages = _pack_extract_section_units(
+                units,
+                build_request=lambda pu: IllustrationContext.build_for_kind(
+                    kind=LLMResponseKind.ILLUSTRATION_EXTRACT, stage=IllustrationScopeStage.EXTRACT,
+                    input_payload={"units": list(pu)}, book_id=book_id, conditions_id=conditions_id, policy=policy,
+                ),
+                sizer=sizer,
+                target_bytes=min(policy.initial_target_bytes, _MAX_EXTRACT_TARGET_BYTES),
+                max_units=_MAX_EXTRACT_SCENE_UNITS_PER_PAGE,
+                max_blocks=_MAX_EXTRACT_BLOCKS_PER_PAGE,
+            )
+            old_extract_calls += len(old_pages)
+        # Reconstruct exact baseline ALIAS pairs (including locations & without deterministic pre-merge)
+        extract_scopes = tx.illustrations.list_scopes(view0.active_generation_id, stage=IllustrationScopeStage.EXTRACT)
+        for es in extract_scopes:
+            for m in (es.payload or {}).get("mentions", ()):
+                all_extracted_v1_like_mentions.append(thaw(m))
+        for ch_idx, _sec in enumerate(sections):
+            for sc_idx in range(scenes_per_chapter):
+                loc = locations[(ch_idx * 3 + sc_idx) % len(locations)]
+                all_extracted_v1_like_mentions.append({
+                    "mention_key": f"loc-{ch_idx}-{sc_idx}",
+                    "name": loc,
+                    "entity_kind": "location",
+                    "position_key": format_position_key(ch_idx, sc_idx * blocks_per_scene, 0),
+                })
+        g_links = {glossary_key(src): f"c-{i}" for i, (src, _) in enumerate(recurring_chars)}
+        old_alias_pairs = build_alias_candidate_pairs(all_extracted_v1_like_mentions, glossary_links=g_links)
+        old_alias_calls = ceil(len(old_alias_pairs) / policy.identity_candidate_page_size)
+
+    old_design_calls = calls_by_kind[LLMResponseKind.ILLUSTRATION_DESIGN]
+    old_cand_calls = 6 * scenes_per_chapter  # 1 scope per scene (42)
+    old_sel_calls = 6  # at least 1 round per chapter (even conservatively 1 cand/scene)
+    old_prompt_calls = calls_by_kind[LLMResponseKind.ILLUSTRATION_PROMPT]
+    baseline_total = (
+        old_extract_calls + old_alias_calls + old_design_calls + old_cand_calls + old_sel_calls + old_prompt_calls
+    )
+    new_total = sum(calls_by_kind.values())
+
+    # 1. Verified >=2x total LLM call reduction on the 6-chapter fixture!
+    assert baseline_total / new_total >= 2.0, (
+        f"Expected >=2x reduction: baseline={baseline_total} vs new={new_total} "
+        f"(new breakdown={dict(calls_by_kind)}, old_extract={old_extract_calls}, old_alias={old_alias_calls})"
+    )
+    assert calls_by_kind[LLMResponseKind.ILLUSTRATION_CANDIDATES] == 6  # 1 batched call per chapter (was 42!)
+    assert calls_by_kind[LLMResponseKind.ILLUSTRATION_EXTRACT] == 12   # 2 pages/ch (was 24!)
+
+    # 2. ALIAS skipped all locations and exact-name glossary person pairs, kept title conflicts & anonymous!
+    assert all(kind == "person" for kind, _, _ in alias_pairs_seen)
+    assert any({ln, rn} == {"Mr Dursley", "Mrs Dursley"} for _, ln, rn in alias_pairs_seen)
+    assert any({ln, rn} == {"the boy", "Harry Potter"} for _, ln, rn in alias_pairs_seen)
+
+    # 3. CANDIDATES and SELECTION both received glossary_terms_ru + scene context, and moments obey glossary 100%!
+    assert len(cand_wire_inputs) == 6
+    assert all(w.get("glossary_terms_ru") and w.get("known_characters") and w.get("scene_summary") and w.get("location") for w in cand_wire_inputs)
+    assert len(sel_wire_inputs) == 6
+    assert all(w.get("glossary_terms_ru") for w in sel_wire_inputs)
+    approved_ru_values = set(glossary_ru.values())
+    for sec in sections:
+        ch_view = svc.get(book_id, section_id=sec.id)
+        assert ch_view.selected_chapter is not None and ch_view.selected_chapter.state == "ready"
+        assert len(ch_view.selected_chapter.moments) == 3
+        for moment in ch_view.selected_chapter.moments:
+            assert any(ru in moment.title_ru for ru in approved_ru_values)
+            assert any(ru in moment.event_ru for ru in approved_ru_values)
+            assert any(ru in moment.reason_ru for ru in approved_ru_values)
+
+
+async def test_mr3a_policy_v2_stops_unfinished_v1_isolates_cache_and_preserves_ready_history(
+    tmp_path: Path,
+) -> None:
+    """MR 3a: policy bump stops unfinished anchors-v1, rejects v1 cache reuse, keeps READY v1 readable in history."""
+    from linguary.adapters.db.illustration_models import IllustrationSettingsRow
+    from linguary.application.illustrations import stop_unsupported_generation_in_tx
+    from linguary.domain.illustrations import ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+
+    assert ILLUSTRATION_CHARACTER_ANCHORS_POLICY == "illustration-character-anchors-v2"
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        base = _ok_extract_and_design(req)
+        if base is not None:
+            return base
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"], events=(), zero_reason_ru="Тихая сцена.",
+                covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]), complete=True,
+            )
+        raise AssertionError(req.kind)
+
+    _engine, uow, _src, _rt, ref, ch, _coord, svc, book_id, rev = _setup_two_chapter_app(tmp_path, _handler)
+    # 1. Create a completed READY generation and downgrade its settings policy_version to anchors-v1.
+    v1_view = await svc.prepare(book_id, expected_revision=rev.revision, section_id="sec-0")
+    v1_ready_id = v1_view.active_generation_id
+    assert v1_ready_id is not None
+    await _drain(uow, book_id, ref, ch)
+    assert svc.get(book_id).state == "ready"
+
+    with uow.transaction() as tx:
+        srow = tx.illustrations._session.get(IllustrationSettingsRow, rev.id)  # type: ignore[attr-defined]
+        assert srow is not None
+        pay = dict(srow.payload_json)
+        pol = dict(pay["policy"])
+        pol["policy_version"] = "illustration-character-anchors-v1"
+        pay["policy"] = pol
+        srow.payload_json = pay
+        srow.settings_sha256 = IllustrationSettings.from_payload(pay).sha256()
+        tx.illustrations._session.flush()  # type: ignore[attr-defined]
+
+    # 2. Seed an unfinished RUNNING anchors-v1 generation and verify stop_unsupported_generation_in_tx stops it!
+    with uow.transaction() as tx:
+        tx.illustrations.revoke_generation(book_id, v1_ready_id, reason_code=None)
+        # Keep v1_ready_id READY in history for read-only inspection!
+        tx.illustrations.update_generation_state(book_id, v1_ready_id, state=IllustrationGenerationState.READY, reason_code=None)
+        gen_v1_run, _ = tx.illustrations.create_or_get_generation(
+            book_id, settings_id=rev.id, request_key="req-v1-running",
+            source_sha256="c" * 64, source_authority={}, requested_sections=("sec-0",),
+        )
+        gen_v1_run = tx.illustrations.update_generation_state(
+            book_id, gen_v1_run.id, state=IllustrationGenerationState.RUNNING
+        )
+        assert stop_unsupported_generation_in_tx(tx, gen_v1_run) is True
+        stopped = tx.illustrations.get_generation(book_id, gen_v1_run.id)
+        assert stopped is not None
+        assert stopped.state is IllustrationGenerationState.FAILED
+        assert stopped.reason_code == IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value
+
+    # 3. Start a new anchors-v2 generation: must NOT reuse any anchors-v1 scopes!
+    v2_view = await svc.prepare(
+        book_id, expected_revision=rev.revision,
+        expected_generation_id=gen_v1_run.id, section_id="sec-0", force_new_generation=True,
+    )
+    v2_id = v2_view.active_generation_id
+    assert v2_id is not None and v2_id != v1_ready_id
+    await _drain(uow, book_id, ref, ch)
+    assert svc.get(book_id).state == "ready"
+
+    with uow.read_transaction() as tx:
+        v2_scopes = tx.illustrations.list_scopes(v2_id)
+        assert v2_scopes
+        assert all("reused_from_scope_id" not in s.summary for s in v2_scopes)
+
+    # 4. Completed READY anchors-v1 generation stays readable read-only in history!
+    hist_view = svc.get(book_id, generation_id=v1_ready_id, section_id="sec-0")
+    assert hist_view.is_history is True
+    assert hist_view.selected_chapter is not None and hist_view.selected_chapter.state == "ready"
+
+
+async def test_mr3a_soft_degradation_candidates_prompt_shortlist_generation_ready_and_retry_isolation(
+    tmp_path: Path,
+) -> None:
+    """MR 3a end-to-end: partial CANDIDATES/PROMPT failure degrades gracefully, reaches READY, and retry skips accepted chapters."""
+    import pytest
+
+    from linguary.domain.illustrations import IllustrationConflictError
+
+    db = tmp_path / "mr3a_degrade.db"
+    apply_migrations(db)
+    uow = SqlAlchemyUnitOfWork.for_engine(create_database_engine(db))
+    book_id = "book-mr3a-degrade"
+    source_sha = "8" * 64
+    conditions_id = "88888888-8888-4888-8888-888888888888"
+
+    # Chapter 0: 17 short scenes -> packs into 3 CANDIDATES batches ([0..7], [8..15], [16]) so 1 of 3 can fail!
+    sec0_blocks = tuple(
+        DocumentBlock(
+            id=f"s0-b{i}", section_id="sec-0", type=BlockType.PARAGRAPH, order=i,
+            text=f"Alice, a young woman, crossed courtyard {i} with a lantern.",
+            source_reference=SourceReference("Text/ch0.xhtml", f"p[{i}]"), support_status=SupportStatus.SUPPORTED,
+        )
+        for i in range(17)
+    )
+    # Chapter 1: 2 scenes with Alice (has card) and Ghost (unresolved appearance -> no card, 1 valid moment remains!).
+    sec1_blocks = (
+        DocumentBlock(
+            id="s1-b0", section_id="sec-1", type=BlockType.PARAGRAPH, order=0,
+            text="Alice crossed the quiet wooden bridge at dusk.",
+            source_reference=SourceReference("Text/ch1.xhtml", "p[0]"), support_status=SupportStatus.SUPPORTED,
+        ),
+        DocumentBlock(
+            id="s1-b1", section_id="sec-1", type=BlockType.PARAGRAPH, order=1,
+            text="Mysterious Stranger stood in the doorway silently.",
+            source_reference=SourceReference("Text/ch1.xhtml", "p[1]"), support_status=SupportStatus.SUPPORTED,
+        ),
+    )
+    # Chapter 2: 1 scene whose sole PROMPT initially fails (0 valid moments -> FAILED), then recovers on retry!
+    sec2_blocks = (
+        DocumentBlock(
+            id="s2-b0", section_id="sec-2", type=BlockType.PARAGRAPH, order=0,
+            text="Alice opened the heavy brass gate into the garden.",
+            source_reference=SourceReference("Text/ch2.xhtml", "p[0]"), support_status=SupportStatus.SUPPORTED,
+        ),
+    )
+    sections = (
+        DocumentSection(id="sec-0", document_id=book_id, title="Ch 1", order=0, source_resource_path="Text/ch0.xhtml", blocks=sec0_blocks),
+        DocumentSection(id="sec-1", document_id=book_id, title="Ch 2", order=1, source_resource_path="Text/ch1.xhtml", blocks=sec1_blocks),
+        DocumentSection(id="sec-2", document_id=book_id, title="Ch 3", order=2, source_resource_path="Text/ch2.xhtml", blocks=sec2_blocks),
+    )
+    doc = CanonicalDocument(
+        id=book_id, metadata=BookMetadata(title="Degradation Novel"),
+        source_language="en", target_language="ru", sections=sections,
+    )
+    app_settings = AppSettings(
+        llm=LLMSettings(provider="openai_compatible", base_url="https://api.openai.com/v1", model="gpt-5-mini", api_key="k", staged_analysis=True),
+        checks=CheckSettings(sequential_analysis=False),
+        reading=ReadingSettings(reader_level="b1", name_translation_strategy="sound"),
+        storage=StorageSettings(data_root=str(tmp_path / "data")),
+    )
+    epub_deg = tmp_path / "deg.epub"
+    epub_deg.write_bytes(b"fake-epub")
+    book = BookRecord(
+        id=book_id, metadata=doc.metadata, source_language="en", target_language="ru",
+        status=BookStatus.GLOSSARY_REVIEW, source_epub_path=str(epub_deg),
+        created_at=datetime(2026, 12, 27, tzinfo=UTC),
+    )
+    cond_payload = conditions_payload(book, app_settings, revision=1, profile="content-plan-v3")
+    cond_payload["source_sha256"] = source_sha
+    prompts_version = int(cond_payload["versions"]["prompts"])
+    ctx_builder = ContextBuilder(
+        content_plan_profile="content-plan-v3",
+        name_translation_policy=NameTranslationPolicy(version=1, strategy=NameTranslationStrategy.SOUND),
+        reader_level="b1",
+    )
+    model_deps = _pass_model_dependencies(cond_payload)
+    max_frag = narrative_max_fragment_blocks_for(cond_payload["llm_parameters"])
+
+    narr_map = {
+        "sec-0": NarrativeAnalysisResponse(
+            translation_instructions="Стиль.", chapter_summary="Ch 1.",
+            scenes=tuple(
+                QuotedSceneResponse(start_block_id=f"s0-b{i}", end_block_id=f"s0-b{i}", summary=f"Двор {i}", location="Двор", participants=("Alice",))
+                for i in range(17)
+            ),
+        ),
+        "sec-1": NarrativeAnalysisResponse(
+            translation_instructions="Стиль.", chapter_summary="Ch 2.",
+            scenes=(
+                QuotedSceneResponse(start_block_id="s1-b0", end_block_id="s1-b0", summary="Мост", location="Мост", participants=("Alice",)),
+                QuotedSceneResponse(start_block_id="s1-b1", end_block_id="s1-b1", summary="Дверь", location="Дверь", participants=("Mysterious Stranger",)),
+            ),
+        ),
+        "sec-2": NarrativeAnalysisResponse(
+            translation_instructions="Стиль.", chapter_summary="Ch 3.",
+            scenes=(
+                QuotedSceneResponse(start_block_id="s2-b0", end_block_id="s2-b0", summary="Сад", location="Сад", participants=("Alice",)),
+            ),
+        ),
+    }
+    with uow.transaction() as tx:
+        tx.books.add(book)
+        tx.documents.save(doc)
+        tx.work.add_conditions(
+            BookConditions(id=conditions_id, book_id=book_id, revision=1, payload=cond_payload, created_at=datetime(2026, 12, 27, tzinfo=UTC))
+        )
+        for sec in sections:
+            enc = encode_pass(narr_map[sec.id])
+            enc["input_suggestions"] = []
+            enc["input_context"] = {
+                "schema_version": 1, "sequential_analysis": False, "parallel_batch": False,
+                "seed_active": False, "user_decisions": [], "nonbinding_suggestions": [],
+                "prompts_version": prompts_version,
+            }
+            in_sha = ctx_builder.narrative_input_sha256(
+                doc, sec, (), (), (), model_dependencies=model_deps, max_fragment_blocks=max_frag
+            )
+            tx.analyses.save_pass(
+                AnalysisPassResult(
+                    id=f"pass-{sec.id}", book_id=book_id, section_id=sec.id,
+                    pass_kind=AnalysisPassKind.NARRATIVE, scope_key="",
+                    input_sha256=in_sha, output_sha256=canonical_sha(enc),
+                    conditions_id=conditions_id, attempt_id=None, payload=enc,
+                )
+            )
+
+    fail_sec2_prompt = {"active": True}
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            mentions: list[IllustrationMentionV2DTO] = []
+            for u in data["units"]:
+                for blk in u["blocks"]:
+                    bid, text = str(blk["block_id"]), str(blk["text"])
+                    if "Alice" in text and len(mentions) < 30:
+                        form = (
+                            IllustrationFormEvidenceDTO("human", "woman", "adult", TextEvidenceDTO(bid, text, "a young woman", 1))
+                            if "a young woman" in text
+                            else None
+                        )
+                        mentions.append(
+                            IllustrationMentionV2DTO(f"m-a-{bid}", "Alice", "person", None, TextEvidenceDTO(bid, text, "Alice", 1), form)
+                        )
+                    if "Mysterious Stranger" in text:
+                        # No form evidence -> triggers APPEARANCE_UNRESOLVED when bound!
+                        mentions.append(
+                            IllustrationMentionV2DTO(f"m-s-{bid}", "Mysterious Stranger", "person", None, TextEvidenceDTO(bid, text, "Mysterious Stranger", 1), None)
+                        )
+            return IllustrationExtractV2Response(
+                mentions=tuple(mentions), facts=(),
+                covered_source_unit_ids=tuple(u["source_unit_id"] for u in data["units"]), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return IllustrationAliasResponse(
+                decisions=tuple(IllustrationAliasDecisionDTO(p["pair_id"], "same_entity", ()) for p in data["pairs"])
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
+            return IllustrationDesignV2Response(
+                data["form_key"],
+                (IllustrationVisualPartDTO(("silhouette",), "Slender silhouette", "design_assumption", (), "Силуэт"),),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            block_ids = [b["block_id"] for b in data["blocks"]]
+            # Fail 1 of 3 CANDIDATES batches in sec-0 (the batch containing s0-b8..s0-b15)!
+            if "s0-b8" in block_ids:
+                raise LLMProviderError("provider error 502", status_code=502)
+            events = []
+            for blk in data["blocks"]:
+                bid, text = blk["block_id"], blk["text"]
+                if bid in {"s0-b0", "s0-b3", "s0-b6", "s0-b7", "s0-b16", "s1-b0", "s1-b1", "s2-b0"}:
+                    pname = "Mysterious Stranger" if "Mysterious Stranger" in text else "Alice"
+                    events.append(
+                        IllustrationCandidateEventV2DTO(
+                            event_id=f"ev-{bid}", title_ru=f"Кадр {bid}", event_ru=f"Событие в {bid}.",
+                            significance_ru=f"Значимость {bid}", event_kind="action",
+                            action=TextEvidenceDTO(bid, text, text, 1),
+                            participants=(TextEvidenceDTO(bid, text, pname, 1),),
+                            location_names=(), insert_after_block_id=bid,
+                        )
+                    )
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"], events=tuple(events), zero_reason_ru=None,
+                covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cands = data["candidates"]
+            # For sec-0: pick s0-b0, s0-b3, s0-b6 as winners (leaving s0-b7 [conflicts gap<2 with s0-b6!] and s0-b16 in shortlist!).
+            chosen = cands[: min(data["group_cap"], len(cands))]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=tuple(c["candidate_id"] for c in chosen),
+                selection_reasons_ru=tuple(IllustrationSelectionReasonDTO(c["candidate_id"], "Яркий кадр") for c in chosen),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
+            quote = data["action_evidence"][0]
+            # Fail 1 of 3 PROMPT scopes in sec-0 (courtyard 3) -> shortlist must skip s0-b7 (conflict with s0-b6) and promote s0-b16!
+            if "courtyard 3" in quote:
+                return IllustrationPromptV2Response("Subject 9 bad", "C", "S", "Cam", "Light")
+            # Fail sole PROMPT in sec-2 on first pass -> sec-2 fails with 0 valid moments!
+            if "brass gate" in quote and fail_sec2_prompt["active"]:
+                return IllustrationPromptV2Response("Subject 9 bad", "C", "S", "Cam", "Light")
+            return IllustrationPromptV2Response(
+                "Subject 1 moves with a lantern", "Centered figure", "Quiet stone yard", "Medium shot", "Crisp shadows",
+            )
+        raise AssertionError(req.kind)
+
+    source = IllustrationSource(language_detector=Py3LangidDetector(), source_digest_fn=lambda _p: source_sha)
+    runtime = _LoggedStubRuntime(uow, _handler, debug_payloads=False)
+
+    async def _noop_sleep(_: float) -> None:
+        return None
+
+    ch_svc = IllustrationChapter(uow, source=source, runtime=runtime, sleep_fn=_noop_sleep)
+    ref_svc = IllustrationReference(uow, source=source, runtime=runtime, sleep_fn=_noop_sleep, plan_chapter_scopes=ch_svc.plan_chapter_scopes)
+    coord = IllustrationCoordinator(uow, source=source, plan_reference_scopes=ref_svc.plan_scopes, plan_chapter_scopes=ch_svc.plan_chapter_scopes)
+    svc = IllustrationService(
+        uow, provider_ready_fn=runtime.is_provider_ready, default_model_fn=runtime.default_model,
+        source_snapshot_fn=source.snapshot, reconcile_in_tx_fn=coord.reconcile_in_transaction,
+    )
+    rev = svc.save_settings(
+        book_id, expected_revision=0,
+        settings=IllustrationSettings(enabled=True, max_per_chapter=3, model_reference="gpt-5-mini", model_prompts="gpt-5-mini"),
+    )
+    view0 = await svc.prepare(book_id, expected_revision=rev.revision)
+    gen_id = view0.active_generation_id
+    assert gen_id is not None
+
+    await _drain(uow, book_id, ref_svc, ch_svc)
+
+    # After pass 1: sec-0 READY (3 moments: s0-b0, s0-b6, s0-b16 via shortlist skipping conflicting s0-b7!),
+    # sec-1 READY (1 moment: s1-b0 after s1-b1 failed APPEARANCE_UNRESOLVED with empty shortlist!),
+    # sec-2 FAILED (0 valid moments), generation FAILED.
+    v_mid = svc.get(book_id)
+    assert v_mid.state == "failed"
+    headers_mid = {h.section_id: h for h in v_mid.chapter_headers}
+    assert headers_mid["sec-0"].state == "ready" and headers_mid["sec-0"].moment_count == 3
+    assert headers_mid["sec-1"].state == "ready" and headers_mid["sec-1"].moment_count == 1
+    assert headers_mid["sec-2"].state == "failed"
+
+    sec0_view = svc.get(book_id, section_id="sec-0")
+    assert sec0_view.selected_chapter is not None
+    sec0_blocks_picked = [m.anchors[0].block_id for m in sec0_view.selected_chapter.moments]
+    assert sec0_blocks_picked == ["s0-b0", "s0-b6", "s0-b16"]  # s0-b3 replaced by s0-b16; s0-b7 skipped by diversity!
+
+    # Retry MUST requeue ONLY sec-2's failed PROMPT scope — NEVER sec-0's degraded FAILED CANDIDATES/PROMPT scopes!
+    fail_sec2_prompt["active"] = False
+    await svc.retry(book_id, expected_revision=rev.revision, expected_generation_id=gen_id)
+    with uow.read_transaction() as tx:
+        pending_scopes = [
+            s for s in tx.illustrations.list_scopes(gen_id, state=IllustrationScopeState.PENDING)
+            if s.stage is not IllustrationScopeStage.CHAPTER
+        ]
+        assert len(pending_scopes) == 1
+        assert pending_scopes[0].section_id == "sec-2"
+        assert pending_scopes[0].stage is IllustrationScopeStage.PROMPT
+        # sec-0's degraded FAILED scopes remain persisted untouched as FAILED!
+        sec0_failed = tx.illustrations.list_scopes(gen_id, state=IllustrationScopeState.FAILED, section_id="sec-0")
+        assert {s.stage for s in sec0_failed} == {IllustrationScopeStage.CANDIDATES, IllustrationScopeStage.PROMPT}
+
+    await _drain(uow, book_id, ref_svc, ch_svc)
+
+    # Entire generation is now READY both in DB and in IllustrationView (service.get), and retry raises NOTHING_TO_RETRY!
+    with uow.read_transaction() as tx:
+        gen_final = tx.illustrations.get_generation(book_id, gen_id)
+        assert gen_final is not None and gen_final.state is IllustrationGenerationState.READY
+    final_view = svc.get(book_id)
+    assert final_view.state == "ready"
+    assert final_view.reason_code is None
+    assert "retry" not in final_view.allowed_actions
+    assert all(h.state == "ready" for h in final_view.chapter_headers)
+
+    # Idempotent prepare succeeds; retry raises NOTHING_TO_RETRY!
+    await svc.prepare(book_id, expected_revision=rev.revision, expected_generation_id=gen_id)
+    with pytest.raises(IllustrationConflictError) as exc_info:
+        await svc.retry(book_id, expected_revision=rev.revision, expected_generation_id=gen_id)
+    assert exc_info.value.reason_code == IllustrationReasonCode.NOTHING_TO_RETRY.value
+
+
+async def test_mr3a_retry_reselects_recovered_candidates_after_empty_selection_and_appearance_unresolved(
+    tmp_path: Path,
+) -> None:
+    """Blocker #2 regression: retry after partial CANDIDATES failure re-runs SELECTION with recovered candidates."""
+    db = tmp_path / "mr3a_retry_reselect.db"
+    apply_migrations(db)
+    uow = SqlAlchemyUnitOfWork.for_engine(create_database_engine(db))
+    book_id = "book-mr3a-reselect"
+    source_sha = "9" * 64
+    conditions_id = "99999999-9999-4999-8999-999999999999"
+
+    # Both sections have 9 scenes -> pack into 2 CANDIDATES batches ([0..7], [8]).
+    sec0_blocks = tuple(
+        DocumentBlock(
+            id=f"s0-b{i}", section_id="sec-0", type=BlockType.PARAGRAPH, order=i,
+            text=f"Alice, a young woman, lit lantern {i} along the corridor.",
+            source_reference=SourceReference("Text/ch0.xhtml", f"p[{i}]"), support_status=SupportStatus.SUPPORTED,
+        )
+        for i in range(9)
+    )
+    sec1_blocks = tuple(
+        DocumentBlock(
+            id=f"s1-b{i}", section_id="sec-1", type=BlockType.PARAGRAPH, order=i,
+            text=(
+                "Mysterious Stranger lingered silently by the dark arch."
+                if i == 8
+                else f"Alice opened heavy oak door {i} in the tower."
+            ),
+            source_reference=SourceReference("Text/ch1.xhtml", f"p[{i}]"), support_status=SupportStatus.SUPPORTED,
+        )
+        for i in range(9)
+    )
+    sections = (
+        DocumentSection(id="sec-0", document_id=book_id, title="Ch 1", order=0, source_resource_path="Text/ch0.xhtml", blocks=sec0_blocks),
+        DocumentSection(id="sec-1", document_id=book_id, title="Ch 2", order=1, source_resource_path="Text/ch1.xhtml", blocks=sec1_blocks),
+    )
+    doc = CanonicalDocument(
+        id=book_id, metadata=BookMetadata(title="Retry Reselect Novel"),
+        source_language="en", target_language="ru", sections=sections,
+    )
+    app_settings = AppSettings(
+        llm=LLMSettings(provider="openai_compatible", base_url="https://api.openai.com/v1", model="gpt-5-mini", api_key="k", staged_analysis=True),
+        checks=CheckSettings(sequential_analysis=False),
+        reading=ReadingSettings(reader_level="b1", name_translation_strategy="sound"),
+        storage=StorageSettings(data_root=str(tmp_path / "data")),
+    )
+    epub_f = tmp_path / "reselect.epub"
+    epub_f.write_bytes(b"fake-epub")
+    book = BookRecord(
+        id=book_id, metadata=doc.metadata, source_language="en", target_language="ru",
+        status=BookStatus.GLOSSARY_REVIEW, source_epub_path=str(epub_f),
+        created_at=datetime(2026, 12, 27, tzinfo=UTC),
+    )
+    cond_payload = conditions_payload(book, app_settings, revision=1, profile="content-plan-v3")
+    cond_payload["source_sha256"] = source_sha
+    prompts_version = int(cond_payload["versions"]["prompts"])
+    ctx_builder = ContextBuilder(
+        content_plan_profile="content-plan-v3",
+        name_translation_policy=NameTranslationPolicy(version=1, strategy=NameTranslationStrategy.SOUND),
+        reader_level="b1",
+    )
+    model_deps = _pass_model_dependencies(cond_payload)
+    max_frag = narrative_max_fragment_blocks_for(cond_payload["llm_parameters"])
+    with uow.transaction() as tx:
+        tx.books.add(book)
+        tx.documents.save(doc)
+        tx.work.add_conditions(
+            BookConditions(id=conditions_id, book_id=book_id, revision=1, payload=cond_payload, created_at=datetime(2026, 12, 27, tzinfo=UTC))
+        )
+        for sec in sections:
+            narr = NarrativeAnalysisResponse(
+                translation_instructions="Стиль.", chapter_summary=sec.title,
+                scenes=tuple(
+                    QuotedSceneResponse(
+                        start_block_id=b.id, end_block_id=b.id, summary=f"Сцена {b.order}", location="Зал",
+                        participants=("Mysterious Stranger",) if "Mysterious Stranger" in b.text else ("Alice",),
+                    )
+                    for b in sec.blocks
+                ),
+            )
+            enc = encode_pass(narr)
+            enc["input_suggestions"] = []
+            enc["input_context"] = {
+                "schema_version": 1, "sequential_analysis": False, "parallel_batch": False,
+                "seed_active": False, "user_decisions": [], "nonbinding_suggestions": [],
+                "prompts_version": prompts_version,
+            }
+            in_sha = ctx_builder.narrative_input_sha256(
+                doc, sec, (), (), (), model_dependencies=model_deps, max_fragment_blocks=max_frag
+            )
+            tx.analyses.save_pass(
+                AnalysisPassResult(
+                    id=f"pass-{sec.id}", book_id=book_id, section_id=sec.id,
+                    pass_kind=AnalysisPassKind.NARRATIVE, scope_key="",
+                    input_sha256=in_sha, output_sha256=canonical_sha(enc),
+                    conditions_id=conditions_id, attempt_id=None, payload=enc,
+                )
+            )
+
+    fail_first_batch = {"active": True}
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            mentions: list[IllustrationMentionV2DTO] = []
+            for u in data["units"]:
+                for blk in u["blocks"]:
+                    bid, text = str(blk["block_id"]), str(blk["text"])
+                    if "Alice" in text and bid in {"s0-b0", "s0-b8", "s1-b0"}:
+                        form = (
+                            IllustrationFormEvidenceDTO("human", "woman", "adult", TextEvidenceDTO(bid, text, "a young woman", 1))
+                            if "a young woman" in text
+                            else None
+                        )
+                        mentions.append(IllustrationMentionV2DTO(f"m-a-{bid}", "Alice", "person", None, TextEvidenceDTO(bid, text, "Alice", 1), form))
+                    if "Mysterious Stranger" in text:
+                        mentions.append(IllustrationMentionV2DTO(f"m-s-{bid}", "Mysterious Stranger", "person", None, TextEvidenceDTO(bid, text, "Mysterious Stranger", 1), None))
+            return IllustrationExtractV2Response(
+                mentions=tuple(mentions), facts=(),
+                covered_source_unit_ids=tuple(u["source_unit_id"] for u in data["units"]), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return IllustrationAliasResponse(
+                decisions=tuple(IllustrationAliasDecisionDTO(p["pair_id"], "same_entity", ()) for p in data["pairs"])
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
+            return IllustrationDesignV2Response(
+                data["form_key"],
+                (IllustrationVisualPartDTO(("silhouette",), "Slender coat", "design_assumption", (), "Силуэт"),),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            bids = [b["block_id"] for b in data["blocks"]]
+            if fail_first_batch["active"] and ("s0-b0" in bids or "s1-b0" in bids):
+                raise LLMProviderError("temporary 502", status_code=502)
+            events = []
+            for blk in data["blocks"]:
+                bid, text = blk["block_id"], blk["text"]
+                if bid in {"s0-b0", "s0-b8", "s1-b0", "s1-b8"}:
+                    pname = "Mysterious Stranger" if "Mysterious Stranger" in text else "Alice"
+                    events.append(
+                        IllustrationCandidateEventV2DTO(
+                            event_id=f"ev-{bid}", title_ru=f"Кадр {bid}", event_ru=f"Событие {bid}.",
+                            significance_ru=f"Значимость {bid}", event_kind="action",
+                            action=TextEvidenceDTO(bid, text, text, 1),
+                            participants=(TextEvidenceDTO(bid, text, pname, 1),),
+                            location_names=(), insert_after_block_id=bid,
+                        )
+                    )
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"], events=tuple(events), zero_reason_ru=None,
+                covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cands = data["candidates"]
+            # Scenario A (sec-0): reject weak s0-b8 when alone; pick strong s0-b0 once recovered!
+            if data["section_id"] == "sec-0":
+                strong = [c for c in cands if "s0-b0" in c["title_ru"]]
+                if not strong:
+                    return IllustrationSelectionResponse(selected_candidate_ids=(), selection_reasons_ru=(), zero_reason_ru="Слабый кадр.")
+                return IllustrationSelectionResponse(
+                    selected_candidate_ids=(strong[0]["candidate_id"],),
+                    selection_reasons_ru=(IllustrationSelectionReasonDTO(strong[0]["candidate_id"], "Сильный кадр"),),
+                )
+            # Scenario B (sec-1): pick Alice (s1-b0) when available, otherwise pick Stranger (s1-b8 -> APPEARANCE_UNRESOLVED).
+            preferred = [c for c in cands if "s1-b0" in c["title_ru"]] or cands[:1]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=(preferred[0]["candidate_id"],),
+                selection_reasons_ru=(IllustrationSelectionReasonDTO(preferred[0]["candidate_id"], "Ключевой кадр"),),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
+            return IllustrationPromptV2Response("Subject 1 acts", "Centered", "Stone hall", "Medium shot", "Crisp ink")
+        raise AssertionError(req.kind)
+
+    source = IllustrationSource(language_detector=Py3LangidDetector(), source_digest_fn=lambda _p: source_sha)
+    runtime = _LoggedStubRuntime(uow, _handler, debug_payloads=False)
+
+    async def _noop_sleep(_: float) -> None:
+        return None
+
+    ch_svc = IllustrationChapter(uow, source=source, runtime=runtime, sleep_fn=_noop_sleep)
+    ref_svc = IllustrationReference(uow, source=source, runtime=runtime, sleep_fn=_noop_sleep, plan_chapter_scopes=ch_svc.plan_chapter_scopes)
+    coord = IllustrationCoordinator(uow, source=source, plan_reference_scopes=ref_svc.plan_scopes, plan_chapter_scopes=ch_svc.plan_chapter_scopes)
+    svc = IllustrationService(
+        uow, provider_ready_fn=runtime.is_provider_ready, default_model_fn=runtime.default_model,
+        source_snapshot_fn=source.snapshot, reconcile_in_tx_fn=coord.reconcile_in_transaction,
+    )
+    rev = svc.save_settings(
+        book_id, expected_revision=0,
+        settings=IllustrationSettings(enabled=True, max_per_chapter=2, model_reference="gpt-5-mini", model_prompts="gpt-5-mini"),
+    )
+    view0 = await svc.prepare(book_id, expected_revision=rev.revision)
+    gen_id = view0.active_generation_id
+    assert gen_id is not None
+
+    await _drain(uow, book_id, ref_svc, ch_svc)
+    mid = svc.get(book_id)
+    assert mid.state == "failed"
+    mid_headers = {h.section_id: h for h in mid.chapter_headers}
+    assert mid_headers["sec-0"].state == "failed"
+    assert mid_headers["sec-1"].state == "failed"
+
+    # Retry recovers b000 in both sections -> fresh SELECTION runs and produces real moments (NOT 0 moments / stuck FAILED)!
+    fail_first_batch["active"] = False
+    await svc.retry(book_id, expected_revision=rev.revision, expected_generation_id=gen_id)
+    await _drain(uow, book_id, ref_svc, ch_svc)
+
+    final_view = svc.get(book_id)
+    assert final_view.state == "ready"
+    for sid, expected_bid in (("sec-0", "s0-b0"), ("sec-1", "s1-b0")):
+        sec_view = svc.get(book_id, section_id=sid)
+        assert sec_view.selected_chapter is not None and sec_view.selected_chapter.state == "ready"
+        assert len(sec_view.selected_chapter.moments) == 1
+        assert sec_view.selected_chapter.moments[0].anchors[0].block_id == expected_bid
+    with uow.read_transaction() as tx:
+        assert has_unfinished_illustration_work(tx, book_id) is False
+
+
+async def test_mr3a_retry_after_all_prompts_and_shortlist_fail_skips_orphan_shortlist_and_reaches_ready(
+    tmp_path: Path,
+) -> None:
+    """Blocker #3 regression: when W1+W2+S1 fail and recover on retry, early W1+W2 success skips S1 with 0 wasted LLM calls."""
+    from linguary.domain import TaskStatus
+
+    prompt_quotes_after_retry: list[str] = []
+    phase = {"pass": 1}
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            mentions = []
+            for u in data["units"]:
+                for blk in u["blocks"]:
+                    bid, text = str(blk["block_id"]), str(blk["text"])
+                    if bid in {"sec0-b0", "sec0-b1"}:
+                        mentions.append(
+                            IllustrationMentionV2DTO(
+                                f"m-a-{bid}", "Alice", "person", None,
+                                TextEvidenceDTO(bid, text, "Alice", 1),
+                                IllustrationFormEvidenceDTO("human", "woman", "adult", TextEvidenceDTO(bid, text, "Alice", 1)),
+                            )
+                        )
+            return IllustrationExtractV2Response(
+                mentions=tuple(mentions), facts=(),
+                covered_source_unit_ids=tuple(u["source_unit_id"] for u in data["units"]), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return IllustrationAliasResponse(
+                decisions=tuple(IllustrationAliasDecisionDTO(p["pair_id"], "same_entity", ()) for p in data["pairs"])
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
+            return IllustrationDesignV2Response(
+                data["form_key"],
+                (IllustrationVisualPartDTO(("silhouette",), "Dark coat", "design_assumption", (), "Плащ"),),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            events = []
+            for blk in data["blocks"]:
+                bid, text = blk["block_id"], blk["text"]
+                if bid in {"sec0-b0", "sec0-b3", "sec0-b6"}:
+                    events.append(
+                        IllustrationCandidateEventV2DTO(
+                            event_id=f"ev-{bid}", title_ru=f"Событие {bid}", event_ru=f"Алиса в {bid}.",
+                            significance_ru=f"Важный момент {bid}", event_kind="action",
+                            action=TextEvidenceDTO(bid, text, text, 1),
+                            participants=(TextEvidenceDTO(bid, text, "Alice", 1),),
+                            location_names=(), insert_after_block_id=bid,
+                        )
+                    )
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"], events=tuple(events), zero_reason_ru=None,
+                covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cands = data["candidates"]
+            # Winners: W1 (sec0-b0) & W2 (sec0-b3); shortlist runner-up: S1 (sec0-b6).
+            winners = [c for c in cands if "sec0-b0" in c["title_ru"] or "sec0-b3" in c["title_ru"]]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=tuple(c["candidate_id"] for c in winners),
+                selection_reasons_ru=tuple(IllustrationSelectionReasonDTO(c["candidate_id"], "Яркий кадр") for c in winners),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
+            quote = data["action_evidence"][0]
+            if phase["pass"] == 1:
+                raise LLMProviderError("provider 502 on pass 1", status_code=502)
+            prompt_quotes_after_retry.append(quote)
+            return IllustrationPromptV2Response("Subject 1 crosses", "Centered", "Courtyard", "Medium shot", "Crisp ink")
+        raise AssertionError(req.kind)
+
+    _engine, uow, _src, _rt, ref, ch, _coord, svc, book_id, rev = _setup_two_chapter_app(
+        tmp_path, _handler, sec0_scenes=7
+    )
+    view0 = await svc.prepare(book_id, expected_revision=rev.revision, section_id="sec-0")
+    gen_id = view0.active_generation_id
+    assert gen_id is not None
+
+    # Pass 1: W1, W2, and promoted S1 all fail PROMPT -> 0 valid moments -> FAILED!
+    await _drain(uow, book_id, ref, ch)
+    with uow.read_transaction() as tx:
+        p_failed = tx.illustrations.list_scopes(gen_id, stage=IllustrationScopeStage.PROMPT, section_id="sec-0")
+        assert len(p_failed) == 3
+        assert all(s.state is IllustrationScopeState.FAILED for s in p_failed)
+    assert svc.get(book_id).state == "failed"
+
+    # Pass 2: retry recovers W1+W2 -> CHAPTER accepts early, S1 becomes SKIPPED, task SUPERSEDED, 0 LLM calls on S1!
+    phase["pass"] = 2
+    await svc.retry(book_id, expected_revision=rev.revision, expected_generation_id=gen_id)
+    with uow.read_transaction() as tx:
+        s1_scope_before = next(
+            s for s in tx.illustrations.list_scopes(gen_id, stage=IllustrationScopeStage.PROMPT, section_id="sec-0")
+            if "scene 6" in str(s.summary.get("request_input", {}))
+        )
+        s1_task_before = tx.tasks.get(s1_scope_before.task_id) if s1_scope_before.task_id else None
+        assert s1_task_before is not None
+
+    await _drain(uow, book_id, ref, ch)
+
+    # DB=READY, View="ready", has_unfinished_illustration_work=False, S1=SKIPPED, 0 LLM calls on S1!
+    assert len(prompt_quotes_after_retry) == 2
+    assert all("scene 6" not in q for q in prompt_quotes_after_retry)
+    with uow.read_transaction() as tx:
+        gen_final = tx.illustrations.get_generation(book_id, gen_id)
+        assert gen_final is not None and gen_final.state is IllustrationGenerationState.READY
+        assert has_unfinished_illustration_work(tx, book_id) is False
+        s1_scope_after = tx.illustrations.get_scope(s1_scope_before.id)
+        assert s1_scope_after is not None and s1_scope_after.state is IllustrationScopeState.SKIPPED
+        s1_task_after = tx.tasks.get(s1_task_before.id)
+        assert s1_task_after is not None and s1_task_after.status is TaskStatus.SUPERSEDED
+    final_view = svc.get(book_id, section_id="sec-0")
+    assert final_view.state == "ready"
+    assert final_view.selected_chapter is not None and len(final_view.selected_chapter.moments) == 2
+
+    # Even invoking S1's task manually after chapter acceptance exits before claim_scope with 0 extra LLM calls!
+    await ch.run_task(s1_task_before)
+    assert len(prompt_quotes_after_retry) == 2
+
 
 

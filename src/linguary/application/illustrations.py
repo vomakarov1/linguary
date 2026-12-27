@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any
 from uuid import uuid4
@@ -31,8 +31,10 @@ from linguary.domain.illustrations import (
     IllustrationSettings,
     IllustrationSettingsRevision,
     IllustrationValidationError,
+    accepted_chapter_section_ids,
     can_replace_illustration_generation,
     executable_scopes,
+    is_superseded_chapter_failure,
 )
 
 ILLUSTRATION_TASK_TYPES = frozenset(
@@ -177,6 +179,7 @@ def finalize_generation_state_in_tx(
     }:
         return False
     scopes = tx.illustrations.list_scopes(generation_id)
+    accepted_sections = accepted_chapter_section_ids(scopes)
     exec_scopes = executable_scopes(scopes)
     has_active = any(
         s.state in {IllustrationScopeState.PENDING, IllustrationScopeState.RUNNING}
@@ -185,10 +188,20 @@ def finalize_generation_state_in_tx(
     if has_active:
         return False
     failed_scope = next(
-        (s for s in exec_scopes if s.state is IllustrationScopeState.FAILED),
+        (
+            s
+            for s in exec_scopes
+            if s.state is IllustrationScopeState.FAILED
+            and not is_superseded_chapter_failure(s, accepted_sections)
+        ),
         None,
     ) or next(
-        (s for s in scopes if s.state is IllustrationScopeState.FAILED),
+        (
+            s
+            for s in scopes
+            if s.state is IllustrationScopeState.FAILED
+            and not is_superseded_chapter_failure(s, accepted_sections)
+        ),
         None,
     )
     if failed_scope is not None:
@@ -200,6 +213,64 @@ def finalize_generation_state_in_tx(
         )
         return True
     return gen.state is IllustrationGenerationState.FAILED
+
+
+def skip_scopes_and_supersede_tasks(
+    tx: UnitOfWork,
+    book_id: str,
+    scopes: Sequence[IllustrationScope],
+) -> None:
+    """Mark superseded scopes `SKIPPED` and supersede any of their `PENDING` tasks."""
+    scope_ids = {s.id for s in scopes if s.state is not IllustrationScopeState.SKIPPED}
+    if not scope_ids:
+        return
+    task_ids = set(tx.illustrations.skip_scopes(sorted(scope_ids)))
+    for task in tx.tasks.list_for_book(book_id):
+        if task.status is TaskStatus.PENDING and (
+            task.id in task_ids or task.scope_id in scope_ids
+        ):
+            tx.tasks.save(task.supersede())
+
+
+def advance_section_after_scope_failure(
+    tx: UnitOfWork,
+    *,
+    book_id: str,
+    generation_id: str,
+    scope_id: str,
+    stage: IllustrationScopeStage,
+    reason_code: str,
+    source_snapshot_fn: Callable[[UnitOfWork, str], Any],
+    advance_fn: Callable[
+        [UnitOfWork, IllustrationGeneration, IllustrationSettingsRevision, Any, str],
+        bool,
+    ],
+) -> bool:
+    """Retry advancing a chapter after a child scope failure (soft degradation) or refresh state."""
+    scope = tx.illustrations.get_scope(scope_id)
+    if scope is not None and scope.stage is stage and scope.section_id is not None:
+        head = tx.illustrations.get_head(book_id)
+        gen = tx.illustrations.get_generation(book_id, generation_id)
+        rev = tx.illustrations.get_settings(book_id, gen.settings_id) if gen is not None else None
+        if (
+            gen is not None
+            and head.active_generation_id == gen.id
+            and gen.state is not IllustrationGenerationState.REVOKED
+            and rev is not None
+            and head.settings_id == rev.id
+            and rev.settings.enabled
+            and rev.settings.policy.policy_version == ILLUSTRATION_POLICY_VERSION
+        ):
+            snap = source_snapshot_fn(tx, book_id)
+            if (
+                snap.compatible
+                and (snap.source_sha256 is None or snap.source_sha256 == gen.source_sha256)
+                and (gen.manifest_sha256 is None or snap.manifest_sha256 == gen.manifest_sha256)
+                and advance_fn(tx, gen, rev, snap, scope.section_id)
+            ):
+                return True
+    finalize_generation_state_in_tx(tx, book_id, generation_id, fallback_reason=reason_code)
+    return False
 
 
 def stop_unsupported_generation_in_tx(
@@ -526,8 +597,10 @@ class IllustrationService:
                             enqueued = True
                     else:
                         scopes = tx.illustrations.list_scopes(active_gen.id)
+                        accepted_sections = accepted_chapter_section_ids(scopes)
                         has_failed = any(
                             s.state is IllustrationScopeState.FAILED
+                            and not is_superseded_chapter_failure(s, accepted_sections)
                             and (
                                 section_id is None
                                 or s.section_id is None
@@ -698,9 +771,16 @@ class IllustrationService:
 
             if not revoked_for_source_change:
                 policy = head.effective_settings.policy
-                failed_scopes = tx.illustrations.list_scopes(
-                    gen.id, state=IllustrationScopeState.FAILED, section_id=section_id
+                accepted_sections = accepted_chapter_section_ids(
+                    tx.illustrations.list_scopes(gen.id, stage=IllustrationScopeStage.CHAPTER)
                 )
+                failed_scopes = [
+                    s
+                    for s in tx.illustrations.list_scopes(
+                        gen.id, state=IllustrationScopeState.FAILED, section_id=section_id
+                    )
+                    if not is_superseded_chapter_failure(s, accepted_sections)
+                ]
                 if (
                     gen.calls_reserved + gen.calls_sent >= policy.max_calls_per_generation
                     or any(

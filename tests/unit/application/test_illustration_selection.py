@@ -421,10 +421,9 @@ async def test_candidates_from_all_scenes(tmp_path: Path) -> None:
         data = json.loads(req.input_text)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             seen_scenes.append(data["scene_id"])
-            blk = data["blocks"][0]
             return IllustrationCandidatesV2Response(
                 scene_id=data["scene_id"],
-                events=(
+                events=tuple(
                     IllustrationCandidateEventV2DTO(
                         event_id=f"ev-{blk['block_id']}",
                         title_ru=f"Сцена {blk['block_id']}",
@@ -435,10 +434,11 @@ async def test_candidates_from_all_scenes(tmp_path: Path) -> None:
                         participants=(),
                         location_names=(),
                         insert_after_block_id=blk["block_id"],
-                    ),
+                    )
+                    for blk in data["blocks"]
                 ),
                 zero_reason_ru=None,
-                covered_source_unit_ids=(blk["source_unit_id"],),
+                covered_source_unit_ids=tuple(blk["source_unit_id"] for blk in data["blocks"]),
                 complete=True,
             )
         if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
@@ -464,9 +464,11 @@ async def test_candidates_from_all_scenes(tmp_path: Path) -> None:
     )
     await _drain_selection_tasks(harness)
 
-    assert len(seen_scenes) == 3
+    # All 3 short consecutive scenes pack into 1 batched v2 CANDIDATES call while preserving exact per-event scene_id.
+    assert len(seen_scenes) == 1
     selected = harness.selection.selected_moments(harness.generation_id, harness.section_id)
     assert len(selected.winners) == 3
+    assert len({w.scene_id for w in selected.winners}) == 3
     assert selected.zero_reason_ru is None
 
 
@@ -1334,8 +1336,11 @@ async def test_candidates_receives_spoiler_free_known_entities_and_preserves_on_
     # 1 initial composite call + 2 split child calls
     assert len(seen_inputs) == 3
     for wire in seen_inputs:
-        assert {"known_characters", "known_locations", "known_entity_aliases"}.isdisjoint(wire)
+        assert "tabby cat" in wire["known_characters"]
+        assert "Mr Dursley" in wire["known_characters"]
+        assert "known_locations" not in wire
         assert "Professor McGonagall" not in json.dumps(wire)
+        assert "Future Villain" not in json.dumps(wire)
         assert "Future Fortress" not in json.dumps(wire)
     scope_inputs = _candidate_scope_inputs(harness, new_gen_id)
     assert len(scope_inputs) == 3
@@ -1527,12 +1532,13 @@ async def test_candidates_known_entity_aliases_and_glossary_terms_ru_non_spoiler
     harness.selection.plan_scopes(new_gen_id, harness.section_id)
     await _drain_selection_tasks(harness)
 
-    # The parent and both split children retain the context in their summaries.
+    # The parent and both split children pass clean non-spoiler context on the wire and retain it in summaries.
     assert len(seen_inputs) == 3
     for wire in seen_inputs:
-        assert {
-            "known_characters", "known_locations", "known_entity_aliases", "glossary_terms_ru"
-        }.isdisjoint(wire)
+        assert wire["known_characters"] == ["Nick"]
+        assert wire["known_entity_aliases"] == {"Nick": ["the boy", "Chocolate Boy"]}
+        assert wire["glossary_terms_ru"] == {"Nick": "Ник"}
+        assert "known_locations" not in wire
         assert "Future King" not in json.dumps(wire)
         assert "Future Relic" not in json.dumps(wire)
     scope_inputs = _candidate_scope_inputs(harness, new_gen_id)
@@ -1981,7 +1987,11 @@ async def test_candidates_known_entities_scoped_to_chunk_end_pos_and_block_limit
     wire_chunks = sorted(seen_chunks, key=lambda c: c["blocks"][0]["block_order"])
     assert [len(chunk["blocks"]) for chunk in wire_chunks] == [64, 6]
     assert [b["block_order"] for chunk in wire_chunks for b in chunk["blocks"]] == list(range(70))
-    assert all("known_characters" not in chunk for chunk in wire_chunks)
+    assert "the stranger" in wire_chunks[0]["known_characters"]
+    assert "Latecomer" not in wire_chunks[0]["known_characters"]
+    assert "Hagrid" not in wire_chunks[0]["known_characters"]
+    assert "Latecomer" in wire_chunks[1]["known_characters"]
+    assert "Hagrid" in wire_chunks[1]["known_characters"]
     scope_inputs = _candidate_scope_inputs(harness, new_gen_id)
     first_chunk, last_chunk = sorted(scope_inputs, key=lambda c: c["blocks"][0]["block_order"])
     assert "Latecomer" not in first_chunk["known_characters"]
@@ -1989,5 +1999,136 @@ async def test_candidates_known_entities_scoped_to_chunk_end_pos_and_block_limit
     assert "the stranger" in first_chunk["known_characters"]
     assert "Latecomer" in last_chunk["known_characters"]
     assert "Hagrid" in last_chunk["known_characters"]
+
+
+async def test_v2_candidates_scene_batching_split_and_selection_glossary_wire_budget(
+    tmp_path: Path,
+) -> None:
+    """MR 3a: v2 CANDIDATES batches consecutive scenes, splits by scenes first, and passes glossary_terms_ru into SELECTION."""
+    from linguary.domain.glossary import ConceptType, TermConcept, TermStatus, TermVariant
+
+    seen_cand_batches: list[dict[str, Any]] = []
+    seen_sel_inputs: list[dict[str, Any]] = []
+    split_once = False
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        nonlocal split_once
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            seen_cand_batches.append(data)
+            if not split_once and len(data["blocks"]) == 4:
+                split_once = True
+                return IllustrationCandidatesV2Response(
+                    scene_id=data["scene_id"], events=(), zero_reason_ru=None,
+                    covered_source_unit_ids=(), complete=False,
+                )
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"],
+                events=tuple(
+                    IllustrationCandidateEventV2DTO(
+                        event_id=f"ev-{blk['block_id']}",
+                        title_ru=f"Гарри в сцене {blk['block_id']}",
+                        event_ru=f"Гарри Поттер действует в блоке {blk['block_id']}.",
+                        significance_ru="Ключевой эпизод с Гарри Поттером.",
+                        event_kind="action",
+                        action=_text_evidence(blk["block_id"], blk["text"][:16]),
+                        participants=(),
+                        location_names=(),
+                        insert_after_block_id=blk["block_id"],
+                    )
+                    for blk in data["blocks"]
+                ),
+                zero_reason_ru=None,
+                covered_source_unit_ids=tuple(blk["source_unit_id"] for blk in data["blocks"]),
+                complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            seen_sel_inputs.append(data)
+            chosen = [c["candidate_id"] for c in data["candidates"][: data["group_cap"]]]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=tuple(chosen),
+                selection_reasons_ru=tuple(
+                    IllustrationSelectionReasonDTO(cid, "Гарри Поттер в ключевом кадре.")
+                    for cid in chosen
+                ),
+            )
+        raise AssertionError(req.kind)
+
+    harness = _setup_chapter(
+        tmp_path,
+        scenes_spec=[
+            ("Утро на Тисовой", [("b-0", "Harry Potter woke up beneath the stairs.")]),
+            ("Письмо из Хогвартса", [("b-1", "Harry Potter picked up the heavy envelope.")]),
+            ("Поездка к морю", [("b-2", "Harry Potter stared at the stormy sea.")]),
+            ("Визит Хагрида", [("b-3", "Harry Potter opened the wooden cabin door.")]),
+        ],
+        handler=_handler,
+        max_per_chapter=3,
+        book_id="book-batch-sel-gloss",
+    )
+    with harness.uow.transaction() as tx:
+        from linguary.domain.illustrations import TIMELESS_POSITION_KEY, IllustrationRegistryKind, RegistryItem
+
+        tx.glossary.save(
+            TermConcept(
+                id="c-hp", book_id=harness.book_id, type=ConceptType.PERSON,
+                canonical_source_text="Harry Potter", status=TermStatus.APPROVED,
+                variants=(TermVariant(concept_id="c-hp", language="ru", text="Гарри Поттер", status=TermStatus.APPROVED),),
+            )
+        )
+        # Replan with glossary & visible ch0 entity in place!
+        gen = tx.illustrations.get_generation(harness.book_id, harness.generation_id)
+        assert gen is not None
+        snap = harness.source.snapshot(tx, harness.book_id)
+        head = tx.illustrations.get_head(harness.book_id)
+        assert head.settings_id is not None and snap.manifest is not None and snap.manifest_sha256 is not None
+        tx.illustrations.revoke_generation(harness.book_id, gen.id, reason_code="settings_changed")
+        gen2, _ = tx.illustrations.create_or_get_generation(
+            harness.book_id, settings_id=head.settings_id, request_key="req-batch-sel-gloss-2",
+            source_sha256=gen.source_sha256, source_authority=gen.source_authority,
+            requested_sections=(harness.section_id,),
+        )
+        gen2 = tx.illustrations.seal_manifest(harness.book_id, gen2.id, manifest=snap.manifest, manifest_sha256=snap.manifest_sha256)
+        hp_pay = {
+            "entity_id": "ent-hp", "entity_kind": "person", "canonical_name": "Harry Potter",
+            "aliases": [], "section_orders": [0], "mention_count": 4,
+            "first_position_key": format_position_key(0, 0, 0),
+        }
+        tx.illustrations.upsert_registry_items(
+            gen2.id,
+            [
+                RegistryItem(
+                    generation_id=gen2.id, kind=IllustrationRegistryKind.ENTITY, item_key="ent-hp",
+                    entity_id="ent-hp", position_key=TIMELESS_POSITION_KEY,
+                    is_back_applicable=False, payload_sha256=canonical_sha(hp_pay), payload=hp_pay,
+                )
+            ],
+        )
+        gen2 = tx.illustrations.seal_registry(harness.book_id, gen2.id, registry_sha256="d" * 64)
+        gen2 = tx.illustrations.update_generation_state(harness.book_id, gen2.id, state=IllustrationGenerationState.QUEUED)
+        new_gen_id = gen2.id
+
+    harness.selection.plan_scopes(new_gen_id, harness.section_id)
+    await _drain_selection_tasks(harness)
+
+    # 1. Initially all 4 scenes batched into 1 scope -> split into 2 scene halves ([2 scenes], [2 scenes])!
+    assert [len(b["blocks"]) for b in seen_cand_batches] == [4, 2, 2]
+    assert len(seen_cand_batches[0]["scenes"]) == 4
+    assert seen_cand_batches[0]["max_candidates"] == 8
+    assert seen_cand_batches[0]["scene_summary"]
+    assert seen_cand_batches[0]["location"] == "Замок"
+
+    # 2. SELECTION received glossary_terms_ru on the wire!
+    assert len(seen_sel_inputs) == 1
+    assert seen_sel_inputs[0]["glossary_terms_ru"] == {"Harry Potter": "Гарри Поттер"}
+
+    # 3. Exact original scene_id & scene_start/end_block_id preserved per event!
+    selected = harness.selection.selected_moments(new_gen_id, harness.section_id)
+    assert len(selected.winners) == 3
+    assert len({w.scene_id for w in selected.winners}) == 3
+    for winner in selected.winners:
+        assert winner.scene_start_block_id == winner.anchors[0].block_id
+        assert winner.scene_end_block_id == winner.anchors[0].block_id
+
 
 

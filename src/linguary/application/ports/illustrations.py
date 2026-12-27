@@ -179,6 +179,8 @@ class IllustrationRepository(Protocol):
         section_id: str | None = None,
     ) -> tuple[IllustrationScope, ...]: ...
 
+    def skip_scopes(self, scope_ids: Sequence[str]) -> tuple[str, ...]: ...
+
     def claim_scope(
         self,
         scope_id: str,

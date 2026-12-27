@@ -1034,15 +1034,29 @@ class SqlAlchemyIllustrationRepository:
                 IllustrationReasonCode.GENERATION_CONFLICT,
                 "отозванное поколение нельзя перезапустить",
             )
+        accepted_chapter_sids = select(IllustrationScopeRow.section_id).where(
+            IllustrationScopeRow.generation_id == generation_id,
+            IllustrationScopeRow.stage == IllustrationScopeStage.CHAPTER.value,
+            IllustrationScopeRow.state == IllustrationScopeState.ACCEPTED.value,
+            IllustrationScopeRow.section_id.is_not(None),
+        )
         statement = select(IllustrationScopeRow).where(
             IllustrationScopeRow.generation_id == generation_id,
             IllustrationScopeRow.stage != IllustrationScopeStage.CHAPTER.value,
             IllustrationScopeRow.state == IllustrationScopeState.FAILED.value,
+            or_(
+                IllustrationScopeRow.section_id.is_(None),
+                IllustrationScopeRow.section_id.not_in(accepted_chapter_sids),
+            ),
         )
         if section_id is not None:
             statement = statement.where(IllustrationScopeRow.section_id == section_id)
         rows = self._session.scalars(
-            statement.order_by(IllustrationScopeRow.stage, IllustrationScopeRow.scope_key)
+            statement.order_by(
+                IllustrationScopeRow.stage,
+                IllustrationScopeRow.created_at,
+                IllustrationScopeRow.scope_key,
+            )
         ).all()
         now = _now()
         requeued: list[IllustrationScope] = []
@@ -1056,9 +1070,49 @@ class SqlAlchemyIllustrationRepository:
             row.updated_at = now
             requeued.append(_to_scope(row))
         if requeued:
+            requeued_sids = {s.section_id for s in requeued if s.section_id is not None}
+            if requeued_sids:
+                self._session.execute(
+                    update(IllustrationScopeRow)
+                    .where(
+                        IllustrationScopeRow.generation_id == generation_id,
+                        IllustrationScopeRow.stage == IllustrationScopeStage.CHAPTER.value,
+                        IllustrationScopeRow.state == IllustrationScopeState.FAILED.value,
+                        IllustrationScopeRow.section_id.in_(requeued_sids),
+                    )
+                    .values(
+                        state=IllustrationScopeState.PENDING.value,
+                        reason_code=None,
+                        attempt_id=None,
+                        updated_at=now,
+                    )
+                )
             gen.updated_at = now
             self._session.flush()
         return tuple(requeued)
+
+    def skip_scopes(self, scope_ids: Sequence[str]) -> tuple[str, ...]:
+        ids = [sid for sid in scope_ids if sid]
+        if not ids:
+            return ()
+        rows = self._session.scalars(
+            select(IllustrationScopeRow).where(IllustrationScopeRow.id.in_(ids))
+        ).all()
+        now = _now()
+        task_ids: list[str] = []
+        changed = False
+        for row in rows:
+            if row.state == IllustrationScopeState.SKIPPED.value:
+                continue
+            row.state = IllustrationScopeState.SKIPPED.value
+            row.reason_code = None
+            row.updated_at = now
+            changed = True
+            if row.task_id:
+                task_ids.append(row.task_id)
+        if changed:
+            self._session.flush()
+        return tuple(task_ids)
 
     def _create_reserved_attempt(
         self,
