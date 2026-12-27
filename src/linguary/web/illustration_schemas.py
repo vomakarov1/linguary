@@ -33,6 +33,7 @@ from linguary.composition.view_schemas import (
 )
 from linguary.domain.illustrations import (
     ILLUSTRATION_STYLE_MONOCHROME_INK,
+    ILLUSTRATION_SUPPORTED_STYLES,
     IllustrationReasonCode,
     IllustrationRegistryKind,
     IllustrationSettings,
@@ -313,6 +314,19 @@ def parse_return_params_from_form(raw: Mapping[str, Any]) -> IllustrationReturnP
     )
 
 
+def _parse_style(value: Any, *, allow_empty_default: bool = False) -> str:
+    if value is None and allow_empty_default:
+        return ILLUSTRATION_STYLE_MONOCHROME_INK
+    if not isinstance(value, str) or _has_control_chars(value):
+        raise _invalid("поле style должно быть допустимой строкой")
+    cleaned = value.strip()
+    if not cleaned and allow_empty_default:
+        return ILLUSTRATION_STYLE_MONOCHROME_INK
+    if cleaned not in ILLUSTRATION_SUPPORTED_STYLES:
+        raise _invalid("неподдерживаемый стиль иллюстраций")
+    return cleaned
+
+
 def parse_settings_json(raw: Any) -> ParsedSettingsInput:
     if not isinstance(raw, Mapping):
         raise _invalid("ожидался JSON-объект")
@@ -330,9 +344,11 @@ def parse_settings_json(raw: Any) -> ParsedSettingsInput:
         if "max_per_chapter" in raw
         else 3
     )
-    style = raw.get("style", ILLUSTRATION_STYLE_MONOCHROME_INK)
-    if not isinstance(style, str):
-        raise _invalid("поле style должно быть строкой")
+    style = (
+        _parse_style(raw["style"])
+        if "style" in raw
+        else ILLUSTRATION_STYLE_MONOCHROME_INK
+    )
     model_reference = normalize_model_name(raw.get("model_reference"))
     model_prompts = normalize_model_name(raw.get("model_prompts"))
     settings = IllustrationSettings(
@@ -370,9 +386,7 @@ def parse_settings_form(multi_items: Sequence[tuple[str, Any]]) -> ParsedSetting
         if "max_per_chapter" in raw and raw["max_per_chapter"].strip() != ""
         else 3
     )
-    style = raw.get("style", ILLUSTRATION_STYLE_MONOCHROME_INK)
-    if style.strip() == "":
-        style = ILLUSTRATION_STYLE_MONOCHROME_INK
+    style = _parse_style(raw.get("style"), allow_empty_default=True)
     model_reference = normalize_model_name(raw.get("model_reference"))
     model_prompts = normalize_model_name(raw.get("model_prompts"))
     settings = IllustrationSettings(

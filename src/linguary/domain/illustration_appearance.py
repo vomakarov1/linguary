@@ -124,6 +124,16 @@ def resolve_character_appearance(
     ), None)
     card_facts = {part.fact_ids: part for part in card.parts if part.fact_ids} if card else {}
 
+    form_boundary: str | None = None
+    if current is not None and current.family is not None:
+        run_start = positions[-1]
+        for pos in reversed(positions[:-1]):
+            prev_form = by_position[pos]
+            if prev_form is None or not prev_form.compatible_with(current):
+                form_boundary = run_start
+                break
+            run_start = pos
+
     occupied: set[VisualSlot] = set()
     resolved: list[VisualPart] = []
     for position, form_key, part in sorted(facts, key=lambda fact: (fact[0], fact[2].fact_ids), reverse=True):
@@ -135,6 +145,17 @@ def resolve_character_appearance(
         else:
             index = bisect_right(positions, position) - 1
             previous = by_position[positions[max(0, index)]]
+            if (
+                form_key is None
+                and form_boundary is not None
+                and position < form_boundary
+                and (
+                    index < 0
+                    or previous is None
+                    or (previous.age_band is None and current.age_band is not None)
+                )
+            ):
+                continue
             if ((form_key is not None and form_key != current.form_key)
                     or previous is None or not previous.compatible_with(current)):
                 continue

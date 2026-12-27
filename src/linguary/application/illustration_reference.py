@@ -2189,6 +2189,8 @@ class IllustrationReference:
         request = scope.summary["request_input"]
         if dto.form_key != request["form_key"]:
             return _ValidationResult(ok=False, repair_reason="повтори form_key из запроса")
+        style = str(scope.summary.get("style", request.get("style", ILLUSTRATION_STYLE_MONOCHROME_INK)))
+        is_monochrome = style == ILLUSTRATION_STYLE_MONOCHROME_INK
         facts = {fact["fact_id"]: fact for fact in request["facts"]}
         reserved_slots = {slot for fact in facts.values() for slot in fact["slots"]}
         required_facts = {
@@ -2203,7 +2205,7 @@ class IllustrationReference:
             if (not description or has_cyrillic(description) or _contains_entity_name(description, names)
                     or _contains_entity_name(part.assumption_ru or "", names)):
                 return _ValidationResult(ok=False, repair_reason="используй визуальное описание на английском без имён")
-            if find_monochrome_color_word(description, allowed_names=(), strict_palette=False):
+            if is_monochrome and find_monochrome_color_word(description, allowed_names=(), strict_palette=False):
                 return _ValidationResult(ok=False, repair_reason="описывай светлоту, контраст и фактуру без названий цветов")
             if seen_slots.intersection(part.slots):
                 return _ValidationResult(ok=False, repair_reason="части карточки пересекаются по слотам")
@@ -2216,9 +2218,18 @@ class IllustrationReference:
                     if fact_id not in required_facts or set(facts[fact_id]["slots"]) != set(part.slots):
                         return _ValidationResult(ok=False, repair_reason="источник части должен подтверждать те же слоты")
                     original = facts[fact_id]["description_en"]
-                    needs_palette_rewrite = find_monochrome_color_word(original, allowed_names=(), strict_palette=False)
+                    needs_palette_rewrite = is_monochrome and bool(
+                        find_monochrome_color_word(original, allowed_names=(), strict_palette=False)
+                    )
                     if not needs_palette_rewrite and description != original:
-                        return _ValidationResult(ok=False, repair_reason="копируй монохромное описание факта дословно")
+                        return _ValidationResult(
+                            ok=False,
+                            repair_reason=(
+                                "копируй монохромное описание факта дословно"
+                                if is_monochrome
+                                else "копируй описание исходного факта дословно"
+                            ),
+                        )
                     seen_facts.add(fact_id)
         if not required_facts <= seen_facts:
             return _ValidationResult(ok=False, repair_reason="включи все переданные описания исходных фактов")

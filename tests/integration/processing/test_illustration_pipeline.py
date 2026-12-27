@@ -1242,3 +1242,492 @@ def test_v2_character_anchors_end_to_end_forms_override_unresolved_participant_b
         assert any(p.origin == "source_fact" and p.sources for p in rebuilt_char.parts)
     finally:
         asyncio.run(app.aclose())
+
+
+def test_style_switch_monochrome_and_ink_watercolor_reuses_extract_preserves_colors_and_context(
+    tmp_path: Path,
+) -> None:
+    """MR 3b E2E: switching monochrome_ink <-> ink_watercolor reuses EXTRACT cache, keeps colors only
+    for ink_watercolor, enforces monochrome for monochrome_ink, blocks stale state_change and foreign-form
+    untagged facts, and passes scene_location_ru/scene_summary/event_ru/style into v2 PROMPT."""
+    from linguary.adapters.config import CheckSettings
+    from linguary.application.illustration_dto import (
+        IllustrationAliasDecisionDTO,
+        IllustrationAliasResponse,
+        IllustrationCandidateEventV2DTO,
+        IllustrationCandidatesV2Response,
+        IllustrationDesignV2Response,
+        IllustrationExtractV2Response,
+        IllustrationFactV2DTO,
+        IllustrationFormEvidenceDTO,
+        IllustrationMentionV2DTO,
+        IllustrationPromptV2Response,
+        IllustrationSelectionReasonDTO,
+        IllustrationSelectionResponse,
+        IllustrationVisualPartDTO,
+        TextEvidenceDTO,
+    )
+    from linguary.application.illustration_validation import (
+        INK_WATERCOLOR_DIRECTIVE,
+        MONOCHROME_INK_DIRECTIVE,
+        find_monochrome_color_word,
+    )
+    from linguary.domain.illustrations import (
+        ILLUSTRATION_STYLE_INK_WATERCOLOR,
+        ILLUSTRATION_STYLE_MONOCHROME_INK,
+        IllustrationReasonCode,
+    )
+
+    book_id = "book-style-switch"
+    b1_text = (
+        "A tabby cat with pointed furry ears sat stiffly on the brick wall, "
+        "its paws mud-splattered from the rain."
+    )
+    b2_text = (
+        "Professor McGonagall, a severe woman in an emerald-green cloak, "
+        "waited beneath the lantern on Privet Drive with a tight dark bun and flushed cheeks."
+    )
+    b3_text = (
+        "The next evening, wearing a crimson wool scarf, Professor McGonagall crossed the Great Hall, "
+        "her expression calm and focused."
+    )
+
+    class _StyleSwitchLLM:
+        supports_staged_analysis = True
+
+        def __init__(self) -> None:
+            self.requests: list[LLMRequest[Any]] = []
+            self.prompt_inputs: list[dict[str, Any]] = []
+
+        async def generate(self, request: LLMRequest[Any]) -> LLMResponse[Any]:
+            self.requests.append(request)
+            usage = TokenUsage(prompt_tokens=60, completion_tokens=40)
+            if request.kind is LLMResponseKind.CHAPTER_ANALYSIS_NARRATIVE:
+                aliases = tuple(alias for alias, _ in request.block_aliases) or ("b1",)
+                text = request.input_text
+                if "tabby cat" in text:
+                    summary, loc, parts = "Кошка ждёт на кирпичной стене.", "Кирпичная стена на Тисовой улице", ("tabby cat",)
+                elif "flushed cheeks" in text:
+                    summary, loc, parts = "Профессор ждёт у фонаря на улице.", "Тисовая улица под фонарём", ("Professor McGonagall",)
+                else:
+                    summary, loc, parts = "Профессор пересекает Большой зал вечером.", "Большой зал Хогвартса", ("Professor McGonagall",)
+                return LLMResponse(
+                    payload=NarrativeAnalysisResponse(
+                        translation_instructions="Сохраняй ровный темп.",
+                        chapter_summary="In this chapter the characters meet and move through the setting.",
+                        scenes=(
+                            QuotedSceneResponse(
+                                start_block_id=aliases[0],
+                                end_block_id=aliases[-1],
+                                summary=summary,
+                                location=loc,
+                                participants=parts,
+                            ),
+                        ),
+                    ),
+                    provider="fake",
+                    model="gpt-5-mini",
+                    usage=usage,
+                )
+            if request.kind is LLMResponseKind.CHAPTER_ANALYSIS_PEDAGOGICAL:
+                aliases = tuple(alias for alias, _ in request.block_aliases) or ("b1",)
+                return LLMResponse(
+                    payload=PedagogicalAnalysisResponse(
+                        treatment_plan=tuple(
+                            TreatmentPlanItemResponse(
+                                source_block_id=a, treatment=BlockTreatment.TRANSLATE
+                            )
+                            for a in aliases
+                        )
+                    ),
+                    provider="fake",
+                    model="gpt-5-mini",
+                    usage=usage,
+                )
+
+            data = json.loads(request.input_text)
+            if request.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+                assert request.contract_version == 2
+                mentions: list[IllustrationMentionV2DTO] = []
+                facts: list[IllustrationFactV2DTO] = []
+                unit_ids = tuple(str(u["source_unit_id"]) for u in data["units"])
+                for u in data["units"]:
+                    for blk in u["blocks"]:
+                        bid, txt = str(blk["block_id"]), str(blk["text"])
+                        if "tabby cat" in txt:
+                            mentions.append(
+                                IllustrationMentionV2DTO(
+                                    f"m-cat-{bid}", "tabby cat", "person", "Professor McGonagall",
+                                    TextEvidenceDTO(bid, txt, "tabby cat", 1),
+                                    IllustrationFormEvidenceDTO("nonhuman", "tabby cat", None, TextEvidenceDTO(bid, txt, "tabby cat", 1)),
+                                )
+                            )
+                            mentions.append(
+                                IllustrationMentionV2DTO(
+                                    f"m-cat-untagged-{bid}", "tabby cat", "person", "Professor McGonagall",
+                                    TextEvidenceDTO(bid, txt, "tabby cat", 1),
+                                    None,
+                                )
+                            )
+                            facts.append(
+                                IllustrationFactV2DTO(
+                                    f"f-ears-{bid}", f"m-cat-untagged-{bid}", "permanent",
+                                    "Заострённые пушистые уши", "pointed furry ears",
+                                    ("headwear",), "set", TextEvidenceDTO(bid, txt, "pointed furry ears", 1),
+                                )
+                            )
+                            facts.append(
+                                IllustrationFactV2DTO(
+                                    f"f-mud-{bid}", f"m-cat-{bid}", "state_change",
+                                    "Лапы в грязи", "mud-splattered paws",
+                                    ("surface",), "set", TextEvidenceDTO(bid, txt, "mud-splattered", 1),
+                                )
+                            )
+                        elif "flushed cheeks" in txt:
+                            mentions.append(
+                                IllustrationMentionV2DTO(
+                                    f"m-mc2-{bid}", "Professor McGonagall", "person", None,
+                                    TextEvidenceDTO(bid, txt, "Professor McGonagall", 1),
+                                    IllustrationFormEvidenceDTO(
+                                        "human", "woman", "adult",
+                                        TextEvidenceDTO(bid, txt, "severe woman in an emerald-green cloak", 1),
+                                    ),
+                                )
+                            )
+                            facts.append(
+                                IllustrationFactV2DTO(
+                                    f"f-cloak-{bid}", f"m-mc2-{bid}", "permanent",
+                                    "Изумрудно-зелёный плащ", "emerald-green cloak",
+                                    ("upper", "lower"), "set", TextEvidenceDTO(bid, txt, "emerald-green cloak", 1),
+                                )
+                            )
+                            facts.append(
+                                IllustrationFactV2DTO(
+                                    f"f-bun-{bid}", f"m-mc2-{bid}", "permanent",
+                                    "Тугой тёмный пучок", "tight dark bun",
+                                    ("hair",), "set", TextEvidenceDTO(bid, txt, "tight dark bun", 1),
+                                )
+                            )
+                            facts.append(
+                                IllustrationFactV2DTO(
+                                    f"f-flushed-{bid}", f"m-mc2-{bid}", "state_change",
+                                    "Раскрасневшиеся щёки", "flushed cheeks",
+                                    ("face",), "set", TextEvidenceDTO(bid, txt, "flushed cheeks", 1),
+                                )
+                            )
+                        elif "Great Hall" in txt:
+                            mentions.append(
+                                IllustrationMentionV2DTO(
+                                    f"m-mc3-{bid}", "Professor McGonagall", "person", None,
+                                    TextEvidenceDTO(bid, txt, "Professor McGonagall", 1),
+                                    IllustrationFormEvidenceDTO("human", "woman", "adult", TextEvidenceDTO(bid, txt, "Professor McGonagall", 1)),
+                                )
+                            )
+                            facts.append(
+                                IllustrationFactV2DTO(
+                                    f"f-scarf-{bid}", f"m-mc3-{bid}", "episodic",
+                                    "Алый шерстяной шарф", "crimson wool scarf",
+                                    ("accessory",), "set", TextEvidenceDTO(bid, txt, "crimson wool scarf", 1),
+                                )
+                            )
+                return LLMResponse(
+                    payload=IllustrationExtractV2Response(
+                        mentions=tuple(mentions), facts=tuple(facts),
+                        covered_source_unit_ids=unit_ids, complete=True,
+                    ),
+                    provider="fake", model="gpt-5-mini", usage=usage,
+                )
+
+            if request.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+                return LLMResponse(
+                    payload=IllustrationAliasResponse(
+                        decisions=tuple(
+                            IllustrationAliasDecisionDTO(p["pair_id"], "same_entity", ())
+                            for p in data.get("pairs", ())
+                        )
+                    ),
+                    provider="fake", model="gpt-5-mini", usage=usage,
+                )
+
+            if request.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
+                style = str(data["style"])
+                form_key = str(data["form_key"])
+                family = str(data["family"])
+                parts: list[IllustrationVisualPartDTO] = []
+                for f in data.get("facts", ()):
+                    raw_desc = str(f["description_en"])
+                    if style == ILLUSTRATION_STYLE_MONOCHROME_INK and "emerald-green" in raw_desc:
+                        desc = "heavy dark woven cloak"
+                    else:
+                        desc = raw_desc
+                    parts.append(
+                        IllustrationVisualPartDTO(tuple(f["slots"]), desc, "source_fact", (str(f["fact_id"]),), None)
+                    )
+                if family == "nonhuman":
+                    parts.append(
+                        IllustrationVisualPartDTO(
+                            ("silhouette",),
+                            "slender grey-brown tabby silhouette" if style == ILLUSTRATION_STYLE_INK_WATERCOLOR else "slender tabby silhouette",
+                            "design_assumption", (), "Силуэт кошки по умолчанию",
+                        )
+                    )
+                else:
+                    parts.append(
+                        IllustrationVisualPartDTO(
+                            ("silhouette",), "tall upright silhouette", "design_assumption", (), "Стройный силуэт",
+                        )
+                    )
+                return LLMResponse(
+                    payload=IllustrationDesignV2Response(form_key=form_key, parts=tuple(parts)),
+                    provider="fake", model="gpt-5-mini", usage=usage,
+                )
+
+            if request.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+                b0 = data["blocks"][0]
+                bid, txt = str(b0["block_id"]), str(b0["text"])
+                if "tabby cat" in txt:
+                    ev = IllustrationCandidateEventV2DTO(
+                        "ev-1", "Кошка на стене", "Кошка настороженно сидит на стене.",
+                        "Загадочное ожидание.", "reveal",
+                        TextEvidenceDTO(bid, txt, "sat stiffly on the brick wall", 1),
+                        (TextEvidenceDTO(bid, txt, "tabby cat", 1),), (), bid,
+                    )
+                elif "flushed cheeks" in txt:
+                    ev = IllustrationCandidateEventV2DTO(
+                        "ev-2", "Ожидание под фонарём", "Профессор взволнованно ждёт под фонарём.",
+                        "Напряжённое ожидание.", "arrival",
+                        TextEvidenceDTO(bid, txt, "waited beneath the lantern", 1),
+                        (TextEvidenceDTO(bid, txt, "Professor McGonagall", 1),), (), bid,
+                    )
+                else:
+                    ev = IllustrationCandidateEventV2DTO(
+                        "ev-3", "Проход через Большой зал", "Профессор уверенно пересекает Большой зал.",
+                        "Спокойная решимость.", "action",
+                        TextEvidenceDTO(bid, txt, "crossed the Great Hall", 1),
+                        (TextEvidenceDTO(bid, txt, "Professor McGonagall", 1),), (), bid,
+                    )
+                return LLMResponse(
+                    payload=IllustrationCandidatesV2Response(
+                        scene_id=str(data["scene_id"]), events=(ev,), zero_reason_ru=None,
+                        covered_source_unit_ids=tuple(str(b["source_unit_id"]) for b in data["blocks"]),
+                        complete=True,
+                    ),
+                    provider="fake", model="gpt-5-mini", usage=usage,
+                )
+
+            if request.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+                cid = str(data["candidates"][0]["candidate_id"])
+                return LLMResponse(
+                    payload=IllustrationSelectionResponse(
+                        selected_candidate_ids=(cid,),
+                        selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Ключевой кадр"),),
+                    ),
+                    provider="fake", model="gpt-5-mini", usage=usage,
+                )
+
+            assert request.kind is LLMResponseKind.ILLUSTRATION_PROMPT
+            self.prompt_inputs.append(data)
+            style = str(data["style"])
+            if style == ILLUSTRATION_STYLE_INK_WATERCOLOR:
+                return LLMResponse(
+                    payload=IllustrationPromptV2Response(
+                        "Subject 1 moves with resolute, focused calm",
+                        "Positioned off-center with poised posture",
+                        "Candlelit Great Hall with tall stone arches and warm amber banners",
+                        "Medium-wide eye-level view",
+                        "Warm golden lantern light with cool slate watercolor shadows",
+                    ),
+                    provider="fake", model="gpt-5-mini", usage=usage,
+                )
+            return LLMResponse(
+                payload=IllustrationPromptV2Response(
+                    "Subject 1 moves with resolute, focused calm",
+                    "Positioned off-center with poised posture",
+                    "Vaulted stone Great Hall with tall arches and shadowed oak tables",
+                    "Medium-wide eye-level view",
+                    "Crisp lantern highlights and deep ink crosshatching",
+                ),
+                provider="fake", model="gpt-5-mini", usage=usage,
+            )
+
+    fake_llm = _StyleSwitchLLM()
+    settings = AppSettings(
+        storage=StorageSettings(data_root=str(tmp_path / "data")),
+        llm=LLMSettings(
+            provider="openai_compatible",
+            base_url="https://api.openai.com/v1",
+            api_key="fake-style-key",
+            model="gpt-5-mini",
+            staged_analysis=True,
+        ),
+        checks=CheckSettings(sequential_analysis=False),
+    )
+    app = build_application(
+        settings=settings, llm_client=fake_llm, content_plan_profile="content-plan-v3"
+    )
+    try:
+        fake_epub = tmp_path / f"{book_id}.epub"
+        fake_epub.write_bytes(b"PK\x03\x04style-switch-epub")
+        chapters_raw = (
+            ("ch1", "Chapter 1", f"{book_id}:b1", b1_text),
+            ("ch2", "Chapter 2", f"{book_id}:b2", b2_text),
+            ("ch3", "Chapter 3", f"{book_id}:b3", b3_text),
+        )
+        doc = CanonicalDocument(
+            id=book_id,
+            metadata=BookMetadata(title="Style Switch Novel"),
+            source_language="en",
+            target_language="ru",
+            sections=tuple(
+                DocumentSection(
+                    id=f"{book_id}-{cid}",
+                    document_id=book_id,
+                    title=title,
+                    order=idx,
+                    source_resource_path=f"Text/{cid}.xhtml",
+                    blocks=(
+                        DocumentBlock(
+                            id=bid,
+                            section_id=f"{book_id}-{cid}",
+                            type=BlockType.PARAGRAPH,
+                            order=0,
+                            text=txt,
+                            source_reference=SourceReference(f"Text/{cid}.xhtml", "p[0]"),
+                            support_status=SupportStatus.SUPPORTED,
+                        ),
+                    ),
+                )
+                for idx, (cid, title, bid, txt) in enumerate(chapters_raw)
+            ),
+        )
+        book = BookRecord(
+            id=book_id,
+            metadata=doc.metadata,
+            source_language="en",
+            target_language="ru",
+            status=BookStatus.IMPORTED,
+            source_epub_path=str(fake_epub),
+            created_at=datetime(2026, 12, 27, tzinfo=UTC),
+        )
+        with app.unit_of_work.transaction() as tx:
+            tx.books.add(book)
+            tx.documents.save(doc)
+            app.book_conditions.create(tx, book, app.runtime_settings.revision)
+
+        asyncio.run(app.analysis.start(book_id))
+        asyncio.run(drain_tasks(app))
+
+        # 1. Run generation 1 in monochrome_ink.
+        app.illustrations.save_settings(
+            book_id,
+            expected_revision=0,
+            settings=IllustrationSettings(
+                enabled=True,
+                max_per_chapter=2,
+                style=ILLUSTRATION_STYLE_MONOCHROME_INK,
+                model_reference="gpt-5-mini",
+                model_prompts="gpt-5-mini",
+            ),
+        )
+        gen1 = asyncio.run(app.illustrations.prepare(book_id, expected_revision=1)).active_generation_id
+        assert gen1 is not None
+        asyncio.run(drain_tasks(app))
+
+        extract_calls_after_gen1 = sum(
+            1 for r in fake_llm.requests if r.kind is LLMResponseKind.ILLUSTRATION_EXTRACT
+        )
+        alias_calls_after_gen1 = sum(
+            1 for r in fake_llm.requests if r.kind is LLMResponseKind.ILLUSTRATION_ALIAS
+        )
+        assert extract_calls_after_gen1 >= 1
+
+        ch3_mono = app.illustrations.get(book_id, section_id=f"{book_id}-ch3").selected_chapter
+        assert ch3_mono is not None and ch3_mono.state == "ready"
+        mono_prompt = ch3_mono.moments[0].prompt_en
+        assert MONOCHROME_INK_DIRECTIVE in mono_prompt
+        assert find_monochrome_color_word(mono_prompt) is None
+        assert "heavy dark woven cloak" in mono_prompt  # rewritten from emerald-green cloak in DESIGN
+        assert "wool scarf" in mono_prompt  # stripped from crimson wool scarf in _resolve_anchored_appearance
+        assert "pointed furry ears" not in mono_prompt  # untagged cat-era fact blocked across form boundary
+        assert "flushed cheeks" not in mono_prompt  # ch2 face state_change did not leak into ch3
+        assert "mud-splattered" not in mono_prompt  # ch1 surface state_change did not leak into ch3
+
+        # Verify v2 PROMPT received full scene context + event_ru + style.
+        ch3_mono_prompt_in = next(
+            p for p in fake_llm.prompt_inputs if p["style"] == ILLUSTRATION_STYLE_MONOCHROME_INK and "Большой зал" in p.get("scene_location_ru", "")
+        )
+        assert ch3_mono_prompt_in["scene_location_ru"] == "Большой зал Хогвартса"
+        assert ch3_mono_prompt_in["scene_summary"] == "Профессор пересекает Большой зал вечером."
+        assert ch3_mono_prompt_in["event_ru"] == "Профессор уверенно пересекает Большой зал."
+
+        # 2. Switch style to ink_watercolor -> revokes gen1, increments revision, reuses EXTRACT & ALIAS!
+        rev2 = app.illustrations.save_settings(
+            book_id,
+            expected_revision=1,
+            settings=IllustrationSettings(
+                enabled=True,
+                max_per_chapter=2,
+                style=ILLUSTRATION_STYLE_INK_WATERCOLOR,
+                model_reference="gpt-5-mini",
+                model_prompts="gpt-5-mini",
+            ),
+        )
+        assert rev2.revision == 2
+        with app.unit_of_work.read_transaction() as tx:
+            old_gen = tx.illustrations.get_generation(book_id, gen1)
+            assert old_gen is not None and old_gen.state is IllustrationGenerationState.REVOKED
+            assert old_gen.reason_code == IllustrationReasonCode.SETTINGS_CHANGED.value
+
+        gen2 = asyncio.run(app.illustrations.prepare(book_id, expected_revision=2)).active_generation_id
+        assert gen2 is not None and gen2 != gen1
+        asyncio.run(drain_tasks(app))
+
+        extract_calls_after_gen2 = sum(
+            1 for r in fake_llm.requests if r.kind is LLMResponseKind.ILLUSTRATION_EXTRACT
+        )
+        alias_calls_after_gen2 = sum(
+            1 for r in fake_llm.requests if r.kind is LLMResponseKind.ILLUSTRATION_ALIAS
+        )
+        assert extract_calls_after_gen2 == extract_calls_after_gen1
+        assert alias_calls_after_gen2 == alias_calls_after_gen1
+
+        ch3_wc = app.illustrations.get(book_id, section_id=f"{book_id}-ch3").selected_chapter
+        assert ch3_wc is not None and ch3_wc.state == "ready"
+        wc_prompt = ch3_wc.moments[0].prompt_en
+        assert INK_WATERCOLOR_DIRECTIVE in wc_prompt
+        assert "emerald-green cloak" in wc_prompt  # preserved verbatim from EXTRACT -> DESIGN
+        assert "crimson wool scarf" in wc_prompt  # preserved verbatim in _resolve_anchored_appearance
+        assert "amber" in wc_prompt and "golden" in wc_prompt
+        assert "pointed furry ears" not in wc_prompt
+        assert "flushed cheeks" not in wc_prompt
+        assert "mud-splattered" not in wc_prompt
+
+        ch3_wc_prompt_in = next(
+            p for p in fake_llm.prompt_inputs if p["style"] == ILLUSTRATION_STYLE_INK_WATERCOLOR and "Большой зал" in p.get("scene_location_ru", "")
+        )
+        assert ch3_wc_prompt_in["scene_location_ru"] == "Большой зал Хогвартса"
+        assert ch3_wc_prompt_in["scene_summary"] == "Профессор пересекает Большой зал вечером."
+        assert ch3_wc_prompt_in["event_ru"] == "Профессор уверенно пересекает Большой зал."
+
+        # 3. Switch back to monochrome_ink -> full reuse with zero additional LLM calls!
+        calls_before_gen3 = len(fake_llm.requests)
+        app.illustrations.save_settings(
+            book_id,
+            expected_revision=2,
+            settings=IllustrationSettings(
+                enabled=True,
+                max_per_chapter=2,
+                style=ILLUSTRATION_STYLE_MONOCHROME_INK,
+                model_reference="gpt-5-mini",
+                model_prompts="gpt-5-mini",
+            ),
+        )
+        gen3 = asyncio.run(app.illustrations.prepare(book_id, expected_revision=3)).active_generation_id
+        assert gen3 is not None and gen3 not in {gen1, gen2}
+        asyncio.run(drain_tasks(app))
+        assert len(fake_llm.requests) == calls_before_gen3
+        ch3_mono_reused = app.illustrations.get(book_id, section_id=f"{book_id}-ch3").selected_chapter
+        assert ch3_mono_reused is not None and ch3_mono_reused.state == "ready"
+        assert MONOCHROME_INK_DIRECTIVE in ch3_mono_reused.moments[0].prompt_en
+    finally:
+        asyncio.run(app.aclose())

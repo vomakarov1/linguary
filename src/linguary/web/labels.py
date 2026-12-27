@@ -421,4 +421,5 @@ ILLUSTRATION_REGISTRY_KIND_LABELS: Mapping[str, str] = {
 #: Supported visual styles for illustration prompts.
 ILLUSTRATION_STYLE_LABELS: Mapping[str, str] = {
     "monochrome_ink": "Монохромная графика тушью",
+    "ink_watercolor": "Книжная тушь и акварель",
 }

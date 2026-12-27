@@ -66,3 +66,57 @@ def test_nonhuman_cat_form_uses_only_cat_card_and_reports_cat_form_key() -> None
     assert as_human.form_key == human.form_key
     assert as_human.form_label == "human: woman, adult"
     assert as_human.parts == (human_part, human_robe)
+
+
+def test_untagged_facts_do_not_cross_form_change_boundaries() -> None:
+    human_1 = FormEvidence("human", "human", "adult", "01", form_class_en="woman")
+    cat = FormEvidence("cat", "nonhuman", None, "02", form_class_en="tabby cat")
+    human_2 = FormEvidence("human", "human", "adult", "03", form_class_en="woman")
+
+    pre_form_untagged = VisualPart(("mark",), "Unconfirmed early mark", "source_fact", ("f-early",))
+    human_untagged_glasses = VisualPart(("accessory",), "Square spectacles", "source_fact", ("f-glasses",))
+    cat_untagged = VisualPart(("surface",), "Dusty tabby paws", "source_fact", ("f-paws",))
+    human_tagged = VisualPart(("hair",), "Tight dark bun", "source_fact", ("f-bun",))
+    after_return_untagged = VisualPart(("face",), "Stern expression", "source_fact", ("f-stern",))
+    facts = [
+        ("00", None, pre_form_untagged),
+        ("01", None, human_untagged_glasses),
+        ("01", "human", human_tagged),
+        ("025", None, cat_untagged),
+        ("03", None, after_return_untagged),
+    ]
+
+    # Across human(adult) -> cat -> human(adult): untagged permanent human fact anchored under confirmed
+    # human_1(adult) is preserved, while pre-confirmation (index < 0) and cat-era facts are blocked.
+    returned = resolve_character_appearance((human_1, cat, human_2), (), facts, event_position="04")
+    assert returned.parts == (human_tagged, after_return_untagged, human_untagged_glasses)
+
+    # Across cat -> human: pre-cat and cat-era untagged facts do not leak into human form.
+    pre_cat_untagged = VisualPart(("mark",), "Square markings", "source_fact", ("f-mark",))
+    cat_to_human = resolve_character_appearance(
+        (cat, human_2),
+        (),
+        [("00", None, pre_cat_untagged), ("02", None, cat_untagged), ("03", None, after_return_untagged)],
+        event_position="03",
+    )
+    assert cat_to_human.parts == (after_return_untagged,)
+
+    # Across human(age=None) -> infant -> child: untagged fact before the age shift does not leak.
+    age_unknown = FormEvidence("human", "human", None, "01", form_class_en="human")
+    infant = FormEvidence("human", "human", "infant", "02", form_class_en="baby")
+    child = FormEvidence("human", "human", "child", "03", form_class_en="boy")
+    swaddle = VisualPart(("upper", "lower"), "Wrapped in blankets", "source_fact", ("f-swaddle",))
+    glasses = VisualPart(("accessory",), "Round taped glasses", "source_fact", ("f-glasses",))
+    aged = resolve_character_appearance(
+        (age_unknown, infant, child),
+        (),
+        [("01", None, swaddle), ("03", None, glasses)],
+        event_position="03",
+    )
+    assert aged.parts == (glasses,)
+
+    # Without any form change boundary, pre-confirmation untagged fact still applies to the first form.
+    single_form = resolve_character_appearance(
+        (human_2,), (), [("01", None, human_untagged_glasses)], event_position="03"
+    )
+    assert single_form.parts == (human_untagged_glasses,)

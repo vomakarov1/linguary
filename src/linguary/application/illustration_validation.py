@@ -11,8 +11,8 @@ from linguary.application.context_builder import textual_blocks
 from linguary.domain.content_plan import SourceAnchor
 from linguary.domain.document import DocumentSection
 from linguary.domain.illustrations import (
+    ILLUSTRATION_STYLE_INK_WATERCOLOR,
     ILLUSTRATION_STYLE_MONOCHROME_INK,
-    ILLUSTRATION_SUPPORTED_STYLES,
     IllustrationReasonCode,
     IllustrationValidationError,
 )
@@ -24,6 +24,26 @@ MONOCHROME_INK_DIRECTIVE = (
     "monochrome ink, clear silhouettes, separated foreground and background, "
     "moderate hatching, no color-dependent information, no essential small lettering"
 )
+INK_WATERCOLOR_DIRECTIVE = (
+    "classic book illustration in fine ink linework and soft watercolor washes, "
+    "clear silhouettes, separated foreground and background, restrained natural palette, "
+    "no essential small lettering"
+)
+_STYLE_DIRECTIVES: Mapping[str, str] = {
+    ILLUSTRATION_STYLE_MONOCHROME_INK: MONOCHROME_INK_DIRECTIVE,
+    ILLUSTRATION_STYLE_INK_WATERCOLOR: INK_WATERCOLOR_DIRECTIVE,
+}
+
+
+def style_directive_for(style_profile: str) -> str:
+    """Return the canonical English directive for a supported illustration style."""
+    directive = _STYLE_DIRECTIVES.get(style_profile)
+    if directive is None:
+        raise IllustrationValidationError(
+            IllustrationReasonCode.INVALID_REQUEST,
+            f"неподдерживаемый профиль стиля: {style_profile}",
+        )
+    return directive
 _BLOCK_ALIAS_RE = re.compile(r"^b\d+$")
 _SEGMENT_ID_RE = re.compile(r"#s\d+$")
 _CYRILLIC_RE = re.compile(r"[\u0400-\u04FF]")
@@ -215,6 +235,7 @@ def monochrome_fact_description(text: str) -> str:
         part if index % 2 else _MONOCHROME_CHROMATIC_EN_RE.sub("", part)
         for index, part in enumerate(parts)
     )
+    rendered = re.sub(r"(?:(?<=\s)|^)-+|-+(?=\s|[,.;:)!?]|$)", "", rendered)
     return " ".join(rendered.split())
 
 
@@ -543,10 +564,10 @@ def compose_monochrome_prompt(
     *,
     verbatim_appearances: bool = False,
 ) -> str:
-    """Deterministically compose the final English monochrome ink prompt.
+    """Deterministically compose the final English prompt for the selected style profile.
 
     Always embeds the actual textual `description_en` of every applicable appearance
-    (IDs alone are never accepted) plus the canonical monochrome ink directive.
+    (IDs alone are never accepted) plus the canonical style directive.
     """
     comp = " ".join(scene_composition_en.split()).strip()
     if not comp:
@@ -557,11 +578,7 @@ def compose_monochrome_prompt(
     comp = re.sub(r"\.{2,}$", ".", comp)
     if comp[-1] not in ".!?":
         comp = f"{comp}."
-    if style_profile not in ILLUSTRATION_SUPPORTED_STYLES:
-        raise IllustrationValidationError(
-            IllustrationReasonCode.INVALID_REQUEST,
-            f"неподдерживаемый профиль стиля: {style_profile}",
-        )
+    directive = style_directive_for(style_profile)
 
     appearance_lines: list[str] = []
     for index, item in enumerate(appearances, start=1):
@@ -610,8 +627,11 @@ def compose_monochrome_prompt(
     if appearance_lines:
         details = " ".join(appearance_lines) if verbatim_appearances else "; ".join(appearance_lines) + "."
         parts.append("Visual details: " + details)
-    parts.append(f"Style: {MONOCHROME_INK_DIRECTIVE}.")
+    parts.append(f"Style: {directive}.")
     return " ".join(parts)
+
+
+compose_illustration_prompt = compose_monochrome_prompt
 
 
 def resolve_insert_after_block_id(
@@ -679,6 +699,8 @@ def validate_moment(
     registry: Mapping[str, Mapping[str, Any]],
     event_position_key: str,
     anchored_appearances: bool = False,
+    style_profile: str = ILLUSTRATION_STYLE_MONOCHROME_INK,
+    allowed_names: Sequence[str] = (),
 ) -> ValidatedMoment:
     """Strictly validate an assembled chapter moment before atomic acceptance (`P3.T2`)."""
     parsed = moment if isinstance(moment, ValidatedMoment) else ValidatedMoment.from_dict(moment)
@@ -759,13 +781,29 @@ def validate_moment(
         section=section,
     )
 
-    if MONOCHROME_INK_DIRECTIVE not in parsed.prompt_en:
+    directive = style_directive_for(style_profile)
+    if directive not in parsed.prompt_en:
         raise IllustrationValidationError(
             IllustrationReasonCode.MODEL_OUTPUT_INVALID,
-            "prompt_en должен содержать канонический блок требований монохромного профиля",
+            f"prompt_en должен содержать канонический блок требований профиля {style_profile}",
         )
 
     all_appearances = (*parsed.character_descriptions, *parsed.location_descriptions)
+    if style_profile == ILLUSTRATION_STYLE_MONOCHROME_INK:
+        mask_names = [
+            *allowed_names,
+            *(n for app in all_appearances for n in (app.name_en, app.name_ru) if n),
+        ]
+        color_word = find_monochrome_color_word(
+            parsed.prompt_en,
+            allowed_names=mask_names,
+            strict_palette=False,
+        )
+        if color_word is not None:
+            raise IllustrationValidationError(
+                IllustrationReasonCode.MODEL_OUTPUT_INVALID,
+                f"prompt_en в стиле monochrome_ink не должен содержать хроматический цвет ({color_word})",
+            )
     prompt_lower = parsed.prompt_en.casefold()
     for app in all_appearances:
         desc_clean = " ".join(app.description_en.split()).strip()
@@ -814,12 +852,14 @@ def validate_moment(
 
 
 __all__ = [
+    "INK_WATERCOLOR_DIRECTIVE",
     "MONOCHROME_INK_DIRECTIVE",
     "ChapterIllustrationPlan",
     "IllustrationAppearance",
     "IllustrationAppearancePart",
     "IllustrationVisualPartSource",
     "ValidatedMoment",
+    "compose_illustration_prompt",
     "compose_monochrome_prompt",
     "dedupe_texts",
     "filter_non_assumption_placeholders",
@@ -827,5 +867,6 @@ __all__ = [
     "find_speech_bubble_term",
     "has_cyrillic",
     "resolve_insert_after_block_id",
+    "style_directive_for",
     "validate_moment",
 ]

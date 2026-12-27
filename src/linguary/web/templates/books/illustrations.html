@@ -162,7 +162,6 @@
   {% if "save_settings" in data.allowed_actions %}
   <form method="post" action="/books/{{ book_id | urlencode }}/illustrations/settings" class="illustration-form">
     <input type="hidden" name="expected_revision" value="{{ data.settings_revision }}">
-    <input type="hidden" name="style" value="{{ data.settings.style }}">
     <input type="hidden" name="return_offset" value="{{ data.pagination.offset }}">
     <input type="hidden" name="return_limit" value="{{ data.pagination.limit }}">
     {% if data.selected_chapter %}
@@ -181,6 +180,15 @@
       <select id="ill-max-per-chapter" name="max_per_chapter">
         {% for limit_opt in (1, 2, 3) %}
         <option value="{{ limit_opt }}" {% if data.settings.max_per_chapter == limit_opt %}selected{% endif %}>{{ limit_opt }}</option>
+        {% endfor %}
+      </select>
+    </div>
+
+    <div class="settings-field">
+      <label for="ill-style">Профиль оформления</label>
+      <select id="ill-style" name="style">
+        {% for style_key, style_label in illustration_style_labels.items() %}
+        <option value="{{ style_key }}" {% if data.settings.style == style_key %}selected{% endif %}>{{ style_label }}</option>
         {% endfor %}
       </select>
     </div>

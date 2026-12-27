@@ -65,6 +65,8 @@ from linguary.domain import (
 )
 from linguary.domain.book_conditions import WorkStateError
 from linguary.domain.illustrations import (
+    ILLUSTRATION_STYLE_INK_WATERCOLOR,
+    ILLUSTRATION_STYLE_MONOCHROME_INK,
     IllustrationError,
     IllustrationReasonCode,
     IllustrationRegistryKind,
@@ -459,6 +461,12 @@ def _parser() -> argparse.ArgumentParser:
     enable_group.add_argument("--enable", dest="enabled", action="store_true", default=None)
     enable_group.add_argument("--disable", dest="enabled", action="store_false")
     ill_settings.add_argument("--max-per-chapter", type=int, default=None)
+    ill_settings.add_argument(
+        "--style",
+        choices=(ILLUSTRATION_STYLE_MONOCHROME_INK, ILLUSTRATION_STYLE_INK_WATERCOLOR),
+        default=None,
+        help="illustration visual style profile",
+    )
     ill_settings.add_argument("--model-reference", default=None)
     ill_settings.add_argument("--model-prompts", default=None)
     ill_settings.add_argument("--json", dest="json_output", action="store_true")
@@ -1630,6 +1638,7 @@ def _print_illustration_view(view: Any, *, as_json: bool) -> None:
         print(f"Reason: {dto.reason_code}")
     print(f"Revision: {dto.settings_revision}")
     print(f"Enabled: {dto.enabled}")
+    print(f"Style: {dto.settings.style}")
     if dto.active_generation_id:
         print(f"Active generation: {dto.active_generation_id}")
     print(
@@ -1675,10 +1684,11 @@ def _illustrations_settings(args: argparse.Namespace) -> int:
                 if args.model_prompts is None
                 else (None if args.model_prompts == "" else normalize_model_name(args.model_prompts))
             )
+            style = current.settings.style if args.style is None else args.style
             new_settings = IllustrationSettings(
                 enabled=enabled,
                 max_per_chapter=max_per,
-                style=current.settings.style,
+                style=style,
                 model_reference=model_ref,
                 model_prompts=model_prompts,
                 policy=existing_policy,

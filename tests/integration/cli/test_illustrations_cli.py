@@ -870,3 +870,68 @@ def test_cli_illustrations_v2_cards_provenance_v1_no_backfill_and_settings_prese
     assert v1_char["form_label"] is None
     assert v1_char["visual_anchor_en"] is None
     assert v1_char["parts"] == []
+
+
+def test_cli_illustrations_settings_style_flag_preserves_and_revokes(
+    tmp_path: Path, capsys: Any
+) -> None:
+    import pytest
+
+    cfg, data_root = _write_config(tmp_path)
+    _seed_cli_book(tmp_path, data_root, "book-cli-style")
+
+    # 1. Set ink_watercolor via --style
+    rc = main(
+        [
+            "--config", str(cfg), "illustrations", "settings", "book-cli-style",
+            "--expected-revision", "0", "--enable",
+            "--style", "ink_watercolor",
+            "--model-reference", "gpt-5-mini", "--model-prompts", "gpt-5-mini",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    out1 = json.loads(capsys.readouterr().out)
+    assert out1["settings_revision"] == 1
+    assert out1["settings"]["style"] == "ink_watercolor"
+
+    # 2. Partial update without --style preserves ink_watercolor and prints Style in text output.
+    rc = main(
+        [
+            "--config", str(cfg), "illustrations", "settings", "book-cli-style",
+            "--expected-revision", "1", "--max-per-chapter", "2",
+        ]
+    )
+    assert rc == 0
+    text_out = capsys.readouterr().out
+    assert "Style: ink_watercolor" in text_out
+
+    # 3. Create active generation under ink_watercolor, then switch back to monochrome_ink -> revoked!
+    rc = main(["--config", str(cfg), "illustrations", "prepare", "book-cli-style", "--json"])
+    assert rc == 0
+    gen1 = json.loads(capsys.readouterr().out)["active_generation_id"]
+    assert gen1 is not None
+
+    rc = main(
+        [
+            "--config", str(cfg), "illustrations", "settings", "book-cli-style",
+            "--expected-revision", "2", "--style", "monochrome_ink", "--json",
+        ]
+    )
+    assert rc == 0
+    out3 = json.loads(capsys.readouterr().out)
+    assert out3["settings_revision"] == 3
+    assert out3["settings"]["style"] == "monochrome_ink"
+    assert out3["active_generation_id"] is None
+    assert any(h["generation_id"] == gen1 and h["state"] == "revoked" for h in out3["history"])
+
+    # 4. Unsupported --style is rejected by CLI parser.
+    with pytest.raises(SystemExit) as exc_info:
+        main(
+            [
+                "--config", str(cfg), "illustrations", "settings", "book-cli-style",
+                "--expected-revision", "3", "--style", "oil_painting",
+            ]
+        )
+    assert exc_info.value.code == 2
+    _ = capsys.readouterr()
