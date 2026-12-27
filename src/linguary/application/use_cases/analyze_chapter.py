@@ -2117,12 +2117,9 @@ class AnalyzeChapter:
             verified_narratives: dict[str, tuple[NarrativeAnalysisResponse, str | None]] = {}
             list_passes_for_book = getattr(transaction.analyses, "list_passes_for_book", None)
             if callable(list_passes_for_book):
-                analyzed_ids = {a.section_id for a in analyses}
                 for saved_pass in list_passes_for_book(
                     command.book_id, pass_kind=AnalysisPassKind.NARRATIVE, scope_key=""
                 ):
-                    if saved_pass.section_id in analyzed_ids:
-                        continue
                     try:
                         decoded_pass = self._verify_cached_pass(saved_pass)
                     except AnalyzeChapterError:

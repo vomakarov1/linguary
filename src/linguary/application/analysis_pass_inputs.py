@@ -242,6 +242,7 @@ class NarrativePassInputs:
         verified_narratives_by_section: Mapping[str, tuple[NarrativeAnalysisResponse, str | None]] | None = None,
         fallback_conditions_id: str | None = None,
         id_factory: Callable[[], str] | None = None,
+        prefer_verified_narratives: bool = True,
     ) -> EffectiveNarrativeInputs:
         """Compute `(accumulated, user_decisions, nonbinding_suggestions)` identically to `AnalyzeChapter._load()`."""
         current_order = section.order
@@ -258,16 +259,32 @@ class NarrativePassInputs:
 
         make_id = id_factory or _deterministic_id
 
-        # Assemble per-section candidates in reading order: prefer ChapterAnalysis when present,
-        # otherwise reconstruct from verified full NARRATIVE passes so pedagogical failures
-        # never break downstream accumulated candidates.
+        # Assemble per-section candidates in reading order. Prefer verified full NARRATIVE
+        # passes when available (deterministic JSON order, immune to SQLite UUID candidate
+        # ordering and pipelined Ch(N+1) narrative starting before Ch(N) pedagogical commits);
+        # fall back to ChapterAnalysis for monolithic runs or legacy verification probes.
         section_candidates: dict[str, tuple[GlossaryCandidate, ...]] = {}
         ordered_sections = getattr(document, "ordered_sections", document.sections)
         for sec in ordered_sections:
             analysis = analyses_by_section.get(sec.id)
-            if analysis is not None:
+            has_verified = bool(
+                verified_narratives_by_section and sec.id in verified_narratives_by_section
+            )
+            if prefer_verified_narratives and has_verified and verified_narratives_by_section is not None:
+                decoded, pass_conditions_id = verified_narratives_by_section[sec.id]
+                is_divider = is_meaningful_part_divider(document, sec)
+                section_candidates[sec.id] = candidates_from_narrative(
+                    decoded,
+                    analysis_id=f"reconstructed-narrative-{sec.id}",
+                    confidence_threshold=glossary_confidence_threshold,
+                    id_factory=make_id,
+                    name_translation_policy=name_translation_policy,
+                    conditions_id=pass_conditions_id or fallback_conditions_id,
+                    merge_groups=not is_divider,
+                )
+            elif analysis is not None:
                 section_candidates[sec.id] = analysis.glossary_candidates
-            elif verified_narratives_by_section and sec.id in verified_narratives_by_section:
+            elif has_verified and verified_narratives_by_section is not None:
                 decoded, pass_conditions_id = verified_narratives_by_section[sec.id]
                 is_divider = is_meaningful_part_divider(document, sec)
                 section_candidates[sec.id] = candidates_from_narrative(

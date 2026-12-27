@@ -874,57 +874,62 @@ class IllustrationSource:
                 target_language=document.target_language,
             )
             concepts = (*ctx_decisions, *ctx_suggestions)
-            eff = NarrativePassInputs.for_section(
-                document,
-                section,
-                analyses=analyses,
-                concepts=concepts,
-                name_translation_policy=name_policy,
-                glossary_confidence_threshold=confidence_threshold,
-                sequential_analysis=input_ctx["sequential_analysis"],
-                parallel_batch=input_ctx["parallel_batch"],
-                seed_active=input_ctx["seed_active"],
-                verified_narratives_by_section=verified_narratives,
-                fallback_conditions_id=fallback_conditions_id,
+            candidate_caps = (
+                (max_fragment_blocks,)
+                if legacy_max_fragment_blocks is None
+                else (max_fragment_blocks, legacy_max_fragment_blocks)
             )
-            suggestions = eff.nonbinding_suggestions
-            if own_outputs and suggestions:
-                filtered_out = (own_outputs | set(merged_glossary_suggestion_keys(eff.accumulated))) - previous_inputs
-                suggestions = tuple(
-                    s
-                    for s in suggestions
-                    if _suggestion_key(s, document.target_language) not in filtered_out
-                )
-            computed_sha = context_builder.narrative_input_sha256(
-                document,
-                section,
-                eff.accumulated,
-                eff.user_decisions,
-                suggestions,
-                model_dependencies=model_deps,
-                max_fragment_blocks=max_fragment_blocks,
-            )
-            if computed_sha != saved.input_sha256:
-                if legacy_max_fragment_blocks is None:
-                    return None
-                legacy_sha = context_builder.narrative_input_sha256(
+            prefer_modes = (True, False) if (analyses and verified_narratives) else (True,)
+            matched_eff = None
+            matched_suggestions: tuple[Any, ...] = ()
+            for prefer_verified in prefer_modes:
+                eff = NarrativePassInputs.for_section(
                     document,
                     section,
-                    eff.accumulated,
-                    eff.user_decisions,
-                    suggestions,
-                    model_dependencies=model_deps,
-                    max_fragment_blocks=legacy_max_fragment_blocks,
+                    analyses=analyses,
+                    concepts=concepts,
+                    name_translation_policy=name_policy,
+                    glossary_confidence_threshold=confidence_threshold,
+                    sequential_analysis=input_ctx["sequential_analysis"],
+                    parallel_batch=input_ctx["parallel_batch"],
+                    seed_active=input_ctx["seed_active"],
+                    verified_narratives_by_section=verified_narratives,
+                    fallback_conditions_id=fallback_conditions_id,
+                    prefer_verified_narratives=prefer_verified,
                 )
-                if legacy_sha != saved.input_sha256:
-                    return None
+                suggestions = eff.nonbinding_suggestions
+                if own_outputs and suggestions:
+                    filtered_out = (own_outputs | set(merged_glossary_suggestion_keys(eff.accumulated))) - previous_inputs
+                    suggestions = tuple(
+                        s
+                        for s in suggestions
+                        if _suggestion_key(s, document.target_language) not in filtered_out
+                    )
+                for cap in candidate_caps:
+                    computed_sha = context_builder.narrative_input_sha256(
+                        document,
+                        section,
+                        eff.accumulated,
+                        eff.user_decisions,
+                        suggestions,
+                        model_dependencies=model_deps,
+                        max_fragment_blocks=cap,
+                    )
+                    if computed_sha == saved.input_sha256:
+                        matched_eff = eff
+                        matched_suggestions = suggestions
+                        break
+                if matched_eff is not None:
+                    break
+            if matched_eff is None:
+                return None
             prompts_ver = input_ctx["prompts_version"]
             enforce_v7 = type(prompts_ver) is int and prompts_ver >= 7
             mandatory_facts = glossary_context_constraints(concepts)
             known_names = _known_names_from_glossary(
-                eff.accumulated,
-                eff.user_decisions,
-                suggestions,
+                matched_eff.accumulated,
+                matched_eff.user_decisions,
+                matched_suggestions,
                 target_language=document.target_language,
             )
         else:
@@ -936,38 +941,43 @@ class IllustrationSource:
                 if default_sequential
                 else ((False, default_seed), (True, default_seed))
             )
+            prefer_modes = (True, False) if (analyses and verified_narratives) else (True,)
             matched_eff = None
             for parallel_batch, seed_active in candidate_modes:
-                eff = NarrativePassInputs.for_section(
-                    document,
-                    section,
-                    analyses=analyses,
-                    concepts=(),
-                    name_translation_policy=name_policy,
-                    glossary_confidence_threshold=confidence_threshold,
-                    sequential_analysis=default_sequential,
-                    parallel_batch=parallel_batch,
-                    seed_active=seed_active,
-                    verified_narratives_by_section=verified_narratives,
-                    fallback_conditions_id=fallback_conditions_id,
-                )
-                candidate_caps = (
-                    (max_fragment_blocks,)
-                    if legacy_max_fragment_blocks is None
-                    else (max_fragment_blocks, legacy_max_fragment_blocks)
-                )
-                for cap in candidate_caps:
-                    computed_sha = context_builder.narrative_input_sha256(
+                for prefer_verified in prefer_modes:
+                    eff = NarrativePassInputs.for_section(
                         document,
                         section,
-                        eff.accumulated,
-                        (),
-                        (),
-                        model_dependencies=model_deps,
-                        max_fragment_blocks=cap,
+                        analyses=analyses,
+                        concepts=(),
+                        name_translation_policy=name_policy,
+                        glossary_confidence_threshold=confidence_threshold,
+                        sequential_analysis=default_sequential,
+                        parallel_batch=parallel_batch,
+                        seed_active=seed_active,
+                        verified_narratives_by_section=verified_narratives,
+                        fallback_conditions_id=fallback_conditions_id,
+                        prefer_verified_narratives=prefer_verified,
                     )
-                    if computed_sha == saved.input_sha256:
-                        matched_eff = eff
+                    candidate_caps = (
+                        (max_fragment_blocks,)
+                        if legacy_max_fragment_blocks is None
+                        else (max_fragment_blocks, legacy_max_fragment_blocks)
+                    )
+                    for cap in candidate_caps:
+                        computed_sha = context_builder.narrative_input_sha256(
+                            document,
+                            section,
+                            eff.accumulated,
+                            (),
+                            (),
+                            model_dependencies=model_deps,
+                            max_fragment_blocks=cap,
+                        )
+                        if computed_sha == saved.input_sha256:
+                            matched_eff = eff
+                            break
+                    if matched_eff is not None:
                         break
                 if matched_eff is not None:
                     break

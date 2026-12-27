@@ -1549,3 +1549,60 @@ async def test_illustration_source_accepts_pre_pr_legacy_narrative_sha_and_rejec
         assert snap_drifted.compatible is True
         assert snap_drifted.ready is False
         assert snap_drifted.reason_code == IllustrationReasonCode.NARRATIVE_MISSING.value
+
+
+async def test_illustration_source_handles_pipelined_candidate_order_between_chapters(
+    tmp_path: Path,
+) -> None:
+    """When Ch2 NARRATIVE runs before Ch1 ChapterAnalysis commits (or SQLite returns candidates in UUID order), IllustrationSource must match Ch2's saved SHA."""
+    uow = _make_uow(tmp_path)
+    doc = _make_doc("book-pipelined")
+    _, doc, cond, _ = _seed_book_and_conditions(uow, tmp_path, book_id="book-pipelined", doc=doc)
+    sec1, sec2 = doc.ordered_sections[0], doc.ordered_sections[1]
+    b1, b2 = sec1.ordered_blocks[0], sec2.ordered_blocks[0]
+
+    ch1_nar = _narrative_reply(
+        b1,
+        candidates=[
+            {
+                "source_text": "Clara",
+                "type": "person",
+                "suggested_translation": "Клара",
+                "confidence": 0.95,
+                "model_flagged_review": False,
+                "note": None,
+                "description": "Героиня первой главы.",
+            },
+            {
+                "source_text": "Thomas",
+                "type": "person",
+                "suggested_translation": "Томас",
+                "confidence": 0.95,
+                "model_flagged_review": False,
+                "note": None,
+                "description": "Герой первой главы.",
+            },
+        ],
+    )
+    llm = _StagedFakeLLM(
+        [ch1_nar, _pedagogical_reply(), _narrative_reply(b2), _pedagogical_reply()]
+    )
+    analyzer = _build_analyzer(uow, llm, cond)
+    await analyzer(AnalyzeChapterCommand("book-pipelined", sec1.id))
+    await analyzer(AnalyzeChapterCommand("book-pipelined", sec2.id))
+
+    # Scramble Ch1 ChapterAnalysis.glossary_candidates order (simulating SQLite UUID order).
+    with uow.transaction() as tx:
+        an1 = tx.analyses.get_for_section("book-pipelined", sec1.id)
+        assert an1 is not None and len(an1.glossary_candidates) == 2
+        tx.analyses.save(
+            "book-pipelined",
+            replace(an1, glossary_candidates=tuple(reversed(an1.glossary_candidates))),
+        )
+
+    with uow.read_transaction() as tx:
+        snap = _make_source().snapshot(tx, "book-pipelined")
+        assert snap.compatible is True
+        assert snap.ready is True
+        assert snap.reason_code is None
+        assert snap.ready_chapters == 2
