@@ -15,8 +15,11 @@ from linguary.domain.book_conditions import BookConditions, thaw
 from linguary.domain import BookStatus
 
 
-PRONUNCIATION_VERSIONS = {'selection_policy': 2, 'form_rules': 1,
-    'source': 'ipa-dict@972cd67dd5f96bc5660e28070cde26e3928abcd7:parser-1'}
+PRONUNCIATION_VERSIONS = {
+    'selection_policy': 3,
+    'form_rules': 1,
+    'source': 'wiktionary-kaikki@2026-10-30:parser-1+ipa-dict@972cd67dd5f96bc5660e28070cde26e3928abcd7:parser-1',
+}
 A2_CONTENT_PLAN_V9_VERSIONS = {'runtime': 1, 'context_builder': 7, 'validators': 4, 'schemas': 5, 'prompts': 9}
 
 

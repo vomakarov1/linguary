@@ -1152,7 +1152,9 @@ def test_pronunciation_notices_route_is_offline_and_allowlisted(client, monkeypa
     assert response.status_code == 200
     assert response.headers['content-type'] == 'text/plain; charset=utf-8'
     assert SOURCE_VERSION in response.text
-    assert all(text in response.text for text in ('MIT License', 'GNU GENERAL PUBLIC LICENSE', 'en_UK.txt', 'en_US.txt'))
+    assert all(text in response.text for text in ('MIT License', 'CC-BY-SA-4.0', 'en_UK.tsv.gz', 'en_US.txt.gz'))
+    assert 'GNU GENERAL PUBLIC LICENSE' not in response.text
+    assert 'GPL-3.0' not in response.text
     assert client.get('/pronunciation-sources?filename=/etc/passwd&url=https://example.com').text == response.text
     assert client.get('/pronunciation-sources/manifest.json').status_code == 404
     from linguary.adapters.epub import pronunciation_notices

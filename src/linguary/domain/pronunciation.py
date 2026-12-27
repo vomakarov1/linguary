@@ -46,9 +46,13 @@ class PronunciationEvidence:
                for value in (self.license_id, self.source_uri)):
             raise DomainError('некорректные сведения об источнике произношения')
         if self.kind == 'lexicon_form':
-            if (self.sense_id is not None or self.part_of_speech is not None
+            if (self.sense_id is not None
                     or self.rule_id is not None or self.rule_version is not None
                     or not self._has_pinned_lexicon_source()):
+                raise DomainError('некорректное свидетельство точной формы лексикона')
+            if self.part_of_speech is not None and (
+                    self.source_id != 'wiktionary-kaikki'
+                    or self.part_of_speech != 'proper_noun'):
                 raise DomainError('некорректное свидетельство точной формы лексикона')
         elif any(not isinstance(value, str) or not value.strip()
                  for value in (self.sense_id, self.part_of_speech)):
@@ -60,6 +64,16 @@ class PronunciationEvidence:
             raise DomainError('некорректное правило словоформы')
 
     def _has_pinned_lexicon_source(self) -> bool:
+        if self.source_id == 'wiktionary-kaikki':
+            version = re.fullmatch(
+                r'wiktionary-kaikki@(\d{4}-\d{2}-\d{2}):parser-[1-9][0-9]*',
+                self.source_version,
+            )
+            return (
+                version is not None
+                and self.license_id == 'CC-BY-SA-4.0'
+                and self.source_uri == 'https://kaikki.org/dictionary/English/kaikki.org-dictionary-English.jsonl.gz'
+            )
         version = re.fullmatch(r'ipa-dict@([a-f0-9]{40}):parser-[1-9][0-9]*', self.source_version)
         if self.source_id != 'ipa-dict' or version is None:
             return False
@@ -74,6 +88,8 @@ class PronunciationEvidence:
     def lexicon_variant(self) -> Literal['uk', 'us'] | None:
         if self.kind != 'lexicon_form' or self.source_uri is None:
             return None
+        if self.source_id == 'wiktionary-kaikki':
+            return 'uk'
         return 'uk' if self.source_uri.endswith('/data/en_UK.txt') else 'us'
 
 

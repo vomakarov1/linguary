@@ -17,18 +17,21 @@ def test_ipa_reference_uses_book_neutral_examples() -> None:
 
 
 def test_ipa_reference_covers_100_percent_of_normalized_en_uk_and_en_us() -> None:
-    """Every non-ASCII symbol across all 65,119 UK + 125,927 US rows is covered."""
+    """Every non-ASCII symbol across all bundled UK and US rows is covered."""
+    import gzip
+
     data_dir = resources.files("linguary.adapters.pronunciation").joinpath("data", SNAPSHOT)
     by_length = tuple(sorted((item.symbol for item in IPA_REFERENCE), key=len, reverse=True))
     uncovered: set[str] = set()
     total_rows = 0
 
-    for filename, variant in (("en_UK.txt", "uk"), ("en_US.txt", "us")):
-        text = data_dir.joinpath(filename).read_text(encoding="utf-8")
+    for filename, variant in (("en_UK.tsv.gz", "uk"), ("en_US.txt.gz", "us")):
+        text = gzip.decompress(data_dir.joinpath(filename).read_bytes()).decode("utf-8")
         lines = text.splitlines()
         total_rows += len(lines)
         for line in lines:
-            form, ipa_field = line.split("\t", 1)
+            parts = line.split("\t")
+            form, ipa_field = parts[0], parts[1]
             for part in ipa_field.split(","):
                 stripped = part.strip()
                 if not stripped:
@@ -49,7 +52,7 @@ def test_ipa_reference_covers_100_percent_of_normalized_en_uk_and_en_us() -> Non
                         uncovered.add(char)
                     index += 1
 
-    assert total_rows == 65119 + 125927
+    assert total_rows > 250_000
     assert uncovered == set(), f"Uncovered non-ASCII IPA symbols: {sorted(uncovered)}"
 
 

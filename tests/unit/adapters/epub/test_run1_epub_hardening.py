@@ -99,9 +99,10 @@ def test_format_epub_pronunciation_notices_handles_real_wrapped_notice_md() -> N
     raw = load_pronunciation_source_notices()
     formatted = format_epub_pronunciation_notices(raw)
     assert "LICENSES.txt" not in formatted
+    assert "GPL" not in formatted
     assert "поставляются в том же каталоге" not in formatted
     assert "не исправлены и не дополнены" not in formatted
-    assert "display_ipa" in formatted
+    assert "IPA_REFERENCE" in formatted
     assert "Для проверки" in formatted
     assert format_epub_pronunciation_notices(formatted) == formatted
 

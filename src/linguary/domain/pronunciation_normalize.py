@@ -17,77 +17,6 @@ _UK_NONFINAL_TENSE_I_RE = re.compile(
     r"(?<![ˈˌ])i(?!ː)(?=[bcdfɡhjklmnpqrstvwzðθʃʒŋ])(?![zd]$)"
 )
 
-_UK_DISPLAY_ERRATA: Mapping[str, str] = {
-    "monkshood": "ˈmʌŋkshʊd",
-    "chorused": "ˈkɔːrəst",
-    "callused": "ˈkæləst",
-    "trouser": "ˈtraʊzə",
-    "trousers": "ˈtraʊzəz",
-    "paisley": "ˈpeɪzli",
-    "handsome": "ˈhænsəm",
-    "ahem": "əˈhɛm",
-    "asphodel": "ˈæsfədɛl",
-    "galosh": "ɡəˈlɒʃ",
-    "galoshes": "ɡəˈlɒʃɪz",
-    "dormice": "ˈdɔːmaɪs",
-    "scissors": "ˈsɪzəz",
-    "frantic": "ˈfræntɪk",
-    "frantically": "ˈfræntɪkli",
-    "raspberry": "ˈrɑːzbəri",
-    "raspberries": "ˈrɑːzbəriz",
-    "handkerchief": "ˈhæŋkətʃɪf",
-    "handkerchiefs": "ˈhæŋkətʃɪfs",
-    "falter": "ˈfɔːltə",
-    "falters": "ˈfɔːltəz",
-    "faltered": "ˈfɔːltəd",
-    "faltering": "ˈfɔːltərɪŋ",
-    "opposite": "ˈɒpəzɪt",
-    "opposites": "ˈɒpəzɪts",
-    "suppose": "səˈpəʊz",
-    "supposes": "səˈpəʊzɪz",
-    "supposed": "səˈpəʊzd",
-    "supposing": "səˈpəʊzɪŋ",
-    "supposedly": "səˈpəʊzɪdli",
-    "column": "ˈkɒləm",
-    "columns": "ˈkɒləmz",
-    "tapestry": "ˈtæpɪstri",
-    "tapestries": "ˈtæpɪstriz",
-    "curious": "ˈkjʊəriəs",
-    "curiously": "ˈkjʊəriəsli",
-    "dumbfound": "dʌmˈfaʊnd",
-    "dumbfounded": "dʌmˈfaʊndɪd",
-    "fungi": "ˈfʌŋɡaɪ",
-    "transfiguration": "ˌtrænsfɪɡəˈreɪʃən",
-    "bezoar": "ˈbiːzɔː",
-    "deputy": "ˈdɛpjʊti",
-    "deputies": "ˈdɛpjʊtiz",
-    "porcupine": "ˈpɔːkjʊpaɪn",
-    "porcupines": "ˈpɔːkjʊpaɪnz",
-    "moustached": "məˈstɑːʃt",
-    "mustached": "məˈstɑːʃt",
-    "although": "ɔːlˈðəʊ",
-    "portrait": "ˈpɔːtrət",
-    "portraits": "ˈpɔːtrəts",
-    "troublesome": "ˈtrʌbəlsəm",
-    "courageous": "kəˈreɪdʒəs",
-    "fault": "fɔːlt",
-    "faults": "fɔːlts",
-    "somersault": "ˈsʌməsɔːlt",
-    "somersaults": "ˈsʌməsɔːlts",
-    "toward": "təˈwɔːd",
-    "towards": "təˈwɔːdz",
-    "alchemist": "ˈælkəmɪst",
-    "alchemists": "ˈælkəmɪsts",
-    "furious": "ˈfjʊəriəs",
-    "furiously": "ˈfjʊəriəsli",
-    "once": "wʌns",
-    "photograph": "ˈfəʊtəɡrɑːf",
-    "photographs": "ˈfəʊtəɡrɑːfs",
-    "heavily": "ˈhɛvɪli",
-    "anxious": "ˈæŋkʃəs",
-    "anxiously": "ˈæŋkʃəsli",
-}
-
 _OPAQUE_SPELLING_RE = re.compile(
     r"ough|augh|eigh|igh|queu|(?:st|ft)le$|sten|bt(?=$|l)"
     r"|^kn|^wr|^gn|gn$|mb$|mn$|^ps|^pn|^pt|^rh|gue$|que$|gh|ph"
@@ -351,8 +280,6 @@ def _normalize_token(token: str, *, variant: str, form: str | None) -> str:
         return ""
     folded = form.strip().casefold() if form is not None else None
     if variant == "uk":
-        if folded is not None and folded in _UK_DISPLAY_ERRATA:
-            return _UK_DISPLAY_ERRATA[folded]
         text = text.replace("mˈʌnk", "mˈʌŋk").replace("mʌnk", "mʌŋk")
         text = _UK_PALATAL_YOD_RE.sub(r"\1\2", text)
         if "ˈ" in text and text.rfind("ˌ") > text.rfind("ˈ"):

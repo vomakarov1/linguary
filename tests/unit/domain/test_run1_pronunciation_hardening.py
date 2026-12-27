@@ -23,21 +23,26 @@ from linguary.domain.pronunciation_normalize import (
 )
 
 
-def test_uk_display_errata_and_sanity_issues_phototactics() -> None:
-    errata_cases = (
-        ("wˈɒns", "once", "/wʌns/"),
-        ("fˈəʊtəɡɹˌæf", "photograph", "/ˈfəʊtəɡrɑːf/"),
-        ("fˈəʊtəɡɹˌæfs", "photographs", "/ˈfəʊtəɡrɑːfs/"),
-        ("hˈɛvili", "heavily", "/ˈhɛvɪli/"),
-        ("ˈæŋʃəs", "anxious", "/ˈæŋkʃəs/"),
-        ("ˈæŋʃəsli", "anxiously", "/ˈæŋkʃəsli/"),
+@pytest.mark.asyncio
+async def test_uk_display_errata_and_sanity_issues_phototactics() -> None:
+    from linguary.adapters.pronunciation.source import IpaDictPronunciationSource
+
+    source = IpaDictPronunciationSource()
+    uk_cases = (
+        ("once", "/wʌns/"),
+        ("photograph", "/ˈfəʊtəˌɡrɑːf/"),
+        ("photographs", "/ˈfəʊtəˌɡrɑːfs/"),
+        ("heavily", "/ˈhɛvɪli/"),
+        ("anxious", "/ˈæŋkʃəs/"),
     )
-    for raw, form, expected in errata_cases:
-        normalized = normalize_display_ipa(raw, variant="uk", form=form)
-        assert normalized == expected, (raw, form)
+    for form, expected in uk_cases:
+        found = await source.lookup(form, "uk")
+        assert found.status == "found", form
+        normalized = normalize_display_ipa(found.entries[0].ipa, variant="uk", form=form)
+        assert normalized == expected, form
         assert ipa_sanity_issues(normalized, variant="uk") == ()
 
-    # UK errata must not overwrite US pronunciations.
+    # US normalization remains intact.
     assert normalize_display_ipa("/ˈfoʊtəˌɡɹæf/", variant="us", form="photograph") == "/ˈfoʊtəˌɡræf/"
     # `unusually` remains untouched (NG-7 / test_pronunciation_normalize.py:156).
     assert normalize_display_ipa("/ʌnjˈuːʒuːəli/", variant="uk", form="unusually") == "/ʌnˈjuːʒuːəli/"

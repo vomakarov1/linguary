@@ -1,0 +1,49 @@
+{
+  "schema_version": 2,
+  "snapshot": "2026-10-30-kaikki-uk_ipa-dict-us",
+  "parser_version": 2,
+  "source_version": "wiktionary-kaikki@2026-10-30:parser-1+ipa-dict@972cd67dd5f96bc5660e28070cde26e3928abcd7:parser-1",
+  "files": {
+    "en_UK.tsv.gz": {
+      "variant": "uk",
+      "source_id": "wiktionary-kaikki",
+      "source_version": "wiktionary-kaikki@2026-10-30:parser-1",
+      "license_id": "CC-BY-SA-4.0",
+      "source_uri": "https://kaikki.org/dictionary/English/kaikki.org-dictionary-English.jsonl.gz",
+      "upstream_date": "2026-10-30",
+      "upstream_sha256": "4d03b6cba283744756c57ff661c2c6cbfe34fcf8ff513a966576cf7d97e91a99",
+      "supplement_and_cross_validation_source": {
+        "name": "Britfone",
+        "version": "3.0.1",
+        "license_id": "MIT",
+        "role": "cross-validation, variant tie-breaking, and verified missing-pronunciation fallback",
+        "source_uri": "https://raw.githubusercontent.com/JoseLlarena/Britfone/master/britfone.main.3.0.1.csv",
+        "sha256": "59f197e98520856d1cc88e380beb54e4314d8712efc4d588b6778819c502d920"
+      },
+      "compression": "gzip",
+      "format": "tsv3",
+      "bytes": 873077,
+      "uncompressed_bytes": 3479771,
+      "lines": 130794,
+      "sha256": "e7bdb3eeadc7e1ce221d706c6518971a3612c36f1a2d7f39fdefdbd094255276",
+      "uncompressed_sha256": "2d678a0f9975234bcb73e1d00187159dca39f753bf77982616e04fc5ab6005a5"
+    },
+    "en_US.txt.gz": {
+      "variant": "us",
+      "source_id": "ipa-dict",
+      "source_version": "ipa-dict@972cd67dd5f96bc5660e28070cde26e3928abcd7:parser-1",
+      "license_id": "MIT",
+      "repository": "https://github.com/open-dict-data/ipa-dict",
+      "commit": "972cd67dd5f96bc5660e28070cde26e3928abcd7",
+      "upstream_path": "data/en_US.txt",
+      "source_uri": "https://raw.githubusercontent.com/open-dict-data/ipa-dict/972cd67dd5f96bc5660e28070cde26e3928abcd7/data/en_US.txt",
+      "compression": "gzip",
+      "format": "tsv2",
+      "bytes": 872334,
+      "uncompressed_bytes": 3180267,
+      "lines": 125927,
+      "sha256": "b60748aaaa0ac74b4a8c9c2640a8e31498cc82f8f6f77fb251a82a530ac8eb06",
+      "uncompressed_sha256": "2af6f154a5c363275f052d1f85acedef38ed185ca9745aa4314be77f6b70de67"
+    }
+  }
+}

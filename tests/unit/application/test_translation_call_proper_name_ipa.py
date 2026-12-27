@@ -563,3 +563,71 @@ async def test_translation_call_accepts_titles_inside_person_phrases_and_rejects
         "McGonagall": "proper_name",
         "Cauldron": "proper_name",
     }
+
+
+@pytest.mark.asyncio
+async def test_translation_call_uk_accepts_dictionary_proper_nouns_and_blocks_phrase_nouns_and_absent_names() -> None:
+    glossary = GlossarySnapshot(
+        entries=(
+            _entry("Hermione Granger", ConceptType.PERSON),
+            _entry("Professor McGonagall", ConceptType.PERSON),
+            _entry("Harry Potter", ConceptType.PERSON),
+            _entry("Leaky Cauldron", ConceptType.PLACE),
+            _entry("Edinburgh", ConceptType.PLACE),
+        )
+    )
+    block_text = (
+        "Hermione travelled from Edinburgh to Reading past the Thames with Harry Potter, "
+        "while Professor McGonagall left the Leaky Cauldron. Reading remained busy."
+    )
+    unit, context = _make_unit_and_context((block_text,))
+    payload = TranslationResultResponse(
+        blocks=(BlockResultResponse(source_block_id="b1", treatment=BlockTreatment.READ_AS_IS),),
+        pronunciation_candidates=(
+            _v2_candidate("b1", "Hermione"),
+            _v2_candidate("b1", "Edinburgh"),
+            _v2_candidate("b1", "Reading"),
+            _v2_candidate("b1", "Thames"),
+            _v2_candidate("b1", "Potter"),
+            _v2_candidate("b1", "McGonagall"),
+            _v2_candidate("b1", "Cauldron"),
+            _v2_candidate("b1", "Reading"),
+        ),
+    )
+
+    async def _no_sleep(_seconds: float) -> None:
+        return None
+
+    call = TranslationCall(
+        unit_of_work=_StubUnitOfWork(),  # type: ignore[arg-type]
+        llm_client=_StubLLMClient(payload),  # type: ignore[arg-type]
+        retry_policy=RetryPolicy(max_attempts=1),
+        validator=_make_validator(),
+        sleep=_no_sleep,
+        pronunciation_source=IpaDictPronunciationSource(),
+        pronunciation_help_enabled=True,
+        pronunciation_variant="uk",
+    )
+
+    result = await call.request(
+        context,
+        unit=unit,
+        target_language="ru",
+        note_ids=lambda: "ln-1",
+        glossary=glossary,
+    )
+
+    assert [(item.anchor.quote, item.ipa) for item in result.results[0].pronunciation_assistances] == [
+        ("Hermione", "həˈmaɪəni"),
+        ("Edinburgh", "ˈɛdɪnbrə"),
+        ("Reading", "ˈrɛdɪŋ"),
+        ("Thames", "tɛmz"),
+    ]
+    assert {
+        skip.candidate.anchor.quote: skip.reason for skip in result.pronunciation_skips
+    } == {
+        "Potter": "proper_name",
+        "McGonagall": "unknown_context",
+        "Cauldron": "proper_name",
+        "Reading": "proper_name",
+    }

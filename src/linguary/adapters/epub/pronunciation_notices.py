@@ -7,15 +7,15 @@ from importlib import resources
 import json
 import re
 
-from linguary.adapters.pronunciation.source import SNAPSHOT, SOURCE_VERSION
+from linguary.adapters.pronunciation.source import BUNDLED_VERIFIED_SOURCES, SNAPSHOT, SOURCE_VERSION
 from linguary.application.ports.epub import EpubWriteRequest
 from linguary.application.pronunciation_projection import project_pronunciations
 from linguary.domain.document import DocumentSection, SectionRole
 
 
 _NOTICE_HASHES = {
-    'NOTICE.md': '1d144ead48e326050355263419bf85bd05578870a66a28f001c51a0f06ce0fbf',
-    'LICENSES.txt': '4a171dff6208fa073f675dc255359cad07206a7a9df25d6ee76fd7e87fe072f7',
+    'NOTICE.md': '571f21f089f80dae8f52fc094aa7c1c243f82d99bcd12cbddc6ccd9e7e934837',
+    'LICENSES.txt': 'a35bc160da1df57dd79594315bdc9c54ce5bccc264037a55118891c5fa32a5bc',
 }
 
 
@@ -24,25 +24,15 @@ IPA_KEY_LINK_LABEL = 'Ключ к знакам'
 _EPUB_NOTICE_REWRITES: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
-            r'Сами\s+словоформы,\s+фонемы\s+и\s+ударения\s+в\s+исходных\s+файлах\s+'
-            r'не\s+исправлены\s+и\s+не\s+дополнены\.'
-        ),
-        'Исходные словарные файлы поставляются без изменений; при отображении в книге '
-        'выполняется техническая нормализация знаков IPA (display_ipa).',
-    ),
-    (
-        re.compile(
             r'Полные\s+применимые\s+тексты\s+и\s+авторские\s+уведомления\s+находятся\s+'
-            r'в\s+`LICENSES\.txt`\s+рядом\s+с\s+этим\s+файлом\.\s+'
-            r'Оригинальные\s+словарные\s+исходники\s+поставляются\s+в\s+том\s+же\s+'
-            r'каталоге;\s+для\s+проверки'
+            r'в\s+`LICENSES\.txt`\s+рядом\s+с\s+этим\s+файлом\.'
         ),
         'Полные применимые тексты лицензий и авторские уведомления приведены ниже на '
-        'этой странице. Для проверки',
+        'этой странице.',
     ),
     (
-        re.compile(r'условия\s+GPL-3\.0,\s+приведённые\s+в\s+`LICENSES\.txt`\.'),
-        'условия GPL-3.0, приведённые ниже в этом разделе.',
+        re.compile(r'приведённые\s+в\s+`LICENSES\.txt`\.'),
+        'приведённые ниже в этом разделе.',
     ),
 )
 
@@ -82,7 +72,10 @@ def load_pronunciation_source_notices() -> str:
         if sha256(content).hexdigest() != digest:
             raise ValueError('invalid pronunciation source notices')
         texts.append(content.decode('utf-8'))
-    return f'Источник транскрипций: ipa-dict\nВерсия: {SOURCE_VERSION}\n\n' + '\n\n'.join(texts)
+    return (
+        f'Источники транскрипций: Wiktionary (Kaikki) / ipa-dict\nВерсия: {SOURCE_VERSION}\n\n'
+        + '\n\n'.join(texts)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,7 +182,7 @@ def pronunciation_notice_bundle(
                 continue
             if block_layout_ipa is not None and (display_ipa, item.variant) not in block_layout_ipa:
                 continue
-            if evidence.source_id != 'ipa-dict' or evidence.source_version != SOURCE_VERSION:
+            if (evidence.source_id, evidence.source_version, evidence.license_id) not in BUNDLED_VERIFIED_SOURCES:
                 raise ValueError('pronunciation source notices are unavailable')
             entry: dict[str, str | None] = dict(
                 form=item.form,

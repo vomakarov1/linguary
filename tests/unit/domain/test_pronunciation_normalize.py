@@ -199,24 +199,13 @@ def test_longest_onset_suffix_empty_string_returns_zero() -> None:
         # Preserve pre-primary secondary stress and US secondary stress.
         pytest.param("/ˌɑːftəˈnuːn/", "uk", "afternoon", "/ˌɑːftəˈnuːn/", id="uk-afternoon"),
         pytest.param("/ˈbɑbˌkæts/", "us", "bobcats", "/ˈbɑbˌkæts/", id="us-bobcats"),
-        # UK display errata and monk-family velarization.
-        pytest.param("/mˈʌnkʃʊd/", "uk", "monkshood", "/ˈmʌŋkshʊd/", id="uk-errata-monkshood"),
+        # UK velarization of monk-family stems.
         pytest.param("/mˈʌnk/", "uk", "monk", "/mʌŋk/", id="uk-velar-monk"),
         pytest.param("/mˈʌnkɪz/", "uk", "monkeys", "/ˈmʌŋkɪz/", id="uk-velar-monkeys"),
         pytest.param("/həmˈʌnkjʊləs/", "uk", "homunculus", "/həˈmʌŋkjʊləs/", id="uk-velar-homunculus"),
-        pytest.param("/kˈɔːɹuːsd/", "uk", "chorused", "/ˈkɔːrəst/", id="uk-errata-chorused"),
-        pytest.param("/kˈæluːsd/", "uk", "callused", "/ˈkæləst/", id="uk-errata-callused"),
-        pytest.param("/tɹˈaʊsɐ/", "uk", "trouser", "/ˈtraʊzə/", id="uk-errata-trouser"),
-        pytest.param("/tɹˈaʊsəz/", "uk", "trousers", "/ˈtraʊzəz/", id="uk-errata-trousers"),
-        pytest.param("/pˈeɪsli/", "uk", "paisley", "/ˈpeɪzli/", id="uk-errata-paisley"),
-        pytest.param("/hˈændsʌm/", "uk", "handsome", "/ˈhænsəm/", id="uk-errata-handsome"),
-        # US entries must not be overwritten by UK errata.
+        # US entries must not be altered by UK-only rules.
         pytest.param("/ˈtɹaʊzɝz/", "us", "trousers", "/ˈtraʊzɝz/", id="us-trousers-unchanged"),
-        # Valid RP variants and audit errata.
-        pytest.param("/ɒlðˈəʊ/", "uk", "although", "/ɔːlˈðəʊ/", id="uk-rp-although"),
         pytest.param("/vˈɒlts/", "uk", "vaults", "/vɒlts/", id="uk-rp-vaults"),
-        pytest.param("/fˈɒlt/", "uk", "fault", "/fɔːlt/", id="uk-rp-fault"),
-        pytest.param("/pˈɔːtɹeɪt/", "uk", "portrait", "/ˈpɔːtrət/", id="uk-rp-portrait"),
     ],
 )
 def test_normalize_display_ipa_uk_errata_and_weak_stress(
@@ -299,34 +288,7 @@ _RUN1_ESPEAK_CASES: tuple[tuple[str, str, str, str], ...] = (
     ("/pˈɜːdʒjɔː/", "uk", "perjure", "/ˈpɜːdʒɔː/"),
     ("/əʃjˈɔːd/", "uk", "assured", "/əˈʃɔːd/"),
     ("/ɹˌiːəʃjˈɔː/", "uk", "reassure", "/ˌriːəˈʃɔː/"),
-    # 20 verified UK eSpeak errata families (including linguist P1.4 words).
-    ("/əhˈəm/", "uk", "ahem", "/əˈhɛm/"),
-    ("/ɐsfˈəʊdəl/", "uk", "asphodel", "/ˈæsfədɛl/"),
-    ("/ɡˈælɒʃɪz/", "uk", "galoshes", "/ɡəˈlɒʃɪz/"),
-    ("/dˈɔːmɪs/", "uk", "dormice", "/ˈdɔːmaɪs/"),
-    ("/sˈɪsəz/", "uk", "scissors", "/ˈsɪzəz/"),
-    ("/fɹˈɑːntɪkli/", "uk", "frantically", "/ˈfræntɪkli/"),
-    ("/ɹˈɑːsbəɹi/", "uk", "raspberry", "/ˈrɑːzbəri/"),
-    ("/hˈændkətʃˌiːf/", "uk", "handkerchief", "/ˈhæŋkətʃɪf/"),
-    ("/fˈɒltɐ/", "uk", "falter", "/ˈfɔːltə/"),
-    ("/fˈɒltəd/", "uk", "faltered", "/ˈfɔːltəd/"),
-    ("/fˈɒltəɹɪŋ/", "uk", "faltering", "/ˈfɔːltərɪŋ/"),
-    ("/ˈɒpəsˌɪt/", "uk", "opposite", "/ˈɒpəzɪt/"),
-    ("/sʌpˈəʊz/", "uk", "suppose", "/səˈpəʊz/"),
-    ("/sʌpˈəʊzd/", "uk", "supposed", "/səˈpəʊzd/"),
-    ("/kˈɒlʌm/", "uk", "column", "/ˈkɒləm/"),
-    ("/kˈɒlʌmz/", "uk", "columns", "/ˈkɒləmz/"),
-    ("/tˈæpəstɹˌi/", "uk", "tapestry", "/ˈtæpɪstri/"),
-    ("/tˈæpəstɹˌɪz/", "uk", "tapestries", "/ˈtæpɪstriz/"),
-    ("/kjˈʊɹɪəs/", "uk", "curious", "/ˈkjʊəriəs/"),
-    ("/kjˈʊɹɪəsli/", "uk", "curiously", "/ˈkjʊəriəsli/"),
-    ("/dˈʌmfaʊndɪd/", "uk", "dumbfounded", "/dʌmˈfaʊndɪd/"),
-    ("/fˈʌŋɡi/", "uk", "fungi", "/ˈfʌŋɡaɪ/"),
-    ("/tɹænsfˌɪɡjʊɹˈeɪʃən/", "uk", "transfiguration", "/ˌtrænsfɪɡəˈreɪʃən/"),
-    ("/bˈɛzɔː/", "uk", "bezoar", "/ˈbiːzɔː/"),
-    ("/dˈɛpjuːti/", "uk", "deputy", "/ˈdɛpjʊti/"),
-    ("/pˈɔːkjuːpˌaɪn/", "uk", "porcupine", "/ˈpɔːkjʊpaɪn/"),
-    # US variant must not be overwritten by UK errata or UK palatal yod rule.
+    # US variant must not be altered by UK palatal yod rule.
     ("/səˈpoʊz/", "us", "suppose", "/səˈpoʊz/"),
 )
 
@@ -369,38 +331,6 @@ def test_ipa_sanity_issues() -> None:
         assert ipa_sanity_issues(valid_uk, variant="uk") == ()
     for _, variant, _, expected in _RUN1_ESPEAK_CASES:
         assert ipa_sanity_issues(expected, variant=variant) == ()
-
-
-_AUDIT_UK_ERRATA_CASES: tuple[tuple[str, str, str], ...] = (
-    ("/mˈʌstæʃt/", "moustached", "/məˈstɑːʃt/"),
-    ("/mˈʌstæʃt/", "mustached", "/məˈstɑːʃt/"),
-    ("/ɒlðˈəʊ/", "although", "/ɔːlˈðəʊ/"),
-    ("/pˈɔːtɹeɪt/", "portrait", "/ˈpɔːtrət/"),
-    ("/pˈɔːtɹeɪts/", "portraits", "/ˈpɔːtrəts/"),
-    ("/tɹˈʌbəlsʌm/", "troublesome", "/ˈtrʌbəlsəm/"),
-    ("/kʌɹˈeɪdʒəs/", "courageous", "/kəˈreɪdʒəs/"),
-    ("/fˈɒlt/", "fault", "/fɔːlt/"),
-    ("/fˈɒlts/", "faults", "/fɔːlts/"),
-    ("/sˈʌməsɒlt/", "somersault", "/ˈsʌməsɔːlt/"),
-    ("/sˈʌməsɒlts/", "somersaults", "/ˈsʌməsɔːlts/"),
-    ("/tˈɔːwəd/", "toward", "/təˈwɔːd/"),
-    ("/tˈɔːwədz/", "towards", "/təˈwɔːdz/"),
-    ("/ˈælkɛmɪst/", "alchemist", "/ˈælkəmɪst/"),
-    ("/ˈælkɛmɪsts/", "alchemists", "/ˈælkəmɪsts/"),
-    ("/fjˈʊɹɪəs/", "furious", "/ˈfjʊəriəs/"),
-    ("/fjˈʊɹɪəsli/", "furiously", "/ˈfjʊəriəsli/"),
-)
-
-
-@pytest.mark.parametrize(
-    ("raw_ipa", "form", "expected"),
-    _AUDIT_UK_ERRATA_CASES,
-    ids=[form for _, form, _ in _AUDIT_UK_ERRATA_CASES],
-)
-def test_uk_display_errata_audit_fixes(raw_ipa: str, form: str, expected: str) -> None:
-    normalized = normalize_display_ipa(raw_ipa, variant="uk", form=form)
-    assert normalized == expected
-    assert ipa_sanity_issues(normalized, variant="uk") == ()
 
 
 def test_uk_display_errata_audit_fixes_do_not_affect_us() -> None:

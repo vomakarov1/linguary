@@ -55,7 +55,9 @@ def test_pronunciation_sources_document_full_verified_notices_structure() -> Non
 
     # Headings from title + NOTICE.md (# -> h2, ## -> h3).
     assert [_text(h) for h in _elements(parsed, "h1")] == [_TITLE]
-    assert "Данные произношения ipa-dict" in [_text(h) for h in _elements(parsed, "h2")]
+    assert "Данные произношения Wiktionary (Kaikki) и ipa-dict" in [
+        _text(h) for h in _elements(parsed, "h2")
+    ]
     assert "Происхождение и ограничения" in [_text(h) for h in _elements(parsed, "h3")]
 
     # Lists (including folded multi-line continuation items).
@@ -63,22 +65,21 @@ def test_pronunciation_sources_document_full_verified_notices_structure() -> Non
     assert len(lists) == 3
     list_items = [_text(li) for li in _elements(parsed, "li")]
     assert any(
-        "en_UK.txt — GPL-3.0" in item and "Leonardo Boiko" in item and "melissaboiko/ipacards" in item
+        "en_UK.tsv.gz — CC-BY-SA-4.0" in item and "English Wiktionary" in item and "Britfone" in item
         for item in list_items
     )
     assert any(
-        "en_US.txt — MIT" in item and "Lingliang Zhang" in item and "Kyle Gorman" in item
+        "en_US.txt.gz — MIT" in item and "Lingliang Zhang" in item and "Kyle Gorman" in item
         for item in list_items
     )
 
     # Inline backtick code spans and provenance JSON in <code> (never in <a href>).
     code_texts = [_text(node) for node in _elements(parsed, "code")]
     assert "pronunciation-sources.json" in code_texts
-    assert "en_UK.txt" in code_texts
-    assert "en_US.txt" in code_texts
+    assert "en_UK.tsv.gz" in code_texts
+    assert "en_US.txt.gz" in code_texts
     assert "LICENSES.txt" not in code_texts
-    assert "ipacards" in code_texts
-    assert "CREDITS" in code_texts
+    assert "CMUdict-IPA" in code_texts
 
     links = _elements(parsed, "a")
     assert len(links) == 1
@@ -93,18 +94,17 @@ def test_pronunciation_sources_document_full_verified_notices_structure() -> Non
         if node.get("class") == "lg-url"
     ]
     assert any(
-        url == "https://github.com/open-dict-data/ipa-dict/tree/972cd67dd5f96bc5660e28070cde26e3928abcd7"
+        url == "https://kaikki.org/dictionary/English/kaikki.org-dictionary-English.jsonl.gz"
         for url in url_spans
     )
-    assert any(url.endswith("/data/en_UK.txt") for url in url_spans)
     assert any(url.endswith("/data/en_US.txt") for url in url_spans)
-    assert any(url == "http://fsf.org/" for url in url_spans)
+    assert any(url == "https://creativecommons.org/licenses/by-sa/4.0/" for url in url_spans)
 
     # English licenses wrapped in <div class="lg-license" lang="en" xml:lang="en">.
     license_divs = [
         node for node in _elements(parsed, "div") if node.get("class") == "lg-license"
     ]
-    assert len(license_divs) == 5
+    assert len(license_divs) == 6
     for div in license_divs:
         assert div.get("lang") == "en"
         assert div.get(_XML_LANG) == "en"
@@ -112,31 +112,30 @@ def test_pronunciation_sources_document_full_verified_notices_structure() -> Non
         assert "Источник:" not in _text(div)
 
     licenses_text = "\n".join(_text(div) for div in license_divs)
+    assert "Creative Commons Attribution-ShareAlike 4.0 International" in licenses_text
     assert "The MIT License (MIT)" in licenses_text
+    assert "Copyright (c) Jose Llarena" in licenses_text
     assert "Copyright (c) 2016 dohliam" in licenses_text
     assert "Copyright (c) 2016 Lingliang Zhang" in licenses_text
     assert "Copyright (c) 2012-2013 Kyle Gorman <gormanky@ohsu.edu>" in licenses_text
     assert "# Copyright" not in licenses_text
     assert "Copyright (C) 1993-2015 Carnegie Mellon University" in licenses_text
     assert "``AS IS''" in licenses_text
-    assert "GNU GENERAL PUBLIC LICENSE" in licenses_text
-    assert "Version 3, 29 June 2007" in licenses_text
-    assert "Preamble" in licenses_text
-    assert "TERMS AND CONDITIONS" in licenses_text
-    assert "END OF TERMS AND CONDITIONS" in licenses_text
-    assert "`show w'" in licenses_text
+    assert "GNU GENERAL PUBLIC LICENSE" not in licenses_text
 
     full_text = _text(parsed)
     assert "LICENSES.txt" not in full_text
-    assert "поставляются в том же каталоге" not in full_text
-    assert "display_ipa" in full_text
+    assert "GPL" not in full_text
+    assert "GNU GENERAL PUBLIC LICENSE" not in full_text
     assert "Для проверки" in full_text
     for phrase in (
-        "GPL-3.0",
+        "CC-BY-SA-4.0",
         "MIT",
+        "Wiktionary",
+        "Kaikki",
+        "Britfone",
         "Copyright (c) 2016 dohliam",
         "Kyle Gorman",
-        "Leonardo Boiko",
     ):
         assert phrase in full_text
 
@@ -393,5 +392,83 @@ def test_legend_document_english_help_example_has_no_translation_and_clean_ipa()
         li for li in _elements(ol, "li") if "lg-ipa-group" in (li.get("class") or "").split()
     )
     assert _text(ipa_group) == "mysterious /mɪˈstɪərɪəs/"
+
+
+def test_pronunciation_notice_bundle_rejects_legacy_gpl_snapshot_fail_closed() -> None:
+    """Legacy SQLite evidence referencing the removed GPL-3.0 UK snapshot fails closed on export."""
+    import pytest
+    from linguary.adapters.epub.pronunciation_notices import pronunciation_notice_bundle
+    from linguary.application.ports.epub import EpubWriteRequest
+    from linguary.domain import (
+        BlockProcessingResult,
+        BlockTreatment,
+        BlockType,
+        BookMetadata,
+        CanonicalDocument,
+        DocumentBlock,
+        DocumentSection,
+        SourceReference,
+    )
+    from linguary.domain.content_plan import SourceAnchor
+    from linguary.domain.pronunciation import PronunciationAssistance, PronunciationEvidence
+
+    legacy_sha = "972cd67dd5f96bc5660e28070cde26e3928abcd7"
+    block = DocumentBlock.create(
+        document_id="book-legacy",
+        section_id="sec-1",
+        type=BlockType.PARAGRAPH,
+        order=0,
+        text="The colonel waited.",
+        source_reference=SourceReference("ch1.xhtml", "/body/p[1]"),
+    )
+    doc = CanonicalDocument(
+        id="book-legacy",
+        metadata=BookMetadata(title="Legacy"),
+        source_language="en",
+        target_language="ru",
+        sections=(
+            DocumentSection(
+                id="sec-1",
+                document_id="book-legacy",
+                title="Chapter 1",
+                order=0,
+                source_resource_path="ch1.xhtml",
+                blocks=(block,),
+            ),
+        ),
+    )
+    legacy_evidence = PronunciationEvidence(
+        source_id="ipa-dict",
+        source_version=f"ipa-dict@{legacy_sha}:parser-1",
+        entry_id="en_UK.txt:1:colonel",
+        sense_id=None,
+        part_of_speech=None,
+        dictionary_form="colonel",
+        dictionary_ipa="kˈɜːnəl",
+        attribution="IPA-Dict",
+        kind="lexicon_form",
+        license_id="GPL-3.0",
+        source_uri=f"https://raw.githubusercontent.com/open-dict-data/ipa-dict/{legacy_sha}/data/en_UK.txt",
+    )
+    start = block.text.index("colonel")
+    results = {
+        block.id: BlockProcessingResult(
+            block_id=block.id,
+            treatment=BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(
+                PronunciationAssistance(
+                    SourceAnchor(block.id, start, start + len("colonel"), "colonel"),
+                    "colonel",
+                    "kˈɜːnəl",
+                    "uk",
+                    "ph-colonel",
+                    legacy_evidence,
+                ),
+            ),
+        )
+    }
+    request = EpubWriteRequest(document=doc, target_path="/tmp/unused.epub", block_results=results)
+    with pytest.raises(ValueError, match="pronunciation source notices are unavailable"):
+        pronunciation_notice_bundle(request)
 
 

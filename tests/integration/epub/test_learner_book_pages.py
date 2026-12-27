@@ -14,7 +14,11 @@ from export_pipeline import documents_of, elements, spine_hrefs
 from linguary.adapters.epub import EbookLibEpubReader, EpubExportWriter
 from linguary.adapters.epub import verify_exported_epub as public_verify
 from linguary.adapters.epub.writer import verify_exported_epub
-from linguary.adapters.pronunciation.source import SNAPSHOT, SOURCE_VERSION
+from linguary.adapters.pronunciation.source import (
+    UK_SOURCE_ID,
+    UK_SOURCE_URI,
+    UK_SOURCE_VERSION,
+)
 from linguary.application.layout.book import BookLayout, ChapterLayout
 from linguary.application.layout.ipa_reference import IpaSymbol
 from linguary.application.layout.legend import LayoutFeatures
@@ -557,20 +561,17 @@ def _export(
     queue = next(block for block in sections["Chapter One"].ordered_blocks if "queue" in block.text)
     start = queue.text.index("queue")
     evidence = PronunciationEvidence(
-        source_id="ipa-dict",
-        source_version=SOURCE_VERSION,
-        entry_id="en_UK.txt:1:queue",
+        source_id=UK_SOURCE_ID,
+        source_version=UK_SOURCE_VERSION,
+        entry_id="en_UK.tsv.gz:1:queue",
         sense_id=None,
         part_of_speech=None,
         dictionary_form="queue",
         dictionary_ipa="kjuː",
-        attribution="IPA-Dict",
+        attribution="Wiktionary / Kaikki",
         kind="lexicon_form",
-        license_id="GPL-3.0",
-        source_uri=(
-            "https://raw.githubusercontent.com/open-dict-data/ipa-dict/"
-            f"{SNAPSHOT}/data/en_UK.txt"
-        ),
+        license_id="CC-BY-SA-4.0",
+        source_uri=UK_SOURCE_URI,
     )
     assistance = PronunciationAssistance(
         SourceAnchor(queue.id, start, start + len("queue"), "queue"),

@@ -281,7 +281,7 @@ def test_no_split_group_references_in_source() -> None:
     found = [
         f"{path.relative_to(root.parent)}:{number}: {line.strip()}"
         for path in root.rglob("*")
-        if path.is_file() and "__pycache__" not in path.parts
+        if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".gz"
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1)
         if any(marker in line for marker in markers)
     ]

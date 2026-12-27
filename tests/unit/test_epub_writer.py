@@ -1880,7 +1880,11 @@ def test_verify_exported_epub_accepts_linear_no_pronunciation_sources(tmp_path) 
         EpubExportWriter,
         verify_exported_epub,
     )
-    from linguary.adapters.pronunciation.source import SNAPSHOT, SOURCE_VERSION
+    from linguary.adapters.pronunciation.source import (
+        UK_SOURCE_ID,
+        UK_SOURCE_URI,
+        UK_SOURCE_VERSION,
+    )
     from linguary.application.layout.book import LayoutInputs, build_book_layout
     from linguary.domain import BlockProcessingResult, BlockTreatment
     from linguary.domain.content_plan import SourceAnchor
@@ -1904,19 +1908,17 @@ def test_verify_exported_epub_accepts_linear_no_pronunciation_sources(tmp_path) 
     )
     start = block.text.index("colonel")
     evidence = PronunciationEvidence(
-        source_id="ipa-dict",
-        source_version=SOURCE_VERSION,
-        entry_id="en_UK.txt:1:colonel",
+        source_id=UK_SOURCE_ID,
+        source_version=UK_SOURCE_VERSION,
+        entry_id="en_UK.tsv.gz:1:colonel",
         sense_id=None,
         part_of_speech=None,
         dictionary_form="colonel",
-        dictionary_ipa="kˈɜːnəl",
-        attribution="IPA-Dict",
+        dictionary_ipa="ˈkɜːnəl",
+        attribution="Wiktionary / Kaikki",
         kind="lexicon_form",
-        license_id="GPL-3.0",
-        source_uri=(
-            f"https://raw.githubusercontent.com/open-dict-data/ipa-dict/{SNAPSHOT}/data/en_UK.txt"
-        ),
+        license_id="CC-BY-SA-4.0",
+        source_uri=UK_SOURCE_URI,
     )
     results = {
         block.id: BlockProcessingResult(
@@ -1926,7 +1928,7 @@ def test_verify_exported_epub_accepts_linear_no_pronunciation_sources(tmp_path) 
                 PronunciationAssistance(
                     SourceAnchor(block.id, start, start + len("colonel"), "colonel"),
                     "colonel",
-                    "kˈɜːnəl",
+                    "ˈkɜːnəl",
                     "uk",
                     "ph-colonel",
                     evidence,
@@ -1977,7 +1979,11 @@ def test_pronunciation_sources_json_filters_to_layout_visible_ipa(tmp_path) -> N
 
     from linguary.adapters.epub.pronunciation_notices import pronunciation_notice_bundle
     from linguary.adapters.epub.writer import EpubExportWriter
-    from linguary.adapters.pronunciation.source import SNAPSHOT, SOURCE_VERSION
+    from linguary.adapters.pronunciation.source import (
+        UK_SOURCE_ID,
+        UK_SOURCE_URI,
+        UK_SOURCE_VERSION,
+    )
     from linguary.application.layout.book import (
         MAX_STANDALONE_IPA_PER_CHAPTER,
         LayoutInputs,
@@ -1989,19 +1995,17 @@ def test_pronunciation_sources_json_filters_to_layout_visible_ipa(tmp_path) -> N
 
     def _evidence(entry_id: str, form: str, ipa: str) -> PronunciationEvidence:
         return PronunciationEvidence(
-            source_id="ipa-dict",
-            source_version=SOURCE_VERSION,
+            source_id=UK_SOURCE_ID,
+            source_version=UK_SOURCE_VERSION,
             entry_id=entry_id,
             sense_id=None,
             part_of_speech=None,
             dictionary_form=form,
             dictionary_ipa=ipa,
-            attribution="IPA-Dict",
+            attribution="Wiktionary / Kaikki",
             kind="lexicon_form",
-            license_id="GPL-3.0",
-            source_uri=(
-                f"https://raw.githubusercontent.com/open-dict-data/ipa-dict/{SNAPSHOT}/data/en_UK.txt"
-            ),
+            license_id="CC-BY-SA-4.0",
+            source_uri=UK_SOURCE_URI,
         )
 
     # 18 rare standalone words in one chapter (cap is MAX_STANDALONE_IPA_PER_CHAPTER = 15) plus 1 trivial A1 word ("water").
@@ -2257,7 +2261,11 @@ def test_opf_record_link_languages_xml_lang_landmarks_and_semantic_sources(tmp_p
         EpubExportWriter,
         verify_exported_epub,
     )
-    from linguary.adapters.pronunciation.source import SNAPSHOT, SOURCE_VERSION
+    from linguary.adapters.pronunciation.source import (
+        UK_SOURCE_ID,
+        UK_SOURCE_URI,
+        UK_SOURCE_VERSION,
+    )
     from linguary.application.layout.book import LayoutInputs, build_book_layout
     from linguary.application.layout.who_is_who import WhoEntry
     from linguary.domain import BlockProcessingResult, BlockTreatment, ConceptType
@@ -2349,22 +2357,22 @@ def test_opf_record_link_languages_xml_lang_landmarks_and_semantic_sources(tmp_p
     p_block = ch1_blocks[-1]
     start = p_block.text.index("colonel")
     ev = PronunciationEvidence(
-        source_id="ipa-dict",
-        source_version=SOURCE_VERSION,
-        entry_id="en_UK.txt:1:colonel",
+        source_id=UK_SOURCE_ID,
+        source_version=UK_SOURCE_VERSION,
+        entry_id="en_UK.tsv.gz:1:colonel",
         sense_id=None,
         part_of_speech=None,
         dictionary_form="colonel",
-        dictionary_ipa="kˈɜːnəl",
-        attribution="IPA-Dict",
+        dictionary_ipa="ˈkɜːnəl",
+        attribution="Wiktionary / Kaikki",
         kind="lexicon_form",
-        license_id="GPL-3.0",
-        source_uri=f"https://raw.githubusercontent.com/open-dict-data/ipa-dict/{SNAPSHOT}/data/en_UK.txt",
+        license_id="CC-BY-SA-4.0",
+        source_uri=UK_SOURCE_URI,
     )
     pa = PronunciationAssistance(
         SourceAnchor(p_block.id, start, start + len("colonel"), "colonel"),
         "colonel",
-        "kˈɜːnəl",
+        "ˈkɜːnəl",
         "uk",
         "ph-colonel",
         ev,
@@ -2541,7 +2549,11 @@ def test_exported_epub_passes_epubcheck_usage_zero_messages(tmp_path) -> None:
     from dataclasses import replace as dc_replace
     import pytest
     from linguary.adapters.epub.writer import EpubExportWriter
-    from linguary.adapters.pronunciation.source import SNAPSHOT, SOURCE_VERSION
+    from linguary.adapters.pronunciation.source import (
+        UK_SOURCE_ID,
+        UK_SOURCE_URI,
+        UK_SOURCE_VERSION,
+    )
     from linguary.application.layout.book import LayoutInputs, build_book_layout
     from linguary.application.layout.who_is_who import WhoEntry
     from linguary.domain import (
@@ -2596,22 +2608,22 @@ def test_exported_epub_passes_epubcheck_usage_zero_messages(tmp_path) -> None:
     )
     p1 = ch1.ordered_blocks[1]
     ev = PronunciationEvidence(
-        source_id="ipa-dict",
-        source_version=SOURCE_VERSION,
-        entry_id="en_UK.txt:1:colonel",
+        source_id=UK_SOURCE_ID,
+        source_version=UK_SOURCE_VERSION,
+        entry_id="en_UK.tsv.gz:1:colonel",
         sense_id=None,
         part_of_speech=None,
         dictionary_form="colonel",
-        dictionary_ipa="kˈɜːnəl",
-        attribution="IPA-Dict",
+        dictionary_ipa="ˈkɜːnəl",
+        attribution="Wiktionary / Kaikki",
         kind="lexicon_form",
-        license_id="GPL-3.0",
-        source_uri=f"https://raw.githubusercontent.com/open-dict-data/ipa-dict/{SNAPSHOT}/data/en_UK.txt",
+        license_id="CC-BY-SA-4.0",
+        source_uri=UK_SOURCE_URI,
     )
     pa = PronunciationAssistance(
         SourceAnchor(p1.id, p1.text.index("colonel"), p1.text.index("colonel") + 7, "colonel"),
         "colonel",
-        "kˈɜːnəl",
+        "ˈkɜːnəl",
         "uk",
         "ph-colonel",
         ev,
