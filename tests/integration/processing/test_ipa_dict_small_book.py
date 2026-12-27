@@ -11,7 +11,11 @@ from lxml import etree
 from linguary.adapters.config import AppSettings, LLMSettings, StorageSettings
 from linguary.adapters.epub import EpubExportWriter, verify_exported_epub
 from tests.correction_fakes import CorrectionAwareFakeLLMClient as FakeLLMClient
-from linguary.adapters.pronunciation.source import SOURCE_VERSION
+from linguary.adapters.pronunciation.source import (
+    SOURCE_VERSION,
+    UK_SOURCE_VERSION,
+    US_SOURCE_VERSION,
+)
 from linguary.application.ports.epub import EpubWriteRequest
 from linguary.application.pronunciation_projection import project_pronunciations
 from linguary.application.use_cases.approve_glossary import StartProcessingCommand
@@ -26,7 +30,7 @@ from test_pronunciation_selection import analysis_reply, candidate, processing_r
 TEXTS = ('the colonel joined the queue.', 'I read by the queue near the quay. Xyzzy saw the queue.')
 TRANSLATIONS = ('Полковник встал в очередь.', 'Я читал у очереди возле причала. Икси увидел очередь.')
 EXPECTED = {
-    'uk': {'colonel': 'kˈɜːnəl', 'queue': 'kjˈuː', 'quay': 'kˈiː'},
+    'uk': {'colonel': 'ˈkɜːnəl', 'queue': 'kjuː', 'quay': 'kiː'},
     'us': {'colonel': 'ˈkɝnəɫ', 'queue': 'ˈkju'},
 }
 EXPECTED_DISPLAY = {
@@ -102,9 +106,10 @@ async def _assert_small_book(tmp_path, monkeypatch, variant):
         assert len(queues) == 3 and sum(item.is_primary for item in queues) == 1
         assert len({item.hint_id for item in queues}) == 1
         assert [stored[block.id].translated_text for block in blocks] == list(TRANSLATIONS)
+        expected_source_version = UK_SOURCE_VERSION if variant == 'uk' else US_SOURCE_VERSION
         for result in stored.values():
             for item in result.pronunciation_assistances:
-                assert item.evidence.kind == 'lexicon_form' and item.evidence.source_version == SOURCE_VERSION
+                assert item.evidence.kind == 'lexicon_form' and item.evidence.source_version == expected_source_version
                 assert item.evidence.sense_id is item.evidence.part_of_speech is None
         with TestClient(create_app(application=app, run_background_worker=False), base_url=app.settings.server.base_url) as client:
             whole = client.get('/books/book-1/result').json()
@@ -139,7 +144,7 @@ async def _assert_small_book(tmp_path, monkeypatch, variant):
         assert {entry['form']: entry['display_ipa'] for entry in provenance['entries']} == expected_display
         sources = provenance['sources']
         assert all(
-            sources[entry['source_idx']]['license_id'] == ('GPL-3.0' if variant == 'uk' else 'MIT')
+            sources[entry['source_idx']]['license_id'] == ('CC-BY-SA-4.0' if variant == 'uk' else 'MIT')
             for entry in provenance['entries']
         )
         for request in fake.requests:

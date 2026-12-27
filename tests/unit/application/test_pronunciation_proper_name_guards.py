@@ -223,7 +223,7 @@ async def test_guards_do_not_affect_sense_disambiguated_proper_name_confirmed_so
 async def test_guard2_rejects_mid_sentence_capitalized_allows_sentence_start_all_caps_and_allowlist() -> None:
     ipa_source = IpaDictPronunciationSource()
     texts = {
-        "b1": "He visited Bath yesterday.",
+        "b1": "He visited Cauldron yesterday.",
         "b2": "“Through the door,” he said.",
         "b3": "He waited. Through the mist came chaos.",
         "b4": "CHAOS reigned in the English hall.",
@@ -231,7 +231,7 @@ async def test_guard2_rejects_mid_sentence_capitalized_allows_sentence_start_all
     }
     uk_selection = await verify_candidates(
         [
-            _v2_candidate("b1", "Bath"),
+            _v2_candidate("b1", "Cauldron"),
             _v2_candidate("b2", "Through"),
             _v2_candidate("b3", "Through"),
             _v2_candidate("b4", "CHAOS"),
@@ -471,3 +471,156 @@ async def test_v2_common_difficult_words_pass_with_ipa_dict() -> None:
     )
     assert [item.form for item in selection.accepted] == ["colonel", "chaos", "thoroughly"]
     assert selection.skipped == ()
+
+
+@pytest.mark.asyncio
+async def test_uk_dictionary_confirmed_proper_nouns_and_homographs() -> None:
+    source = IpaDictPronunciationSource()
+    texts = {
+        "b1": "Hermione met Beauchamp near the Thames in Edinburgh and Worcestershire.",
+        "b2": "He took a train to Reading and visited Bath while studying Polish.",
+        "b3": "Reading is fun. Polish the brass. August is warm.",
+        "b4": "McGonagall and Hagrid visited the Leaky Cauldron, not lead or tear or bow.",
+        "b5": "HERMIONE spoke softly in the hall.",
+        "b6": "Hogwarts stood above the lake.",
+    }
+
+    # Unambiguous P proper nouns pass in UK even at sentence start and even when in glossary (Guard 1).
+    p_selection = await verify_candidates(
+        [
+            _v2_candidate("b1", "Hermione"),
+            _v2_candidate("b1", "Beauchamp"),
+            _v2_candidate("b1", "Thames"),
+            _v2_candidate("b1", "Edinburgh"),
+            _v2_candidate("b1", "Worcestershire"),
+            _v2_candidate("b6", "Hogwarts"),
+        ],
+        source=source,
+        texts=texts,
+        variant="uk",
+        scope_id="run-uk-proper",
+        proper_name_keys={"hermione", "beauchamp", "thames", "edinburgh", "worcestershire", "hogwarts"},
+    )
+    assert [(item.form, item.ipa) for item in p_selection.accepted] == [
+        ("Hermione", "həˈmaɪəni"),
+        ("Beauchamp", "ˈbiːtʃəm"),
+        ("Thames", "tɛmz"),
+        ("Edinburgh", "ˈɛdɪnbrə"),
+        ("Worcestershire", "ˈwʊstəʃə"),
+        ("Hogwarts", "ˈhɒɡwɔːts"),
+    ]
+    assert all(item.evidence.part_of_speech == "proper_noun" for item in p_selection.accepted)
+    assert p_selection.skipped == ()
+
+    # P_HOMO entries pass ONLY mid-sentence and are strictly blocked at sentence start.
+    mid_selection = await verify_candidates(
+        [
+            _v2_candidate("b2", "Reading"),
+            _v2_candidate("b2", "Bath"),
+            _v2_candidate("b2", "Polish"),
+        ],
+        source=source,
+        texts=texts,
+        variant="uk",
+        scope_id="run-uk-proper",
+    )
+    assert [(item.form, item.ipa) for item in mid_selection.accepted] == [
+        ("Reading", "ˈrɛdɪŋ"),
+        ("Bath", "bɑːθ"),
+        ("Polish", "ˈpəʊlɪʃ"),
+    ]
+
+    # True capitonym P_HOMO entries (differing proper vs common IPA) are blocked at sentence start.
+    start_selection = await verify_candidates(
+        [
+            _v2_candidate("b3", "Reading"),
+            _v2_candidate("b3", "Polish"),
+            _v2_candidate("b3", "August"),
+        ],
+        source=source,
+        texts=texts,
+        variant="uk",
+        scope_id="run-uk-proper",
+    )
+    assert start_selection.accepted == ()
+    assert [skip.reason for skip in start_selection.skipped] == [
+        "proper_name",
+        "proper_name",
+        "proper_name",
+    ]
+
+    # Common words inside glossary phrases, names absent from dictionary, ALL-CAPS names, and homographs stay blocked.
+    blocked = await verify_candidates(
+        [
+            _v2_candidate("b4", "McGonagall"),
+            _v2_candidate("b4", "Hagrid"),
+            _v2_candidate("b4", "Cauldron"),
+            _v2_candidate("b4", "lead"),
+            _v2_candidate("b4", "tear"),
+            _v2_candidate("b4", "bow"),
+            _v2_candidate("b5", "HERMIONE"),
+        ],
+        source=source,
+        texts=texts,
+        variant="uk",
+        scope_id="run-uk-proper",
+        proper_name_keys={"mcgonagall", "hagrid", "hermione"},
+        proper_name_phrases={"leaky cauldron"},
+    )
+    assert blocked.accepted == ()
+    assert {skip.candidate.anchor.quote: skip.reason for skip in blocked.skipped} == {
+        "McGonagall": "unknown_context",
+        "Hagrid": "unknown_context",
+        "Cauldron": "proper_name",
+        "lead": "missing_or_ambiguous",
+        "tear": "missing_or_ambiguous",
+        "bow": "missing_or_ambiguous",
+        "HERMIONE": "unknown_context",
+    }
+
+
+@pytest.mark.asyncio
+async def test_uk_sentence_initial_p_homo_same_ipa_falls_back_to_common_word_with_guards() -> None:
+    source = IpaDictPronunciationSource()
+    texts = {
+        "b1": "Chaos erupted in the hall.",
+        "b2": "Knight bowed to the king.",
+        "b3": "May I come in?",
+        "b4": "Reading is fun.",
+        "b5": "Polish the shoes.",
+        "b6": "Hermione Granger said hello.",
+        "b7": "Brown walked into the hall.",
+        "b8": "Close the door.",
+        "b9": "Bow down before the queen.",
+    }
+    selection = await verify_candidates(
+        [
+            _v2_candidate("b1", "Chaos"),
+            _v2_candidate("b2", "Knight"),
+            _v2_candidate("b3", "May"),
+            _v2_candidate("b4", "Reading"),
+            _v2_candidate("b5", "Polish"),
+            _v2_candidate("b6", "Hermione"),
+            _v2_candidate("b7", "Brown"),
+            _v2_candidate("b8", "Close"),
+            _v2_candidate("b9", "Bow"),
+        ],
+        source=source,
+        texts=texts,
+        variant="uk",
+        scope_id="run-uk-p-homo-start",
+        proper_name_keys={"hermione", "brown"},
+    )
+    assert [(item.anchor.block_id, item.form, item.ipa, item.evidence.part_of_speech) for item in selection.accepted] == [
+        ("b1", "chaos", "ˈkeɪɒs", None),
+        ("b2", "knight", "naɪt", None),
+        ("b3", "may", "meɪ", None),
+        ("b6", "Hermione", "həˈmaɪəni", "proper_noun"),
+    ]
+    assert {skip.candidate.anchor.quote: skip.reason for skip in selection.skipped} == {
+        "Reading": "proper_name",
+        "Polish": "proper_name",
+        "Brown": "proper_name",
+        "Close": "proper_name",
+        "Bow": "proper_name",
+    }

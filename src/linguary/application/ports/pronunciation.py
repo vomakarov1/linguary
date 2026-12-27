@@ -61,16 +61,21 @@ class SourceEntry:
     evidence: PronunciationEvidence
     proper_name_confirmed: bool = False
     inflection_rule: InflectionRule | None = None
+    proper_name_requires_mid_sentence: bool = False
 
     def __post_init__(self):
         if (not valid_lookup_form(self.form) or self.variant not in {'uk', 'us'}
                 or not isinstance(self.evidence, PronunciationEvidence)
                 or not _valid_ipa(self.ipa) or not _valid_ipa(self.evidence.dictionary_ipa)
-                or type(self.proper_name_confirmed) is not bool):
+                or type(self.proper_name_confirmed) is not bool
+                or type(self.proper_name_requires_mid_sentence) is not bool
+                or (self.proper_name_requires_mid_sentence and not self.proper_name_confirmed)):
             raise ValueError('неполная запись источника произношения')
         if self.evidence.kind == 'lexicon_form':
+            expected_proper = self.evidence.part_of_speech == 'proper_noun'
             if (self.sense is not None or self.grammatical_form is not None
-                    or self.proper_name_confirmed or self.inflection_rule is not None
+                    or self.proper_name_confirmed != expected_proper
+                    or self.inflection_rule is not None
                     or self.variant != self.evidence.lexicon_variant
                     or self.form != self.evidence.dictionary_form
                     or self.ipa != self.evidence.dictionary_ipa):

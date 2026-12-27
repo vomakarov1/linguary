@@ -213,6 +213,25 @@ def _is_sentence_or_block_start(text: str, start: int) -> bool:
     return True
 
 
+def _is_inside_proper_name_phrase(
+    anchor: SourceAnchor,
+    text: str,
+    proper_name_patterns: tuple[re.Pattern[str], ...],
+) -> bool:
+    if not proper_name_patterns:
+        return False
+    canon_text = canonicalize_pronunciation_apostrophes(text)
+    for pattern in proper_name_patterns:
+        for match in pattern.finditer(canon_text):
+            if (
+                match.start() <= anchor.start
+                and anchor.end <= match.end()
+                and _is_word_boundary(canon_text, match.start(), match.end())
+            ):
+                return True
+    return False
+
+
 def _is_lexicon_proper_name(
     anchor: SourceAnchor,
     text: str,
@@ -228,19 +247,11 @@ def _is_lexicon_proper_name(
     if norm_quote in proper_name_keys or base_word in proper_name_keys:
         return True
     if (
-        proper_name_patterns
-        and norm_quote not in _CAPITALIZED_TITLE_WORDS
+        norm_quote not in _CAPITALIZED_TITLE_WORDS
         and base_word not in _CAPITALIZED_TITLE_WORDS
+        and _is_inside_proper_name_phrase(anchor, text, proper_name_patterns)
     ):
-        canon_text = canonicalize_pronunciation_apostrophes(text)
-        for pattern in proper_name_patterns:
-            for match in pattern.finditer(canon_text):
-                if (
-                    match.start() <= anchor.start
-                    and anchor.end <= match.end()
-                    and _is_word_boundary(canon_text, match.start(), match.end())
-                ):
-                    return True
+        return True
     if (
         not quote.isupper()
         and norm_quote not in _NON_PROPER_CAPITALIZED_WORDS
@@ -473,7 +484,59 @@ async def verify_candidates(
             skipped.append(PronunciationSkip(candidate, 'source_unavailable'))
             continue
         if any(item.evidence.kind == 'lexicon_form' for item in found.entries):
-            if _is_lexicon_proper_name(
+            confirmed_proper = bool(found.entries) and all(
+                item.evidence.kind == 'lexicon_form' and item.proper_name_confirmed
+                for item in found.entries
+            )
+            if confirmed_proper:
+                exact_quote = canonicalize_pronunciation_apostrophes(anchor.quote)
+                if exact_quote != canonical_form:
+                    skipped.append(PronunciationSkip(candidate, 'proper_name'))
+                    continue
+                if any(item.proper_name_requires_mid_sentence for item in found.entries):
+                    in_phrase = _is_inside_proper_name_phrase(
+                        anchor, texts[anchor.block_id], proper_name_patterns
+                    )
+                    at_start = _is_sentence_or_block_start(texts[anchor.block_id], anchor.start)
+                    if in_phrase:
+                        skipped.append(PronunciationSkip(candidate, 'proper_name'))
+                        continue
+                    if at_start:
+                        # If sentence-initial P_HOMO shares an identical single IPA with its
+                        # lowercase common word (e.g. Chaos, Knight, May), verify it through
+                        # the standard common-word path instead of rejecting it as a proper name.
+                        lower_fallback = None
+                        if not context.is_proper_name:
+                            lower_form = canonical_form.casefold()
+                            if lower_form != candidate.form and valid_lookup_form(lower_form):
+                                try:
+                                    lower_found = await source.lookup(lower_form, variant)
+                                except Exception:
+                                    unavailable.append(anchor)
+                                    skipped.append(PronunciationSkip(candidate, 'source_unavailable'))
+                                    continue
+                                if lower_found.status == 'unavailable':
+                                    unavailable.append(anchor)
+                                    skipped.append(PronunciationSkip(candidate, 'source_unavailable'))
+                                    continue
+                                if (
+                                    lower_found.status == 'found'
+                                    and all(
+                                        item.evidence.kind == 'lexicon_form'
+                                        and not item.proper_name_confirmed
+                                        for item in lower_found.entries
+                                    )
+                                    and len({item.ipa for item in lower_found.entries}) == 1
+                                    and {item.ipa for item in lower_found.entries}
+                                    == {item.ipa for item in found.entries}
+                                ):
+                                    lower_fallback = lower_found
+                        if lower_fallback is None:
+                            skipped.append(PronunciationSkip(candidate, 'proper_name'))
+                            continue
+                        found = lower_fallback
+                        confirmed_proper = False
+            if not confirmed_proper and _is_lexicon_proper_name(
                 anchor,
                 texts[anchor.block_id],
                 proper_name_keys=normalized_proper_keys,
@@ -481,7 +544,9 @@ async def verify_candidates(
             ):
                 skipped.append(PronunciationSkip(candidate, 'proper_name'))
                 continue
-            matches = _lexicon_matches(found.entries, candidate, variant)
+            matches = _lexicon_matches(
+                found.entries, candidate, variant, confirmed_proper=confirmed_proper
+            )
         else:
             if any(not isinstance(value, str) or not value.strip() for value in
                    (context.meaning_in_context, context.part_of_speech, context.grammatical_form)):
@@ -513,18 +578,29 @@ async def verify_candidates(
     return PronunciationSelection(tuple(accepted), tuple(skipped), tuple(unavailable))
 
 
-def _lexicon_matches(entries, candidate, variant):
+def _lexicon_matches(entries, candidate, variant, *, confirmed_proper: bool = False):
     expected_form = canonical_pronunciation_form(candidate.form)
-    if expected_form in _LEXICON_HOMOGRAPH_STOPLIST:
+    if not confirmed_proper and expected_form in _LEXICON_HOMOGRAPH_STOPLIST:
         return []
-    if candidate.context.is_proper_name or any(
+    expected_exact = canonicalize_pronunciation_apostrophes(candidate.form)
+    if (not confirmed_proper and candidate.context.is_proper_name) or any(
             item.evidence.kind != 'lexicon_form'
-            or canonical_pronunciation_form(item.form) != expected_form
+            or (
+                canonicalize_pronunciation_apostrophes(item.form) != expected_exact
+                if confirmed_proper
+                else canonical_pronunciation_form(item.form) != expected_form
+            )
             or item.variant != variant
             or item.sense is not None or item.grammatical_form is not None
-            or item.evidence.sense_id is not None or item.evidence.part_of_speech is not None
+            or item.evidence.sense_id is not None
+            or (
+                item.evidence.part_of_speech != 'proper_noun'
+                if confirmed_proper
+                else item.evidence.part_of_speech is not None
+            )
             or item.evidence.rule_id is not None or item.evidence.rule_version is not None
-            or item.inflection_rule is not None or item.proper_name_confirmed
+            or item.inflection_rule is not None
+            or item.proper_name_confirmed != confirmed_proper
             or item.evidence.dictionary_form != item.form or item.evidence.dictionary_ipa != item.ipa
             for item in entries):
         return []

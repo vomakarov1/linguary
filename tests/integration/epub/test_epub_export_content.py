@@ -1143,7 +1143,11 @@ async def ipa_dict_export(tmp_path, *, chapter_path='chapter.xhtml'):
 async def test_ipa_dict_epub_contains_used_source_licenses_and_provenance(tmp_path, monkeypatch):
     import json
     import socket
-    from linguary.adapters.pronunciation.source import SOURCE_VERSION
+    from linguary.adapters.pronunciation.source import (
+        SOURCE_VERSION,
+        UK_SOURCE_VERSION,
+        US_SOURCE_VERSION,
+    )
 
     monkeypatch.setattr(socket, 'create_connection', lambda *args, **kwargs: pytest.fail('Network is forbidden'))
     run, _, results = await ipa_dict_export(tmp_path)
@@ -1154,7 +1158,9 @@ async def test_ipa_dict_epub_contains_used_source_licenses_and_provenance(tmp_pa
         for link in elements(pages[0][1], 'a')
     )
     text = ''.join(pages[0][1].itertext())
-    assert all(value in text for value in (SOURCE_VERSION, 'GNU GENERAL PUBLIC LICENSE', 'MIT License'))
+    assert all(value in text for value in (SOURCE_VERSION, 'CC-BY-SA-4.0', 'MIT License'))
+    assert 'GNU GENERAL PUBLIC LICENSE' not in text
+    assert 'GPL-3.0' not in text
     with zipfile.ZipFile(run.path) as archive:
         attachment, = [name for name in archive.namelist() if name.endswith('pronunciation-sources.json')]
         raw_bytes = archive.read(attachment)
@@ -1165,14 +1171,11 @@ async def test_ipa_dict_epub_contains_used_source_licenses_and_provenance(tmp_pa
     assert {record['entry_id'] for record in provenance['entries']} == expected
     assert {record['form'] for record in provenance['entries']} == {'colonel', 'queue'}
     assert {record['display_ipa'] for record in provenance['entries']} == {'/ˈkɜːnəl/', '/kju/'}
-    assert {record['ipa'] for record in provenance['entries']} == {'kˈɜːnəl', 'ˈkju'}
+    assert {record['ipa'] for record in provenance['entries']} == {'ˈkɜːnəl', 'ˈkju'}
     sources = provenance['sources']
-    assert {source['license_id'] for source in sources} == {'MIT', 'GPL-3.0'}
-    assert all(
-        source['source_version'] == SOURCE_VERSION
-        and source['source_uri'].startswith('https://raw.githubusercontent.com/')
-        for source in sources
-    )
+    assert {source['license_id'] for source in sources} == {'MIT', 'CC-BY-SA-4.0'}
+    assert {source['source_version'] for source in sources} == {UK_SOURCE_VERSION, US_SOURCE_VERSION}
+    assert all(source['source_uri'].startswith('https://') for source in sources)
     assert all(0 <= record['source_idx'] < len(sources) for record in provenance['entries'])
 
 

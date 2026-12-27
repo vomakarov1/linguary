@@ -66,16 +66,53 @@ def test_pronunciation_source_inflection_rule_checks_form_ipa_and_version():
 
 
 async def test_ipa_dict_uk_us_exact_lookup():
-    from linguary.adapters.pronunciation.source import IpaDictPronunciationSource, SOURCE_VERSION
+    from linguary.adapters.pronunciation.source import (
+        IpaDictPronunciationSource,
+        UK_SOURCE_ID,
+        UK_SOURCE_VERSION,
+        US_SOURCE_ID,
+        US_SOURCE_VERSION,
+    )
     source = IpaDictPronunciationSource()
     uk = await source.lookup('colonel', 'uk')
     us = await source.lookup('colonel', 'us')
-    assert [item.ipa for item in uk.entries] == ['kˈɜːnəl']
+    assert [item.ipa for item in uk.entries] == ['ˈkɜːnəl']
     assert [item.ipa for item in us.entries] == ['ˈkɝnəɫ']
-    assert all(item.evidence.kind == 'lexicon_form' and item.sense is None
-               and item.evidence.source_version == SOURCE_VERSION for item in (*uk.entries, *us.entries))
+    assert all(
+        item.evidence.kind == 'lexicon_form'
+        and item.sense is None
+        and item.evidence.source_id == UK_SOURCE_ID
+        and item.evidence.source_version == UK_SOURCE_VERSION
+        and item.evidence.license_id == 'CC-BY-SA-4.0'
+        for item in uk.entries
+    )
+    assert all(
+        item.evidence.kind == 'lexicon_form'
+        and item.sense is None
+        and item.evidence.source_id == US_SOURCE_ID
+        and item.evidence.source_version == US_SOURCE_VERSION
+        and item.evidence.license_id == 'MIT'
+        for item in us.entries
+    )
     assert (await source.lookup('Colonel', 'uk')).status == 'missing'
     assert (await source.lookup('colonel', 'au')).status == 'missing'
+
+    # Dictionary-confirmed UK proper nouns carry proper_name flags.
+    hermione = await source.lookup('Hermione', 'uk')
+    assert hermione.status == 'found'
+    h_entry, = hermione.entries
+    assert h_entry.ipa == 'həˈmaɪəni'
+    assert h_entry.proper_name_confirmed is True
+    assert h_entry.proper_name_requires_mid_sentence is False
+    assert h_entry.evidence.part_of_speech == 'proper_noun'
+
+    reading = await source.lookup('Reading', 'uk')
+    assert reading.status == 'found'
+    r_entry, = reading.entries
+    assert r_entry.ipa == 'ˈrɛdɪŋ'
+    assert r_entry.proper_name_confirmed is True
+    assert r_entry.proper_name_requires_mid_sentence is True
+    assert r_entry.evidence.part_of_speech == 'proper_noun'
 
 
 @pytest.mark.parametrize('field, expected', [
@@ -102,13 +139,27 @@ def test_ipa_dict_invalid_alternative_never_becomes_unique(field):
     assert rows['zorp'] == ()
 
 
+def test_parse_flagged_rows_validates_flags_and_conflicting_duplicates():
+    from linguary.adapters.pronunciation.source import _parse_flagged_rows
+    index, flags = _parse_flagged_rows('Hermione\t/həˈmaɪəni/\tP\nReading\t/ˈrɛdɪŋ/\tP_HOMO\nqueue\t/kjuː/\t\n', 'uk')
+    assert flags == {'Hermione': 'P', 'Reading': 'P_HOMO', 'queue': ''}
+    assert index['Hermione'] == (('həˈmaɪəni', 1),)
+
+    conflict_index, conflict_flags = _parse_flagged_rows('Reading\t/ˈrɛdɪŋ/\tP\nReading\t/ˈrɛdɪŋ/\tP_HOMO\n', 'uk')
+    assert conflict_index['Reading'] == ()
+    assert conflict_flags['Reading'] == ''
+
+    with pytest.raises(ValueError, match='invalid snapshot row'):
+        _parse_flagged_rows('Hermione\t/həˈmaɪəni/\tBAD_FLAG\n', 'uk')
+
+
 @pytest.mark.parametrize('missing', [False, True])
 async def test_ipa_dict_corrupt_or_missing_resource_is_unavailable(monkeypatch, missing):
     from linguary.adapters.pronunciation import source as module
     original = module._read_resource
     calls = []
     def damaged(filename):
-        if filename == 'en_UK.txt':
+        if filename == 'en_UK.tsv.gz':
             calls.append(filename)
             if missing:
                 raise FileNotFoundError(filename)
@@ -120,7 +171,7 @@ async def test_ipa_dict_corrupt_or_missing_resource_is_unavailable(monkeypatch, 
         source = module.IpaDictPronunciationSource()
         assert (await source.lookup('queue', 'uk')).status == 'unavailable'
         assert (await source.lookup('queue', 'uk')).status == 'unavailable'
-        assert calls == ['en_UK.txt', 'en_UK.txt']
+        assert calls == ['en_UK.tsv.gz', 'en_UK.tsv.gz']
     finally:
         module._load_index.cache_clear()
 

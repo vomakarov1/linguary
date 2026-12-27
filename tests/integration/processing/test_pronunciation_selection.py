@@ -139,7 +139,7 @@ async def test_lexicon_unique_exact_form_accepted():
     selected = await verify_candidates([item], source=IpaDictPronunciationSource(),
         texts={'b1': 'queue'}, variant='uk', scope_id='run')
     accepted, = selected.accepted
-    assert accepted.ipa == 'kjˈuː'
+    assert accepted.ipa == 'kjuː'
     assert accepted.evidence.kind == 'lexicon_form'
     assert accepted.evidence.sense_id is accepted.evidence.part_of_speech is None
 
@@ -208,7 +208,7 @@ async def test_old_disabled_and_unknown_conditions_never_enable_ipa_dict(tmp_pat
 
 
 async def test_ipa_dict_runtime_process_regenerate_recovery(tmp_path):
-    from linguary.adapters.pronunciation.source import SOURCE_VERSION
+    from linguary.adapters.pronunciation.source import SOURCE_VERSION, UK_SOURCE_VERSION
     def translation(count, *, bad=False, candidates=()):
         return FakeReply.of_payload(dict(blocks=[dict(source_block_id=f'b{i}', treatment='TRANSLATE',
             translated_text='«Он увидел очередь дома.' if bad and i == count else 'Он увидел очередь дома.',
@@ -236,8 +236,8 @@ async def test_ipa_dict_runtime_process_regenerate_recovery(tmp_path):
         with app.unit_of_work.transaction() as tx:
             results = tx.results.list_for_run(run.id)
         assert len(results) == 2
-        assert all(result.pronunciation_assistances[0].evidence.source_version == SOURCE_VERSION for result in results)
-        assert all(result.pronunciation_assistances[0].ipa == 'kjˈuː' for result in results)
+        assert all(result.pronunciation_assistances[0].evidence.source_version == UK_SOURCE_VERSION for result in results)
+        assert all(result.pronunciation_assistances[0].ipa == 'kjuː' for result in results)
         assert len(fake.scripted_requests) == 6
     finally:
         await app.aclose()

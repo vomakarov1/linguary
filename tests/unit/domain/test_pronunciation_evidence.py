@@ -146,3 +146,64 @@ def test_pronunciation_assistance_allows_case_and_apostrophe_variants_between_an
         )
     with pytest.raises(ValueError):
         SourceEntry('can’t', 'ˈkænt', 'us', None, None, us_cant_evidence)
+
+
+def test_wiktionary_kaikki_evidence_and_proper_noun_invariants():
+    base_evidence = PronunciationEvidence(
+        source_id='wiktionary-kaikki',
+        source_version='wiktionary-kaikki@2026-10-30:parser-1',
+        entry_id='uk:1:queue',
+        sense_id=None,
+        part_of_speech=None,
+        dictionary_form='queue',
+        dictionary_ipa='kjuː',
+        attribution='Wiktionary / Kaikki',
+        kind='lexicon_form',
+        license_id='CC-BY-SA-4.0',
+        source_uri='https://kaikki.org/dictionary/English/kaikki.org-dictionary-English.jsonl.gz',
+    )
+    assert base_evidence.lexicon_variant == 'uk'
+    common = SourceEntry('queue', 'kjuː', 'uk', None, None, base_evidence)
+    assert not common.proper_name_confirmed
+    assert not common.proper_name_requires_mid_sentence
+
+    proper_evidence = replace(
+        base_evidence,
+        entry_id='uk:2:Hermione',
+        part_of_speech='proper_noun',
+        dictionary_form='Hermione',
+        dictionary_ipa='həˈmaɪəni',
+    )
+    proper = SourceEntry(
+        'Hermione', 'həˈmaɪəni', 'uk', None, None, proper_evidence, proper_name_confirmed=True
+    )
+    assert proper.proper_name_confirmed
+    assert not proper.proper_name_requires_mid_sentence
+
+    homo = SourceEntry(
+        'Hermione',
+        'həˈmaɪəni',
+        'uk',
+        None,
+        None,
+        proper_evidence,
+        proper_name_confirmed=True,
+        proper_name_requires_mid_sentence=True,
+    )
+    assert homo.proper_name_requires_mid_sentence
+
+    # Invalid combinations must fail closed.
+    with pytest.raises(DomainError):
+        replace(base_evidence, part_of_speech='noun')
+    with pytest.raises(DomainError):
+        replace(base_evidence, license_id='GPL-3.0')
+    with pytest.raises(DomainError):
+        replace(base_evidence, source_uri='https://example.com/kaikki.jsonl.gz')
+    with pytest.raises(DomainError):
+        lexicon_evidence(part_of_speech='proper_noun')
+    with pytest.raises(ValueError):
+        SourceEntry('Hermione', 'həˈmaɪəni', 'uk', None, None, proper_evidence, proper_name_confirmed=False)
+    with pytest.raises(ValueError):
+        SourceEntry('queue', 'kjuː', 'uk', None, None, base_evidence, proper_name_confirmed=True)
+    with pytest.raises(ValueError):
+        SourceEntry('queue', 'kjuː', 'uk', None, None, base_evidence, proper_name_requires_mid_sentence=True)

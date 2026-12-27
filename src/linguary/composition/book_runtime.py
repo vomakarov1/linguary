@@ -39,7 +39,7 @@ def pronunciation_source_for(conditions, *, injected_source=None):
         return injected_source
     if conditions is not None and conditions.payload.get('pronunciation_help_enabled'):
         versions = thaw(conditions.payload.get('pronunciation_versions', {}))
-        if versions == {'selection_policy': 2, 'form_rules': 1, 'source': SOURCE_VERSION}:
+        if versions == {'selection_policy': 3, 'form_rules': 1, 'source': SOURCE_VERSION}:
             return IpaDictPronunciationSource()
     return DisabledPronunciationSource()
 
