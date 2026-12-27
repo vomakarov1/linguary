@@ -121,6 +121,7 @@ from linguary.domain.illustrations import (
 from linguary.domain.llm_log import LLMCallStage
 
 _OUTFIT_SLOTS = frozenset({"upper", "lower", "footwear", "headwear", "accessory"})
+_TRANSIENT_STATE_CHANGE_SLOTS = _OUTFIT_SLOTS | frozenset({"face", "surface"})
 _APPEARANCE_IN_COMPOSITION_RE = re.compile(
     r"\b(?:wears?|wearing|dressed in|haired|eyed|fur[- ]covered"
     r"|(?:has|with) (?:[\w-]+ ){1,3}(?:hair|eyes|fur|skin|beard|scar|freckles)"
@@ -193,6 +194,26 @@ def _select_english_name_at_position(
     return _select_english_name(entity)
 
 
+def _resolve_scene_context(
+    entry: SectionManifestEntry,
+    section_id: str,
+    scene_id: str,
+    *,
+    max_location_chars: int = 240,
+    max_summary_chars: int = 400,
+) -> tuple[str | None, str | None]:
+    """Lookup reference `(scene.location, scene.summary)` from `entry.scenes`."""
+    for idx, scene in enumerate(entry.scenes):
+        if scene.id == scene_id or f"{section_id}:scene:{idx}" == scene_id:
+            loc = " ".join(str(scene.location or "").split()).strip()
+            summary = " ".join(str(scene.summary or "").split()).strip()
+            return (
+                loc[:max_location_chars] if loc else None,
+                summary[:max_summary_chars] if summary else None,
+            )
+    return None, None
+
+
 def _resolve_scene_location_ru(
     entry: SectionManifestEntry,
     section_id: str,
@@ -201,11 +222,9 @@ def _resolve_scene_location_ru(
     max_chars: int = 240,
 ) -> str | None:
     """Lookup reference `scene.location` from `entry.scenes` when no registry location bound."""
-    for idx, scene in enumerate(entry.scenes):
-        if scene.id == scene_id or f"{section_id}:scene:{idx}" == scene_id:
-            loc = " ".join(str(scene.location or "").split()).strip()
-            return loc[:max_chars] if loc else None
-    return None
+    return _resolve_scene_context(
+        entry, section_id, scene_id, max_location_chars=max_chars
+    )[0]
 
 
 def _display_name_ru_at_position(
@@ -393,9 +412,12 @@ def _resolve_anchored_appearance(
     card: SelectedMomentCard,
     scene_start: str,
     registry: dict[str, dict[str, Any]],
+    *,
+    style: str = ILLUSTRATION_STYLE_MONOCHROME_INK,
 ) -> IllustrationAppearance:
     entity_id = str(entity["entity_id"])
     position = card.event_position_key
+    is_monochrome = style == ILLUSTRATION_STYLE_MONOCHROME_INK
     forms = [
         FormEvidence(
             f["form_key"],
@@ -426,6 +448,12 @@ def _resolve_anchored_appearance(
         )
         if (p := item.raw_payload()).get("schema_version") == 2
     ]
+    card_fact_keys = {
+        part.fact_ids
+        for card_item in cards
+        for part in card_item.parts
+        if part.fact_ids
+    }
     facts = []
     for item in _load_all_registry_items(
         tx, generation_id, kind=IllustrationRegistryKind.FACT,
@@ -436,23 +464,40 @@ def _resolve_anchored_appearance(
             continue
         temporal_scope = fact["temporal_scope"]
         scene_only = temporal_scope == "episodic" or (
-            temporal_scope == "state_change" and _OUTFIT_SLOTS.intersection(fact["slots"])
+            temporal_scope == "state_change"
+            and _TRANSIENT_STATE_CHANGE_SLOTS.intersection(fact["slots"])
         )
         if scene_only and item.position_key < scene_start:
+            continue
+        desc_en = (
+            monochrome_fact_description(fact["description_en"])
+            if is_monochrome
+            else fact["description_en"]
+        )
+        if (
+            not desc_en
+            and (item.item_key,) not in card_fact_keys
+            and fact.get("operation") != "clear"
+        ):
             continue
         registry[item.item_key] = fact
         facts.append((
             item.position_key, fact["form_key"],
-            VisualPart(tuple(fact["slots"]), monochrome_fact_description(fact["description_en"]),
-                       "source_fact", (item.item_key,)),
+            VisualPart(tuple(fact["slots"]), desc_en, "source_fact", (item.item_key,)),
         ))
     resolved = resolve_character_appearance(forms, cards, facts, event_position=position)
     description = resolved.visual_anchor_en
-    if not description or has_cyrillic(description) or find_monochrome_color_word(
-        description, allowed_names=(), strict_palette=False,
+    if not description or has_cyrillic(description) or (
+        is_monochrome
+        and find_monochrome_color_word(
+            description, allowed_names=(), strict_palette=False,
+        )
     ):
         raise IllustrationValidationError(
-            IllustrationReasonCode.APPEARANCE_UNRESOLVED, "нет применимого монохромного описания",
+            IllustrationReasonCode.APPEARANCE_UNRESOLVED,
+            "нет применимого монохромного описания"
+            if is_monochrome
+            else "нет применимого описания образа",
         )
     name = _display_name_at_position(entity, position)
     name_ru = _display_name_ru_at_position(entity, position, name)
@@ -745,6 +790,7 @@ def _build_prompt_scope_spec(
     base_fallback_entity_ids: Sequence[str] = (),
     entity_names: Sequence[str] = (),
     scene_location_ru: str | None = None,
+    scene_summary: str | None = None,
     anchor_quotes: Sequence[str] | None = None,
     glossary_terms_ru: Mapping[str, str] | None = None,
     revision: IllustrationSettingsRevision,
@@ -781,6 +827,8 @@ def _build_prompt_scope_spec(
     }
     if not locations and scene_location_ru and scene_location_ru.strip():
         request_input["scene_location_ru"] = scene_location_ru.strip()[:240]
+    if scene_summary and scene_summary.strip():
+        request_input["scene_summary"] = scene_summary.strip()[:400]
     raw_quotes = (
         [a.quote for a in moment_card.anchors if a.quote and a.quote.strip()]
         if anchor_quotes is None
@@ -2126,6 +2174,8 @@ class IllustrationChapter:
                 anchored_appearances=False,
                 anchors=anchors,
                 insert_after=insert_after,
+                style_profile=revision.settings.style,
+                allowed_names=moment_entity_names,
             )
             validated_moments.append(moment)
 
@@ -2190,7 +2240,15 @@ class IllustrationChapter:
             scene_start_pos = format_position_key(entry.order, start_idx if start_idx is not None else 0, 0)
             try:
                 char_apps = [
-                    _resolve_anchored_appearance(tx, generation.id, ent, card, scene_start_pos, all_registry_facts)
+                    _resolve_anchored_appearance(
+                        tx,
+                        generation.id,
+                        ent,
+                        card,
+                        scene_start_pos,
+                        all_registry_facts,
+                        style=revision.settings.style,
+                    )
                     for ent in participants.values()
                 ]
             except IllustrationValidationError as err:
@@ -2204,11 +2262,14 @@ class IllustrationChapter:
             }:
                 return None, existing_p.reason_code or IllustrationReasonCode.MODEL_OUTPUT_INVALID.value
             if existing_p is None:
+                scene_loc_ru, scene_summary = _resolve_scene_context(entry, section_id, card.scene_id)
                 draft = _build_prompt_scope_spec(
                     section_id=section_id, section_order=entry.order, section_title=entry.title,
                     scope_key=pkey, moment_card=card, characters=char_apps, locations=(),
                     allowed_fact_ids=list(dict.fromkeys(fid for app in char_apps for fid in app.fact_ids)),
                     allowed_design_keys=(),
+                    scene_location_ru=scene_loc_ru,
+                    scene_summary=scene_summary,
                     anchor_quotes=[a.quote for a in card.anchors if a.quote and a.quote.strip()][:3],
                     revision=revision, route_id=route_id,
                 )
@@ -2328,6 +2389,7 @@ class IllustrationChapter:
                 section=section,
                 registry=all_registry_facts,
                 anchored_appearances=True,
+                style_profile=revision.settings.style,
             )
             for card, existing_p in active_entries
         ]
@@ -2352,6 +2414,8 @@ class IllustrationChapter:
         extra_assumptions: Sequence[str] = (),
         anchors: tuple[SourceAnchor, ...] | None = None,
         insert_after: str | None = None,
+        style_profile: str = ILLUSTRATION_STYLE_MONOCHROME_INK,
+        allowed_names: Sequence[str] = (),
     ) -> ValidatedMoment:
         resolved_anchors = (
             anchors
@@ -2397,6 +2461,8 @@ class IllustrationChapter:
             registry=registry,
             event_position_key=card.event_position_key,
             anchored_appearances=anchored_appearances,
+            style_profile=style_profile,
+            allowed_names=allowed_names,
         )
 
     def _accept_chapter_plan(
@@ -3017,14 +3083,23 @@ class IllustrationChapter:
                 referenced = set(re.findall(r"\bsubjects?\s+(\d+)\b", composition, re.IGNORECASE))
                 if not referenced <= expected:
                     return _ValidationOutcome(ok=False, repair_reason="используй только переданные метки участников")
+                is_monochrome = revision.settings.style == ILLUSTRATION_STYLE_MONOCHROME_INK
+                has_disallowed_color = is_monochrome and bool(
+                    find_monochrome_color_word(composition, allowed_names=(), strict_palette=False)
+                )
                 if (
                     any(not field.strip() for field in fields)
                     or has_cyrillic(composition) or find_speech_bubble_term(composition)
-                    or find_monochrome_color_word(composition, allowed_names=(), strict_palette=False)
+                    or has_disallowed_color
                     or _APPEARANCE_IN_COMPOSITION_RE.search(composition)
                 ):
                     return _ValidationOutcome(
-                        ok=False, repair_reason="нужна монохромная композиция на английском без описания внешности и надписей",
+                        ok=False,
+                        repair_reason=(
+                            "нужна монохромная композиция на английском без описания внешности и надписей"
+                            if is_monochrome
+                            else "нужна композиция на английском без описания внешности и надписей"
+                        ),
                     )
                 return _ValidationOutcome(ok=True, payload={
                     "schema_version": 2,

@@ -894,6 +894,13 @@ def build_illustration_view(
 
         viewed_generation_id = viewed_generation.id if viewed_generation is not None else None
         is_history = viewed_generation_id is not None and viewed_generation_id != active_generation_id
+        displayed_settings: IllustrationSettings = effective_settings
+        if is_history and viewed_generation is not None:
+            get_settings_fn = getattr(tx.illustrations, "get_settings", None)
+            if callable(get_settings_fn):
+                hist_rev = get_settings_fn(book_id, viewed_generation.settings_id)
+                if hist_rev is not None:
+                    displayed_settings = hist_rev.settings
 
         # Evaluate current source readiness (either via P2.T1 IllustrationSource or fallback).
         if source_snapshot_fn is not None:
@@ -1280,11 +1287,11 @@ def build_illustration_view(
             enabled=effective_settings.enabled,
             settings_revision=head.revision_number,
             settings=IllustrationSettingsView(
-                enabled=effective_settings.enabled,
-                max_per_chapter=effective_settings.max_per_chapter,
-                style=effective_settings.style,
-                model_reference=effective_settings.model_reference,
-                model_prompts=effective_settings.model_prompts,
+                enabled=displayed_settings.enabled,
+                max_per_chapter=displayed_settings.max_per_chapter,
+                style=displayed_settings.style,
+                model_reference=displayed_settings.model_reference,
+                model_prompts=displayed_settings.model_prompts,
             ),
             defaults_hint=IllustrationDefaultsHintView(
                 provider_ready=provider_ready,

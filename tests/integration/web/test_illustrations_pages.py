@@ -203,7 +203,9 @@ def test_illustrations_all_12_states_including_revoked_31_reasons_and_4_registry
     assert set(ILLUSTRATION_REGISTRY_KIND_LABELS.keys()) == {
         k.value for k in IllustrationRegistryKind
     }
-    assert "monochrome_ink" in ILLUSTRATION_STYLE_LABELS
+    assert set(ILLUSTRATION_STYLE_LABELS.keys()) == {"monochrome_ink", "ink_watercolor"}
+    assert ILLUSTRATION_STYLE_LABELS["monochrome_ink"] == "Монохромная графика тушью"
+    assert ILLUSTRATION_STYLE_LABELS["ink_watercolor"] == "Книжная тушь и акварель"
 
     # Verify all 4 globals are registered in Jinja2 environment and non-empty Cyrillic text
     for name in (
@@ -1334,5 +1336,167 @@ def test_illustrations_v2_cards_html_distinguishes_facts_assumptions_forms_and_e
             assert len(provenance_links) == 3  # 2 registry cards + 1 chapter moment
             assert bundle.human_anchor in resp.text
             assert bundle.cat_anchor in resp.text
+    finally:
+        asyncio.run(app.aclose())
+
+
+def test_illustrations_style_select_roundtrip_conflict_revocation_and_history_ui_checklist(
+    tmp_path: Path,
+) -> None:
+    """Covers all 5 UI checklist items for style selection and historical style display."""
+    app = _make_v3_app(tmp_path)
+    try:
+        sec_ids, _ = _seed_v3_book(app, tmp_path, "book-style-ui", chapter_count=1)
+        web = create_app(application=app, run_background_worker=False)
+        with TestClient(web, base_url="http://127.0.0.1:8000") as client:
+            # 1. <select id="ill-style" name="style"> renders both profiles (no hidden style input).
+            page0 = client.get("/books/book-style-ui/illustrations", headers=HTML_HEADERS)
+            assert page0.status_code == 200
+            tree0 = html.fromstring(page0.text)
+            assert tree0.xpath('//form[contains(@action, "/illustrations/settings")]//input[@name="style"]') == []
+            selects = tree0.xpath('//form[contains(@action, "/illustrations/settings")]//select[@id="ill-style" and @name="style"]')
+            assert len(selects) == 1
+            options = {
+                opt.get("value"): opt.text_content().strip()
+                for opt in selects[0].xpath("./option")
+            }
+            assert options == {
+                "monochrome_ink": "Монохромная графика тушью",
+                "ink_watercolor": "Книжная тушь и акварель",
+            }
+            assert selects[0].xpath('./option[@selected]/@value') == ["monochrome_ink"]
+
+            # 2. Choose "Книжная тушь и акварель", save -> 303 redirect -> card & form reflect ink_watercolor, revision=1.
+            save_wc = client.post(
+                "/books/book-style-ui/illustrations/settings",
+                data={
+                    "expected_revision": "0",
+                    "enabled": "true",
+                    "max_per_chapter": "2",
+                    "style": "ink_watercolor",
+                    "model_reference": "gpt-5-mini",
+                    "model_prompts": "gpt-5-mini",
+                    "return_offset": "0",
+                    "return_limit": "10",
+                },
+                headers=HTML_HEADERS,
+                follow_redirects=False,
+            )
+            assert save_wc.status_code == 303
+            page1 = client.get(save_wc.headers["location"], headers=HTML_HEADERS)
+            assert page1.status_code == 200
+            tree1 = html.fromstring(page1.text)
+            profile_dd = tree1.xpath('//dt[normalize-space(.)="Профиль оформления"]/following-sibling::dd[1]')
+            assert len(profile_dd) == 1
+            assert profile_dd[0].text_content().strip() == "Книжная тушь и акварель"
+            assert tree1.xpath('//select[@id="ill-style"]/option[@selected]/@value') == ["ink_watercolor"]
+            assert tree1.xpath('//form[contains(@action, "/illustrations/settings")]//input[@name="expected_revision"]/@value') == ["1"]
+
+            # 3. Stale expected_revision=0 returns 409 HTML conflict message cleanly (no crash); invalid style -> 422.
+            stale = client.post(
+                "/books/book-style-ui/illustrations/settings",
+                data={
+                    "expected_revision": "0",
+                    "enabled": "true",
+                    "max_per_chapter": "2",
+                    "style": "monochrome_ink",
+                    "model_reference": "gpt-5-mini",
+                    "model_prompts": "gpt-5-mini",
+                },
+                headers=HTML_HEADERS,
+            )
+            assert stale.status_code == 409
+            assert ILLUSTRATION_REASON_LABELS["revision_conflict"] in stale.text
+            assert "Traceback" not in stale.text
+
+            bad_style_json = client.post(
+                "/books/book-style-ui/illustrations/settings",
+                json={
+                    "expected_revision": 1,
+                    "enabled": True,
+                    "max_per_chapter": 2,
+                    "style": "oil_painting",
+                    "model_reference": "gpt-5-mini",
+                    "model_prompts": "gpt-5-mini",
+                },
+            )
+            assert bad_style_json.status_code == 422
+            assert bad_style_json.json() == {"detail": {"reason_code": "invalid_request"}}
+
+            bad_style_html = client.post(
+                "/books/book-style-ui/illustrations/settings",
+                data={
+                    "expected_revision": "1",
+                    "enabled": "true",
+                    "max_per_chapter": "2",
+                    "style": "oil_painting",
+                    "model_reference": "gpt-5-mini",
+                    "model_prompts": "gpt-5-mini",
+                },
+                headers=HTML_HEADERS,
+            )
+            assert bad_style_html.status_code == 422
+            assert ILLUSTRATION_REASON_LABELS["invalid_request"] in bad_style_html.text
+
+            # 4. Seed active generation under ink_watercolor, switch back to monochrome_ink -> gen1 revoked into History.
+            with app.unit_of_work.transaction() as tx:
+                head = tx.illustrations.get_head("book-style-ui")
+                assert head.settings_id is not None
+                gen1, _ = tx.illustrations.create_or_get_generation(
+                    "book-style-ui",
+                    settings_id=head.settings_id,
+                    request_key="req-style-ui-1",
+                    source_sha256=_epub_sha(tmp_path, "book-style-ui"),
+                    source_authority={},
+                    requested_sections=tuple(sec_ids),
+                )
+                tx.illustrations.update_generation_state(
+                    "book-style-ui", gen1.id, state=IllustrationGenerationState.READY
+                )
+
+            switch_mono = client.post(
+                "/books/book-style-ui/illustrations/settings",
+                data={
+                    "expected_revision": "1",
+                    "enabled": "true",
+                    "max_per_chapter": "2",
+                    "style": "monochrome_ink",
+                    "model_reference": "gpt-5-mini",
+                    "model_prompts": "gpt-5-mini",
+                },
+                headers=HTML_HEADERS,
+                follow_redirects=False,
+            )
+            assert switch_mono.status_code == 303
+            page2 = client.get(switch_mono.headers["location"], headers=HTML_HEADERS)
+            assert page2.status_code == 200
+            tree2 = html.fromstring(page2.text)
+            assert tree2.xpath('//dt[normalize-space(.)="Профиль оформления"]/following-sibling::dd[1]')[0].text_content().strip() == "Монохромная графика тушью"
+            assert tree2.xpath('//select[@id="ill-style"]/option[@selected]/@value') == ["monochrome_ink"]
+            hist_links = tree2.xpath(f'//section[@aria-labelledby="illustration-history-heading"]//a[contains(@href, "generation_id={gen1.id}")]')
+            assert len(hist_links) == 1
+            assert ILLUSTRATION_STATE_LABELS["revoked"] in page2.text
+
+            # 5. Open historical generation from History link -> form & action buttons hidden,
+            #    and historical style displays as human-readable label «Книжная тушь и акварель»!
+            hist_href = hist_links[0].get("href")
+            assert hist_href is not None
+            hist_page = client.get(hist_href, headers=HTML_HEADERS)
+            assert hist_page.status_code == 200
+            tree_h = html.fromstring(hist_page.text)
+            assert "Историческое поколение (только чтение)" in hist_page.text
+            assert tree_h.xpath('//form[contains(@action, "/illustrations/settings")]') == []
+            assert tree_h.xpath('//form[contains(@action, "/illustrations/prepare")]') == []
+            assert tree_h.xpath('//form[contains(@action, "/illustrations/retry")]') == []
+            assert tree_h.xpath('//select[@id="ill-style"]') == []
+            hist_profile_dd = tree_h.xpath('//dt[normalize-space(.)="Профиль оформления"]/following-sibling::dd[1]')
+            assert len(hist_profile_dd) == 1
+            assert hist_profile_dd[0].text_content().strip() == "Книжная тушь и акварель"
+
+            # JSON view of historical generation also reflects its saved style while keeping head revision.
+            hist_json = client.get(hist_href).json()
+            assert hist_json["is_history"] is True
+            assert hist_json["settings_revision"] == 2
+            assert hist_json["settings"]["style"] == "ink_watercolor"
     finally:
         asyncio.run(app.aclose())

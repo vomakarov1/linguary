@@ -36,6 +36,7 @@ from linguary.domain.content_plan import SourceAnchor, canonical_sha
 from linguary.domain.document import DocumentBlock
 from linguary.domain.illustrations import (
     ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
+    ILLUSTRATION_STYLE_MONOCHROME_INK,
     TIMELESS_POSITION_KEY,
     IllustrationPolicy,
     IllustrationRegistryKind,
@@ -1021,13 +1022,22 @@ class IllustrationContext:
                     v2_cand_payload[opt_key] = val
             input_payload = v2_cand_payload
         if v2_instructions and stage is IllustrationScopeStage.PROMPT:
-            input_payload = {
+            v2_prompt_payload: dict[str, Any] = {
                 "action_evidence": input_payload["anchor_quotes"],
                 "participants": {
-                    f"Subject {index}": {"source_name": app["name_en"], "appearance_en": app["description_en"]}
+                    f"Subject {index}": {
+                        "source_name": app["name_en"],
+                        "appearance_en": app["description_en"],
+                    }
                     for index, app in enumerate(input_payload["characters"], start=1)
                 },
+                "style": input_payload.get("style", ILLUSTRATION_STYLE_MONOCHROME_INK),
             }
+            for opt_key in ("event_ru", "scene_location_ru", "scene_summary"):
+                val = input_payload.get(opt_key)
+                if isinstance(val, str) and val.strip():
+                    v2_prompt_payload[opt_key] = val.strip()
+            input_payload = v2_prompt_payload
         wire_payload, _, canonical_to_alias = encode_wire_id_aliases(stage, input_payload)
         instructions = v2_instructions or _STAGE_INSTRUCTIONS[stage]
         input_text = compact_json(wire_payload)

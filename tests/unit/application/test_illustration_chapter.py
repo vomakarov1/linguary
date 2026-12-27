@@ -3635,8 +3635,12 @@ async def test_v2_chapter_grounds_participants_and_renders_their_resolved_parts(
     assert sum(bool(r.repair_turns) for r in candidate_requests) == (case == "participant_repaired")
     first_input = json.loads(requests[0].input_text)
     assert first_input["action_evidence"] == [actions[0]]
+    assert first_input["event_ru"] == "Будущий неожиданный поворот"
+    assert first_input["scene_location_ru"] == "Зал"
+    assert first_input["scene_summary"] == "Сцена в Chapter 0."
+    assert first_input["style"] == "monochrome_ink"
     assert [p["source_name"] for p in first_input["participants"].values()] == ["Mara", "Ivo"]
-    assert all("Будущий" not in r.input_text and "Future Observatory" not in r.input_text for r in requests)
+    assert all("Future Observatory" not in r.input_text for r in requests)
     assert len(requests) == 8 and all(r.repair_turns for r in requests[1::2])
 
 
@@ -3754,3 +3758,273 @@ async def test_v2_candidates_resolves_registered_person_by_name_when_block_lacks
     assert plan is not None and len(plan["moments"]) == 1
     assert "Slender silhouette." in plan["moments"][0]["prompt_en"]
     assert "Broad silhouette." in plan["moments"][0]["prompt_en"]
+
+
+def test_style_profile_directives_color_validation_and_hyphen_cleanup(tmp_path: Path) -> None:
+    from linguary.application.illustration_validation import (
+        INK_WATERCOLOR_DIRECTIVE,
+        monochrome_fact_description,
+    )
+    from linguary.application.prompts.illustrations import _V2_STAGE_INSTRUCTIONS
+    from linguary.domain.illustrations import (
+        ILLUSTRATION_STYLE_INK_WATERCOLOR,
+        ILLUSTRATION_STYLE_MONOCHROME_INK,
+    )
+
+    assert monochrome_fact_description("emerald-green cloak") == "cloak"
+    assert monochrome_fact_description("dark-green wool cloak") == "dark wool cloak"
+    assert monochrome_fact_description("bright-green, well-worn coat") == "bright, well-worn coat"
+    assert monochrome_fact_description("Red checked coat") == "checked coat"
+
+    extract_instr = _V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.EXTRACT]
+    assert "реальные цвета" in extract_instr
+    assert "под одеждой или волосами" in extract_instr
+    assert "метафорических" in extract_instr
+    design_instr = _V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.DESIGN]
+    assert "monochrome_ink" in design_instr and "ink_watercolor" in design_instr
+    prompt_instr = _V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.PROMPT]
+    assert "setting_en" in prompt_instr
+    assert "эмоции" in prompt_instr
+    assert "monochrome_ink" in prompt_instr and "ink_watercolor" in prompt_instr
+
+    harness = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=[("sec-0", "Chapter 1", 0, [("b-0", "Alice opened the painted wooden door.")])],
+        registry_items_spec=[],
+        handler=lambda _r, _n: (_ for _ in ()).throw(AssertionError("unused")),
+        book_id="book-style-val",
+    )
+    with harness.uow.transaction() as tx:
+        snap = harness.source.snapshot(tx, harness.book_id)
+    sec0 = harness.document.ordered_sections[0]
+    scene_id = snap.entries[0].scenes[0].id
+    color_app = IllustrationAppearance(
+        entity_id="ent-alice",
+        name_ru="Алиса",
+        name_en="Alice",
+        description_ru="Изумрудно-зелёный плащ",
+        description_en="emerald-green travelling cloak",
+    )
+
+    wc_prompt = compose_monochrome_prompt(
+        "Subject 1 steps through an amber-lit oak doorway.",
+        [color_app],
+        ILLUSTRATION_STYLE_INK_WATERCOLOR,
+        verbatim_appearances=True,
+    )
+    assert INK_WATERCOLOR_DIRECTIVE in wc_prompt
+    assert "emerald-green travelling cloak" in wc_prompt
+    assert "amber-lit" in wc_prompt
+
+    wc_moment = ValidatedMoment(
+        id="m-wc",
+        scene_id=scene_id,
+        title_ru="Дверь",
+        reason_ru="Причина",
+        event_ru="Событие",
+        prompt_en=wc_prompt,
+        insert_after_block_id="b-0",
+        anchors=(SourceAnchor("b-0", 0, 5, "Alice"),),
+        character_descriptions=(color_app,),
+    )
+    validate_moment(
+        wc_moment,
+        snapshot=snap,
+        section=sec0,
+        scene_start_block_id="b-0",
+        scene_end_block_id="b-0",
+        registry={},
+        event_position_key=format_position_key(0, 0, 0),
+        anchored_appearances=True,
+        style_profile=ILLUSTRATION_STYLE_INK_WATERCOLOR,
+    )
+
+    # Same color-bearing prompt MUST fail under monochrome_ink (wrong directive and color words).
+    with pytest.raises(IllustrationValidationError):
+        validate_moment(
+            wc_moment,
+            snapshot=snap,
+            section=sec0,
+            scene_start_block_id="b-0",
+            scene_end_block_id="b-0",
+            registry={},
+            event_position_key=format_position_key(0, 0, 0),
+            anchored_appearances=True,
+            style_profile=ILLUSTRATION_STYLE_MONOCHROME_INK,
+        )
+
+    mono_with_color = replace(
+        wc_moment,
+        prompt_en=(
+            "Subject 1 wears an emerald cloak. "
+            "Visual details: Subject 1: emerald-green travelling cloak. "
+            f"Style: {MONOCHROME_INK_DIRECTIVE}."
+        ),
+    )
+    with pytest.raises(IllustrationValidationError):
+        validate_moment(
+            mono_with_color,
+            snapshot=snap,
+            section=sec0,
+            scene_start_block_id="b-0",
+            scene_end_block_id="b-0",
+            registry={},
+            event_position_key=format_position_key(0, 0, 0),
+            anchored_appearances=True,
+            style_profile=ILLUSTRATION_STYLE_MONOCHROME_INK,
+        )
+
+
+async def test_transient_state_change_on_face_surface_accessory_is_scene_scoped(
+    tmp_path: Path,
+) -> None:
+    sections = [
+        ("sec-0", "Chapter 1", 0, [("b-0", "Alice entered weeping with mud on her hands and a lantern.")]),
+        ("sec-1", "Chapter 2", 1, [("b-1", "Alice entered the quiet library the next morning.")]),
+    ]
+    harness = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=sections,
+        registry_items_spec=[
+            *_anchored_character_items(_entity_item("ent-alice", "Alice"), sections),
+            _anchored_fact_item(
+                _fact_item(
+                    "f-perm-face", "ent-alice", section_order=0, char_start=1,
+                    temporal_scope="permanent", desc_ru="Высокие скулы", desc_en="Sharp high cheekbones",
+                ),
+                "face",
+            ),
+            _anchored_fact_item(
+                _fact_item(
+                    "f-sc-face", "ent-alice", section_order=0, char_start=2,
+                    temporal_scope="state_change", desc_ru="Заплаканное лицо", desc_en="Tear-streaked flushed cheeks",
+                ),
+                "face",
+            ),
+            _anchored_fact_item(
+                _fact_item(
+                    "f-sc-surface", "ent-alice", section_order=0, char_start=3,
+                    temporal_scope="state_change", desc_ru="Руки в грязи", desc_en="Mud-splattered hands",
+                ),
+                "surface",
+            ),
+            _anchored_fact_item(
+                _fact_item(
+                    "f-sc-accessory", "ent-alice", section_order=0, char_start=4,
+                    temporal_scope="state_change", desc_ru="Фонарь в руке", desc_en="Carrying a brass lantern",
+                ),
+                "accessory",
+            ),
+            _anchored_fact_item(
+                _fact_item(
+                    "f-sc-mark", "ent-alice", section_order=0, char_start=5,
+                    temporal_scope="state_change", desc_ru="Свежий шрам на виске", desc_en="Fresh scar on temple",
+                ),
+                "mark",
+            ),
+        ],
+        handler=_fact_test_handler("Alice entered"),
+        book_id="book-transient-sc",
+    )
+    await _drain_chapter_tasks(harness)
+
+    ch1 = _fact_test_moment(harness, "sec-0")
+    ch1_fids = set(ch1["character_descriptions"][0]["fact_ids"])
+    assert {"f-sc-face", "f-sc-surface", "f-sc-accessory", "f-sc-mark"} <= ch1_fids
+    assert "Tear-streaked flushed cheeks" in ch1["prompt_en"]
+    assert "Mud-splattered hands" in ch1["prompt_en"]
+    assert "Carrying a brass lantern" in ch1["prompt_en"]
+    assert "Fresh scar on temple" in ch1["prompt_en"]
+
+    # In Chapter 2, transient state_change on face/surface/accessory must NOT leak across scenes,
+    # while permanent face and durable state_change on mark persist.
+    ch2 = _fact_test_moment(harness, "sec-1")
+    ch2_fids = set(ch2["character_descriptions"][0]["fact_ids"])
+    assert "f-sc-face" not in ch2_fids
+    assert "f-sc-surface" not in ch2_fids
+    assert "f-sc-accessory" not in ch2_fids
+    assert "f-perm-face" in ch2_fids
+    assert "f-sc-mark" in ch2_fids
+    assert "Tear-streaked" not in ch2["prompt_en"]
+    assert "Mud-splattered" not in ch2["prompt_en"]
+    assert "brass lantern" not in ch2["prompt_en"]
+    assert "Sharp high cheekbones" in ch2["prompt_en"]
+    assert "Fresh scar on temple" in ch2["prompt_en"]
+
+
+async def test_monochrome_preserves_design_rewritten_color_only_fact_and_clear_operation(
+    tmp_path: Path,
+) -> None:
+    sections = [
+        ("sec-0", "Chapter 1", 0, [("b-0", "Alice entered the courtyard without her cloak.")]),
+    ]
+    alice_ent, alice_base_card = _anchored_character_items(
+        _entity_item("ent-alice", "Alice"), sections
+    )
+    card_payload = {
+        **alice_base_card.raw_payload(),
+        "visual_anchor_en": "Plain silhouette, rich dark hair, wool cloak.",
+        "parts": [
+            {
+                "slots": ["silhouette"],
+                "description_en": "Plain silhouette",
+                "origin": "design_assumption",
+                "fact_ids": [],
+                "assumption_ru": "Нейтральный силуэт",
+            },
+            {
+                "slots": ["hair"],
+                "description_en": "rich dark hair",
+                "origin": "source_fact",
+                "fact_ids": ["f-color-only"],
+                "assumption_ru": None,
+            },
+            {
+                "slots": ["upper"],
+                "description_en": "Heavy travelling cloak",
+                "origin": "design_assumption",
+                "fact_ids": [],
+                "assumption_ru": "Плащ по умолчанию",
+            },
+        ],
+    }
+    alice_card = replace(
+        alice_base_card,
+        payload=card_payload,
+        payload_sha256=canonical_sha(card_payload),
+    )
+
+    harness = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=sections,
+        registry_items_spec=[
+            alice_ent,
+            alice_card,
+            _anchored_fact_item(
+                _fact_item(
+                    "f-color-only", "ent-alice", section_order=0, char_start=1,
+                    temporal_scope="permanent", desc_ru="Алый", desc_en="crimson-red",
+                ),
+                "hair",
+            ),
+            _anchored_fact_item(
+                _fact_item(
+                    "f-clear-upper", "ent-alice", section_order=0, char_start=2,
+                    temporal_scope="episodic", desc_ru="Без плаща", desc_en="crimson",
+                ),
+                "upper",
+                operation="clear",
+            ),
+        ],
+        handler=_fact_test_handler("Alice entered"),
+        book_id="book-color-only-rewrite",
+    )
+    await _drain_chapter_tasks(harness)
+
+    moment = _fact_test_moment(harness, "sec-0")
+    char = moment["character_descriptions"][0]
+    assert "f-color-only" in char["fact_ids"]
+    assert "rich dark hair" in moment["prompt_en"]
+    # `operation="clear"` on `upper` must NOT be dropped even when color stripping empties its text,
+    # so the default `Heavy travelling cloak` design assumption is suppressed!
+    assert "Heavy travelling cloak" not in moment["prompt_en"]
