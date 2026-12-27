@@ -116,6 +116,9 @@ class DocumentRepository(Protocol):
         Before import completes, the document exists but may have no sections.
         """
 
+    def get_block_texts(self, book_id: str, block_ids: Sequence[str]) -> dict[str, str]:
+        """Return `{block_id: text}` for the requested block IDs of the book."""
+
     def stored_resource_paths(self, book_id: str) -> Mapping[str, str]:
         """Paths to stored book resources by their original paths."""
 

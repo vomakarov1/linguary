@@ -9,9 +9,10 @@ import re
 from typing import Any
 from urllib.parse import quote, urlencode
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from linguary.application.illustration_view import (
+    IllustrationAppearancePart,
     IllustrationRegistryView,
     IllustrationView,
 )
@@ -497,6 +498,53 @@ class IllustrationAnchorResponse(BaseModel):
     quote: str
 
 
+class IllustrationVisualPartSourceResponse(BaseModel):
+    fact_id: str
+    block_id: str | None = None
+    start: int | None = None
+    end: int | None = None
+    quote: str | None = None
+    position_key: str | None = None
+    source_url: str | None = None
+
+
+class IllustrationVisualPartResponse(BaseModel):
+    slots: list[str]
+    description_en: str
+    origin: str
+    fact_ids: list[str] = Field(default_factory=list)
+    assumption_ru: str | None = None
+    sources: list[IllustrationVisualPartSourceResponse] = Field(default_factory=list)
+
+
+def _visual_parts_response(
+    book_id: str,
+    parts: Sequence[IllustrationAppearancePart],
+) -> list[IllustrationVisualPartResponse]:
+    return [
+        IllustrationVisualPartResponse(
+            slots=list(part.slots),
+            description_en=part.description_en,
+            origin=part.origin,
+            fact_ids=list(part.fact_ids),
+            assumption_ru=part.assumption_ru,
+            sources=[
+                IllustrationVisualPartSourceResponse(
+                    fact_id=src.fact_id,
+                    block_id=src.block_id,
+                    start=src.start,
+                    end=src.end,
+                    quote=src.quote,
+                    position_key=src.position_key,
+                    source_url=_format_source_url(book_id, src.source_block_id),
+                )
+                for src in part.sources
+            ],
+        )
+        for part in parts
+    ]
+
+
 class IllustrationAppearanceResponse(BaseModel):
     entity_id: str
     name_ru: str
@@ -504,6 +552,10 @@ class IllustrationAppearanceResponse(BaseModel):
     description_en: str
     fact_ids: list[str]
     assumptions_ru: list[str]
+    form_key: str | None = None
+    form_label: str | None = None
+    visual_anchor_en: str | None = None
+    parts: list[IllustrationVisualPartResponse] = Field(default_factory=list)
 
 
 class IllustrationMomentResponse(BaseModel):
@@ -613,6 +665,10 @@ class IllustrationViewResponse(BaseModel):
                                 description_en=c.description_en,
                                 fact_ids=list(c.fact_ids),
                                 assumptions_ru=list(c.assumptions_ru),
+                                form_key=c.form_key,
+                                form_label=c.form_label,
+                                visual_anchor_en=c.visual_anchor_en,
+                                parts=_visual_parts_response(view.book_id, c.parts),
                             )
                             for c in m.character_descriptions
                         ],
@@ -624,6 +680,10 @@ class IllustrationViewResponse(BaseModel):
                                 description_en=loc.description_en,
                                 fact_ids=list(loc.fact_ids),
                                 assumptions_ru=list(loc.assumptions_ru),
+                                form_key=loc.form_key,
+                                form_label=loc.form_label,
+                                visual_anchor_en=loc.visual_anchor_en,
+                                parts=_visual_parts_response(view.book_id, loc.parts),
                             )
                             for loc in m.location_descriptions
                         ],
@@ -731,6 +791,10 @@ class IllustrationRegistryItemResponse(BaseModel):
     position_key: str
     summary_ru: str
     details: dict[str, Any]
+    form_key: str | None = None
+    form_label: str | None = None
+    visual_anchor_en: str | None = None
+    parts: list[IllustrationVisualPartResponse] = Field(default_factory=list)
 
 
 class IllustrationRegistryResponse(BaseModel):
@@ -756,6 +820,10 @@ class IllustrationRegistryResponse(BaseModel):
                     position_key=item.position_key,
                     summary_ru=item.summary_ru,
                     details=dict(item.details),
+                    form_key=item.form_key,
+                    form_label=item.form_label,
+                    visual_anchor_en=item.visual_anchor_en,
+                    parts=_visual_parts_response(view.book_id, item.parts),
                 )
                 for item in view.items
             ],
@@ -775,6 +843,8 @@ __all__ = [
     "IllustrationRegistryResponse",
     "IllustrationReturnParams",
     "IllustrationViewResponse",
+    "IllustrationVisualPartResponse",
+    "IllustrationVisualPartSourceResponse",
     "ParsedCommandInput",
     "ParsedSettingsInput",
     "parse_api01_query",

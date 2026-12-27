@@ -155,6 +155,33 @@ class SqlAlchemyDocumentRepository:
         ).all()
         return mapping.to_document(book, sections, blocks, resources)
 
+    def get_block_texts(
+        self,
+        book_id: str,
+        block_ids: Sequence[str],
+    ) -> dict[str, str]:
+        """Return `{block_id: text}` for the requested block IDs of the book."""
+        unique_ids = list(dict.fromkeys(str(bid) for bid in block_ids if bid))
+        if not unique_ids:
+            return {}
+        result: dict[str, str] = {}
+        chunk_size = 500
+        for i in range(0, len(unique_ids), chunk_size):
+            chunk = unique_ids[i : i + chunk_size]
+            # Filter `book_id` in Python so unanalyzed SQLite always seeks the `id` PK
+            # rather than scanning all blocks of the book via `ix_document_blocks_book_id_section_id`.
+            rows = self._session.execute(
+                select(
+                    DocumentBlockRow.id,
+                    DocumentBlockRow.book_id,
+                    DocumentBlockRow.text,
+                ).where(DocumentBlockRow.id.in_(chunk))
+            ).all()
+            for bid, row_book_id, text in rows:
+                if row_book_id == book_id:
+                    result[str(bid)] = str(text)
+        return result
+
     def stored_resource_paths(self, book_id: str) -> Mapping[str, str]:
         """Map of stored book resource paths by their source paths."""
         rows = self._session.execute(

@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from linguary.application.context_builder import textual_blocks
+from linguary.application.illustration_validation import (
+    IllustrationAppearance,
+    IllustrationAppearancePart,
+    IllustrationVisualPartSource,
+)
 from linguary.application.ports.persistence import UnitOfWork
 from linguary.domain import (
     CanonicalDocument,
@@ -16,6 +21,7 @@ from linguary.domain import (
     TaskStatus,
     TaskType,
 )
+from linguary.domain.illustration_appearance import format_form_label
 from linguary.domain.illustrations import (
     DEFAULT_ILLUSTRATION_POLICY,
     ILLUSTRATION_POLICY_VERSION,
@@ -144,6 +150,10 @@ class IllustrationAppearanceView:
     description_en: str
     fact_ids: tuple[str, ...]
     assumptions_ru: tuple[str, ...]
+    form_key: str | None = None
+    form_label: str | None = None
+    visual_anchor_en: str | None = None
+    parts: tuple[IllustrationAppearancePart, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,6 +239,10 @@ class IllustrationRegistryItemView:
     position_key: str
     summary_ru: str
     details: Mapping[str, Any]
+    form_key: str | None = None
+    form_label: str | None = None
+    visual_anchor_en: str | None = None
+    parts: tuple[IllustrationAppearancePart, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -545,6 +559,76 @@ def _moment_source_block_id(
     return anchors[0].block_id
 
 
+def _attach_source_block(
+    src: IllustrationVisualPartSource,
+    blocks_by_id: Mapping[str, str],
+) -> IllustrationVisualPartSource:
+    if not src.block_id:
+        return replace(src, source_block_id=None)
+    text = blocks_by_id.get(src.block_id)
+    if text is None:
+        return replace(src, source_block_id=None)
+    if src.start is not None and src.end is not None and src.quote is not None:
+        if src.start < 0 or src.end < src.start or text[src.start : src.end] != src.quote:
+            return replace(src, source_block_id=None)
+    return replace(src, source_block_id=src.block_id)
+
+
+def _decode_visual_parts(
+    raw_parts: Any,
+    blocks_by_id: Mapping[str, str],
+    *,
+    facts_by_id: Mapping[str, Mapping[str, Any]] | None = None,
+) -> tuple[IllustrationAppearancePart, ...]:
+    if not isinstance(raw_parts, (list, tuple)):
+        return ()
+    parts: list[IllustrationAppearancePart] = []
+    for raw in raw_parts:
+        if not isinstance(raw, Mapping):
+            continue
+        parsed = IllustrationAppearancePart.from_dict(raw)
+        if parsed.sources:
+            raw_sources = parsed.sources
+        elif facts_by_id is not None and parsed.fact_ids:
+            raw_sources = tuple(
+                IllustrationVisualPartSource.from_dict({**fact, "fact_id": fid})
+                if (fact := facts_by_id.get(fid)) is not None
+                else IllustrationVisualPartSource(fact_id=fid)
+                for fid in parsed.fact_ids
+            )
+        else:
+            raw_sources = ()
+        sources = tuple(_attach_source_block(src, blocks_by_id) for src in raw_sources)
+        parts.append(replace(parsed, sources=sources))
+    return tuple(parts)
+
+
+def _decode_appearance(
+    raw: Mapping[str, Any],
+    blocks_by_id: Mapping[str, str],
+) -> IllustrationAppearanceView:
+    parsed = IllustrationAppearance.from_dict(raw)
+    parts = tuple(
+        replace(
+            part,
+            sources=tuple(_attach_source_block(src, blocks_by_id) for src in part.sources),
+        )
+        for part in parsed.parts
+    )
+    return IllustrationAppearanceView(
+        entity_id=parsed.entity_id,
+        name_ru=parsed.name_ru,
+        description_ru=parsed.description_ru,
+        description_en=parsed.description_en,
+        fact_ids=parsed.fact_ids,
+        assumptions_ru=parsed.assumptions_ru,
+        form_key=parsed.form_key,
+        form_label=parsed.form_label,
+        visual_anchor_en=parsed.visual_anchor_en,
+        parts=parts,
+    )
+
+
 def _decode_moments(
     payload: Mapping[str, Any] | None,
     blocks_by_id: Mapping[str, str],
@@ -571,26 +655,12 @@ def _decode_moments(
             if isinstance(a, Mapping)
         )
         chars = tuple(
-            IllustrationAppearanceView(
-                entity_id=str(c["entity_id"]),
-                name_ru=str(c["name_ru"]),
-                description_ru=str(c["description_ru"]),
-                description_en=str(c["description_en"]),
-                fact_ids=tuple(str(fid) for fid in (c.get("fact_ids") or ())),
-                assumptions_ru=tuple(str(x) for x in (c.get("assumptions_ru") or ())),
-            )
+            _decode_appearance(c, blocks_by_id)
             for c in (item.get("character_descriptions") or ())
             if isinstance(c, Mapping)
         )
         locs = tuple(
-            IllustrationAppearanceView(
-                entity_id=str(loc["entity_id"]),
-                name_ru=str(loc["name_ru"]),
-                description_ru=str(loc["description_ru"]),
-                description_en=str(loc["description_en"]),
-                fact_ids=tuple(str(fid) for fid in (loc.get("fact_ids") or ())),
-                assumptions_ru=tuple(str(x) for x in (loc.get("assumptions_ru") or ())),
-            )
+            _decode_appearance(loc, blocks_by_id)
             for loc in (item.get("location_descriptions") or ())
             if isinstance(loc, Mapping)
         )
@@ -662,6 +732,125 @@ def _registry_summary_ru(item: RegistryItem) -> str:
             verdict_ru = _ALIAS_VERDICT_LABELS_RU.get(verdict, verdict)
             return f"Решение об алиасе: {verdict_ru}"
     return item.item_key
+
+
+def _entity_display_name(payload: Mapping[str, Any]) -> str | None:
+    for key in ("glossary_translation_ru", "canonical_name", "name_ru", "name"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _entity_form_class_by_key(payload: Mapping[str, Any]) -> dict[str, str]:
+    raw_forms = payload.get("forms")
+    if not isinstance(raw_forms, (list, tuple)):
+        return {}
+    result: dict[str, str] = {}
+    for form in raw_forms:
+        if not isinstance(form, Mapping):
+            continue
+        fk = form.get("form_key")
+        fc = form.get("form_class_en")
+        if isinstance(fk, str) and fk.strip() and isinstance(fc, str) and fc.strip():
+            result.setdefault(fk.strip(), fc.strip())
+    return result
+
+
+def _design_v2_summary_ru(
+    item: RegistryItem,
+    entity_name: str | None,
+    form_key: str | None,
+    form_label: str | None = None,
+) -> str:
+    label = (
+        form_label
+        or format_form_label(
+            str(item.payload.get("family") or ""),
+            str(item.payload.get("form_class_en") or ""),
+            str(item.payload.get("age_band") or ""),
+        )
+        or form_key
+    )
+    if entity_name and label:
+        return f"{entity_name} — {label}"
+    if entity_name:
+        return entity_name
+    if label:
+        return f"Облик: {label}"
+    return item.item_key
+
+
+def _load_registry_lookup(
+    tx: UnitOfWork,
+    generation_id: str,
+    *,
+    kind: IllustrationRegistryKind,
+    needed_keys: set[str],
+    existing_rows: tuple[RegistryItem, ...],
+    key_fn: Callable[[RegistryItem], str],
+    lookup_by: Literal["item_key", "entity_id"] = "item_key",
+    entity_id: str | None = None,
+) -> dict[str, Mapping[str, Any]]:
+    found: dict[str, Mapping[str, Any]] = {
+        key_fn(row): row.payload
+        for row in existing_rows
+        if row.kind is kind and key_fn(row) in needed_keys
+    }
+    missing = needed_keys - found.keys()
+    if not missing:
+        return found
+    batch_fn = getattr(tx.illustrations, "list_registry_items_by_keys", None)
+    if callable(batch_fn):
+        if lookup_by == "entity_id":
+            fetched = batch_fn(
+                generation_id,
+                kind=kind,
+                entity_ids=tuple(missing),
+                entity_id=entity_id,
+            )
+        else:
+            fetched = batch_fn(
+                generation_id,
+                kind=kind,
+                item_keys=tuple(missing),
+                entity_id=entity_id,
+            )
+        for row in fetched:
+            k = key_fn(row)
+            if k in missing:
+                found[k] = row.payload
+        return found
+    scan_offset = 0
+    while True:
+        page, scan_total = tx.illustrations.query_registry_items(
+            generation_id,
+            entity_id=entity_id,
+            kind=kind,
+            offset=scan_offset,
+            limit=200,
+        )
+        for row in page:
+            k = key_fn(row)
+            if k in needed_keys:
+                found[k] = row.payload
+        scan_offset += len(page)
+        if not page or scan_offset >= scan_total or needed_keys <= found.keys():
+            break
+    return found
+
+
+def _load_block_texts(
+    tx: UnitOfWork,
+    book_id: str,
+    block_ids: set[str],
+) -> dict[str, str]:
+    if not block_ids:
+        return {}
+    targeted = getattr(tx.documents, "get_block_texts", None)
+    if callable(targeted):
+        return dict(targeted(book_id, tuple(block_ids)))
+    return _block_map(tx.documents.get(book_id))
 
 
 def build_illustration_view(
@@ -1198,17 +1387,115 @@ def build_illustration_registry_view(
                 offset=offset,
                 limit=limit,
             )
-        items = tuple(
-            IllustrationRegistryItemView(
-                kind=row.kind.value,
-                item_key=row.item_key,
-                entity_id=row.entity_id,
-                position_key=row.position_key,
-                summary_ru=_registry_summary_ru(row),
-                details=_sanitize_details(row.payload),
-            )
+        v2_design_rows = tuple(
+            row
             for row in rows
+            if row.kind is IllustrationRegistryKind.DESIGN and row.payload.get("schema_version") == 2
         )
+        blocks_by_id: dict[str, str] = {}
+        facts_by_id: dict[str, Mapping[str, Any]] = {}
+        entity_names_by_id: dict[str, str] = {}
+        entity_form_classes: dict[tuple[str, str], str] = {}
+        if v2_design_rows:
+            needed_entity_ids = {row.entity_id for row in v2_design_rows}
+            needed_fact_ids: set[str] = set()
+            needed_block_ids: set[str] = set()
+            for row in v2_design_rows:
+                raw_parts = row.payload.get("parts")
+                if not isinstance(raw_parts, (list, tuple)):
+                    continue
+                for part in raw_parts:
+                    if not isinstance(part, Mapping):
+                        continue
+                    raw_fids = part.get("fact_ids")
+                    if isinstance(raw_fids, (list, tuple)):
+                        for fid in raw_fids:
+                            if fid is not None:
+                                needed_fact_ids.add(str(fid))
+                    raw_sources = part.get("sources")
+                    if isinstance(raw_sources, (list, tuple)):
+                        for src in raw_sources:
+                            if isinstance(src, Mapping):
+                                raw_bid = src.get("block_id")
+                                if raw_bid is not None and str(raw_bid).strip():
+                                    needed_block_ids.add(str(raw_bid).strip())
+            entity_payloads = _load_registry_lookup(
+                tx,
+                target_generation.id,
+                kind=IllustrationRegistryKind.ENTITY,
+                needed_keys=needed_entity_ids,
+                existing_rows=rows,
+                key_fn=lambda r: r.entity_id,
+                lookup_by="entity_id",
+                entity_id=entity_id,
+            )
+            for eid, ent_payload in entity_payloads.items():
+                if (name := _entity_display_name(ent_payload)) is not None:
+                    entity_names_by_id[eid] = name
+                for fk, fc in _entity_form_class_by_key(ent_payload).items():
+                    entity_form_classes[(eid, fk)] = fc
+            if needed_fact_ids:
+                facts_by_id = _load_registry_lookup(
+                    tx,
+                    target_generation.id,
+                    kind=IllustrationRegistryKind.FACT,
+                    needed_keys=needed_fact_ids,
+                    existing_rows=rows,
+                    key_fn=lambda r: r.item_key,
+                    lookup_by="item_key",
+                    entity_id=entity_id,
+                )
+                for fact_payload in facts_by_id.values():
+                    raw_bid = fact_payload.get("block_id")
+                    if raw_bid is not None and str(raw_bid).strip():
+                        needed_block_ids.add(str(raw_bid).strip())
+            if needed_block_ids:
+                blocks_by_id = _load_block_texts(tx, book_id, needed_block_ids)
+
+        items_list: list[IllustrationRegistryItemView] = []
+        for row in rows:
+            if row.kind is IllustrationRegistryKind.DESIGN and row.payload.get("schema_version") == 2:
+                raw_form = row.payload.get("form_key")
+                form_key = str(raw_form).strip() or None if raw_form is not None else None
+                form_class_en = str(row.payload.get("form_class_en") or "").strip() or (
+                    entity_form_classes.get((row.entity_id, form_key)) if form_key else None
+                )
+                form_label = format_form_label(
+                    str(row.payload.get("family") or ""),
+                    form_class_en,
+                    str(row.payload.get("age_band") or ""),
+                )
+                raw_anchor = row.payload.get("visual_anchor_en")
+                visual_anchor_en = (
+                    str(raw_anchor).strip() or None if raw_anchor is not None else None
+                )
+                parts = _decode_visual_parts(
+                    row.payload.get("parts"), blocks_by_id, facts_by_id=facts_by_id
+                )
+                summary_ru = _design_v2_summary_ru(
+                    row, entity_names_by_id.get(row.entity_id), form_key, form_label
+                )
+            else:
+                form_key = None
+                form_label = None
+                visual_anchor_en = None
+                parts = ()
+                summary_ru = _registry_summary_ru(row)
+            items_list.append(
+                IllustrationRegistryItemView(
+                    kind=row.kind.value,
+                    item_key=row.item_key,
+                    entity_id=row.entity_id,
+                    position_key=row.position_key,
+                    summary_ru=summary_ru,
+                    details=_sanitize_details(row.payload),
+                    form_key=form_key,
+                    form_label=form_label,
+                    visual_anchor_en=visual_anchor_en,
+                    parts=parts,
+                )
+            )
+        items = tuple(items_list)
         return IllustrationRegistryView(
             book_id=book_id,
             generation_id=target_generation.id,
@@ -1220,6 +1507,7 @@ def build_illustration_registry_view(
 
 __all__ = [
     "IllustrationAnchorView",
+    "IllustrationAppearancePart",
     "IllustrationAppearanceView",
     "IllustrationChapterHeaderView",
     "IllustrationCostBucketView",
@@ -1235,6 +1523,7 @@ __all__ = [
     "IllustrationSettingsView",
     "IllustrationSourceProgressView",
     "IllustrationView",
+    "IllustrationVisualPartSource",
     "build_illustration_registry_view",
     "build_illustration_view",
 ]

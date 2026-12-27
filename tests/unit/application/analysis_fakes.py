@@ -307,6 +307,18 @@ class FakeDocumentRepository:
     def get(self, book_id: str) -> CanonicalDocument | None:
         return self.documents.get(book_id)
 
+    def get_block_texts(self, book_id: str, block_ids: Sequence[str]) -> dict[str, str]:
+        doc = self.documents.get(book_id)
+        if doc is None:
+            return {}
+        wanted = set(block_ids)
+        return {
+            block.id: block.text
+            for sec in doc.ordered_sections
+            for block in sec.ordered_blocks
+            if block.id in wanted
+        }
+
     def stored_resource_paths(self, book_id: str) -> Mapping[str, str]:
         return {}
 

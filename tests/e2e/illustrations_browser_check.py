@@ -51,6 +51,33 @@ class _LocalStagedFakeLLM:
 
 
 @contextmanager
+def _run_uvicorn(app: Any) -> Iterator[str]:
+    """Run FastAPI app in a background uvicorn thread on an ephemeral local port."""
+    web_app = create_app(application=app, run_background_worker=False)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(16)
+    port = sock.getsockname()[1]
+
+    config = uvicorn.Config(web_app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=lambda: asyncio.run(server.serve(sockets=[sock])), daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10.0
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+        sock.close()
+        asyncio.run(app.aclose())
+
+
+@contextmanager
 def _live_illustrations_server(
     tmp_path: Path,
     *,
@@ -164,33 +191,8 @@ def _live_illustrations_server(
                 summary={"moment_count": len(moments)},
             )
 
-    web_app = create_app(application=app, run_background_worker=False)
-
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind(("127.0.0.1", 0))
-    sock.listen(16)
-    port = sock.getsockname()[1]
-
-    config = uvicorn.Config(web_app, host="127.0.0.1", port=port, log_level="warning")
-    server = uvicorn.Server(config)
-
-    def _run_server() -> None:
-        asyncio.run(server.serve(sockets=[sock]))
-
-    thread = threading.Thread(target=_run_server, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 10.0
-    while not server.started and time.monotonic() < deadline:
-        time.sleep(0.05)
-
-    try:
-        yield f"http://127.0.0.1:{port}", sec_id
-    finally:
-        server.should_exit = True
-        thread.join(timeout=5.0)
-        sock.close()
-        asyncio.run(app.aclose())
+    with _run_uvicorn(app) as base_url:
+        yield base_url, sec_id
 
 
 def _sample_moments(book_id: str) -> list[dict[str, Any]]:
@@ -368,4 +370,435 @@ def test_illustrations_long_prompt_small_viewport_no_overflow(tmp_path: Path) ->
                 )
                 assert overflow <= 0, f"Horizontal overflow detected at {width}px: {overflow}px"
                 context.close()
+            browser.close()
+
+
+def test_v2_character_cards_xss_escaping_and_forms_distinction_in_browser(tmp_path: Path) -> None:
+    from tests.integration.illustration_card_fixtures import seed_v2_mcgonagall_fixture
+
+    book_id = "book-v2-e2e-ui"
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    epub_path = tmp_path / f"{book_id}.epub"
+    epub_path.write_bytes(b"PK\x03\x04browser-v2-epub")
+    src_sha = hashlib.sha256(epub_path.read_bytes()).hexdigest()
+
+    app = build_application(
+        settings=AppSettings(
+            storage=StorageSettings(data_root=str(tmp_path / "data")),
+            llm=LLMSettings(api_key="browser-key", model="gpt-5-mini", staged_analysis=True),
+        ),
+        llm_client=_LocalStagedFakeLLM(),
+        content_plan_profile="content-plan-v3",
+    )
+    sec_id = f"{book_id}-sec-0"
+    blk_id = f"{book_id}:b0"
+    quote = 'Alice <script>window.__xss=1</script> "gate"'
+    doc = CanonicalDocument(
+        id=book_id,
+        metadata=BookMetadata(title="Browser V2 Cards"),
+        source_language="en",
+        target_language="ru",
+        sections=(
+            DocumentSection(
+                id=sec_id,
+                document_id=book_id,
+                title="Chapter 1: Forms",
+                order=0,
+                source_resource_path="Text/ch1.xhtml",
+                blocks=(
+                    DocumentBlock(
+                        id=blk_id,
+                        section_id=sec_id,
+                        type=BlockType.PARAGRAPH,
+                        order=0,
+                        text=f"{quote} beneath the lantern.",
+                        source_reference=SourceReference("Text/ch1.xhtml", "p[0]"),
+                        support_status=SupportStatus.SUPPORTED,
+                    ),
+                ),
+            ),
+        ),
+    )
+    book = BookRecord(
+        id=book_id,
+        metadata=doc.metadata,
+        source_language="en",
+        target_language="ru",
+        status=BookStatus.COMPLETED,
+        source_epub_path=str(epub_path),
+        created_at=datetime(2026, 12, 27, tzinfo=UTC),
+    )
+    with app.unit_of_work.transaction() as tx:
+        tx.books.add(book)
+        tx.documents.save(doc)
+        app.book_conditions.create(tx, book, app.runtime_settings.revision)
+
+    rev = app.illustrations.save_settings(
+        book_id,
+        expected_revision=0,
+        settings=IllustrationSettings(
+            enabled=True, max_per_chapter=2, model_reference="gpt-5-mini", model_prompts="gpt-5-mini"
+        ),
+    )
+    with app.unit_of_work.transaction() as tx:
+        gen, _ = tx.illustrations.create_or_get_generation(
+            book_id,
+            settings_id=rev.id,
+            request_key="req-v2-ui",
+            source_sha256=src_sha,
+            source_authority={},
+            requested_sections=(sec_id,),
+        )
+        bundle = seed_v2_mcgonagall_fixture(
+            tx,
+            generation_id=gen.id,
+            section_id=sec_id,
+            section_title="Chapter 1: Forms",
+            block_id=blk_id,
+            quote=quote,
+            canonical_name='McGonagall <img src=x onerror="window.__xss=2">',
+            glossary_translation_ru=None,
+            moment_form="human",
+            moment_title_ru="Сцена у фонаря",
+        )
+        tx.illustrations.update_generation_state(book_id, gen.id, state=IllustrationGenerationState.READY)
+
+    with _run_uvicorn(app) as base_url:
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            for width in (360, 820):
+                ctx = browser.new_context(viewport={"width": width, "height": 900})
+                page = ctx.new_page()
+                page.goto(f"{base_url}/books/{book_id}/illustrations?section_id={sec_id}&registry_kind=design")
+                content = page.content()
+                assert page.evaluate("() => window.__xss") is None
+                assert "<script>window.__xss=1</script>" not in content
+                assert "&lt;script&gt;window.__xss=1&lt;/script&gt;" in content
+                assert '<img src=x onerror="window.__xss=2">' not in content
+                human_badges = page.locator(f'[data-form-key="{bundle.human_form_key}"]')
+                cat_badges = page.locator(f'[data-form-key="{bundle.cat_form_key}"]')
+                assert human_badges.count() == 2  # registry + chapter moment
+                assert cat_badges.count() == 1
+                assert bundle.human_form_label in human_badges.first.inner_text()
+                assert bundle.cat_form_label in cat_badges.first.inner_text()
+                assert "Факт из текста" in page.locator('[data-part-origin="source_fact"]').first.inner_text()
+                assert (
+                    "Художественное допущение"
+                    in page.locator('[data-part-origin="design_assumption"]').first.inner_text()
+                )
+                provenance_links = page.locator('[data-visual-parts] a', has_text="К тексту")
+                assert provenance_links.count() == 3  # 2 registry cards + 1 moment
+                for idx in range(provenance_links.count()):
+                    href = provenance_links.nth(idx).get_attribute("href")
+                    assert href is not None and href.startswith(f"/books/{book_id}/result#")
+                overflow = page.evaluate(
+                    "() => document.documentElement.scrollWidth - document.documentElement.clientWidth"
+                )
+                assert overflow <= 0, f"Horizontal overflow at {width}px: {overflow}px"
+                ctx.close()
+            browser.close()
+
+
+def test_legacy_history_read_settings_policy_and_force_new_generation_in_browser(
+    tmp_path: Path,
+) -> None:
+    from linguary.application.analysis_pass_cache import encode_pass
+    from linguary.application.context_builder import ContextBuilder
+    from linguary.application.illustration_source import _pass_model_dependencies
+    from linguary.application.llm_dto import NarrativeAnalysisResponse, QuotedSceneResponse
+    from linguary.application.token_budget import narrative_max_fragment_blocks_for
+    from linguary.domain import AnalysisPassKind, AnalysisPassResult
+    from linguary.domain.content_plan import canonical_sha
+    from linguary.domain.illustrations import (
+        ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
+        LEGACY_ILLUSTRATION_POLICY_VERSION,
+        IllustrationPolicy,
+        IllustrationReasonCode,
+    )
+    from linguary.domain.name_translation import NameTranslationPolicy, NameTranslationStrategy
+
+    book_id = "book-leg-ui"
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    epub_path = tmp_path / f"{book_id}.epub"
+    epub_path.write_bytes(b"PK\x03\x04browser-legacy-epub")
+    src_sha = hashlib.sha256(epub_path.read_bytes()).hexdigest()
+
+    app = build_application(
+        settings=AppSettings(
+            storage=StorageSettings(data_root=str(tmp_path / "data")),
+            llm=LLMSettings(api_key="browser-key", model="gpt-5-mini", staged_analysis=True),
+        ),
+        llm_client=_LocalStagedFakeLLM(),
+        content_plan_profile="content-plan-v3",
+    )
+    sec_id = f"{book_id}-sec-0"
+    blk_id = f"{book_id}:b0"
+    sec = DocumentSection(
+        id=sec_id,
+        document_id=book_id,
+        title="Chapter 1: Legacy",
+        order=0,
+        source_resource_path="Text/ch1.xhtml",
+        blocks=(
+            DocumentBlock(
+                id=blk_id,
+                section_id=sec_id,
+                type=BlockType.PARAGRAPH,
+                order=0,
+                text="Alice stood before the lantern.",
+                source_reference=SourceReference("Text/ch1.xhtml", "p[0]"),
+                support_status=SupportStatus.SUPPORTED,
+            ),
+        ),
+    )
+    doc = CanonicalDocument(
+        id=book_id,
+        metadata=BookMetadata(title="Browser Legacy Upgrade"),
+        source_language="en",
+        target_language="ru",
+        sections=(sec,),
+    )
+    book = BookRecord(
+        id=book_id,
+        metadata=doc.metadata,
+        source_language="en",
+        target_language="ru",
+        status=BookStatus.GLOSSARY_REVIEW,
+        source_epub_path=str(epub_path),
+        created_at=datetime(2026, 12, 27, tzinfo=UTC),
+    )
+    with app.unit_of_work.transaction() as tx:
+        tx.books.add(book)
+        tx.documents.save(doc)
+        cond = app.book_conditions.create(tx, book, app.runtime_settings.revision)
+        narrative = NarrativeAnalysisResponse(
+            translation_instructions="Сохраняй тон.",
+            chapter_summary="Alice stood before the lantern.",
+            scenes=(
+                QuotedSceneResponse(
+                    start_block_id=blk_id,
+                    end_block_id=blk_id,
+                    summary="Алиса у фонаря.",
+                    location="Двор",
+                    participants=("Alice",),
+                ),
+            ),
+        )
+        encoded = encode_pass(narrative)
+        encoded["input_suggestions"] = []
+        encoded["input_context"] = {
+            "schema_version": 1,
+            "sequential_analysis": False,
+            "parallel_batch": False,
+            "seed_active": False,
+            "user_decisions": [],
+            "nonbinding_suggestions": [],
+            "prompts_version": int(cond.payload["versions"]["prompts"]),
+        }
+        ctx_builder = ContextBuilder(
+            content_plan_profile="content-plan-v3",
+            name_translation_policy=NameTranslationPolicy(
+                version=1, strategy=NameTranslationStrategy(app.settings.reading.name_translation_strategy)
+            ),
+            reader_level=app.settings.reading.normalized_level,
+        )
+        input_sha = ctx_builder.narrative_input_sha256(
+            doc,
+            sec,
+            (),
+            (),
+            (),
+            model_dependencies=_pass_model_dependencies(cond.payload),
+            max_fragment_blocks=narrative_max_fragment_blocks_for(cond.payload["llm_parameters"]),
+        )
+        tx.analyses.save_pass(
+            AnalysisPassResult(
+                id=f"pass-{sec_id}",
+                book_id=book_id,
+                section_id=sec_id,
+                pass_kind=AnalysisPassKind.NARRATIVE,
+                scope_key="",
+                input_sha256=input_sha,
+                output_sha256=canonical_sha(encoded),
+                conditions_id=cond.id,
+                attempt_id=None,
+                payload=encoded,
+            )
+        )
+        rev_v1 = tx.illustrations.save_settings(
+            book_id,
+            expected_revision=0,
+            settings=IllustrationSettings(
+                enabled=True,
+                max_per_chapter=2,
+                model_reference="gpt-5-mini",
+                model_prompts="gpt-5-mini",
+                policy=IllustrationPolicy(policy_version=LEGACY_ILLUSTRATION_POLICY_VERSION),
+            ),
+        )
+        old_gen, _ = tx.illustrations.create_or_get_generation(
+            book_id,
+            settings_id=rev_v1.id,
+            request_key="req-leg-ui",
+            source_sha256=src_sha,
+            source_authority={},
+            requested_sections=(sec_id,),
+        )
+        (old_ch,) = tx.illustrations.upsert_scopes(
+            old_gen.id,
+            [
+                IllustrationScopeSpec(
+                    stage=IllustrationScopeStage.CHAPTER,
+                    scope_key=sec_id,
+                    section_id=sec_id,
+                    section_order=0,
+                    section_title="Chapter 1: Legacy",
+                    input_sha256="a" * 64,
+                )
+            ],
+        )
+        tx.illustrations.accept_scope(
+            old_ch.id,
+            attempt_id=None,
+            expected_input_sha256=old_ch.input_sha256,
+            payload={
+                "schema_version": 1,
+                "section_id": sec_id,
+                "generation_id": old_gen.id,
+                "style": "monochrome_ink",
+                "zero_reason_ru": None,
+                "moments": [
+                    {
+                        "id": "m-leg",
+                        "scene_id": "s0",
+                        "title_ru": "Старый кадр",
+                        "reason_ru": "История",
+                        "event_ru": "Алиса у фонаря",
+                        "prompt_en": "Legacy monochrome prompt.",
+                        "insert_after_block_id": blk_id,
+                        "anchors": [{"block_id": blk_id, "start": 0, "end": 11, "quote": "Alice stood"}],
+                        "character_descriptions": [],
+                        "location_descriptions": [],
+                        "assumptions_ru": [],
+                    }
+                ],
+            },
+            output_sha256="b" * 64,
+            summary={"moment_count": 1},
+        )
+        tx.illustrations.update_generation_state(
+            book_id,
+            old_gen.id,
+            state=IllustrationGenerationState.FAILED,
+            reason_code=IllustrationReasonCode.POLICY_VERSION_UNSUPPORTED.value,
+        )
+        # Seed a second legacy book to verify editing & saving settings preserves illustration-v1.
+        save_book_id = "book-leg-save-ui"
+        save_sec_id = f"{save_book_id}-sec-0"
+        save_blk_id = f"{save_book_id}:b0"
+        save_doc = CanonicalDocument(
+            id=save_book_id,
+            metadata=BookMetadata(title="Browser Legacy Settings Save"),
+            source_language="en",
+            target_language="ru",
+            sections=(
+                DocumentSection(
+                    id=save_sec_id,
+                    document_id=save_book_id,
+                    title="Chapter 1: Save",
+                    order=0,
+                    source_resource_path="Text/ch1.xhtml",
+                    blocks=(
+                        DocumentBlock(
+                            id=save_blk_id,
+                            section_id=save_sec_id,
+                            type=BlockType.PARAGRAPH,
+                            order=0,
+                            text="Alice stood before the lantern.",
+                            source_reference=SourceReference("Text/ch1.xhtml", "p[0]"),
+                            support_status=SupportStatus.SUPPORTED,
+                        ),
+                    ),
+                ),
+            ),
+        )
+        save_book = BookRecord(
+            id=save_book_id,
+            metadata=save_doc.metadata,
+            source_language="en",
+            target_language="ru",
+            status=BookStatus.GLOSSARY_REVIEW,
+            source_epub_path=str(epub_path),
+            created_at=datetime(2026, 12, 27, tzinfo=UTC),
+        )
+        tx.books.add(save_book)
+        tx.documents.save(save_doc)
+        app.book_conditions.create(tx, save_book, app.runtime_settings.revision)
+        tx.illustrations.save_settings(
+            save_book_id,
+            expected_revision=0,
+            settings=IllustrationSettings(
+                enabled=True,
+                max_per_chapter=2,
+                model_reference="gpt-5-mini",
+                model_prompts="gpt-5-mini",
+                policy=IllustrationPolicy(policy_version=LEGACY_ILLUSTRATION_POLICY_VERSION),
+            ),
+        )
+
+    with _run_uvicorn(app) as base_url:
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            ctx = browser.new_context()
+            page = ctx.new_page()
+            stale_tab = ctx.new_page()
+
+            # 1. Stopped legacy page shows Russian reason and "Создать новое поколение".
+            page.goto(f"{base_url}/books/{book_id}/illustrations")
+            assert "Версия подготовки иллюстраций устарела. Создайте новое поколение" in page.inner_text("body")
+            assert page.locator('button:has-text("Создать новое поколение")').count() == 1
+
+            # 2. Open second tab holding stale expected_generation_id, then upgrade via first tab.
+            stale_tab.goto(f"{base_url}/books/{book_id}/illustrations")
+            page.locator('button:has-text("Создать новое поколение")').click()
+            page.wait_for_load_state("networkidle")
+            with app.unit_of_work.read_transaction() as tx:
+                head = tx.illustrations.get_head(book_id)
+                assert head.revision_number == 2
+                assert head.effective_settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+                assert head.active_generation_id not in (None, old_gen.id)
+
+            # 3. Submitting stale expected_generation_id with current revision triggers GENERATION_CONFLICT.
+            stale_tab.evaluate(
+                """() => {
+                    const form = document.querySelector('form input[name="force_new_generation"]').closest('form');
+                    form.querySelector('input[name="expected_revision"]').value = '2';
+                }"""
+            )
+            stale_tab.locator('button:has-text("Создать новое поколение")').click()
+            stale_tab.wait_for_load_state("networkidle")
+            assert "Состояние поколения изменилось" in stale_tab.inner_text("body")
+
+            # 4. Historical v1 generation still opens cleanly by generation_id without LLM calls.
+            page.goto(f"{base_url}/books/{book_id}/illustrations?generation_id={old_gen.id}&section_id={sec_id}")
+            hist_text = page.inner_text("body")
+            assert "Историческое поколение (только чтение)" in hist_text
+            assert "Старый кадр" in hist_text
+            assert page.locator("[data-visual-parts]").count() == 0
+
+            # 5. Modifying & saving ordinary settings creates rev 2 while keeping illustration-v1!
+            page.goto(f"{base_url}/books/{save_book_id}/illustrations")
+            page.select_option("#ill-max-per-chapter", "3")
+            page.locator('button:has-text("Сохранить параметры")').click()
+            page.wait_for_load_state("networkidle")
+            with app.unit_of_work.read_transaction() as tx:
+                head_after_save = tx.illustrations.get_head(save_book_id)
+                assert head_after_save.revision_number == 2
+                assert head_after_save.effective_settings.max_per_chapter == 3
+                assert (
+                    head_after_save.effective_settings.policy.policy_version
+                    == LEGACY_ILLUSTRATION_POLICY_VERSION
+                )
+
+            ctx.close()
             browser.close()

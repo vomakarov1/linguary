@@ -25,6 +25,42 @@
 {%- if registry %}{{ ns.sep }}offset={{ registry.pagination.offset }}&amp;limit={{ registry.pagination.limit }}{% endif -%}
 {%- endmacro %}
 
+{% macro render_visual_parts(parts) -%}
+<ul class="illustration-list" data-visual-parts>
+  {% for part in parts %}
+  <li data-part-origin="{{ part.origin }}">
+    <div>
+      {% if part.origin == "source_fact" %}
+      <span class="status ok">Факт из текста</span>
+      {% elif part.origin == "design_assumption" %}
+      <span class="status">Художественное допущение</span>
+      {% else %}
+      <span class="status">{{ part.origin or "Неизвестный источник" }}</span>
+      {% endif %}
+      {% if part.slots %}
+      <span class="muted">({{ part.slots | join(", ") }})</span>
+      {% endif %}
+      <span>{{ part.description_en }}</span>
+    </div>
+    {% if part.assumption_ru %}
+    <div class="muted">Допущение: {{ part.assumption_ru }}</div>
+    {% endif %}
+    {% for src in part.sources %}
+    <div class="muted">
+      {% if src.quote %}
+      <blockquote>{{ src.quote }}</blockquote>
+      {% endif %}
+      <span>Факт {{ src.fact_id }}{% if src.block_id %} · блок {{ src.block_id }}{% if src.start is not none and src.end is not none %} ({{ src.start }}–{{ src.end }}){% endif %}{% endif %}</span>
+      {% if src.source_url %}
+      · <a href="{{ src.source_url }}">К тексту</a>
+      {% endif %}
+    </div>
+    {% endfor %}
+  </li>
+  {% endfor %}
+</ul>
+{%- endmacro %}
+
 {% block title %}Иллюстрации — {{ data.book_title }} — Linguary{% endblock %}
 
 {% block content %}
@@ -239,7 +275,7 @@
       {% if data.selected_chapter %}
       <input type="hidden" name="return_section_id" value="{{ data.selected_chapter.section_id }}">
       {% endif %}
-      <button type="submit" class="button-secondary">Начать новое поколение</button>
+      <button type="submit" class="button-secondary">Создать новое поколение</button>
     </form>
     {% endif %}
   </div>
@@ -267,7 +303,16 @@
         <div>
           <strong>{{ illustration_registry_kind_labels.get(item.kind, item.kind) }}</strong>
           <span class="muted">({{ item.position_key }})</span>
+          {% if item.form_key %}
+          <span class="status" data-form-key="{{ item.form_key }}">Облик: {% if item.form_label and item.form_label != item.form_key %}{{ item.form_label }} ({{ item.form_key }}){% else %}{{ item.form_key }}{% endif %}</span>
+          {% endif %}
           <p>{{ item.summary_ru }}</p>
+          {% if item.visual_anchor_en %}
+          <p><strong>Базовый якорь:</strong> {{ item.visual_anchor_en }}</p>
+          {% endif %}
+          {% if item.parts %}
+          {{ render_visual_parts(item.parts) }}
+          {% endif %}
         </div>
       </li>
       {% endfor %}
@@ -372,9 +417,15 @@
         <ul>
           {% for char in moment.character_descriptions %}
           <li>
-            <strong>{{ char.name_ru }}</strong>: {{ char.description_ru }}
+            <strong>{{ char.name_ru }}</strong>{% if char.form_key %} <span class="status" data-form-key="{{ char.form_key }}">Облик: {% if char.form_label and char.form_label != char.form_key %}{{ char.form_label }} ({{ char.form_key }}){% else %}{{ char.form_key }}{% endif %}</span>{% endif %}{% if char.description_ru and char.description_ru != char.name_ru %}: {{ char.description_ru }}{% endif %}
+            {% if char.visual_anchor_en %}
+            <div><strong>Якорь:</strong> {{ char.visual_anchor_en }}</div>
+            {% else %}
             <div class="muted">{{ char.description_en }}</div>
-            {% if char.assumptions_ru %}
+            {% endif %}
+            {% if char.parts %}
+            {{ render_visual_parts(char.parts) }}
+            {% elif char.assumptions_ru %}
             <div class="muted">Допущения: {{ char.assumptions_ru | join("; ") }}</div>
             {% endif %}
           </li>

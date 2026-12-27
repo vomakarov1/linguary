@@ -48,6 +48,8 @@ from linguary.application.illustration_source import (
 from linguary.application.illustration_validation import (
     ChapterIllustrationPlan,
     IllustrationAppearance,
+    IllustrationAppearancePart,
+    IllustrationVisualPartSource,
     ValidatedMoment,
     compose_monochrome_prompt,
     dedupe_texts,
@@ -393,12 +395,24 @@ def _resolve_anchored_appearance(
     entity_id = str(entity["entity_id"])
     position = card.event_position_key
     forms = [
-        FormEvidence(f["form_key"], f["family"], f["age_band"], f["known_at_position_key"])
+        FormEvidence(
+            f["form_key"],
+            f["family"],
+            f["age_band"],
+            f["known_at_position_key"],
+            form_class_en=f.get("form_class_en"),
+        )
         for f in entity["forms"]
     ]
     cards = [
         CharacterCard(
-            FormEvidence(p["form_key"], p["family"], p["age_band"], p["design_cutoff_position_key"]),
+            FormEvidence(
+                p["form_key"],
+                p["family"],
+                p["age_band"],
+                p["design_cutoff_position_key"],
+                form_class_en=p.get("form_class_en"),
+            ),
             tuple(VisualPart(
                 tuple(part["slots"]), part["description_en"], part["origin"],
                 tuple(part["fact_ids"]), part["assumption_ru"],
@@ -440,11 +454,34 @@ def _resolve_anchored_appearance(
         )
     name = _display_name_at_position(entity, position)
     name_ru = _display_name_ru_at_position(entity, position, name)
+    parts = tuple(
+        IllustrationAppearancePart(
+            slots=part.slots,
+            description_en=part.description_en,
+            origin=part.origin,
+            fact_ids=part.fact_ids,
+            assumption_ru=part.assumption_ru,
+            sources=tuple(
+                IllustrationVisualPartSource.from_dict({**fact, "fact_id": fid})
+                if (fact := registry.get(fid)) is not None
+                else IllustrationVisualPartSource(fact_id=fid)
+                for fid in part.fact_ids
+            ),
+        )
+        for part in resolved.parts
+    )
     return IllustrationAppearance(
-        entity_id, name_ru, name_ru, description,
+        entity_id,
+        name_ru,
+        name_ru,
+        description,
         tuple(dict.fromkeys(fid for part in resolved.parts for fid in part.fact_ids)),
         dedupe_texts(part.assumption_ru for part in resolved.parts if part.assumption_ru),
         entity["participant_name"],
+        form_key=resolved.form_key,
+        form_label=resolved.form_label,
+        visual_anchor_en=description,
+        parts=parts,
     )
 
 
@@ -713,7 +750,20 @@ def _build_prompt_scope_spec(
     reusable: IllustrationScope | None = None,
 ) -> IllustrationScopeSpec:
     policy = revision.settings.policy
+    anchored = policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
     thawed_design_traits = [thaw(t) for t in available_design_traits]
+    request_characters = (
+        [
+            {
+                "entity_id": c.entity_id,
+                "name_en": c.name_en,
+                "description_en": c.description_en,
+            }
+            for c in characters
+        ]
+        if anchored
+        else [c.to_dict() for c in characters]
+    )
     request_input: dict[str, Any] = {
         "moment_id": moment_card.candidate_id,
         "scene_id": moment_card.scene_id,
@@ -721,7 +771,7 @@ def _build_prompt_scope_spec(
         "event_ru": moment_card.event_ru,
         "reason_ru": moment_card.reason_ru,
         "style": revision.settings.style,
-        "characters": [c.to_dict() for c in characters],
+        "characters": request_characters,
         "locations": [loc.to_dict() for loc in locations],
         "allowed_fact_ids": list(allowed_fact_ids),
         "allowed_design_keys": list(allowed_design_keys),
@@ -734,7 +784,6 @@ def _build_prompt_scope_spec(
         if anchor_quotes is None
         else [str(q) for q in anchor_quotes if q is not None and str(q).strip()]
     )
-    anchored = policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
     cleaned_quotes = raw_quotes if anchored else [q.strip()[:240] for q in raw_quotes if q.strip()][:3]
     if cleaned_quotes:
         request_input["anchor_quotes"] = cleaned_quotes
@@ -798,6 +847,25 @@ def _build_prompt_scope_spec(
         summary=summary,
         state=IllustrationScopeState.PENDING,
     )
+
+
+def _chapter_payload_has_anchored_parts(payload: Mapping[str, Any]) -> bool:
+    """Return True if every depicted character in cached anchored moments carries `parts`."""
+    raw_moments = payload.get("moments")
+    if not isinstance(raw_moments, (list, tuple)):
+        return True
+    for moment in raw_moments:
+        if not isinstance(moment, Mapping):
+            continue
+        raw_chars = moment.get("character_descriptions")
+        if not isinstance(raw_chars, (list, tuple)):
+            continue
+        for char in raw_chars:
+            if isinstance(char, Mapping):
+                parts = char.get("parts")
+                if not isinstance(parts, (list, tuple)) or not parts:
+                    return False
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -922,6 +990,9 @@ class IllustrationChapter:
                 style=revision.settings.style,
                 max_per_chapter=revision.settings.max_per_chapter,
             )
+            anchored = (
+                revision.settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+            )
             reusable = tx.illustrations.find_reusable_scope(
                 generation.book_id,
                 stage=IllustrationScopeStage.CHAPTER,
@@ -931,6 +1002,7 @@ class IllustrationChapter:
                 reusable is not None
                 and reusable.payload is not None
                 and reusable.output_sha256 is not None
+                and (not anchored or _chapter_payload_has_anchored_parts(reusable.payload))
             ):
                 chapter_specs.append(
                     IllustrationScopeSpec(

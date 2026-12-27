@@ -277,6 +277,16 @@ class IllustrationRepository(Protocol):
         limit: int = 50,
     ) -> tuple[tuple[RegistryItem, ...], int]: ...
 
+    def list_registry_items_by_keys(
+        self,
+        generation_id: str,
+        *,
+        kind: IllustrationRegistryKind,
+        item_keys: Sequence[str] | None = None,
+        entity_ids: Sequence[str] | None = None,
+        entity_id: str | None = None,
+    ) -> tuple[RegistryItem, ...]: ...
+
 
 @dataclass(frozen=True, slots=True)
 class RequestWireSnapshot:

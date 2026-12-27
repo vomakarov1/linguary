@@ -1220,6 +1220,7 @@ def test_illustrations_stopped_legacy_page_and_html_force_new_generation_form(
             assert len(force_forms) == 1
             assert force_forms[0].xpath('.//input[@name="expected_generation_id"]/@value') == [old.id]
             assert force_forms[0].xpath('.//input[@name="return_generation_id"]') == []
+            assert "Создать новое поколение" in force_forms[0].text_content()
 
             # Wrong expected_generation_id from HTML form returns 404/409 error page.
             bad_submit = client.post(
@@ -1253,5 +1254,85 @@ def test_illustrations_stopped_legacy_page_and_html_force_new_generation_form(
                 assert head.revision_number == 2
                 assert head.active_generation_id not in (None, old.id)
                 assert head.effective_settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+    finally:
+        asyncio.run(app.aclose())
+
+
+def test_illustrations_v2_cards_html_distinguishes_facts_assumptions_forms_and_escapes_html(
+    tmp_path: Path,
+) -> None:
+    from tests.integration.illustration_card_fixtures import seed_v2_mcgonagall_fixture
+
+    app = _make_v3_app(tmp_path)
+    try:
+        sec_ids, _ = _seed_v3_book(app, tmp_path, "book-v2-html", chapter_count=1)
+        blk_id = "book-v2-html:b0"
+        quote = "Alice opened door 0"
+        xss_name = 'McGonagall <script>alert("x")</script>'
+        xss_assumption = 'Тёмная мантия <img src=x onerror="alert(1)">'
+
+        rev = app.illustrations.save_settings(
+            "book-v2-html",
+            expected_revision=0,
+            settings=IllustrationSettings(
+                enabled=True,
+                max_per_chapter=2,
+                model_reference="gpt-5-mini",
+                model_prompts="gpt-5-mini",
+            ),
+        )
+        with app.unit_of_work.transaction() as tx:
+            gen, _ = tx.illustrations.create_or_get_generation(
+                "book-v2-html",
+                settings_id=rev.id,
+                request_key="v2-html",
+                source_sha256=_epub_sha(tmp_path, "book-v2-html"),
+                source_authority={},
+                requested_sections=tuple(sec_ids),
+            )
+            bundle = seed_v2_mcgonagall_fixture(
+                tx,
+                generation_id=gen.id,
+                section_id=sec_ids[0],
+                section_title="Chapter 1",
+                block_id=blk_id,
+                quote=quote,
+                canonical_name=xss_name,
+                glossary_translation_ru=None,
+                human_assumption_ru=xss_assumption,
+                moment_form="human",
+                moment_title_ru="Появление профессора",
+            )
+            tx.illustrations.update_generation_state(
+                "book-v2-html", gen.id, state=IllustrationGenerationState.READY
+            )
+
+        web = create_app(application=app, run_background_worker=False)
+        with TestClient(web, base_url="http://127.0.0.1:8000") as client:
+            resp = client.get(
+                f"/books/book-v2-html/illustrations?section_id={sec_ids[0]}&registry_kind=design",
+                headers=HTML_HEADERS,
+            )
+            assert resp.status_code == 200
+            assert '<script>alert("x")</script>' not in resp.text
+            assert '&lt;script&gt;alert(&#34;x&#34;)&lt;/script&gt;' in resp.text
+            assert '<img src=x onerror="alert(1)">' not in resp.text
+            tree = html.fromstring(resp.text)
+            human_badges = tree.xpath(f'//span[@data-form-key="{bundle.human_form_key}"]')
+            cat_badges = tree.xpath(f'//span[@data-form-key="{bundle.cat_form_key}"]')
+            assert len(human_badges) == 2  # registry + chapter moment
+            assert len(cat_badges) == 1
+            assert all(bundle.human_form_label in b.text_content() for b in human_badges)
+            assert bundle.cat_form_label in cat_badges[0].text_content()
+            assert tree.xpath('//li[@data-part-origin="source_fact" and contains(., "Факт из текста")]')
+            assert tree.xpath(
+                '//li[@data-part-origin="design_assumption" and contains(., "Художественное допущение")]'
+            )
+            provenance_links = tree.xpath(
+                '//ul[@data-visual-parts]//a[contains(@href, "/books/book-v2-html/result#") and text()="К тексту"]'
+            )
+            assert len(provenance_links) == 3  # 2 registry cards + 1 chapter moment
+            assert bundle.human_anchor in resp.text
+            assert bundle.cat_anchor in resp.text
     finally:
         asyncio.run(app.aclose())

@@ -657,7 +657,7 @@ class SqlAlchemyIllustrationRepository:
         state: IllustrationScopeState | None = None,
         section_id: str | None = None,
     ) -> tuple[IllustrationScope, ...]:
-        """List scope metadata without loading `payload_json`."""
+        """List scope metadata without loading `payload_json` or `summary_json`."""
         statement = select(
             IllustrationScopeRow.id,
             IllustrationScopeRow.generation_id,
@@ -673,7 +673,6 @@ class SqlAlchemyIllustrationRepository:
             IllustrationScopeRow.reason_code,
             IllustrationScopeRow.attempt_id,
             IllustrationScopeRow.output_sha256,
-            IllustrationScopeRow.summary_json,
             IllustrationScopeRow.created_at,
             IllustrationScopeRow.updated_at,
         ).where(IllustrationScopeRow.generation_id == generation_id)
@@ -708,7 +707,7 @@ class SqlAlchemyIllustrationRepository:
                 attempt_id=row.attempt_id,
                 output_sha256=row.output_sha256,
                 payload=None,
-                summary=dict(row.summary_json) if isinstance(row.summary_json, Mapping) else {},
+                summary={},
                 created_at=row.created_at,
                 updated_at=row.updated_at,
             )
@@ -1728,6 +1727,60 @@ class SqlAlchemyIllustrationRepository:
             .limit(limit)
         ).all()
         return tuple(_to_registry_item(row) for row in rows), total
+
+    def list_registry_items_by_keys(
+        self,
+        generation_id: str,
+        *,
+        kind: IllustrationRegistryKind,
+        item_keys: Sequence[str] | None = None,
+        entity_ids: Sequence[str] | None = None,
+        entity_id: str | None = None,
+    ) -> tuple[RegistryItem, ...]:
+        """Targeted indexed batch lookup of registry items by `item_key` or `entity_id`."""
+        kind_value = IllustrationRegistryKind(kind).value
+        results: list[RegistryItem] = []
+        chunk_size = 500
+        if item_keys is not None:
+            unique_keys = list(dict.fromkeys(str(k) for k in item_keys if k))
+            if not unique_keys:
+                return ()
+            for i in range(0, len(unique_keys), chunk_size):
+                chunk = unique_keys[i : i + chunk_size]
+                # Filter optional `entity_id` in Python so unanalyzed SQLite always seeks
+                # the composite PK `(generation_id, kind, item_key)` instead of scanning all
+                # items for `entity_id` via `ix_illustration_registry_entity`.
+                rows = self._session.scalars(
+                    select(IllustrationRegistryItemRow).where(
+                        IllustrationRegistryItemRow.generation_id == generation_id,
+                        IllustrationRegistryItemRow.kind == kind_value,
+                        IllustrationRegistryItemRow.item_key.in_(chunk),
+                    )
+                ).all()
+                results.extend(
+                    _to_registry_item(row)
+                    for row in rows
+                    if entity_id is None or row.entity_id == entity_id
+                )
+            return tuple(results)
+        if entity_ids is not None:
+            unique_eids = list(dict.fromkeys(str(e) for e in entity_ids if e))
+            if entity_id is not None:
+                unique_eids = [e for e in unique_eids if e == entity_id]
+            if not unique_eids:
+                return ()
+            for i in range(0, len(unique_eids), chunk_size):
+                chunk = unique_eids[i : i + chunk_size]
+                rows = self._session.scalars(
+                    select(IllustrationRegistryItemRow).where(
+                        IllustrationRegistryItemRow.generation_id == generation_id,
+                        IllustrationRegistryItemRow.entity_id.in_(chunk),
+                        IllustrationRegistryItemRow.kind == kind_value,
+                    )
+                ).all()
+                results.extend(_to_registry_item(row) for row in rows)
+            return tuple(results)
+        return ()
 
 
 __all__ = ["SqlAlchemyIllustrationRepository"]
