@@ -69,7 +69,7 @@ from linguary.application.llm_dto import (
     TreatmentPlanItemResponse,
 )
 from linguary.application.ports.language_detection import LanguageDetector
-from linguary.application.verse import detect_verse_stanza_runs
+from linguary.application.verse import detect_verse_stanza_runs, is_multiline_verse_block
 from linguary.domain import (
     BeforeYouReadEntry,
     BlockTreatment,
@@ -5910,9 +5910,9 @@ def unify_verse_stanza_treatments(
     updated = list(items)
     changed = False
 
-    # Group 0: single BlockType.POEM block with mixed TRANSLATE / non-TRANSLATE segments.
+    # Group 0: single POEM or multiline verse block with mixed TRANSLATE / non-TRANSLATE segments.
     for block in ordered_blocks:
-        if block.type is BlockType.POEM:
+        if block.type is BlockType.POEM or is_multiline_verse_block(block):
             idx = item_index_by_block_id[block.id]
             if _item_has_mixed_translate_segments(updated[idx]):
                 updated[idx] = _force_block_treatment(updated[idx], BlockTreatment.TRANSLATE)

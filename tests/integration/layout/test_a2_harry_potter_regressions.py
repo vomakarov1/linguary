@@ -3151,11 +3151,21 @@ def test_a2_ch1_ch7_reading_quality_fixes_end_to_end(tmp_path: Path) -> None:
 
     # Export EPUB and verify legend.xhtml, lg-cont superscripts, CSS geometry, README sync
     epub_path = tmp_path / "hp-ch1-ch7-e2e.epub"
+    learning_materials = {
+        analysis.section_id: LearningMaterial.for_chapter(
+            section_id=analysis.section_id,
+            before_you_read=(),
+            chapter_summary=analysis.chapter_summary,
+            language_notes=(),
+        )
+        for analysis in analyses
+    }
     EpubExportWriter().write(
         EpubWriteRequest(
             document=document,
             target_path=str(epub_path),
             block_results=results,
+            learning_materials=learning_materials,
             layout=layout,
         )
     )

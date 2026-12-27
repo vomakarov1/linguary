@@ -2167,6 +2167,8 @@ def _hint_draft_with_span(
         parts = [translation]
         if kept_note:
             parts.append(kept_note)
+    if term is not None and span is not None and marker_end is not None and span[0] < marker_end:
+        term = _with_irregular_surface_form(term, text[span[0] : marker_end])
     if pronunciation is None:
         ipa_form = None
     elif term is None:
@@ -2226,14 +2228,40 @@ def _hint_draft(
     return draft
 
 
+_TRANSPARENT_IRREGULAR_FORMS = frozenset({"does", "goes", "has"})
+
+
+def _with_irregular_surface_form(term: str, surface: str) -> str:
+    """Pair a single-word infinitive `to <base>` term with its opaque irregular text form."""
+    words = _verbal_infinitive_words(term)
+    if words is None or len(words) != 1:
+        return term
+    surface_words = expression_words(surface)
+    if len(surface_words) != 1:
+        return term
+    base = words[0]
+    form = surface_words[0]
+    if (
+        form == base
+        or form in _TRANSPARENT_IRREGULAR_FORMS
+        or form.endswith("ing")
+        or form in {f"{base}ed", f"{base}d", f"{base}{base[-1]}ed"}
+    ):
+        return term
+    if form not in _IRREGULAR_VERB_FORMS.get(base, ()):
+        return term
+    return f"{term} ({form})"
+
+
 def _mismatching_ipa_form(term: str, surface_form: str) -> str | None:
-    """Return `surface_form` when it differs from `term` (ignoring a leading `to `)."""
+    """Return `surface_form` when it differs from `term` (ignoring `to ` and paired `(form)`)."""
     quote_text = surface_form.strip()
     if not quote_text:
         return None
     term_folded = term.strip().casefold()
+    quote_folded = quote_text.casefold()
     base_term = term_folded[3:].strip() if term_folded.startswith("to ") else term_folded
-    if quote_text.casefold() in {term_folded, base_term}:
+    if quote_folded in {term_folded, base_term} or term_folded.endswith(f" ({quote_folded})"):
         return None
     return quote_text
 

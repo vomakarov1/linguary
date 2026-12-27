@@ -6208,5 +6208,110 @@ def test_wp5_promote_overloaded_glossary_only_for_blocks_segments_and_post_stopl
     assert by_id["b4"].segments == ()
 
 
+def test_unify_verse_stanza_treatments_covers_quote_runs_and_multiline_verse_blocks() -> None:
+    """Mixed TRANSLATE/READ_AS_IS in QUOTE stanzas and single multiline verse blocks unify to TRANSLATE."""
+    from linguary.application.analysis_merge import unify_verse_stanza_treatments
+    from linguary.application.llm_dto import SegmentTreatmentResponse
+    from linguary.domain import BlockSegment
+
+    multiline_poem = replace(
+        make_analysis_block(
+            section_id=SECTION_ID,
+            order=0,
+            text=(
+                "Enter, stranger, but take heed\n"
+                "Of what awaits the sin of greed.\n"
+                "For those who take, but do not earn,\n"
+                "Must pay most dearly in their turn."
+            ),
+        ),
+        type=BlockType.QUOTE,
+    )
+    s1_end = multiline_poem.text.index("greed.\n") + len("greed.\n")
+    multiline_poem = replace(
+        multiline_poem,
+        segments=(
+            BlockSegment(0, s1_end, sentence_index=0),
+            BlockSegment(s1_end, len(multiline_poem.text), sentence_index=1),
+        ),
+    )
+    quote_lines = tuple(
+        replace(make_analysis_block(section_id=SECTION_ID, order=1 + idx, text=line), type=BlockType.QUOTE)
+        for idx, line in enumerate(
+            (
+                "‘Hogwarts, Hogwarts, Hoggy Warty Hogwarts,",
+                "Teach us something please,",
+                "Whether we be old and bald",
+                "Or young with scabby knees.’",
+            )
+        )
+    )
+    letter_block = replace(
+        make_analysis_block(
+            section_id=SECTION_ID,
+            order=5,
+            text=(
+                "Dear Mr Potter,\n"
+                "Term begins on 1 September.\n"
+                "We await your owl.\n"
+                "Yours sincerely,\n"
+                "Minerva McGonagall"
+            ),
+        ),
+        type=BlockType.QUOTE,
+    )
+    l1_end = letter_block.text.index("September.\n") + len("September.\n")
+    letter_block = replace(
+        letter_block,
+        segments=(
+            BlockSegment(0, l1_end, sentence_index=0),
+            BlockSegment(l1_end, len(letter_block.text), sentence_index=1),
+        ),
+    )
+
+    blocks = (multiline_poem, *quote_lines, letter_block)
+    aliases = {f"b{idx + 1}": blk.id for idx, blk in enumerate(blocks)}
+    items = (
+        TreatmentPlanItemResponse(
+            "b1",
+            BlockTreatment.TRANSLATE,
+            segments=(
+                SegmentTreatmentResponse(1, BlockTreatment.TRANSLATE),
+                SegmentTreatmentResponse(2, BlockTreatment.READ_AS_IS),
+            ),
+        ),
+        TreatmentPlanItemResponse("b2", BlockTreatment.TRANSLATE),
+        TreatmentPlanItemResponse("b3", BlockTreatment.READ_AS_IS),
+        TreatmentPlanItemResponse("b4", BlockTreatment.GLOSSARY_ONLY),
+        TreatmentPlanItemResponse("b5", BlockTreatment.READ_AS_IS),
+        TreatmentPlanItemResponse(
+            "b6",
+            BlockTreatment.TRANSLATE,
+            segments=(
+                SegmentTreatmentResponse(1, BlockTreatment.TRANSLATE),
+                SegmentTreatmentResponse(2, BlockTreatment.READ_AS_IS),
+            ),
+        ),
+    )
+
+    unified, changed = unify_verse_stanza_treatments(items, blocks, aliases)
+    assert changed is True
+    by_alias = {item.source_block_id: item for item in unified}
+    # Single multiline QUOTE verse block elevates all mixed segments to TRANSLATE.
+    assert by_alias["b1"].treatment is BlockTreatment.TRANSLATE
+    assert [seg.treatment for seg in by_alias["b1"].segments] == [
+        BlockTreatment.TRANSLATE,
+        BlockTreatment.TRANSLATE,
+    ]
+    # Multi-block QUOTE stanza unifies completely to TRANSLATE.
+    for alias in ("b2", "b3", "b4", "b5"):
+        assert by_alias[alias].treatment is BlockTreatment.TRANSLATE
+    # Multiline letter stays untouched with its mixed segments.
+    assert [seg.treatment for seg in by_alias["b6"].segments] == [
+        BlockTreatment.TRANSLATE,
+        BlockTreatment.READ_AS_IS,
+    ]
+
+
 
 

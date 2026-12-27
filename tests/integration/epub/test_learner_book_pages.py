@@ -374,6 +374,129 @@ def test_english_help_legend_and_uk_grouped_ipa_key_export_end_to_end(tmp_path: 
     assert verify_exported_epub(path, expected_spine=spine_hrefs(path)) == ()
 
 
+def test_legend_honesty_drops_unrendered_chapter_sections_and_keeps_rendered_previously(
+    tmp_path: Path,
+) -> None:
+    """`legend.xhtml` mentions `Previously in…` iff at least one rendered chapter contains `.linguary-previously`."""
+    from linguary.application.layout.legend import legend_lines
+
+    source = build_epub(
+        tmp_path / "honest-legend-source.epub",
+        documents={
+            "chapter1.xhtml": xhtml_document(
+                "<h1>Chapter One</h1><p>Alice waited quietly.</p>",
+                title="Chapter One",
+            ),
+            "chapter2.xhtml": xhtml_document(
+                "<h1>Chapter Two</h1><p>Alice stepped forward.</p>",
+                title="Chapter Two",
+            ),
+        },
+        toc=[
+            ("chapter1.xhtml", "Chapter One"),
+            ("chapter2.xhtml", "Chapter Two"),
+        ],
+    )
+    document = EbookLibEpubReader().read(
+        EpubReadRequest(book_id="book-honest", source_path=str(source), target_language="ru")
+    ).document
+    ch1, ch2 = document.ordered_sections
+    features_with_tr = LayoutFeatures(
+        has_translation=True,
+        has_notes=False,
+        labels=frozenset(),
+        has_ipa=False,
+        has_poems=False,
+        has_speakers=False,
+        sections=frozenset({"previously", "before_you_read"}),
+    )
+    layout_with_tr = BookLayout(
+        chapters={
+            ch1.id: _chapter(ch1.id, 1),
+            ch2.id: _chapter(ch2.id, 2),
+        },
+        legend=legend_lines(features_with_tr),
+        ipa_key=(),
+        who_is_who=(),
+        features=features_with_tr,
+    )
+
+    # 1. Full export with chapter 1 summary: chapter 2 renders `.linguary-previously` and legend keeps `Previously in…`
+    #    while dropping unrendered `Before You Read`.
+    full_path = tmp_path / "honest-full.epub"
+    EpubExportWriter().write(
+        EpubWriteRequest(
+            document=document,
+            target_path=str(full_path),
+            source_epub_path=str(source),
+            learning_materials={ch1.id: _material(ch1.id, summary=_SUMMARY)},
+            layout=layout_with_tr,
+        )
+    )
+    assert verify_exported_epub(full_path, expected_spine=spine_hrefs(full_path)) == ()
+    ch2_asides = [
+        el for el in elements(_document(full_path, "chapter2.xhtml"), "aside")
+        if el.get("class") == "linguary-previously"
+    ]
+    assert len(ch2_asides) == 1
+    full_legend = "".join(_document(full_path, "legend.xhtml").itertext())
+    assert "«Previously in…»" in full_legend
+    assert "«Before You Read»" not in full_legend
+
+    # 2. Export with empty `learning_materials` (e.g., direct writer / structure_only):
+    #    no chapter renders `.linguary-previously`, so legend strips `Previously in…` while keeping translation line.
+    empty_materials_path = tmp_path / "honest-empty-materials.epub"
+    EpubExportWriter().write(
+        EpubWriteRequest(
+            document=document,
+            target_path=str(empty_materials_path),
+            source_epub_path=str(source),
+            learning_materials={},
+            layout=layout_with_tr,
+        )
+    )
+    assert verify_exported_epub(empty_materials_path, expected_spine=spine_hrefs(empty_materials_path)) == ()
+    assert not any(
+        el.get("class") == "linguary-previously"
+        for el in elements(_document(empty_materials_path, "chapter2.xhtml"), "aside")
+    )
+    stripped_legend = "".join(_document(empty_materials_path, "legend.xhtml").itertext())
+    assert "«Previously in…»" not in stripped_legend
+    assert "«Before You Read»" not in stripped_legend
+    assert "Строка с линией слева" in stripped_legend
+
+    # 3. `structure_only`-like layout where `previously` was the ONLY feature: legend.xhtml is omitted altogether.
+    only_prev_features = LayoutFeatures(
+        has_translation=False,
+        has_notes=False,
+        labels=frozenset(),
+        has_ipa=False,
+        has_poems=False,
+        has_speakers=False,
+        sections=frozenset({"previously"}),
+    )
+    only_prev_layout = BookLayout(
+        chapters={ch1.id: _chapter(ch1.id, 1), ch2.id: _chapter(ch2.id, 2)},
+        legend=legend_lines(only_prev_features),
+        ipa_key=(),
+        who_is_who=(),
+        features=only_prev_features,
+    )
+    structure_only_path = tmp_path / "honest-structure-only.epub"
+    EpubExportWriter().write(
+        EpubWriteRequest(
+            document=document,
+            target_path=str(structure_only_path),
+            source_epub_path=str(source),
+            learning_materials={},
+            layout=only_prev_layout,
+        )
+    )
+    hrefs = spine_hrefs(structure_only_path)
+    assert verify_exported_epub(structure_only_path, expected_spine=hrefs) == ()
+    assert not any(href.endswith("legend.xhtml") for href in hrefs)
+
+
 def row_tag(node) -> str:
     return node.tag.rpartition("}")[2]
 

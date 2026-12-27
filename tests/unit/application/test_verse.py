@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from linguary.application.verse import detect_verse_stanza_runs
+from linguary.application.verse import detect_verse_stanza_runs, is_multiline_verse_block
 from linguary.domain import (
     BlockType,
     DocumentBlock,
@@ -141,3 +141,152 @@ def test_detect_strict_two_line_quoted_couplet_and_reject_false_positives() -> N
         _block(1, "‘And then I met an old friend.’"),
     )
     assert detect_verse_stanza_runs(multi_para_dialogue) == ()
+
+
+def test_detect_verse_supports_quote_blocks_and_never_mixes_quote_with_paragraph() -> None:
+    """Multi-block QUOTE stanzas are detected, but QUOTE never merges with PARAGRAPH."""
+    quote_stanza = (
+        _block(0, "Harry paused before the silver doors."),
+        _block(1, "Enter, stranger, but take heed", block_type=BlockType.QUOTE),
+        _block(2, "Of what awaits the sin of greed,", block_type=BlockType.QUOTE),
+        _block(3, "For those who take, but do not earn,", block_type=BlockType.QUOTE),
+        _block(4, "Must pay most dearly in their turn.", block_type=BlockType.QUOTE),
+        _block(5, "He stepped inside."),
+    )
+    runs = detect_verse_stanza_runs(quote_stanza)
+    assert len(runs) == 1
+    assert [b.order for b in runs[0]] == [1, 2, 3, 4]
+
+    mixed_boundary = (
+        _block(0, "Enter, stranger, but take heed", block_type=BlockType.QUOTE),
+        _block(1, "Of what awaits the sin of greed,", block_type=BlockType.PARAGRAPH),
+        _block(2, "Must pay most dearly in their turn.", block_type=BlockType.PARAGRAPH),
+    )
+    assert detect_verse_stanza_runs(mixed_boundary) == ()
+
+
+def test_detect_multiline_verse_blocks_and_reject_prose_letters_and_dialogue() -> None:
+    """Single multiline PARAGRAPH/QUOTE verse blocks match; letters, addresses, and dialogue do not."""
+    multiline_quote = _block(
+        0,
+        "Enter, stranger, but take heed\n"
+        "Of what awaits the sin of greed,\n"
+        "For those who take, but do not earn,\n"
+        "Must pay most dearly in their turn.",
+        block_type=BlockType.QUOTE,
+    )
+    multiline_couplet = _block(
+        1,
+        "‘Sunshine, daisies, butter mellow,\nTurn this stupid, fat rat yellow.’",
+        block_type=BlockType.PARAGRAPH,
+    )
+    multiline_tailed = _block(
+        2,
+        "‘Oh, you may not think I’m pretty,\n"
+        "But don’t judge on what you see,\n"
+        "I’ll eat myself if you can find\n"
+        "A smarter hat than me.\n"
+        "So put me on! Don’t be afraid!\n"
+        "And don’t get in a flap!\n"
+        "You’re in safe hands today.\n"
+        "For I’m a Thinking Cap!’",
+        block_type=BlockType.PARAGRAPH,
+    )
+    assert is_multiline_verse_block(multiline_quote) is True
+    assert is_multiline_verse_block(multiline_couplet) is True
+    assert is_multiline_verse_block(multiline_tailed) is True
+    assert [tuple(b.order for b in run) for run in detect_verse_stanza_runs((multiline_quote,))] == [(0,)]
+    assert [tuple(b.order for b in run) for run in detect_verse_stanza_runs((multiline_couplet,))] == [(1,)]
+
+    # Negative controls: letter, address, dialogue, mid-sentence wrapped prose, equipment list.
+    negatives = (
+        _block(
+            10,
+            "Dear Mr Potter,\n"
+            "Term begins on 1 September.\n"
+            "We await your owl.\n"
+            "Yours sincerely,\n"
+            "Minerva McGonagall",
+            block_type=BlockType.QUOTE,
+            italic=True,
+        ),
+        _block(
+            11,
+            "Mr H. Potter\nThe Cupboard under the Stairs\n4 Privet Drive\nLittle Whinging\nSurrey",
+            block_type=BlockType.QUOTE,
+        ),
+        _block(
+            12,
+            "‘Hello,’ said Harry.\n‘Hi,’ said Ron.\n‘Come in,’ said Hagrid.",
+            block_type=BlockType.PARAGRAPH,
+        ),
+        _block(
+            13,
+            "The owl flew across the dark sky\nand landed near the chimney\nwhile the house slept.",
+            block_type=BlockType.PARAGRAPH,
+        ),
+        _block(
+            14,
+            "One cauldron (pewter, standard size 2)\n"
+            "One set glass or crystal phials\n"
+            "Three sets of plain work robes (black)",
+            block_type=BlockType.QUOTE,
+        ),
+    )
+    for neg in negatives:
+        assert is_multiline_verse_block(neg) is False, neg.text
+        assert detect_verse_stanza_runs((neg,)) == (), neg.text
+
+
+def test_detect_verse_rejects_personal_letters_in_single_and_multiblock_quote() -> None:
+    """Personal letters with `Dear <Name>,` / `Love,` / `Yours,` / `Best wishes,` never trigger verse."""
+    single_block_letters = (
+        _block(
+            0,
+            "Dear Harry,\n"
+            "I know you get Friday afternoons off,\n"
+            "So would you like to come and have\n"
+            "A cup of tea with me around three?\n"
+            "Love, Hagrid",
+            block_type=BlockType.QUOTE,
+            italic=True,
+        ),
+        _block(
+            1,
+            "Dear Sirius,\n"
+            "Thank you so much for the broomstick,\n"
+            "It flies faster than anything else\n"
+            "I have ever ridden before.\n"
+            "Yours, Harry",
+            block_type=BlockType.QUOTE,
+        ),
+        _block(
+            2,
+            "Dear Aunt Petunia,\n"
+            "We hope this short note finds you well,\n"
+            "Please send our regards to Dudley\n"
+            "When he returns from school.\n"
+            "Best wishes, Vernon",
+            block_type=BlockType.QUOTE,
+        ),
+    )
+    for letter in single_block_letters:
+        assert is_multiline_verse_block(letter) is False, letter.text
+        assert detect_verse_stanza_runs((letter,)) == (), letter.text
+
+    # Multi-block italic QUOTE personal letters must also never be detected as verse stanzas.
+    multiblock_hagrid_letter = (
+        _block(0, "Dear Harry,", block_type=BlockType.QUOTE, italic=True),
+        _block(1, "I know you get Friday afternoons off,", block_type=BlockType.QUOTE, italic=True),
+        _block(2, "So would you like to come and have", block_type=BlockType.QUOTE, italic=True),
+        _block(3, "A cup of tea with me around three?", block_type=BlockType.QUOTE, italic=True),
+        _block(4, "Love, Hagrid", block_type=BlockType.QUOTE, italic=True),
+    )
+    multiblock_signed_letter = (
+        _block(0, "We hope this note finds you well,", block_type=BlockType.QUOTE, italic=True),
+        _block(1, "And that the weather stays mild", block_type=BlockType.QUOTE, italic=True),
+        _block(2, "Until we meet again next week.", block_type=BlockType.QUOTE, italic=True),
+        _block(3, "Best wishes, Vernon", block_type=BlockType.QUOTE, italic=True),
+    )
+    assert detect_verse_stanza_runs(multiblock_hagrid_letter) == ()
+    assert detect_verse_stanza_runs(multiblock_signed_letter) == ()
