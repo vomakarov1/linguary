@@ -814,3 +814,132 @@ async def test_stale_generation_failure_after_reconcile_does_not_overwrite_root(
             await asyncio.gather(running, return_exceptions=True)
         await app.aclose()
 
+
+async def test_legacy_glossary_sha_without_pronunciation_ipa_resumes_and_restarts(tmp_path):
+    """MR 5b blocker 1: pre-MR5b glossary_sha (without `pronunciation_ipa` key) stays byte-identical across Recovery & RestartTranslation."""
+    import json
+    from sqlalchemy import text as sql_text
+    from linguary.application.book_conditions import payload_digest
+    from linguary.application.recovery import _sha
+    from linguary.domain import (
+        ConceptType,
+        GlossarySnapshot,
+        GlossarySnapshotEntry,
+        TermConcept,
+        TermStatus,
+        TermVariant,
+    )
+
+    # 1. Exact byte-identity between pre-MR5b `main` payload (no `pronunciation_ipa` key) and `to_digest_payload()`.
+    entry_no_ipa = GlossarySnapshotEntry(
+        source_text="McGonagall",
+        translation="Макгонагалл",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="женский род",
+        aliases=("MCGONAGALL",),
+        note_verified=True,
+    )
+    snap_no_ipa = GlossarySnapshot(entries=(entry_no_ipa,))
+    legacy_main_payload = {
+        "entries": [
+            {
+                "source_text": "McGonagall",
+                "translation": "Макгонагалл",
+                "type": "person",
+                "status": "approved",
+                "note": "женский род",
+                "aliases": ["MCGONAGALL"],
+                "note_verified": True,
+            }
+        ]
+    }
+    legacy_sha = payload_digest(legacy_main_payload)
+    assert payload_digest(snap_no_ipa.to_digest_payload()) == legacy_sha
+    assert _sha(snap_no_ipa.to_digest_payload()) == legacy_sha
+
+    # Adding `pronunciation_ipa` honestly changes the digest.
+    snap_with_ipa = GlossarySnapshot(
+        entries=(
+            GlossarySnapshotEntry(
+                source_text="McGonagall",
+                translation="Макгонагалл",
+                type=ConceptType.PERSON,
+                status=TermStatus.APPROVED,
+                note="женский род",
+                aliases=("MCGONAGALL",),
+                note_verified=True,
+                pronunciation_ipa="/məˈɡɒnəɡəl/",
+            ),
+        )
+    )
+    assert payload_digest(snap_with_ipa.to_digest_payload()) != legacy_sha
+
+    # TermConcept.to_digest_payload() also matches pre-MR5b dict when pronunciation_ipa is None.
+    concept = TermConcept(
+        id="c1",
+        book_id="book-1",
+        type=ConceptType.PERSON,
+        canonical_source_text="McGonagall",
+        status=TermStatus.APPROVED,
+        variants=(TermVariant("c1", "ru", "Макгонагалл", TermStatus.APPROVED),),
+        note="женский род",
+    )
+    legacy_concept_payload = {
+        "id": "c1",
+        "book_id": "book-1",
+        "type": "person",
+        "canonical_source_text": "McGonagall",
+        "status": "approved",
+        "variants": [{"concept_id": "c1", "language": "ru", "text": "Макгонагалл", "status": "approved"}],
+        "note": "женский род",
+    }
+    assert payload_digest(concept.to_digest_payload()) == payload_digest(legacy_concept_payload)
+
+    # 2. Live Recovery + RestartTranslation on a SQLite run whose DB snapshot & root manifest were saved with pre-MR5b `main` schema.
+    app, fake, _document, run, _task, root, _accepted, _unfinished = await make_partial_root(tmp_path)
+    try:
+        legacy_run_snapshot_json = json.dumps(
+            [
+                {
+                    "source_text": "McGonagall",
+                    "translation": "Макгонагалл",
+                    "type": "person",
+                    "status": "approved",
+                    "note": "женский род",
+                    "aliases": ["MCGONAGALL"],
+                }
+            ],
+            ensure_ascii=False,
+        )
+        from linguary.domain.book_conditions import thaw
+        with app.unit_of_work.transaction() as tx:
+            current_root = tx.work.get_root(root.id)
+            manifest = dict(thaw(current_root.manifest))
+            manifest["glossary_sha"] = legacy_sha
+        from linguary.adapters.db.engine import create_database_engine
+        raw_engine = create_database_engine(app.paths.database_path)
+        try:
+            with raw_engine.begin() as conn:
+                conn.execute(
+                    sql_text("UPDATE processing_runs SET glossary_snapshot_json = :snap WHERE id = :rid"),
+                    {"snap": legacy_run_snapshot_json, "rid": run.id},
+                )
+                conn.execute(
+                    sql_text("UPDATE recovery_roots SET manifest_json = :manifest WHERE id = :root_id"),
+                    {"manifest": json.dumps(manifest, ensure_ascii=False), "root_id": root.id},
+                )
+        finally:
+            raw_engine.dispose()
+
+        restarted = restart(app, root)
+        fake.default = translation_reply(1)
+        completed = await drain_tasks(app)
+        assert completed[-1].status is TaskStatus.SUCCEEDED, completed[-1].last_error
+        with app.unit_of_work.transaction() as tx:
+            successor = tx.work.get_root(restarted.successor_root_id)
+            assert successor.status == "complete"
+            assert successor.manifest["glossary_sha"] == legacy_sha
+    finally:
+        await app.aclose()
+

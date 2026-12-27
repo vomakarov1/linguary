@@ -5,6 +5,14 @@ from typing import Literal
 
 from linguary.domain.content_plan import SourceAnchor
 from linguary.domain.errors import DomainError
+from linguary.domain.pronunciation_normalize import validate_learner_ipa
+
+
+GLOSSARY_PRONUNCIATION_SOURCE_ID = 'book-glossary'
+GLOSSARY_PRONUNCIATION_SOURCE_VERSION = 'book-glossary:v1'
+GLOSSARY_PRONUNCIATION_ATTRIBUTION = 'Утверждённый глоссарий книги'
+GLOSSARY_PRONUNCIATION_ENTRY_PREFIX = 'glossary:'
+_GLOSSARY_SOURCE_VERSION_RE = re.compile(r'book-glossary:v[1-9][0-9]*')
 
 
 _APOSTROPHE_TABLE = str.maketrans({'’': "'", '‘': "'", 'ʼ': "'"})
@@ -30,7 +38,7 @@ class PronunciationEvidence:
     attribution: str
     rule_id: str | None = None
     rule_version: str | None = None
-    kind: Literal['dictionary_sense', 'lexicon_form'] = 'dictionary_sense'
+    kind: Literal['dictionary_sense', 'lexicon_form', 'glossary_approved'] = 'dictionary_sense'
     license_id: str | None = None
     source_uri: str | None = None
 
@@ -40,7 +48,7 @@ class PronunciationEvidence:
             value = getattr(self, name)
             if not isinstance(value, str) or not value.strip():
                 raise DomainError('неполное свидетельство произношения')
-        if self.kind not in ('dictionary_sense', 'lexicon_form'):
+        if self.kind not in ('dictionary_sense', 'lexicon_form', 'glossary_approved'):
             raise DomainError('неизвестный вид свидетельства произношения')
         if any(value is not None and (not isinstance(value, str) or not value.strip())
                for value in (self.license_id, self.source_uri)):
@@ -54,6 +62,16 @@ class PronunciationEvidence:
                     self.source_id != 'wiktionary-kaikki'
                     or self.part_of_speech != 'proper_noun'):
                 raise DomainError('некорректное свидетельство точной формы лексикона')
+        elif self.kind == 'glossary_approved':
+            if (self.source_id != GLOSSARY_PRONUNCIATION_SOURCE_ID
+                    or _GLOSSARY_SOURCE_VERSION_RE.fullmatch(self.source_version) is None
+                    or not self.entry_id.startswith(GLOSSARY_PRONUNCIATION_ENTRY_PREFIX)
+                    or not self.entry_id[len(GLOSSARY_PRONUNCIATION_ENTRY_PREFIX):].strip()
+                    or self.sense_id is not None
+                    or self.part_of_speech is not None
+                    or self.rule_id is not None or self.rule_version is not None
+                    or self.license_id is not None or self.source_uri is not None):
+                raise DomainError('некорректное свидетельство утверждённого глоссария')
         elif any(not isinstance(value, str) or not value.strip()
                  for value in (self.sense_id, self.part_of_speech)):
             raise DomainError('неполное свидетельство произношения')
@@ -112,6 +130,8 @@ class PronunciationAssistance:
             raise DomainError('произношение не соответствует варианту или фактической форме')
         if self.evidence.kind == 'lexicon_form' and self.variant != self.evidence.lexicon_variant:
             raise DomainError('вариант произношения не соответствует источнику лексикона')
+        if self.evidence.kind == 'glossary_approved':
+            validate_learner_ipa(self.ipa, variant=self.variant)
         if self.evidence.rule_id is None and (
                 self.form != self.evidence.dictionary_form or self.ipa != self.evidence.dictionary_ipa):
             raise DomainError('производное произношение требует проверяемого правила')

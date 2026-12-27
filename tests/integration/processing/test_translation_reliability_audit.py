@@ -327,7 +327,7 @@ def _restartable_manifest(tx, *, conditions_id, run_id, blocks, section_id):
     plan = analysis.content_plan
     manifest = root_manifest(
         book_id="book-1", conditions_id=conditions_id,
-        glossary_sha=payload_digest(asdict(run.glossary_snapshot)),
+        glossary_sha=payload_digest(run.glossary_snapshot.to_digest_payload()),
         analysis_sha=payload_digest(asdict(analysis)),
         plan_sha=None if plan is None else plan.sha256,
         ordered_blocks=blocks, treatments=tuple("TRANSLATE" for _ in blocks),
@@ -1021,7 +1021,7 @@ async def test_ac4_ac11_concurrent_note_ids_and_migration(migrated_database, eng
         assert _counts(connection) == before
     command.upgrade(migrated_database, "head")
     with engine.connect() as connection:
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0019"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0020"
         restored = connection.execute(text(
             "SELECT last_ordinal FROM note_number_counters "
             "WHERE run_id = 'run-mig' AND chapter_number = 1"

@@ -4829,6 +4829,101 @@ def test_lexical_note_dedup_preserves_distinct_senses_on_read_as_is_and_with_ru_
     assert _notes(layout_en, c3_en.id) == ()
 
 
+def test_glossary_approved_ipa_overrides_earlier_unselected_lexicon_candidate_of_same_lemma() -> None:
+    """MR 5b blocker 3: early lexicon `potter` in block 1 must not block `glossary_approved` `Potter` in block 2."""
+    from linguary.domain.pronunciation import (
+        GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+        GLOSSARY_PRONUNCIATION_SOURCE_ID,
+        GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+        PronunciationAssistance,
+        PronunciationEvidence,
+    )
+
+    b1 = _block("c1", 0, "The potter shaped a bowl on the wheel.")
+    b2 = _block("c1", 1, "Potter walked into the great hall.")
+    b3 = _block("c1", 2, "Potter sat down quietly.")
+
+    lex_start = b1.text.index("potter")
+    lex_potter = PronunciationAssistance(
+        SourceAnchor(b1.id, lex_start, lex_start + len("potter"), "potter"),
+        "potter",
+        "ˈpɒtə",
+        "uk",
+        "ph-lex-potter",
+        PronunciationEvidence(
+            source_id="wiktionary-kaikki",
+            source_version="wiktionary-kaikki@2026-10-30:parser-1",
+            entry_id="uk:1:potter",
+            sense_id=None,
+            part_of_speech=None,
+            dictionary_form="potter",
+            dictionary_ipa="ˈpɒtə",
+            attribution="Wiktionary / Kaikki",
+            kind="lexicon_form",
+            license_id="CC-BY-SA-4.0",
+            source_uri="https://kaikki.org/dictionary/English/kaikki.org-dictionary-English.jsonl.gz",
+        ),
+    )
+
+    gl_evidence = PronunciationEvidence(
+        source_id=GLOSSARY_PRONUNCIATION_SOURCE_ID,
+        source_version=GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+        entry_id="glossary:Potter:uk",
+        sense_id=None,
+        part_of_speech=None,
+        dictionary_form="Potter",
+        dictionary_ipa="ˈpəʊtə",
+        attribution=GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+        kind="glossary_approved",
+    )
+    gl_potter_b2 = PronunciationAssistance(
+        SourceAnchor(b2.id, 0, len("Potter"), "Potter"),
+        "Potter",
+        "ˈpəʊtə",
+        "uk",
+        "ph-gl-potter",
+        gl_evidence,
+    )
+    gl_potter_b3 = PronunciationAssistance(
+        SourceAnchor(b3.id, 0, len("Potter"), "Potter"),
+        "Potter",
+        "ˈpəʊtə",
+        "uk",
+        "ph-gl-potter",
+        gl_evidence,
+    )
+
+    layout = build_book_layout(
+        LayoutInputs(
+            _document((_section("c1", 0, "Chapter 1", (b1, b2, b3)),)),
+            {
+                b1.id: BlockProcessingResult(
+                    b1.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(lex_potter,)
+                ),
+                b2.id: BlockProcessingResult(
+                    b2.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(gl_potter_b2,)
+                ),
+                b3.id: BlockProcessingResult(
+                    b3.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(gl_potter_b3,)
+                ),
+            },
+            (_analysis("a1", "c1"),),
+            (),
+            reader_level="a2",
+        )
+    )
+
+    # Earlier unselected lexicon `potter` in b1 is purged once `glossary_approved` `Potter` in b2 claims the lemma.
+    assert _notes(layout, b1.id) == ()
+    b2_notes = _notes(layout, b2.id)
+    assert len(b2_notes) == 1
+    assert b2_notes[0].is_standalone_ipa is True
+    assert b2_notes[0].term == "potter"
+    assert b2_notes[0].ipa == "/ˈpəʊtə/"
+    # Subsequent mention in b3 is deduplicated by seen_ipa_lemmas.
+    assert _notes(layout, b3.id) == ()
+
+
 
 
 

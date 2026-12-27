@@ -10,6 +10,7 @@ from lxml import etree
 
 from linguary.adapters.config import AppSettings, LLMSettings, StorageSettings
 from linguary.adapters.epub import EpubExportWriter, verify_exported_epub
+from linguary.adapters.llm import FakeReply
 from tests.correction_fakes import CorrectionAwareFakeLLMClient as FakeLLMClient
 from linguary.adapters.pronunciation.source import (
     SOURCE_VERSION,
@@ -189,4 +190,240 @@ async def test_ipa_dict_small_book_reprocessing_and_source_failure(tmp_path, mon
             assert tx.documents.get('book-1') == document
     finally:
         source._load_index.cache_clear()
+        await app.aclose()
+
+
+async def test_glossary_approved_pronunciation_end_to_end_epub_and_epubcheck(tmp_path, monkeypatch):
+    """MR 5b E2E: empty LLM pronunciation_candidates -> glossary_approved IPAs in layout, ipa-key, notices, and epubcheck 0/0/0."""
+    from linguary.adapters.validation.epubcheck import EpubCheckValidator
+    from linguary.application.layout.book import LayoutInputs, build_book_layout
+    from linguary.application.ports.export_validation import ExportValidationRequest
+    from linguary.application.use_cases.approve_glossary import (
+        GlossaryDecision,
+        GlossaryDecisionCommand,
+    )
+    from linguary.domain import ConceptType
+
+    monkeypatch.setattr(socket, 'create_connection', _no_network)
+    ch1_text = (
+        "Professor McGonagall met Hagrid and Dumbledore beside Gryffindor tower, "
+        "while McGonagall’s cat watched Flamel."
+    )
+    ch2_text = (
+        "McGonagall, Hagrid, Gryffindor, Dumbledore, and Flamel returned to the hall."
+    )
+
+    def _gl_analysis_reply():
+        data = json.loads(analysis_reply(treatment='TRANSLATE').content)
+        data['glossary_candidates'] = [
+            dict(
+                source_text=src,
+                type=ctype.value,
+                suggested_translation=tr,
+                confidence=0.95,
+                model_flagged_review=True,
+                note=None,
+                name_translation_assessment=None,
+            )
+            for src, ctype, tr in (
+                ('McGonagall', ConceptType.PERSON, 'Макгонагалл'),
+                ('Hagrid', ConceptType.PERSON, 'Хагрид'),
+                ('Gryffindor', ConceptType.ORGANIZATION, 'Гриффиндор'),
+                ('Dumbledore', ConceptType.PERSON, 'Дамблдор'),
+                ('Flamel', ConceptType.PERSON, 'Фламель'),
+            )
+        ]
+        return FakeReply.of_payload(data)
+
+    # LLM emits ZERO pronunciation_candidates for both chapters!
+    replies = [
+        _gl_analysis_reply(),
+        _gl_analysis_reply(),
+        processing_reply(
+            (),
+            treatment='TRANSLATE',
+            translated_text='Профессор Макгонагалл встретила Хагрида и Дамблдора у башни Гриффиндора, а кошка Макгонагалл наблюдала за Фламелем.',
+        ),
+        processing_reply(
+            (),
+            treatment='TRANSLATE',
+            translated_text='Макгонагалл, Хагрид, Гриффиндор, Дамблдор и Фламель вернулись в зал.',
+        ),
+    ]
+    fake = FakeLLMClient(replies)
+    app = build_application(
+        settings=AppSettings(
+            llm=LLMSettings(
+                model='glossary-ipa-e2e',
+                api_key='synthetic',
+                proxy_mode='direct',
+                staged_analysis=False,
+            ),
+            storage=StorageSettings(data_root=str(tmp_path / 'data')),
+        ),
+        llm_client=fake,
+    )
+    try:
+        document = store_imported(app, ((ch1_text,), (ch2_text,)))
+        ChooseBookConditions(app.book_conditions, app.book_runtime)(
+            'book-1',
+            action='reanalyze',
+            expected_revision=0,
+            settings_revision=0,
+            confirmed=True,
+            pronunciation_help_enabled=True,
+            pronunciation_variant='uk',
+        )
+        await app.analysis.start('book-1')
+        tasks = await drain_tasks(app)
+        assert all(task.status is TaskStatus.SUCCEEDED for task in tasks), [
+            task.last_error for task in tasks
+        ]
+
+        # Approve 4 names with user IPA; explicitly SKIP Flamel (remains SUGGESTED -> must never emit IPA).
+        approved_ipas = {
+            'McGonagall': '/məˈɡɒnəɡəl/',
+            'Hagrid': '/ˈhæɡrɪd/',
+            'Gryffindor': '/ˈɡrɪfɪndɔː/',
+            'Dumbledore': '/ˈdʌmbəldɔː/',
+        }
+        app.approve_glossary.apply_batch(
+            'book-1',
+            (
+                *(
+                    GlossaryDecisionCommand(
+                        book_id='book-1',
+                        source_text=name,
+                        decision=GlossaryDecision.ACCEPT,
+                        pronunciation_ipa=ipa,
+                    )
+                    for name, ipa in approved_ipas.items()
+                ),
+                GlossaryDecisionCommand(
+                    book_id='book-1',
+                    source_text='Flamel',
+                    decision=GlossaryDecision.SKIP,
+                ),
+            ),
+        )
+
+        run = app.start_processing()(StartProcessingCommand('book-1'))
+        await app.processing.start('book-1')
+        tasks = await drain_tasks(app)
+        assert all(task.status is TaskStatus.SUCCEEDED for task in tasks), [
+            task.last_error for task in tasks
+        ]
+
+        # Approved glossary IPAs must NEVER leak into LLM requests.
+        for request in fake.requests:
+            outgoing = request.instructions + request.input_text
+            for ipa in approved_ipas.values():
+                assert ipa.strip('/') not in outgoing
+
+        with app.unit_of_work.transaction() as tx:
+            stored = {item.block_id: item for item in tx.results.list_for_run(run.id)}
+            analyses = tx.analyses.list_for_book('book-1')
+            concepts = tx.glossary.list_for_book('book-1')
+
+        # Both chapters match all 4 approved names (and never possessive McGonagall’s or SUGGESTED Flamel).
+        blocks = tuple(document.blocks())
+        for block in blocks:
+            forms = [item.form for item in stored[block.id].pronunciation_assistances]
+            assert sorted(forms) == sorted(approved_ipas)
+            assert 'Flamel' not in forms
+            assert all(
+                item.evidence.kind == 'glossary_approved'
+                and item.evidence.source_id == 'book-glossary'
+                for item in stored[block.id].pronunciation_assistances
+            )
+
+        # Layout shows each approved glossary name ONCE on first mention (Ch. 1), deduplicated in Ch. 2.
+        layout = build_book_layout(LayoutInputs(document, stored, analyses, concepts, 'a2'))
+        ch1_ipas = [
+            numbered.note.ipa
+            for units in layout.chapters[document.sections[0].id].units.values()
+            for unit in units
+            for numbered in unit.notes
+            if numbered.note.ipa
+        ]
+        ch2_ipas = [
+            numbered.note.ipa
+            for units in layout.chapters[document.sections[1].id].units.values()
+            for unit in units
+            for numbered in unit.notes
+            if numbered.note.ipa
+        ]
+        assert set(ch1_ipas) == set(approved_ipas.values())
+        assert ch2_ipas == []
+
+        # All IPA signs from approved glossary transcriptions appear in layout.ipa_key.
+        key_symbols = {item.symbol for item in layout.ipa_key}
+        assert {'ˈ', 'ɡ', 'ə', 'ɒ', 'æ', 'ɪ', 'ɔː', 'ʌ', 'ː'} <= key_symbols
+
+        # Export EPUB and inspect ipa-key.xhtml, pronunciation-sources.json, pronunciation-sources.xhtml.
+        target = tmp_path / 'glossary-approved-uk.epub'
+        export_doc = replace(
+            document,
+            metadata=replace(
+                document.metadata,
+                identifier='urn:uuid:11111111-2222-4333-8444-555555555555',
+            ),
+        )
+        EpubExportWriter().write(
+            EpubWriteRequest(
+                document=export_doc,
+                target_path=str(target),
+                block_results=stored,
+                layout=layout,
+            )
+        )
+        assert verify_exported_epub(target) == ()
+
+        parser = etree.XMLParser(resolve_entities=False, load_dtd=False, no_network=True)
+        with zipfile.ZipFile(target) as archive:
+            ipa_key_bytes = next(
+                archive.read(name) for name in archive.namelist() if name.endswith('ipa-key.xhtml')
+            )
+            sources_xhtml_bytes = next(
+                archive.read(name)
+                for name in archive.namelist()
+                if name.endswith('pronunciation-sources.xhtml')
+            )
+            provenance = json.loads(
+                next(
+                    archive.read(name)
+                    for name in archive.namelist()
+                    if name.endswith('pronunciation-sources.json')
+                )
+            )
+
+        ipa_key_text = ''.join(etree.fromstring(ipa_key_bytes, parser=parser).itertext())
+        for sym in ('ˈ', 'ɡ', 'ə', 'ɒ', 'æ', 'ɪ', 'ɔː', 'ʌ', 'ː'):
+            assert sym in ipa_key_text
+
+        sources_text = ''.join(etree.fromstring(sources_xhtml_bytes, parser=parser).itertext())
+        assert 'Утверждённый глоссарий книги' in sources_text
+        assert 'book-glossary' in sources_text
+        assert 'GPL' not in sources_text
+        assert 'GNU GENERAL PUBLIC LICENSE' not in sources_text
+
+        assert provenance['schema_version'] == 2
+        assert provenance['sources'] == [
+            {
+                'source_id': 'book-glossary',
+                'source_version': 'book-glossary:v1',
+                'license_id': None,
+                'source_uri': None,
+            }
+        ]
+        assert {e['form']: e['display_ipa'] for e in provenance['entries']} == approved_ipas
+        assert all(e['source_idx'] == 0 for e in provenance['entries'])
+
+        # Run real epubcheck when installed in the environment (must be 0 fatals / 0 errors / 0 warnings).
+        validator = EpubCheckValidator()
+        if validator.availability().available:
+            report = validator.validate(ExportValidationRequest(epub_path=str(target)))
+            assert report.available is True
+            assert report.issues == (), f"EPUBCheck reported issues: {report.issues}"
+    finally:
         await app.aclose()

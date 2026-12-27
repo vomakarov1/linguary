@@ -354,6 +354,12 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="translation guideline note (pass empty string to clear)",
     )
+    glossary_decide.add_argument(
+        "--ipa",
+        dest="pronunciation_ipa",
+        default=None,
+        help="approved IPA transcription (pass empty string to clear)",
+    )
     glossary_decide.add_argument("--json", dest="json_output", action="store_true")
     glossary_decide.set_defaults(handler=_glossary_decide)
 
@@ -1084,6 +1090,7 @@ def _glossary_list(args: argparse.Namespace) -> int:
                         "mention_count": item.mention_count,
                         "note": item.note,
                         "suggested_note": item.suggested_note,
+                        "pronunciation_ipa": item.pronunciation_ipa,
                         "spellings": list(item.spellings),
                     }
                     for item in items
@@ -1117,10 +1124,11 @@ def _glossary_list(args: argparse.Namespace) -> int:
                 state = "suggested"
             flag = " [review]" if item.requires_review and not item.is_decided else ""
             translation = _review_item_translation(item)
+            ipa_suffix = f" {item.pronunciation_ipa}" if item.pronunciation_ipa else ""
             note_suffix = _format_glossary_note_suffix(item.note)
             print(
                 f"- {item.concept_id}: {item.source_text} -> {translation} "
-                f"({state}){flag}{note_suffix}"
+                f"({state}){flag}{ipa_suffix}{note_suffix}"
             )
         return 0
     finally:
@@ -1211,6 +1219,7 @@ def _glossary_decide(args: argparse.Namespace) -> int:
             concept_id=args.concept_id,
             note=args.note,
             type=ConceptType(args.concept_type) if args.concept_type is not None else None,
+            pronunciation_ipa=args.pronunciation_ipa,
         )
         concept = application.approve_glossary(command)
         review = application.approve_glossary.review(args.book_id)
@@ -1228,6 +1237,7 @@ def _glossary_decide(args: argparse.Namespace) -> int:
                         "status": concept.status.value,
                         "translation": translation,
                         "note": concept.note,
+                        "pronunciation_ipa": concept.pronunciation_ipa,
                         "pending_remaining": pending_remaining,
                         "book_status": book_status,
                     },
@@ -1241,6 +1251,8 @@ def _glossary_decide(args: argparse.Namespace) -> int:
         print(f"Type: {concept.type.value}")
         print(f"Status: {concept.status.value}")
         print(f"Translation: {translation}")
+        if concept.pronunciation_ipa:
+            print(f"IPA: {concept.pronunciation_ipa}")
         if concept.note:
             print(f"Note: {concept.note}")
         print(f"Pending remaining: {pending_remaining}")
@@ -1335,14 +1347,15 @@ def _parse_glossary_batch_operations(
         translation = _optional_str_field(raw, "translation", index=index)
         raw_type = _optional_str_field(raw, "type", index=index)
         note = _optional_str_field(raw, "note", index=index)
+        ipa = _optional_str_field(raw, "ipa", index=index)
         if action == "note":
             if note is None:
                 raise ApplicationError(
                     f"элемент #{index} пакета глоссария: для действия 'note' требуется строковое поле 'note'"
                 )
-            if translation is not None or raw_type is not None:
+            if translation is not None or raw_type is not None or ipa is not None:
                 raise ApplicationError(
-                    f"элемент #{index} пакета глоссария: действие 'note' не принимает поля 'translation' или 'type'"
+                    f"элемент #{index} пакета глоссария: действие 'note' не принимает поля 'translation', 'type' или 'ipa'"
                 )
             operations.append(
                 GlossaryNoteCommand(book_id=book_id, concept_id=concept_id, source_text=source_text, note=note)
@@ -1360,6 +1373,7 @@ def _parse_glossary_batch_operations(
             GlossaryDecisionCommand(
                 book_id=book_id, decision=GlossaryDecision(action), source_text=source_text,
                 concept_id=concept_id, translation=translation, type=concept_type, note=note,
+                pronunciation_ipa=ipa,
             )
         )
     return tuple(operations)
@@ -1394,6 +1408,7 @@ def _glossary_apply(args: argparse.Namespace) -> int:
                         "concept_id": c.id, "source_text": c.canonical_source_text,
                         "type": c.type.value, "status": c.status.value,
                         "translation": _concept_translation(c), "note": c.note,
+                        "pronunciation_ipa": c.pronunciation_ipa,
                     }
                     for c in concepts
                 ],
@@ -1405,10 +1420,11 @@ def _glossary_apply(args: argparse.Namespace) -> int:
         if book_status is not None:
             print(f"Book status: {book_status}")
         for concept in concepts:
+            ipa_suffix = f" {concept.pronunciation_ipa}" if concept.pronunciation_ipa else ""
             note_suffix = _format_glossary_note_suffix(concept.note)
             print(
                 f"- {concept.id}: {concept.canonical_source_text} -> "
-                f"{_concept_translation(concept)} ({concept.status.value}){note_suffix}"
+                f"{_concept_translation(concept)} ({concept.status.value}){ipa_suffix}{note_suffix}"
             )
         return 0
     finally:

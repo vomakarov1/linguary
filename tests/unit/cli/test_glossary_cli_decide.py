@@ -158,6 +158,7 @@ def test_cli_glossary_decide_with_config_after_subcommand_and_json_fields(
         "status": "approved",
         "translation": "Харри Поттер",
         "note": "мужской род",
+        "pronunciation_ipa": None,
         "pending_remaining": 1,
         "book_status": "GLOSSARY_REVIEW",
     }
@@ -635,4 +636,312 @@ def test_cli_glossary_apply_batch_from_file_stdin_and_atomic_rollback(
         == 1
     )
     assert "note" in capsys.readouterr().err
+
+
+def _seed_ipa_glossary_book(tmp_path: Path, *, book_id: str = "book-ipa-cli") -> Path:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    data_root = tmp_path / "data"
+    config_path = tmp_path / "linguary.toml"
+    config_path.write_text(
+        f'[storage]\ndata_root = "{data_root.as_posix()}"\n',
+        encoding="utf-8",
+    )
+    settings = load_settings(config_path=str(config_path))
+    app = build_application(settings=settings)
+    names = ("McGonagall", "Hagrid", "Gryffindor", "Dumbledore")
+    block = DocumentBlock.create(
+        document_id=book_id,
+        section_id="sec-1",
+        type=BlockType.PARAGRAPH,
+        order=0,
+        text=" ".join(name for name in names for _ in range(5)) + ".",
+        source_reference=SourceReference("ch1.xhtml", "/html/body/p[1]"),
+    )
+    section = DocumentSection(
+        id="sec-1",
+        document_id=book_id,
+        title="Chapter 1",
+        order=0,
+        source_resource_path="ch1.xhtml",
+        blocks=(block,),
+    )
+    doc = CanonicalDocument(
+        id=book_id,
+        metadata=BookMetadata(title="IPA Glossary Book", authors=("Author",)),
+        source_language="en",
+        target_language="ru",
+        sections=(section,),
+    )
+    analysis = ChapterAnalysis(
+        id="an-1",
+        section_id="sec-1",
+        coverage_status=CoverageStatus.COMPLETE,
+        chapter_summary="Summary.",
+        translation_instructions="Keep names consistent.",
+        treatment_plan=TreatmentPlan(
+            section_id="sec-1",
+            items=(TreatmentPlanItem(block_id=block.id, treatment=BlockTreatment.TRANSLATE),),
+        ),
+        glossary_candidates=(
+            GlossaryCandidate(
+                id="cand-mcg",
+                analysis_id="an-1",
+                source_text="McGonagall",
+                type=ConceptType.PERSON,
+                suggested_translation="Макгонагалл",
+                confidence=0.95,
+                model_flagged_review=True,
+                requires_review=True,
+            ),
+            GlossaryCandidate(
+                id="cand-hag",
+                analysis_id="an-1",
+                source_text="Hagrid",
+                type=ConceptType.PERSON,
+                suggested_translation="Хагрид",
+                confidence=0.95,
+                model_flagged_review=True,
+                requires_review=True,
+            ),
+            GlossaryCandidate(
+                id="cand-gryf",
+                analysis_id="an-1",
+                source_text="Gryffindor",
+                type=ConceptType.ORGANIZATION,
+                suggested_translation="Гриффиндор",
+                confidence=0.95,
+                model_flagged_review=True,
+                requires_review=True,
+            ),
+            GlossaryCandidate(
+                id="cand-dumb",
+                analysis_id="an-1",
+                source_text="Dumbledore",
+                type=ConceptType.PERSON,
+                suggested_translation="Дамблдор",
+                confidence=0.95,
+                model_flagged_review=True,
+                requires_review=True,
+            ),
+        ),
+    )
+    try:
+        with app.unit_of_work.transaction() as tx:
+            tx.books.add(
+                BookRecord(
+                    id=book_id,
+                    metadata=doc.metadata,
+                    source_language="en",
+                    target_language="ru",
+                    status=BookStatus.GLOSSARY_REVIEW,
+                    source_epub_path=str(tmp_path / "book.epub"),
+                    created_at=datetime.now(UTC),
+                )
+            )
+            tx.documents.save(doc)
+            tx.analyses.save(book_id, analysis)
+    finally:
+        asyncio.run(app.aclose())
+    return config_path
+
+
+def test_cli_glossary_ipa_decide_apply_list_and_validation(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path = _seed_ipa_glossary_book(tmp_path)
+
+    # 1. Valid IPA via `glossary decide --action accept --ipa`.
+    rc = cli_app.main(
+        [
+            "glossary", "decide", "book-ipa-cli", "cand-mcg",
+            "--action", "accept", "--ipa", "/məˈɡɒnəɡəl/",
+            "--config", str(config_path), "--json",
+        ]
+    )
+    assert rc == 0
+    decided = json.loads(capsys.readouterr().out)
+    assert decided["pronunciation_ipa"] == "/məˈɡɒnəɡəl/"
+
+    # Repeated decide without --ipa preserves saved IPA.
+    rc = cli_app.main(
+        [
+            "glossary", "decide", "book-ipa-cli", "cand-mcg",
+            "--action", "lock", "--config", str(config_path), "--json",
+        ]
+    )
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)["pronunciation_ipa"] == "/məˈɡɒnəɡəl/"
+
+    # 2. Invalid IPA (foreign symbol, stressed_schwa, spaces) and --ipa on skip are rejected.
+    for bad_ipa in ("/bɑːx/", "/əˈhəm/", "   ", "/mə ɡɒnəɡəl/"):
+        rc_bad = cli_app.main(
+            [
+                "glossary", "decide", "book-ipa-cli", "cand-hag",
+                "--action", "accept", "--ipa", bad_ipa,
+                "--config", str(config_path),
+            ]
+        )
+        assert rc_bad == 1
+        assert capsys.readouterr().err.strip() != ""
+
+    rc_skip = cli_app.main(
+        [
+            "glossary", "decide", "book-ipa-cli", "cand-hag",
+            "--action", "skip", "--ipa", "/ˈhæɡrɪd/",
+            "--config", str(config_path),
+        ]
+    )
+    assert rc_skip == 1
+    assert "skip" in capsys.readouterr().err
+
+    # 3. `glossary apply --file` rolls back atomically on invalid IPA, then succeeds for all 4 names.
+    bad_batch = tmp_path / "bad_ipa_batch.json"
+    bad_batch.write_text(
+        json.dumps([
+            {"concept_id": "cand-hag", "action": "accept", "ipa": "/ˈhæɡrɪd/"},
+            {"concept_id": "cand-gryf", "action": "accept", "ipa": "/əˈhəm/"},
+        ]),
+        encoding="utf-8",
+    )
+    assert (
+        cli_app.main(
+            ["glossary", "apply", "book-ipa-cli", "--file", str(bad_batch), "--config", str(config_path)]
+        )
+        == 1
+    )
+    assert capsys.readouterr().err.strip() != ""
+
+    # Confirm Hagrid stayed undecided after failed batch.
+    assert (
+        cli_app.main(["glossary", "list", "book-ipa-cli", "--config", str(config_path), "--json"])
+        == 0
+    )
+    by_source = {
+        it["source_text"]: it for it in json.loads(capsys.readouterr().out)["items"]
+    }
+    assert by_source["Hagrid"]["is_decided"] is False
+    assert by_source["Hagrid"]["pronunciation_ipa"] is None
+
+    good_batch = tmp_path / "good_ipa_batch.json"
+    good_batch.write_text(
+        json.dumps([
+            {"source_text": "McGonagall", "action": "lock", "ipa": "/məˈɡɒnəɡəl/"},
+            {"source_text": "Hagrid", "action": "accept", "ipa": "ˈhæɡrɪd"},
+            {"source_text": "Gryffindor", "action": "accept", "ipa": "/ˈɡrɪfɪndɔː/"},
+            {"source_text": "Dumbledore", "action": "accept", "ipa": "/ˈdʌmbəldɔː/"},
+        ]),
+        encoding="utf-8",
+    )
+    assert (
+        cli_app.main(
+            [
+                "glossary", "apply", "book-ipa-cli", "--file", str(good_batch),
+                "--config", str(config_path), "--json",
+            ]
+        )
+        == 0
+    )
+    applied = json.loads(capsys.readouterr().out)
+    assert applied["applied_count"] == 4
+    assert applied["book_status"] == "READY_TO_PROCESS"
+    assert {it["source_text"]: it["pronunciation_ipa"] for it in applied["items"]} == {
+        "McGonagall": "/məˈɡɒnəɡəl/",
+        "Hagrid": "/ˈhæɡrɪd/",
+        "Gryffindor": "/ˈɡrɪfɪndɔː/",
+        "Dumbledore": "/ˈdʌmbəldɔː/",
+    }
+
+    # 4. `glossary list` exposes `pronunciation_ipa` in both JSON and text output.
+    assert (
+        cli_app.main(["glossary", "list", "book-ipa-cli", "--config", str(config_path), "--json"])
+        == 0
+    )
+    listed = json.loads(capsys.readouterr().out)
+    assert {it["source_text"]: it["pronunciation_ipa"] for it in listed["items"]} == {
+        "McGonagall": "/məˈɡɒnəɡəl/",
+        "Hagrid": "/ˈhæɡrɪd/",
+        "Gryffindor": "/ˈɡrɪfɪndɔː/",
+        "Dumbledore": "/ˈdʌmbəldɔː/",
+    }
+
+    assert cli_app.main(["glossary", "list", "book-ipa-cli", "--config", str(config_path)]) == 0
+    text_out = capsys.readouterr().out
+    assert "McGonagall -> Макгонагалл (locked) /məˈɡɒnəɡəl/" in text_out
+    assert "Hagrid -> Хагрид (approved) /ˈhæɡrɪd/" in text_out
+    assert "Gryffindor -> Гриффиндор (approved) /ˈɡrɪfɪndɔː/" in text_out
+    assert "Dumbledore -> Дамблдор (approved) /ˈdʌmbəldɔː/" in text_out
+
+    # 5. `--ipa ""` clears IPA cleanly.
+    assert (
+        cli_app.main(
+            [
+                "glossary", "decide", "book-ipa-cli", "--source", "Hagrid",
+                "--action", "accept", "--ipa", "",
+                "--config", str(config_path), "--json",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["pronunciation_ipa"] is None
+
+
+def test_cli_glossary_decide_rejects_ipa_for_multiword_term_diagon_alley(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """MR 5b blocker 2: CLI rejects --ipa on multi-word terms like 'Diagon Alley'."""
+    config_path = _seed_glossary_book(tmp_path / "multiword", book_id="book-multi")
+    settings = load_settings(config_path=str(config_path))
+    app = build_application(settings=settings)
+    try:
+        with app.unit_of_work.transaction() as tx:
+            existing = tx.analyses.list_for_book("book-multi")[0]
+            tx.analyses.save(
+                "book-multi",
+                ChapterAnalysis(
+                    id=existing.id,
+                    section_id=existing.section_id,
+                    coverage_status=existing.coverage_status,
+                    chapter_summary=existing.chapter_summary,
+                    translation_instructions=existing.translation_instructions,
+                    treatment_plan=existing.treatment_plan,
+                    glossary_candidates=(
+                        *existing.glossary_candidates,
+                        GlossaryCandidate(
+                            id="cand-diagon",
+                            analysis_id=existing.id,
+                            source_text="Diagon Alley",
+                            type=ConceptType.PLACE,
+                            suggested_translation="Косой переулок",
+                            confidence=0.95,
+                            model_flagged_review=True,
+                            requires_review=True,
+                        ),
+                    ),
+                ),
+            )
+    finally:
+        asyncio.run(app.aclose())
+
+    rc = cli_app.main(
+        [
+            "glossary", "decide", "book-multi", "--source", "Diagon Alley",
+            "--action", "accept", "--ipa", "/daɪˈæɡən/",
+            "--config", str(config_path),
+        ]
+    )
+    assert rc == 1
+    assert "однословных" in capsys.readouterr().err
+
+    # Empty --ipa "" (clear) is still accepted for multi-word terms.
+    rc_clear = cli_app.main(
+        [
+            "glossary", "decide", "book-multi", "--source", "Diagon Alley",
+            "--action", "accept", "--ipa", "",
+            "--config", str(config_path), "--json",
+        ]
+    )
+    assert rc_clear == 0
+    assert json.loads(capsys.readouterr().out)["pronunciation_ipa"] is None
 

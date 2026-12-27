@@ -505,7 +505,7 @@ def test_web_and_cli_analyze_share_ensure_initial_for_analysis(
         manifest = root_manifest(
             book_id=scenario.book_id,
             conditions_id=cond.id,
-            glossary_sha=payload_digest(asdict(run.glossary_snapshot)),
+            glossary_sha=payload_digest(run.glossary_snapshot.to_digest_payload()),
             analysis_sha=payload_digest(asdict(analysis)),
             plan_sha=None,
             ordered_blocks=blocks,

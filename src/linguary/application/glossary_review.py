@@ -286,6 +286,13 @@ class GlossaryReviewItem:
         return self.suggested_note
 
     @property
+    def pronunciation_ipa(self) -> str | None:
+        """User-approved IPA transcription for this item, if explicitly set."""
+        if self.decision is not None and self.decision.status.is_user_decision:
+            return self.decision.pronunciation_ipa
+        return None
+
+    @property
     def is_decided(self) -> bool:
         """Whether the user has recorded a decision for this item."""
         return self.decision is not None
@@ -1402,11 +1409,12 @@ def _chosen_decision(
 
 
 def _decision_signature(concept: TermConcept) -> tuple[object, ...]:
-    """Attributes distinguishing decisions for the user: status, type, note, translation."""
+    """Attributes distinguishing decisions for the user: status, type, note, IPA, translation."""
     return (
         concept.status,
         concept.type,
         concept.note.strip(),
+        concept.pronunciation_ipa,
         tuple(
             sorted(
                 (variant.language, variant.text.strip(), variant.status)
@@ -1597,6 +1605,11 @@ def _snapshot_entry(
         status=item.decision.status,
         note=item.note,
         aliases=_snapshot_aliases(item, source_text=canonical),
+        pronunciation_ipa=(
+            item.decision.pronunciation_ipa
+            if item.decision.status.is_user_decision
+            else None
+        ),
     )
 
 

@@ -326,6 +326,7 @@ def to_concept_row(concept: TermConcept) -> TermConceptRow:
         canonical_source_text=concept.canonical_source_text,
         status=concept.status.value,
         note=concept.note,
+        pronunciation_ipa=concept.pronunciation_ipa,
     )
 
 
@@ -348,6 +349,7 @@ def to_concept(row: TermConceptRow, variants: Sequence[TermVariantRow]) -> TermC
         canonical_source_text=row.canonical_source_text,
         status=TermStatus(row.status),
         note=row.note or "",
+        pronunciation_ipa=row.pronunciation_ipa,
         variants=tuple(
             TermVariant(
                 concept_id=variant.concept_id,
@@ -530,6 +532,11 @@ def to_run_row(run: ProcessingRun, created_at: datetime) -> ProcessingRunRow:
                 "note": entry.note,
                 **({"aliases": list(entry.aliases)} if entry.aliases else {}),
                 **({"note_verified": False} if entry.note_verified is False else {}),
+                **(
+                    {"pronunciation_ipa": entry.pronunciation_ipa}
+                    if entry.pronunciation_ipa is not None
+                    else {}
+                ),
             }
             for entry in run.glossary_snapshot.entries
         ],
@@ -559,6 +566,7 @@ def to_run(row: ProcessingRunRow) -> ProcessingRun:
                     note=entry.get("note", ""),
                     aliases=tuple(entry.get("aliases") or ()),
                     note_verified=bool(entry.get("note_verified", True)),
+                    pronunciation_ipa=entry.get("pronunciation_ipa"),
                 )
                 for entry in row.glossary_snapshot_json
             )

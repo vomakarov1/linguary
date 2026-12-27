@@ -442,3 +442,161 @@ def test_analysis_pass_migration_upgrade_and_downgrade(alembic_config, engine):
     command.downgrade(alembic_config, '0015')
     assert 'analysis_pass_results' not in inspect(engine).get_table_names()
     assert 'chapter_analyses' in inspect(engine).get_table_names()
+
+
+def test_0020_term_concept_pronunciation_ipa_upgrade_downgrade_and_roundtrip(
+    alembic_config: Config, engine: Engine, content_rows, unit_of_work
+) -> None:
+    """Migration 0020 safely adds/drops `term_concepts.pronunciation_ipa` and preserves `term_variants`."""
+    from dataclasses import replace
+    from sqlalchemy import event, text
+    from linguary.domain import (
+        BlockProcessingResult,
+        BlockTreatment,
+        ConceptType,
+        GlossarySnapshot,
+        GlossarySnapshotEntry,
+        LLMSettingsSnapshot,
+        ProcessingRun,
+        ProcessingRunStatus,
+        TermConcept,
+        TermStatus,
+        TermVariant,
+    )
+    from linguary.domain.content_plan import SourceAnchor
+    from linguary.domain.pronunciation import (
+        GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+        GLOSSARY_PRONUNCIATION_SOURCE_ID,
+        GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+        PronunciationAssistance,
+        PronunciationEvidence,
+    )
+
+    # 1. Existing concept row has NULL pronunciation_ipa; downgrade to 0019 preserves concept + variants.
+    with engine.connect() as connection:
+        before_concepts = connection.execute(
+            text("SELECT id, book_id, type, canonical_source_text, status, note FROM term_concepts")
+        ).all()
+        before_variants = connection.execute(
+            text("SELECT concept_id, language, text, status FROM term_variants")
+        ).all()
+        assert before_concepts and before_variants
+        assert connection.execute(
+            text("SELECT pronunciation_ipa IS NULL FROM term_concepts")
+        ).scalar_one() == 1
+
+    command.downgrade(alembic_config, "0019")
+    engine.dispose()
+    assert "pronunciation_ipa" not in {
+        col["name"] for col in inspect(engine).get_columns("term_concepts")
+    }
+    with engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT id, book_id, type, canonical_source_text, status, note FROM term_concepts")
+        ).all() == before_concepts
+        assert connection.execute(
+            text("SELECT concept_id, language, text, status FROM term_variants")
+        ).all() == before_variants
+
+    # 2. Re-upgrade to head restores column matching ORM metadata.
+    command.upgrade(alembic_config, "head")
+    engine.dispose()
+    col = next(c for c in inspect(engine).get_columns("term_concepts") if c["name"] == "pronunciation_ipa")
+    assert col["nullable"] is True
+    with engine.connect() as connection:
+        differences = compare_metadata(MigrationContext.configure(connection), Base.metadata)
+    assert not differences
+
+    # 3. Persisting non-null pronunciation_ipa blocks downgrade BEFORE any DDL.
+    concept_with_ipa = TermConcept(
+        id="concept-ipa-1",
+        book_id="book-1",
+        type=ConceptType.PERSON,
+        canonical_source_text="McGonagall",
+        status=TermStatus.APPROVED,
+        pronunciation_ipa="/məˈɡɒnəɡəl/",
+        variants=(
+            TermVariant("concept-ipa-1", "ru", "Макгонагалл", TermStatus.APPROVED),
+        ),
+    )
+    with unit_of_work.transaction() as tx:
+        tx.glossary.save(concept_with_ipa)
+        loaded = tx.glossary.get("concept-ipa-1")
+        assert loaded == concept_with_ipa
+
+    ddl: list[str] = []
+
+    def track_ddl(connection, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith(("ALTER ", "DROP ", "CREATE ")):
+            ddl.append(statement)
+
+    event.listen(Engine, "before_cursor_execute", track_ddl)
+    try:
+        with pytest.raises(RuntimeError, match="транскрипции глоссария"):
+            command.downgrade(alembic_config, "0019")
+    finally:
+        event.remove(Engine, "before_cursor_execute", track_ddl)
+    assert ddl == []
+
+    # 4. Backward-compatible snapshot decoding (legacy entry without pronunciation_ipa + new entry with it)
+    #    and BlockProcessingResult with kind='glossary_approved'.
+    with unit_of_work.transaction() as tx:
+        legacy_run = tx.runs.active_for_book("book-1")
+        assert legacy_run is not None
+        assert all(e.pronunciation_ipa is None for e in legacy_run.glossary_snapshot.entries)
+        tx.runs.save(replace(legacy_run, status=ProcessingRunStatus.CANCELLED))
+        new_run = ProcessingRun(
+            id="run-ipa-2",
+            book_id="book-1",
+            status=ProcessingRunStatus.ACTIVE,
+            glossary_snapshot=GlossarySnapshot(
+                entries=(
+                    GlossarySnapshotEntry(
+                        source_text="McGonagall",
+                        translation="Макгонагалл",
+                        type=ConceptType.PERSON,
+                        status=TermStatus.APPROVED,
+                        pronunciation_ipa="/məˈɡɒnəɡəl/",
+                    ),
+                )
+            ),
+            llm_settings_snapshot=LLMSettingsSnapshot(provider="fake", model="m"),
+        )
+        tx.runs.add(new_run)
+        loaded_run = tx.runs.active_for_book("book-1")
+        assert loaded_run == new_run
+        assert loaded_run.glossary_snapshot.entries[0].pronunciation_ipa == "/məˈɡɒnəɡəl/"
+
+        doc = tx.documents.get("book-1")
+        assert doc is not None
+        first_block = doc.sections[0].blocks[0]
+        quote = first_block.text[:4]
+        ev = PronunciationEvidence(
+            source_id=GLOSSARY_PRONUNCIATION_SOURCE_ID,
+            source_version=GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+            entry_id=f"glossary:{quote}:uk",
+            sense_id=None,
+            part_of_speech=None,
+            dictionary_form=quote,
+            dictionary_ipa="məˈɡɒnəɡəl",
+            attribution=GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+            kind="glossary_approved",
+        )
+        block_res = BlockProcessingResult(
+            block_id=first_block.id,
+            treatment=BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(
+                PronunciationAssistance(
+                    SourceAnchor(first_block.id, 0, len(quote), quote),
+                    quote,
+                    "məˈɡɒnəɡəl",
+                    "uk",
+                    "ph-gl-1",
+                    ev,
+                ),
+            ),
+        )
+        tx.results.replace_results("run-ipa-2", [block_res])
+        reloaded = tx.results.get("run-ipa-2", first_block.id)
+        assert reloaded == block_res
+        assert reloaded.pronunciation_assistances[0].evidence.kind == "glossary_approved"

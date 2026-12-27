@@ -55,14 +55,14 @@ def snapshot(tx, book_id, scope):
         ids = tuple(b for b in selected if b in analysis.treatment_plan.block_ids)
         if ids:
             add('analysis', ids, asdict(analysis))
-    current_glossary = [asdict(g) for g in tx.glossary.list_for_book(book_id)]
+    current_glossary = [g.to_digest_payload() for g in tx.glossary.list_for_book(book_id)]
     book_manifest_sha = canonical_sha(dict(
         originals=[dict(id=b.id, text=b.text) for b in blocks.values()],
         results=[asdict(r) for r in results.values()], analyses=[asdict(a) for a in analyses],
         glossary=current_glossary, run_id=None if run is None else run.id))
     value = dict(schema_version=1, book_id=book_id, book_manifest_sha=book_manifest_sha, conditions_id=conditions.id,
         conditions_sha=canonical_sha(thaw(conditions.payload)), scope=list(selected), artifacts=artifacts,
-        glossary=asdict(run.glossary_snapshot) if run is not None else current_glossary,
+        glossary=run.glossary_snapshot.to_digest_payload() if run is not None else current_glossary,
         book_complete=bool(blocks) and set(blocks) <= results.keys(),
         missing_results=[b for b in selected if b not in results])
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))

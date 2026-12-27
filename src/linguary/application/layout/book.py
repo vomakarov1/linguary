@@ -68,6 +68,7 @@ from linguary.domain.content_plan import (
     SourceAnchor,
 )
 from linguary.domain.dialogue_quotes import has_dialogue_quotes, strip_dialogue_quotes
+from linguary.domain.pronunciation import GLOSSARY_PRONUNCIATION_ENTRY_PREFIX
 from linguary.domain.pronunciation_normalize import (
     phonetic_difficulty_score,
     pronunciation_lemma_key,
@@ -793,6 +794,7 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
         }
         staged_blocks: list[_StagedBlock] = []
         chapter_candidates: list[_StandaloneCandidate] = []
+        glossary_selected_by_block: dict[str, list[PronunciationOccurrence]] = {}
         chapter_seen_lemmas: set[str] = set()
         has_read_as_is = False
         has_non_read_as_is = False
@@ -846,11 +848,17 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                 )
                 for occ in unmatched:
                     lemma = pronunciation_lemma_key(occ.quote)
+                    if not lemma or lemma in seen_ipa_lemmas:
+                        continue
                     if (
-                        not lemma
-                        or lemma in seen_ipa_lemmas
-                        or lemma in chapter_seen_lemmas
+                        occ.source_ref is not None
+                        and occ.source_ref.startswith(GLOSSARY_PRONUNCIATION_ENTRY_PREFIX)
                     ):
+                        seen_ipa_lemmas.add(lemma)
+                        chapter_seen_lemmas.add(lemma)
+                        glossary_selected_by_block.setdefault(block.id, []).append(occ)
+                        continue
+                    if lemma in chapter_seen_lemmas:
                         continue
                     is_opaque_exception = (
                         lemma in _OPAQUE_A1_IPA_EXCEPTIONS
@@ -936,11 +944,17 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
             limit=standalone_ipa_limit_for_section(section_word_count),
             mixed_treatments=has_read_as_is and has_non_read_as_is,
         )
-        selected_by_block: dict[str, list[PronunciationOccurrence]] = {}
+        selected_by_block: dict[str, list[PronunciationOccurrence]] = {
+            block_id: list(items)
+            for block_id, items in glossary_selected_by_block.items()
+        }
         for cand in chapter_candidates:
             if (cand.block_id, cand.occ.start, cand.occ.end) in chosen_keys:
                 seen_ipa_lemmas.add(cand.lemma)
                 selected_by_block.setdefault(cand.block_id, []).append(cand.occ)
+        for items in selected_by_block.values():
+            if len(items) > 1:
+                items.sort(key=lambda item: (item.start, item.end))
         units: dict[str, tuple[LayoutUnit, ...]] = {}
         for staged in staged_blocks:
             final_notes: tuple[LayoutNote, ...] = ()

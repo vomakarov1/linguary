@@ -11,7 +11,13 @@ from linguary.application.llm_dto import (
     PronunciationContextResponse,
 )
 from linguary.application.ports.pronunciation import SourceEntry, SourceLookupResult
-from linguary.application.validators.pronunciation import verify_candidates
+from linguary.application.validators.pronunciation import (
+    match_glossary_pronunciations,
+    merge_glossary_pronunciations,
+    verify_candidates,
+)
+from linguary.domain.glossary import ConceptType, TermStatus
+from linguary.domain.processing import GlossarySnapshot, GlossarySnapshotEntry
 from linguary.domain.pronunciation import PronunciationEvidence
 
 
@@ -624,3 +630,92 @@ async def test_uk_sentence_initial_p_homo_same_ipa_falls_back_to_common_word_wit
         "Close": "proper_name",
         "Bow": "proper_name",
     }
+
+
+@pytest.mark.asyncio
+async def test_glossary_approved_matching_boundaries_case_apostrophes_and_priority() -> None:
+    """MR 5b: deterministic whole-word matching with priority over dictionary candidates."""
+    snapshot = GlossarySnapshot(
+        entries=(
+            GlossarySnapshotEntry(
+                source_text="McGonagall",
+                translation="Макгонагалл",
+                type=ConceptType.PERSON,
+                status=TermStatus.APPROVED,
+                pronunciation_ipa="/məˈɡɒnəɡəl/",
+            ),
+            GlossarySnapshotEntry(
+                source_text="O'Brien",
+                translation="О’Брайен",
+                type=ConceptType.PERSON,
+                status=TermStatus.LOCKED,
+                pronunciation_ipa="/əʊˈbraɪən/",
+            ),
+            GlossarySnapshotEntry(
+                source_text="Bath",
+                translation="Бат",
+                type=ConceptType.PLACE,
+                status=TermStatus.APPROVED,
+                pronunciation_ipa="/bɑːθ/",
+            ),
+            GlossarySnapshotEntry(
+                source_text="Hogwarts",
+                translation="Хогвартс",
+                type=ConceptType.PLACE,
+                status=TermStatus.LOCKED,
+                pronunciation_ipa="/ˈhɒɡwɔːts/",
+            ),
+            GlossarySnapshotEntry(
+                source_text="Horcrux",
+                translation="крестраж",
+                type=ConceptType.FICTIONAL_CONCEPT,
+                status=TermStatus.APPROVED,
+                pronunciation_ipa="/ˈhɔːkrʌks/",
+            ),
+            GlossarySnapshotEntry(
+                source_text="Flamel",
+                translation="Фламель",
+                type=ConceptType.PERSON,
+                status=TermStatus.SUGGESTED,
+            ),
+        )
+    )
+    texts = {
+        "b1": "Professor McGonagall met MCGONAGALL and O’Brien near Hogwarts.",
+        "b2": "McGonagall's hat, McGonagall’s cloak, McGonagall-style, SubMcGonagall, McGonagalls.",
+        "b3": "He took a bath in Bath after finding a horcrux with Flamel.",
+    }
+    matched = match_glossary_pronunciations(
+        snapshot, texts=texts, variant="uk", scope_id="run-gl"
+    )
+    assert [(item.anchor.block_id, item.anchor.quote, item.form, item.ipa) for item in matched] == [
+        ("b1", "McGonagall", "McGonagall", "məˈɡɒnəɡəl"),
+        ("b1", "MCGONAGALL", "McGonagall", "məˈɡɒnəɡəl"),
+        ("b1", "O’Brien", "O'Brien", "əʊˈbraɪən"),
+        ("b1", "Hogwarts", "Hogwarts", "ˈhɒɡwɔːts"),
+        ("b3", "Bath", "Bath", "bɑːθ"),
+        ("b3", "horcrux", "Horcrux", "ˈhɔːkrʌks"),
+    ]
+    assert all(item.evidence.kind == "glossary_approved" for item in matched)
+    assert all(item.evidence.source_id == "book-glossary" for item in matched)
+    # Two occurrences of McGonagall share one hint_id.
+    assert matched[0].hint_id == matched[1].hint_id
+
+    # Priority over dictionary lexicon_form on the exact same anchor (`Hogwarts`): no duplicate.
+    dict_selection = await verify_candidates(
+        [_v2_candidate("b1", "Hogwarts")],
+        source=IpaDictPronunciationSource(),
+        texts=texts,
+        variant="uk",
+        scope_id="run-gl",
+    )
+    assert len(dict_selection.accepted) == 1
+    assert dict_selection.accepted[0].evidence.kind == "lexicon_form"
+
+    merged = merge_glossary_pronunciations(dict_selection, matched)
+    hogwarts_items = [item for item in merged.accepted if item.anchor.quote == "Hogwarts"]
+    assert len(hogwarts_items) == 1
+    assert hogwarts_items[0].evidence.kind == "glossary_approved"
+    assert hogwarts_items[0].evidence.source_id == "book-glossary"
+    spans = [(i.anchor.block_id, i.anchor.start, i.anchor.end) for i in merged.accepted]
+    assert len(spans) == len(set(spans))

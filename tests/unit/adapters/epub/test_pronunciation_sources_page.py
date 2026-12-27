@@ -472,3 +472,166 @@ def test_pronunciation_notice_bundle_rejects_legacy_gpl_snapshot_fail_closed() -
         pronunciation_notice_bundle(request)
 
 
+def test_pronunciation_notice_bundle_supports_lexicon_only_glossary_only_and_combined() -> None:
+    """MR 5b: all 3 provenance combinations render clean XHTML (0 <pre>, no GPL) and valid JSON."""
+    import json
+    from linguary.adapters.epub.pronunciation_notices import pronunciation_notice_bundle
+    from linguary.adapters.pronunciation.source import (
+        UK_SOURCE_ID,
+        UK_SOURCE_URI,
+        UK_SOURCE_VERSION,
+    )
+    from linguary.application.ports.epub import EpubWriteRequest
+    from linguary.domain import (
+        BlockProcessingResult,
+        BlockTreatment,
+        BlockType,
+        BookMetadata,
+        CanonicalDocument,
+        DocumentBlock,
+        DocumentSection,
+        SourceReference,
+    )
+    from linguary.domain.content_plan import SourceAnchor
+    from linguary.domain.pronunciation import (
+        GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+        GLOSSARY_PRONUNCIATION_SOURCE_ID,
+        GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+        PronunciationAssistance,
+        PronunciationEvidence,
+    )
+
+    block = DocumentBlock.create(
+        document_id="book-comb",
+        section_id="sec-1",
+        type=BlockType.PARAGRAPH,
+        order=0,
+        text="The colonel greeted McGonagall.",
+        source_reference=SourceReference("ch1.xhtml", "/body/p[1]"),
+    )
+    doc = CanonicalDocument(
+        id="book-comb",
+        metadata=BookMetadata(title="Combined"),
+        source_language="en",
+        target_language="ru",
+        sections=(
+            DocumentSection(
+                id="sec-1",
+                document_id="book-comb",
+                title="Chapter 1",
+                order=0,
+                source_resource_path="ch1.xhtml",
+                blocks=(block,),
+            ),
+        ),
+    )
+    lex_start = block.text.index("colonel")
+    lex_item = PronunciationAssistance(
+        SourceAnchor(block.id, lex_start, lex_start + len("colonel"), "colonel"),
+        "colonel",
+        "ˈkɜːnəl",
+        "uk",
+        "ph-colonel",
+        PronunciationEvidence(
+            source_id=UK_SOURCE_ID,
+            source_version=UK_SOURCE_VERSION,
+            entry_id="uk:1:colonel",
+            sense_id=None,
+            part_of_speech=None,
+            dictionary_form="colonel",
+            dictionary_ipa="ˈkɜːnəl",
+            attribution="Wiktionary / Kaikki",
+            kind="lexicon_form",
+            license_id="CC-BY-SA-4.0",
+            source_uri=UK_SOURCE_URI,
+        ),
+    )
+    gl_start = block.text.index("McGonagall")
+    gl_item = PronunciationAssistance(
+        SourceAnchor(block.id, gl_start, gl_start + len("McGonagall"), "McGonagall"),
+        "McGonagall",
+        "məˈɡɒnəɡəl",
+        "uk",
+        "ph-mcg",
+        PronunciationEvidence(
+            source_id=GLOSSARY_PRONUNCIATION_SOURCE_ID,
+            source_version=GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+            entry_id="glossary:McGonagall:uk",
+            sense_id=None,
+            part_of_speech=None,
+            dictionary_form="McGonagall",
+            dictionary_ipa="məˈɡɒnəɡəl",
+            attribution=GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+            kind="glossary_approved",
+        ),
+    )
+
+    def _run_case(items: tuple[PronunciationAssistance, ...]):
+        results = {
+            block.id: BlockProcessingResult(
+                block_id=block.id,
+                treatment=BlockTreatment.READ_AS_IS,
+                pronunciation_assistances=items,
+            )
+        }
+        bundle = pronunciation_notice_bundle(
+            EpubWriteRequest(document=doc, target_path="/tmp/unused.epub", block_results=results)
+        )
+        assert bundle is not None
+        xhtml = pronunciation_sources_document(
+            bundle.text,
+            title=_TITLE,
+            language="ru",
+            stylesheet="../styles.css",
+            provenance_href="pronunciation-sources.json",
+            ipa_key_href="ipa-key.xhtml#ipa-key",
+        )
+        assert _elements(xhtml, "pre") == []
+        text = _text(xhtml)
+        assert "GPL" not in text
+        return json.loads(bundle.provenance_json()), text, xhtml
+
+    # 1. Lexicon only
+    lex_json, lex_text, _ = _run_case((lex_item,))
+    assert [s["source_id"] for s in lex_json["sources"]] == [UK_SOURCE_ID]
+    assert "Wiktionary" in lex_text
+    assert "book-glossary" not in lex_text
+
+    # 2. Glossary only
+    gl_json, gl_text, gl_xhtml = _run_case((gl_item,))
+    assert gl_json["sources"] == [
+        {
+            "source_id": "book-glossary",
+            "source_version": "book-glossary:v1",
+            "license_id": None,
+            "source_uri": None,
+        }
+    ]
+    assert gl_json["entries"] == [
+        {
+            "form": "McGonagall",
+            "ipa": "məˈɡɒnəɡəl",
+            "display_ipa": "/məˈɡɒnəɡəl/",
+            "variant": "uk",
+            "entry_id": "glossary:McGonagall:uk",
+            "source_idx": 0,
+        }
+    ]
+    assert "Утверждённый глоссарий книги" in gl_text
+    assert "book-glossary" in gl_text
+    assert "CC-BY-SA-4.0" not in gl_text
+    assert [node for node in _elements(gl_xhtml, "div") if node.get("class") == "lg-license"] == []
+
+    # 3. Both dictionary and book-glossary
+    both_json, both_text, _ = _run_case((lex_item, gl_item))
+    assert {s["source_id"] for s in both_json["sources"]} == {UK_SOURCE_ID, "book-glossary"}
+    source_by_form = {
+        e["form"]: both_json["sources"][e["source_idx"]]["source_id"]
+        for e in both_json["entries"]
+    }
+    assert source_by_form == {"colonel": UK_SOURCE_ID, "McGonagall": "book-glossary"}
+    assert "Утверждённый глоссарий книги" in both_text
+    assert "Wiktionary" in both_text
+    assert "CC-BY-SA-4.0" in both_text
+
+

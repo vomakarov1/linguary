@@ -115,7 +115,7 @@ class RestartTranslation:
             section_id = next(iter(section_ids))
             analysis = transaction.analyses.get_for_section(command.book_id, section_id)
             if (analysis is None or root.manifest.get("analysis_sha") != payload_digest(asdict(analysis))
-                    or root.manifest.get("glossary_sha") != payload_digest(asdict(run.glossary_snapshot))
+                    or root.manifest.get("glossary_sha") != payload_digest(run.glossary_snapshot.to_digest_payload())
                     or root.manifest.get("notes_policy") != NOTES_POLICY):
                 raise RestartTranslationError("исходные условия области изменились")
 
