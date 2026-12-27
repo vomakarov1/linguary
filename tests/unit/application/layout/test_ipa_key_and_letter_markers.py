@@ -1,8 +1,6 @@
-"""Tests for grouped IPA reference, variant-clean symbol display, and letter IPA markers."""
+"""Tests for grouped IPA reference, variant-clean symbol display, and unnumbered standalone IPA notes."""
 
 from __future__ import annotations
-
-import pytest
 
 from linguary.application.layout.ipa_reference import (
     _GROUP_BY_SYMBOL,
@@ -15,7 +13,6 @@ from linguary.application.layout.notes import LayoutNote
 from linguary.application.layout.units import (
     NumberedNote,
     block_units,
-    ipa_marker_label,
 )
 from linguary.domain import (
     BlockSegment,
@@ -177,25 +174,8 @@ def test_ipa_symbol_display_cleans_uk_and_us_variant_noise() -> None:
     )
 
 
-def test_ipa_marker_label_bijective_base26() -> None:
-    """`ipa_marker_label` produces bijective base-26 labels (`a..z`, `aa..az`, `ba..`)."""
-    assert ipa_marker_label(1) == "a"
-    assert ipa_marker_label(2) == "b"
-    assert ipa_marker_label(26) == "z"
-    assert ipa_marker_label(27) == "aa"
-    assert ipa_marker_label(28) == "ab"
-    assert ipa_marker_label(52) == "az"
-    assert ipa_marker_label(53) == "ba"
-    assert ipa_marker_label(702) == "zz"
-    assert ipa_marker_label(703) == "aaa"
-    with pytest.raises(ValueError):
-        ipa_marker_label(0)
-    with pytest.raises(ValueError):
-        ipa_marker_label(-3)
-
-
-def test_standalone_ipa_uses_separate_letter_numbering_without_gaps() -> None:
-    """Regular notes count `1, 2, 3` while standalone IPA counts `a, b, c`; direct `NumberedNote(2, ...)` stays compatible."""
+def test_standalone_ipa_stays_unnumbered_while_regular_notes_count_sequentially() -> None:
+    """Regular notes count `1, 2, 3` while standalone IPA stays unnumbered in reading order."""
     block = _block("a" * 60)
     reg1 = _regular_note(10, "первая")
     ipa1 = _standalone_ipa_note(20, "mysterious", "/mɪˈstɪərɪəs/")
@@ -215,24 +195,26 @@ def test_standalone_ipa_uses_separate_letter_numbering_without_gaps() -> None:
     notes = units[0].notes
     assert [(item.number, item.display_marker, item.note.is_standalone_ipa) for item in notes] == [
         (1, "1", False),
-        (1, "a", True),
+        (None, None, True),
         (2, "2", False),
-        (2, "b", True),
+        (None, None, True),
         (3, "3", False),
         (None, None, False),
     ]
-    assert notes[1].marker_label == "a"
-    assert notes[3].marker_label == "b"
+    assert [item.note.term for item in notes if item.note.is_standalone_ipa] == [
+        "mysterious",
+        "nonsense",
+    ]
 
-    # Direct construction without `marker_label` remains backwards-compatible.
+    # Direct construction remains backwards-compatible.
     direct_ipa = NumberedNote(2, ipa1)
     assert direct_ipa.display_marker == "2"
     assert NumberedNote(None, loose).display_marker is None
-    assert NumberedNote(1, ipa1, marker_label="a").display_marker == "a"
+    assert NumberedNote(1, ipa1, marker_label="1").display_marker == "1"
 
 
-def test_standalone_ipa_letter_numbering_restarts_per_part_and_rolls_over_26() -> None:
-    """Each display part restarts `a, b, ...`, and >26 standalone IPA notes roll over to `aa`."""
+def test_standalone_ipa_assigns_to_owning_part_without_inline_markers() -> None:
+    """Each standalone IPA note lands in its owning display part without an inline marker."""
     segments = (BlockSegment(0, 10, 0), BlockSegment(10, 20, 1))
     split_block = _block("a" * 20, segments)
     split_units = block_units(
@@ -245,21 +227,7 @@ def test_standalone_ipa_letter_numbering_restarts_per_part_and_rolls_over_26() -
         ),
         {},
     )
-    assert [u.notes[0].display_marker for u in split_units] == ["a", "a"]
-
-    many_block = _block("a" * 100)
-    many_notes = tuple(
-        _standalone_ipa_note(i, f"w{i}", "/w/") for i in range(1, 29)
-    )
-    many_units = block_units(
-        many_block,
-        None,
-        (BlockTreatment.READ_AS_IS,),
-        many_notes,
-        {},
-    )
-    markers = [item.display_marker for item in many_units[0].notes]
-    assert markers[0] == "a"
-    assert markers[25] == "z"
-    assert markers[26] == "aa"
-    assert markers[27] == "ab"
+    assert [(u.notes[0].note.term, u.notes[0].number, u.notes[0].display_marker) for u in split_units] == [
+        ("one", None, None),
+        ("two", None, None),
+    ]

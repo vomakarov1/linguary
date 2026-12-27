@@ -31,15 +31,13 @@ LEGEND_TITLE = "Как устроена эта книга"
 IPA_KEY_TITLE = "Ключ к транскрипции"
 WHO_IS_WHO_TITLE = "Кто есть кто"
 _XML_LANG = "{http://www.w3.org/XML/1998/namespace}lang"
-_LEGEND_BACKREF_NOTE = (
-    "В длинных абзацах рядом с примечанием стоит стрелка ↩ — "
-    "она возвращает к отмеченному месту в тексте."
-)
 
 
 def _lang_attrs(lang: str) -> dict[str, str]:
     """Return both `lang` and `xml:lang` attributes for EPUB 3 XHTML compatibility."""
     return {"lang": lang, _XML_LANG: lang}
+
+
 _IPA_INTRO = (
     "Здесь только знаки, которые встречаются в этой книге. "
     "Русские соответствия приблизительны."
@@ -49,8 +47,7 @@ _IPA_UK_NON_RHOTIC_NOTE = (
     "(car /kɑː/, bird /bɜːd/)."
 )
 _IPA_STANDALONE_NOTE = (
-    "Курсивная подчёркнутая буква после слова (a, b, c…) — подсказка только произношения "
-    "(без перевода); такие слова собраны в строке «Произношение:» под абзацем."
+    "Подсказки только произношения (без перевода) собраны в строке «Произношение:» под абзацем."
 )
 _IPA_FALLBACK_GROUP_LABEL = "Прочие знаки"
 _PRONUNCIATION_SOURCES_LINK_LABEL = "Источники транскрипций и лицензии"
@@ -106,7 +103,6 @@ def legend_document(
     include_example: bool = False,
     english_help: bool = False,
     has_translation: bool = True,
-    has_notes: bool = False,
     has_standalone_ipa: bool = False,
     has_speakers: bool = False,
 ) -> etree._Element:
@@ -121,8 +117,6 @@ def legend_document(
     _sub(section, "h1").text = LEGEND_TITLE
     for line in lines:
         _append_legend_line(section, line, ipa_key_href)
-    if has_notes and not any("↩" in line for line in lines):
-        _sub(section, "p").text = _LEGEND_BACKREF_NOTE
     if include_example and source_language == "en":
         if english_help and not has_translation:
             _append_english_help_legend_example(
@@ -163,10 +157,7 @@ def _append_english_help_legend_example(
     ref1 = _sub(source, "span", {"class": "lg-example-ref"})
     _sub(ref1, "sup").text = "1"
     if has_standalone_ipa:
-        ref1.tail = ", mysterious"
-        ref_ipa = _sub(source, "span", {"class": "lg-example-ref lg-example-ref-ipa"})
-        _sub(ref_ipa, "sup").text = "a"
-        ref_ipa.tail = " smile and couldn’t help laughing"
+        ref1.tail = ", mysterious smile and couldn’t help laughing"
     else:
         ref1.tail = " smile and couldn’t help laughing"
     ref2 = _sub(source, "span", {"class": "lg-example-ref"})
@@ -206,9 +197,6 @@ def _append_english_help_legend_example(
         ipa_item = _sub(
             group_item, "span", {"class": "lg-ipa-item", "id": "lg-legend-ex-ipa"}
         )
-        ipa_num = _sub(ipa_item, "span", {"class": "lg-num"})
-        ipa_num.text = "a"
-        ipa_num.tail = " "
         ipa_term = _sub(
             ipa_item, "span", {"class": "lg-term", **_lang_attrs(source_language)}
         )
@@ -241,10 +229,7 @@ def _append_english_legend_example(
     ref1 = _sub(source, "span", {"class": "lg-example-ref"})
     _sub(ref1, "sup").text = "1"
     if has_standalone_ipa:
-        ref1.tail = ", mysterious"
-        ref_ipa = _sub(source, "span", {"class": "lg-example-ref lg-example-ref-ipa"})
-        _sub(ref_ipa, "sup").text = "a"
-        ref_ipa.tail = " smile and couldn’t help laughing"
+        ref1.tail = ", mysterious smile and couldn’t help laughing"
     else:
         ref1.tail = " smile and couldn’t help laughing"
     ref2 = _sub(source, "span", {"class": "lg-example-ref"})
@@ -289,9 +274,6 @@ def _append_english_legend_example(
         ipa_item = _sub(
             group_item, "span", {"class": "lg-ipa-item", "id": "lg-legend-ex-ipa"}
         )
-        ipa_num = _sub(ipa_item, "span", {"class": "lg-num"})
-        ipa_num.text = "a"
-        ipa_num.tail = " "
         ipa_term = _sub(
             ipa_item, "span", {"class": "lg-term", **_lang_attrs(source_language)}
         )

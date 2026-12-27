@@ -2899,7 +2899,7 @@ def test_result_block_renders_letter_ipa_markers_and_note_body_language(
         for n in notes_json
     ] == [
         (1, "1", "en", False),
-        (1, "a", None, True),
+        (None, None, None, True),
         (2, "2", "ru", False),
     ]
 
@@ -2913,10 +2913,8 @@ def test_result_block_renders_letter_ipa_markers_and_note_body_language(
         assert response.status_code == 200
         tree = html.fromstring(response.text)
         refs = tree.xpath('//p[@class="lg-src"]//a[contains(@class, "lg-ref")]')
-        assert [ref.xpath("./sup")[0].text for ref in refs] == ["1", "a", "2"]
-        assert "lg-ref-ipa" not in (refs[0].get("class") or "").split()
-        assert "lg-ref-ipa" in (refs[1].get("class") or "").split()
-        assert "lg-ref-ipa" not in (refs[2].get("class") or "").split()
+        assert [ref.xpath("./sup")[0].text for ref in refs] == ["1", "2"]
+        assert all("lg-ref-ipa" not in (ref.get("class") or "").split() for ref in refs)
 
         regular_items = tree.xpath('//ol[@class="lg-notes"]/li[not(contains(@class, "lg-ipa-group"))]')
         assert len(regular_items) == 2
@@ -2932,10 +2930,10 @@ def test_result_block_renders_letter_ipa_markers_and_note_body_language(
 
         ipa_group, = tree.xpath('//ol[@class="lg-notes"]/li[contains(@class, "lg-ipa-group")]')
         ipa_item, = ipa_group.xpath('./span[@class="lg-ipa-item"]')
-        assert ipa_item.xpath('./span[@class="lg-num"]')[0].text == "a"
+        assert ipa_item.xpath('./span[@class="lg-num"]') == []
         assert ipa_item.xpath('./span[@class="lg-term"]')[0].text == "mysterious"
         assert ipa_item.xpath('./span[@class="lg-ipa"]')[0].text == "/mɪˈstɪərɪəs/"
-        assert refs[1].get("href") == f"#{ipa_item.get('id')}"
+        assert ipa_group.text_content().strip() == "Произношение: mysterious /mɪˈstɪərɪəs/"
 
 
 def test_result_groups_renders_grouped_ipa_key_without_us_noise_for_uk_book(
@@ -3048,7 +3046,7 @@ def test_result_groups_renders_grouped_ipa_key_without_us_noise_for_uk_book(
 
     css = client.get("/static/linguary.css").text
     assert "tr.lg-key-group th" in css
-    assert ".lg-example-ref-ipa sup" in css
+    assert ".lg-example-ref-ipa" not in css
 
 
 

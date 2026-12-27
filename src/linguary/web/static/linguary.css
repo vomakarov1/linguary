@@ -649,27 +649,19 @@ a.lg-ref + a.lg-ref {
   margin-left: 0.18em;
 }
 
-a.lg-ref-ipa {
-  font-style: italic;
-}
-
 a.lg-ref sup,
 .lg-num {
   font-size: 0.7em;
   font-style: normal;
+  font-weight: normal;
   vertical-align: super;
   line-height: 0;
 }
 
-a.lg-ref-ipa sup,
-.lg-ipa-group .lg-num {
-  font-style: italic;
-  border-bottom: 0.12em solid currentColor;
-  padding-bottom: 0.06em;
-}
-
 sup.lg-ref-sep {
   font-size: 0.7em;
+  font-style: normal;
+  font-weight: normal;
   vertical-align: super;
   line-height: 0;
   margin: 0 0.05em;
@@ -677,14 +669,10 @@ sup.lg-ref-sep {
 
 .lg-example-ref sup {
   font-size: 0.7em;
+  font-style: normal;
+  font-weight: normal;
   vertical-align: super;
   line-height: 0;
-}
-
-.lg-example-ref-ipa sup {
-  font-style: italic;
-  border-bottom: 0.12em solid currentColor;
-  padding-bottom: 0.06em;
 }
 
 .lg-term {

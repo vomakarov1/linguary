@@ -303,56 +303,30 @@ a.lg-ref + a.lg-ref {
   margin-left: 0.18em;
 }
 
-a.lg-ref-ipa {
-  font-style: italic;
-}
-
 a.lg-ref sup,
 .lg-num {
   font-size: 0.7em;
   font-style: normal;
+  font-weight: normal;
   vertical-align: super;
   line-height: 0;
 }
 
-a.lg-ref-ipa sup,
-.lg-ipa-group .lg-num {
-  font-style: italic;
-  border-bottom: 0.12em solid currentColor;
-  padding-bottom: 0.06em;
-}
-
 sup.lg-ref-sep {
   font-size: 0.7em;
+  font-style: normal;
+  font-weight: normal;
   vertical-align: super;
   line-height: 0;
   margin: 0 0.05em;
 }
 
-a.lg-backref {
-  text-decoration: none;
-  margin-left: 0.35em;
-  opacity: 0.7;
-  color: inherit;
-}
-
-.lg-ipa-key-link {
-  font-size: 0.9em;
-  opacity: 0.78;
-  text-decoration: none;
-  color: inherit;
-}
-
 .lg-example-ref sup {
   font-size: 0.7em;
+  font-style: normal;
+  font-weight: normal;
   vertical-align: super;
   line-height: 0;
-}
-
-.lg-example-ref-ipa sup {
-  font-style: italic;
-  border-bottom: 0.12em solid currentColor;
-  padding-bottom: 0.06em;
 }
 
 .lg-term {
@@ -528,9 +502,7 @@ class EpubExportWriter(EpubWriter):
             notices_href = _unique_resource_name('linguary/pronunciation-sources.xhtml', used)
             provenance_href = _unique_resource_name('linguary/pronunciation-sources.json', used)
         with _OpaqueSource(request.source_epub_path) as opaque:
-            chapters = _render_chapters(
-                request, opaque=opaque, warnings=warnings, ipa_page_href=pages.ipa
-            )
+            chapters = _render_chapters(request, opaque=opaque, warnings=warnings)
         chapters = _insert_book_pages(chapters, request, pages, notices_href=notices_href)
         if notices is not None and notices_href is not None and provenance_href is not None:
             chapters += (_pronunciation_notices_chapter(
@@ -663,24 +635,6 @@ def _ipa_key_link(base: str | None, ipa_href: str | None) -> str | None:
     return sources_ipa_key_href(f"{_relative_href(base, ipa_href)}#ipa-key")
 
 
-def _has_regular_notes(layout: BookLayout) -> bool:
-    """Whether the book has regular numbered notes (excluding standalone-only IPA) that may use ↩."""
-    if not layout.features.has_notes:
-        return False
-    has_units = any(chapter.units for chapter in layout.chapters.values())
-    if not has_units:
-        return True
-    return any(
-        numbered.number is not None
-        and not numbered.note.is_standalone_ipa
-        and numbered.note.origin != "speaker"
-        for chapter in layout.chapters.values()
-        for units in chapter.units.values()
-        for unit in units
-        for numbered in unit.notes
-    )
-
-
 def _insert_book_pages(
     chapters: Sequence[_Chapter],
     request: EpubWriteRequest,
@@ -726,7 +680,6 @@ def _insert_book_pages(
                     ),
                     english_help=layout.features.english_help,
                     has_translation=layout.features.has_translation,
-                    has_notes=_has_regular_notes(layout),
                     has_standalone_ipa=layout.features.has_standalone_ipa,
                     has_speakers=layout.features.has_speakers,
                 ),
@@ -1234,7 +1187,6 @@ def _render_chapters(
     *,
     opaque: _OpaqueSource,
     warnings: _ExportWarnings,
-    ipa_page_href: str | None = None,
 ) -> tuple[_Chapter, ...]:
     """Chapter documents in reading order.
 
@@ -1242,9 +1194,7 @@ def _render_chapters(
     and a story chapter following them recaps the last preceding story chapter.
     Story chapter numbering is not displaced by front matter sections.
     """
-    renderer = _ChapterRenderer(
-        request=request, opaque=opaque, warnings=warnings, ipa_page_href=ipa_page_href
-    )
+    renderer = _ChapterRenderer(request=request, opaque=opaque, warnings=warnings)
     chapters: list[_Chapter] = []
     previous: DocumentSection | None = None
     story_chapter_number = 1
@@ -1424,13 +1374,11 @@ class _ChapterRenderer:
         request: EpubWriteRequest,
         opaque: _OpaqueSource,
         warnings: _ExportWarnings,
-        ipa_page_href: str | None = None,
     ) -> None:
         self._request = request
         self._opaque = opaque
         self._warnings = warnings
         self._document = request.document
-        self._ipa_page_href = ipa_page_href
 
     @property
     def _show_ipa_variant(self) -> bool:
@@ -1833,7 +1781,6 @@ class _ChapterRenderer:
                     source_language=self._document.source_language,
                     target_language=self._document.target_language,
                     show_ipa_variant=self._show_ipa_variant,
-                    ipa_key_href=_ipa_key_link(state.href, self._ipa_page_href),
                 )
                 index += len(stanza_run)
                 continue
@@ -1955,7 +1902,6 @@ class _ChapterRenderer:
             return
 
         show_ipa_variant = self._show_ipa_variant
-        ipa_key_href = _ipa_key_link(state.href, self._ipa_page_href)
         for unit in self._units_for(block, state=state, source_only=source_only):
             render_unit(
                 host,
@@ -1966,7 +1912,6 @@ class _ChapterRenderer:
                 target_language=self._document.target_language,
                 show_ipa_variant=show_ipa_variant,
                 compact=compact,
-                ipa_key_href=ipa_key_href,
             )
 
     def _units_for(

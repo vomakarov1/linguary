@@ -992,14 +992,14 @@ def test_fragment_assistance_follows_the_complete_split_original(tmp_path: Path)
     assert len(markers) == 1
     assert markers[0].get("href") == f"#{help_items[0].get('id')}"
     assert "Помощь пока не подготовлена." not in serialized
-    # WS-6.3: long untranslated unit receives .lg-unit-long and a valid backref link.
+    # Long untranslated unit receives .lg-unit-long without screen-only ↩ backref links.
     backrefs = [
         link
         for link in elements(root, "a")
         if "lg-backref" in (link.get("class") or "").split()
     ]
-    assert len(backrefs) == 1
-    assert backrefs[0].get("href") == f"#{markers[0].get('id')}"
+    assert backrefs == []
+    assert "↩" not in serialized
 
 
 def pronunciation_book(tmp_path):
@@ -1045,17 +1045,14 @@ def pronunciation_nodes(path, tag, css_class):
 
 
 def test_pronunciation_epub_primary_and_repeat_links(tmp_path):
-    """Standalone IPA deduplicates book-wide by lemma and carries `lg-ref-ipa` + grouped `Произношение:`."""
+    """Standalone IPA deduplicates book-wide by lemma and renders under grouped `Произношение:` without inline markers."""
     run, _, _ = pronunciation_export(tmp_path)
     notes = pronunciation_nodes(run.path, 'span', 'lg-ipa')
     references = pronunciation_nodes(run.path, 'a', 'lg-ref')
-    assert len(notes) == 1 and len(references) == 1
+    assert len(notes) == 1 and references == []
     assert [node.text for _, node in notes] == ['/zɔːp/']
-    assert 'lg-ref-ipa' in (references[0][1].get('class') or '').split()
     kinds = pronunciation_nodes(run.path, 'span', 'lg-kind')
     assert [node.text for _, node in kinds] == ['Произношение:']
-    assert all(node.get('href', '').startswith('#') for _, node in references)
-    assert all(node.get('{http://www.idpf.org/2007/ops}type') != 'footnote' for _, node in references)
 
 
 def test_pronunciation_epub_matches_web_projection(tmp_path):
@@ -1064,8 +1061,8 @@ def test_pronunciation_epub_matches_web_projection(tmp_path):
     projected = project_pronunciations(tuple(b for s in document.ordered_sections for b in s.ordered_blocks), results)
     notes = pronunciation_nodes(run.path, 'span', 'lg-ipa')
     references = pronunciation_nodes(run.path, 'a', 'lg-ref')
-    # Book-wide standalone IPA lemma deduplication keeps the first primary occurrence of `zorp`.
-    assert len(notes) == len(references) == 1
+    # Book-wide standalone IPA lemma deduplication keeps the first primary occurrence of `zorp`, without inline markers.
+    assert len(notes) == 1 and references == []
     primary = next(item for item in projected if item.is_primary)
     assert [node.text for _, node in notes] == [primary.ipa]
     # Single-variant UK book hides redundant `(UK)` tag on every note.
@@ -1076,15 +1073,11 @@ def test_pronunciation_epub_matches_web_projection(tmp_path):
 def test_pronunciation_epub_backlinks(tmp_path):
     run, _, _ = pronunciation_export(tmp_path)
     references = pronunciation_nodes(run.path, 'a', 'lg-ref')
-    assert len(references) == 1
+    assert references == []
     epub_type = '{http://www.idpf.org/2007/ops}type'
     links = [link for root in documents_of(run.path).values() for link in elements(root, 'a')]
     assert not any(link.get(epub_type) == 'backlink' for link in links)
     assert all('↩' not in (link.text or '') for link in links)
-    for name, link in references:
-        target = link.get('href', '')
-        assert target.startswith('#')
-        assert any(node.get('id') == target[1:] for node in documents_of(run.path)[name].iter())
 
 
 def test_pronunciation_epub_original_markup_unchanged(tmp_path):
@@ -1191,10 +1184,9 @@ async def test_ipa_dict_epub_original_and_backlinks_unchanged(tmp_path):
     assert len(originals) == 2
     notes = pronunciation_nodes(run.path, 'span', 'lg-ipa')
     references = pronunciation_nodes(run.path, 'a', 'lg-ref')
-    # Standalone IPA lemma deduplication keeps `colonel` and the first `queue` (2 instead of 3).
-    assert len(notes) == 2 and len(references) == 2
+    # Standalone IPA lemma deduplication keeps `colonel` and the first `queue` (2 instead of 3), without inline markers.
+    assert len(notes) == 2 and references == []
     assert sorted(node.text for _, node in notes) == ['/kju/', '/ˈkɜːnəl/']
-    assert all('lg-ref-ipa' in (ref.get('class') or '').split() for _, ref in references)
     backlinks = [link for root in documents_of(run.path).values() for link in elements(root, 'a')
                  if link.get('{http://www.idpf.org/2007/ops}type') == 'backlink']
     assert backlinks == []

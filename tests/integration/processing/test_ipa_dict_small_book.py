@@ -131,8 +131,8 @@ async def _assert_small_book(tmp_path, monkeypatch, variant):
             provenance, = [json.loads(archive.read(name)) for name in archive.namelist() if name.endswith('pronunciation-sources.json')]
         references = [node for root in roots for node in root.iter() if 'lg-ref' in (node.get('class') or '').split()]
         notes = [node for root in roots for node in root.iter() if 'lg-ipa' in (node.get('class') or '').split()]
-        # Standalone IPA deduplicates repeated lemmas (`queue` shown once across the book).
-        assert len(references) == len(expected) and len(notes) == len(expected)
+        # Standalone IPA deduplicates repeated lemmas (`queue` shown once across the book) without inline markers.
+        assert references == [] and len(notes) == len(expected)
         assert sum(node.get('{http://www.idpf.org/2007/ops}type') == 'backlink' for root in roots for node in root.iter()) == 0
         assert provenance['schema_version'] == 2
         assert {entry['form']: entry['ipa'] for entry in provenance['entries']} == expected

@@ -140,8 +140,8 @@ def test_pronunciation_template_shows_one_ipa_note_per_block_without_repeat_or_a
     assert ipa.text == "/zɔːp/"
     assert (ipa.tail or "").strip() == ""
     assert f"({variant.upper()})" not in note.text_content()
-    ref, = tree.xpath('//a[contains(@class, "lg-ref-ipa")]')
-    assert ref.get("href") == f"#{ipa_item.get('id')}"
+    assert tree.xpath('//a[contains(@class, "lg-ref")]') == []
+    assert not ipa_item.xpath('./span[@class="lg-num"]')
     assert response.text.count("/zɔːp/") == 1
     assert "Invented test data" not in response.text
     assert "entry-invented" not in response.text
@@ -220,8 +220,7 @@ def test_pronunciation_template_original_unchanged(
     assert _plain_source(source) == original
     assert not source.xpath('.//*[not((self::a and contains(@class, "lg-ref")) or self::sup)]')
     refs = source.xpath('.//a[contains(@class, "lg-ref")]')
-    assert len(refs) == 1
-    assert "lg-ref-ipa" in (refs[0].get("class") or "").split()
+    assert refs == []
 
 
 def test_pronunciation_template_fragment_refresh(
@@ -983,7 +982,7 @@ def test_result_groups_template_keeps_original_and_one_ipa_key(client, applicati
 def test_result_block_renders_ipa_form_standalone_class_and_adjacent_separator(
     client: TestClient, application: Application
 ) -> None:
-    """WP1: Web UI renders `ipa_form`, `lg-ref-ipa`, `Произношение.`, and `<sup class="lg-ref-sep">,</sup>`."""
+    """WP1: Web UI renders `ipa_form`, grouped `Произношение:` without inline IPA markers, and `<sup class="lg-ref-sep">,</sup>`."""
     text = "He yawned beside the colonel."
     scenario = store_book(
         application,
@@ -1035,11 +1034,11 @@ def test_result_block_renders_ipa_form_standalone_class_and_adjacent_separator(
     seps = source.xpath('.//sup[@class="lg-ref-sep"]')
     assert len(seps) == 1 and seps[0].text == ","
     ipa_refs = source.xpath('.//a[contains(@class, "lg-ref-ipa")]')
-    assert len(ipa_refs) == 1
+    assert ipa_refs == []
 
     notes_text = ["".join(li.itertext()) for li in tree.xpath('//ol[@class="lg-notes"]/li')]
     assert any("to yawn (yawned /jɔːnd/) — зевать" in item for item in notes_text)
-    assert any("Произношение: " in item and "colonel /ˈkɜːnəl/" in item for item in notes_text)
+    assert any(item == "Произношение: colonel /ˈkɜːnəl/" for item in notes_text)
     assert all("(UK)" not in item for item in notes_text)
     ipa_group = tree.xpath('//ol[@class="lg-notes"]/li[contains(@class, "lg-ipa-group")]')
     assert len(ipa_group) == 1
@@ -1417,10 +1416,8 @@ def test_result_block_groups_multiple_standalone_ipa_and_orders_mixed_unit_with_
     )
     tree = html.fromstring(rendered)
     refs = tree.xpath('//p[@class="lg-src"]//a[contains(@class, "lg-ref")]')
-    assert [ref.xpath("./sup")[0].text for ref in refs] == ["1", "2", "3"]
-    assert "lg-ref-ipa" not in (refs[0].get("class") or "").split()
-    assert "lg-ref-ipa" in (refs[1].get("class") or "").split()
-    assert "lg-ref-ipa" not in (refs[2].get("class") or "").split()
+    assert [ref.xpath("./sup")[0].text for ref in refs] == ["1", "3"]
+    assert all("lg-ref-ipa" not in (ref.get("class") or "").split() for ref in refs)
 
     items = tree.xpath('//ol[@class="lg-notes"]/li')
     assert len(items) == 4
@@ -1429,8 +1426,8 @@ def test_result_block_groups_multiple_standalone_ipa_and_orders_mixed_unit_with_
     assert {"lg-note-plain", "lg-ipa-group"} <= set((items[2].get("class") or "").split())
     assert items[2].xpath('./span[@class="lg-kind"]')[0].text == "Произношение:"
     ipa_item, = items[2].xpath('./span[@class="lg-ipa-item"]')
-    assert ipa_item.xpath('./span[@class="lg-num"]')[0].text == "2"
-    assert refs[1].get("href") == f"#{ipa_item.get('id')}"
+    assert ipa_item.xpath('./span[@class="lg-num"]') == []
+    assert items[2].text_content().strip() == "Произношение: colonel /ˈkɜːnəl/"
     assert "(UK)" not in items[2].text_content()
     assert "(UK)" not in items[1].text_content()
     assert "lg-note-plain" in (items[3].get("class") or "").split()
@@ -1482,8 +1479,8 @@ def test_result_block_groups_multiple_standalone_ipa_and_orders_mixed_unit_with_
     assert ipa_items[0].get("id") != ipa_items[1].get("id")
     assert ipa_items[0].tail == "; "
     assert "(UK)" not in lis[0].text_content()
-    for ref in page_tree.xpath('//a[contains(@class, "lg-ref-ipa")]'):
-        assert len(page_tree.xpath('//*[@id=$target]', target=ref.get("href")[1:])) == 1
+    assert page_tree.xpath('//a[contains(@class, "lg-ref")]') == []
+    assert lis[0].text_content().strip() == "Произношение: colonel /ˈkɜːnəl/; queue /kjuː/"
 
 
 def test_result_block_shows_variant_on_mixed_book_and_hides_on_single_variant_fragments(
@@ -1717,20 +1714,10 @@ def test_web_stylesheet_eink_and_epub_parity(client: TestClient) -> None:
     )
     assert ref_sup_match is not None
     assert "font-style: normal;" in ref_sup_match.group(1)
+    assert "font-weight: normal;" in ref_sup_match.group(1)
 
-    ref_ipa_match = re.search(r"(?:^|\n)a\.lg-ref-ipa\s*\{([^}]+)\}", sheet)
-    assert ref_ipa_match is not None
-    assert "opacity" not in ref_ipa_match.group(1).lower()
-
-    ref_ipa_sup_match = re.search(
-        r"a\.lg-ref-ipa\s+sup,\s*\.lg-ipa-group\s+\.lg-num\s*\{([^}]+)\}", sheet
-    )
-    assert ref_ipa_sup_match is not None
-    assert ref_sup_match.end() < ref_ipa_sup_match.start()
-    sup_body = ref_ipa_sup_match.group(1)
-    assert "font-style: italic;" in sup_body
-    assert "border-bottom: 0.12em solid currentColor;" in sup_body
-    assert "padding-bottom: 0.06em;" in sup_body
+    assert "a.lg-ref-ipa" not in sheet
+    assert ".lg-example-ref-ipa" not in sheet
 
 
 def test_result_block_renders_inline_italics_safely_and_escapes_foreign_html() -> None:

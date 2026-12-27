@@ -164,7 +164,7 @@ def test_previously_apostrophes_handles_phrases_without_breaking_dialect_or_sing
     )
 
 
-def test_ipa_key_link_nested_chapter_and_none_and_legend_backref() -> None:
+def test_ipa_key_link_nested_chapter_and_none_and_clean_legend() -> None:
     assert (
         _ipa_key_link("Text/ch1.xhtml", "linguary/ipa-key.xhtml")
         == "../linguary/ipa-key.xhtml#ipa-key"
@@ -175,20 +175,11 @@ def test_ipa_key_link_nested_chapter_and_none_and_legend_backref() -> None:
         ("Строка легенды.",),
         language="ru",
         stylesheet="linguary.css",
-        has_notes=True,
     )
     text = "".join(doc.itertext())
-    assert "↩" in text
+    assert "↩" not in text
+    assert "(ключ)" not in text
     _assert_all_lang_have_xml_lang(doc)
-
-    # Without has_notes, backref sentence is omitted.
-    doc_no_notes = legend_document(
-        ("Строка легенды.",),
-        language="ru",
-        stylesheet="linguary.css",
-        has_notes=False,
-    )
-    assert "↩" not in "".join(doc_no_notes.itertext())
 
 
 def test_all_book_pages_carry_matching_xml_lang_on_every_lang_attribute() -> None:
@@ -200,7 +191,6 @@ def test_all_book_pages_carry_matching_xml_lang_on_every_lang_attribute() -> Non
         include_example=True,
         english_help=False,
         has_translation=True,
-        has_notes=True,
         has_standalone_ipa=True,
         has_speakers=True,
     )
@@ -214,7 +204,6 @@ def test_all_book_pages_carry_matching_xml_lang_on_every_lang_attribute() -> Non
         include_example=True,
         english_help=True,
         has_translation=False,
-        has_notes=True,
         has_standalone_ipa=True,
         has_speakers=True,
     )
@@ -260,7 +249,7 @@ def test_all_book_pages_carry_matching_xml_lang_on_every_lang_attribute() -> Non
     _assert_all_lang_have_xml_lang(chapter_front)
 
 
-def test_render_unit_and_verse_stanza_ipa_key_link_note_body_and_xml_lang() -> None:
+def test_render_unit_and_verse_stanza_print_clean_ipa_group_note_body_and_xml_lang() -> None:
     text = "He yawned beside the colonel and smiled."
     block = _block(text, resource_path="Text/ch1.xhtml")
     section = DocumentSection(
@@ -303,7 +292,7 @@ def test_render_unit_and_verse_stanza_ipa_key_link_note_body_and_xml_lang() -> N
             marker_label="2",
         ),
         NumberedNote(
-            1,
+            None,
             LayoutNote(
                 labels=("Произношение.",),
                 term="colonel",
@@ -315,7 +304,6 @@ def test_render_unit_and_verse_stanza_ipa_key_link_note_body_and_xml_lang() -> N
                 difficulty_kinds=(),
                 is_standalone_ipa=True,
             ),
-            marker_label="a",
         ),
     )
     unit = LayoutUnit(
@@ -330,20 +318,19 @@ def test_render_unit_and_verse_stanza_ipa_key_link_note_body_and_xml_lang() -> N
         lines=False,
     )
 
-    host_with_link = etree.Element(f"{{{_XHTML}}}div")
+    host = etree.Element(f"{{{_XHTML}}}div")
     render_unit(
-        host_with_link,
+        host,
         block,
         unit,
         state=_SectionState(section=section, href="Text/ch1.xhtml", number=1),
         source_language="en",
         target_language="ru",
         show_ipa_variant=False,
-        ipa_key_href="../linguary/ipa-key.xhtml#ipa-key",
     )
-    _assert_all_lang_have_xml_lang(host_with_link)
+    _assert_all_lang_have_xml_lang(host)
 
-    lis = _elements(host_with_link, "li")
+    lis = _elements(host, "li")
     assert len(lis) == 3
     # 1-part note uses <span class="lg-note-body"> instead of <p>
     single_bodies = [
@@ -354,38 +341,17 @@ def test_render_unit_and_verse_stanza_ipa_key_link_note_body_and_xml_lang() -> N
     # 2-part note preserves <p>
     assert [p.text for p in _elements(lis[1], "p")] == ["улыбнулся", "мягко и тепло"]
 
-    # Standalone IPA group has intact span.lg-kind and sibling a.lg-ipa-key-link at the end
+    # Standalone IPA group has clean print-ready typography without letter markers or (ключ) link
     ipa_group = lis[2]
     assert "lg-ipa-group" in _classes(ipa_group)
     kind = next(el for el in _elements(ipa_group, "span") if "lg-kind" in _classes(el))
     assert kind.text == "Произношение:"
-    key_links = [
-        a for a in _elements(ipa_group, "a") if "lg-ipa-key-link" in _classes(a)
-    ]
-    assert len(key_links) == 1
-    assert key_links[0].get("href") == "../linguary/ipa-key.xhtml#ipa-key"
-    assert key_links[0].get("title") == "Ключ к знакам транскрипции"
-    assert key_links[0].text == "(ключ)"
-    assert ipa_group[-1] is key_links[0]
-    assert ipa_group[-2].tail == " "
+    assert "".join(ipa_group.itertext()) == "Произношение: colonel /ˈkɜːnəl/"
+    assert _elements(ipa_group, "a") == []
+    assert [el for el in _elements(ipa_group, "span") if "lg-num" in _classes(el)] == []
+    assert [a for a in _elements(host, "a") if "lg-ref-ipa" in _classes(a)] == []
 
-    # With ipa_key_href=None, no a.lg-ipa-key-link is rendered
-    host_no_link = etree.Element(f"{{{_XHTML}}}div")
-    render_unit(
-        host_no_link,
-        block,
-        unit,
-        state=_SectionState(section=section, href="Text/ch1.xhtml", number=1),
-        source_language="en",
-        target_language="ru",
-        show_ipa_variant=False,
-        ipa_key_href=None,
-    )
-    assert [
-        a for a in _elements(host_no_link, "a") if "lg-ipa-key-link" in _classes(a)
-    ] == []
-
-    # Verse stanza (both 1-line and 2-line) forwards ipa_key_href
+    # Verse stanza (both 1-line and 2-line) renders print-clean standalone IPA without (ключ) or letter markers
     line1 = _block("Colonel stood by the gate,", block_id="l1", block_type=BlockType.POEM, order=0)
     line2 = _block("Queueing long and staying late.", block_id="l2", block_type=BlockType.POEM, order=1)
     u1 = LayoutUnit(
@@ -396,7 +362,7 @@ def test_render_unit_and_verse_stanza_ipa_key_link_note_body_and_xml_lang() -> N
         speaker=None,
         notes=(
             NumberedNote(
-                1,
+                None,
                 LayoutNote(
                     labels=("Произношение.",),
                     term="Colonel",
@@ -408,7 +374,6 @@ def test_render_unit_and_verse_stanza_ipa_key_link_note_body_and_xml_lang() -> N
                     difficulty_kinds=(),
                     is_standalone_ipa=True,
                 ),
-                marker_label="a",
             ),
         ),
         continues=False,
@@ -435,20 +400,18 @@ def test_render_unit_and_verse_stanza_ipa_key_link_note_body_and_xml_lang() -> N
             source_language="en",
             target_language="ru",
             show_ipa_variant=False,
-            ipa_key_href="../linguary/ipa-key.xhtml#ipa-key",
         )
-        verse_links = [
-            a for a in _elements(verse_host, "a") if "lg-ipa-key-link" in _classes(a)
-        ]
-        assert len(verse_links) == 1
-        assert verse_links[0].get("href") == "../linguary/ipa-key.xhtml#ipa-key"
-        assert verse_links[0].text == "(ключ)"
+        assert _elements(verse_host, "a") == []
+        assert "(ключ)" not in "".join(verse_host.itertext())
+        assert "Произношение: Colonel /ˈkɜːnəl/" in "".join(verse_host.itertext())
         _assert_all_lang_have_xml_lang(verse_host)
 
-    assert ".lg-ipa-key-link" in _STYLESHEET
+    assert ".lg-ipa-key-link" not in _STYLESHEET
+    assert "a.lg-backref" not in _STYLESHEET
+    assert "a.lg-ref-ipa" not in _STYLESHEET
 
 
-def test_untranslated_long_unit_gets_lg_unit_long_and_backref_and_nested_epub_export_passes(
+def test_untranslated_long_unit_gets_lg_unit_long_without_screen_only_clutter(
     tmp_path: Path,
 ) -> None:
     long_text = (
@@ -496,7 +459,7 @@ def test_untranslated_long_unit_gets_lg_unit_long_and_backref_and_nested_epub_ex
                 marker_label="1",
             ),
             NumberedNote(
-                1,
+                None,
                 LayoutNote(
                     labels=("Произношение.",),
                     term="colonel",
@@ -508,7 +471,6 @@ def test_untranslated_long_unit_gets_lg_unit_long_and_backref_and_nested_epub_ex
                     difficulty_kinds=(),
                     is_standalone_ipa=True,
                 ),
-                marker_label="a",
             ),
         ),
         continues=False,
@@ -557,11 +519,13 @@ def test_untranslated_long_unit_gets_lg_unit_long_and_backref_and_nested_epub_ex
     units = [el for el in _elements(ch1, "div") if "lg-unit" in _classes(el)]
     assert len(units) == 1
     assert "lg-unit-long" in _classes(units[0])
-    backrefs = [a for a in _elements(ch1, "a") if "lg-backref" in _classes(a)]
-    assert len(backrefs) == 1 and backrefs[0].text == "↩"
-    key_links = [a for a in _elements(ch1, "a") if "lg-ipa-key-link" in _classes(a)]
-    assert len(key_links) == 1
-    assert key_links[0].get("href") == "../linguary/ipa-key.xhtml#ipa-key"
-    assert "↩" in "".join(legend.itertext())
+    ch1_text = "".join(ch1.itertext())
+    assert "↩" not in ch1_text
+    assert "(ключ)" not in ch1_text
+    assert [a for a in _elements(ch1, "a") if "lg-backref" in _classes(a)] == []
+    assert [a for a in _elements(ch1, "a") if "lg-ipa-key-link" in _classes(a)] == []
+    assert [a for a in _elements(ch1, "a") if "lg-ref-ipa" in _classes(a)] == []
+    assert "Произношение: colonel /ˈkɜːnəl/" in ch1_text
+    assert "↩" not in "".join(legend.itertext())
     _assert_all_lang_have_xml_lang(ch1)
     _assert_all_lang_have_xml_lang(legend)

@@ -181,10 +181,9 @@ async def test_pronunciation_repeat_and_export_regression(tmp_path, monkeypatch)
             assert verify_exported_epub(target) == ()
             notes = pronunciation_nodes(target, 'span', 'lg-ipa')
             references = pronunciation_nodes(target, 'a', 'lg-ref')
-            # Book-wide standalone IPA lemma deduplication keeps the first primary occurrence of `zorp`.
-            assert len(notes) == 1 and len(references) == 1
+            # Book-wide standalone IPA lemma deduplication keeps the first primary occurrence of `zorp`, without inline markers.
+            assert len(notes) == 1 and references == []
             assert [node.text for _, node in notes] == ['/zɔːp/']
-            assert all(node.get('href', '').startswith('#') for _, node in references)
             assert all('UK' not in (node.tail or '') for _, node in notes)
             epub_type = '{http://www.idpf.org/2007/ops}type'
             assert not any(

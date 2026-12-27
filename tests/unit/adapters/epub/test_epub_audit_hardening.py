@@ -290,51 +290,39 @@ def test_layout_render_lg_quote_noteref_and_safe_backlinks_no_dangling_refs() ->
     # 1) BlockType.QUOTE -> lg-quote
     assert "lg-quote" in _classes(quote_unit)
 
-    # 2) Long unit has lg-unit-long, safe noteref/footnote/backref for note 1 only
+    # 2) Long unit has lg-unit-long, clean noteref/footnote for regular note 1 only (no backref, no IPA marker)
     assert "lg-unit-long" in _classes(long_unit)
     long_refs = [a for a in long_unit.iter() if _local(a) == "a" and "lg-ref" in _classes(a)]
-    regular_refs = [a for a in long_refs if "lg-ref-ipa" not in _classes(a)]
-    ipa_refs = [a for a in long_refs if "lg-ref-ipa" in _classes(a)]
-
-    assert len(regular_refs) == 1
-    ref1 = regular_refs[0]
+    assert len(long_refs) == 1
+    ref1 = long_refs[0]
+    assert "lg-ref-ipa" not in _classes(ref1)
     assert ref1.get(_EPUB_TYPE) == "noteref"
-    ref1_id = ref1.get("id")
-    assert ref1_id is not None and ref1_id.startswith("ref-")
+    assert ref1.get("id") is None
     target_note_id = (ref1.get("href") or "").lstrip("#")
-
-    # Standalone IPA ref must NOT be noteref and must NOT get ref-* id
-    assert len(ipa_refs) == 1
-    assert ipa_refs[0].get(_EPUB_TYPE) is None
-    assert ipa_refs[0].get("id") is None
 
     long_lis = [li for li in long_unit.iter() if _local(li) == "li"]
     by_text = {"".join(li.itertext()): li for li in long_lis}
 
     li_marked = next(li for li in long_lis if li.get("id") == target_note_id)
     assert li_marked.get(_EPUB_TYPE) == "footnote"
-    backrefs_marked = [
-        a for a in li_marked.iter() if _local(a) == "a" and "lg-backref" in _classes(a)
-    ]
-    assert len(backrefs_marked) == 1
-    assert backrefs_marked[0].get("href") == f"#{ref1_id}"
-    assert backrefs_marked[0].get("aria-label") == "Вернуться к тексту"
-    assert backrefs_marked[0].text == "↩"
+    assert [a for a in li_marked.iter() if _local(a) == "a" and "lg-backref" in _classes(a)] == []
+    assert "↩" not in "".join(long_unit.itertext())
 
-    # 3) Negative cases (Review Focus #5): marker_end=None and out-of-slice must NOT get backref or footnote
+    # 3) Negative cases: marker_end=None and out-of-slice must NOT get backref or footnote
     li_orphan = next(li for text, li in by_text.items() if "заметка без якоря" in text)
     li_outside = next(li for text, li in by_text.items() if "заметка вне среза" in text)
     for bad_li in (li_orphan, li_outside):
         assert bad_li.get(_EPUB_TYPE) is None
         assert [a for a in bad_li.iter() if _local(a) == "a" and "lg-backref" in _classes(a)] == []
 
-    # Standalone IPA group and span must NOT get footnote or backref
+    # Standalone IPA group and span must NOT get footnote, backref, or letter marker
     li_ipa_group = next(li for li in long_lis if "lg-ipa-group" in _classes(li))
     assert li_ipa_group.get(_EPUB_TYPE) is None
     for span in li_ipa_group.iter():
         if "lg-ipa-item" in _classes(span):
             assert span.get(_EPUB_TYPE) is None
-    assert [a for a in li_ipa_group.iter() if _local(a) == "a" and "lg-backref" in _classes(a)] == []
+    assert "".join(li_ipa_group.itertext()) == "Произношение: mysterious /mɪˈstɪərɪəs/"
+    assert [a for a in li_ipa_group.iter() if _local(a) == "a"] == []
 
     # 4) Short unit: noteref + footnote, NO backref and NO ref-* id
     assert "lg-unit-long" not in _classes(short_unit)
@@ -377,15 +365,13 @@ def test_bilingual_legend_example_shows_standalone_ipa_and_real_speaker_format()
     ipa_ref = [
         el for el in doc.iter() if _local(el) == "span" and "lg-example-ref-ipa" in _classes(el)
     ]
-    assert len(ipa_ref) == 1
-    assert "".join(ipa_ref[0].itertext()) == "a"
+    assert ipa_ref == []
 
     ipa_group = [
         el for el in doc.iter() if _local(el) == "li" and "lg-ipa-group" in _classes(el)
     ]
     assert len(ipa_group) == 1
-    assert "Произношение:" in "".join(ipa_group[0].itertext())
-    assert "mysterious" in "".join(ipa_group[0].itertext())
+    assert "".join(ipa_group[0].itertext()) == "Произношение: mysterious /mɪˈstɪərɪəs/"
 
     plain_lis = [
         el
@@ -427,7 +413,9 @@ def test_writer_frontmatter_landmark_blockquote_css_reset_and_epubcheck_usage_ze
     assert "blockquote { margin: 0.8em 0; padding: 0; }" in compact_css
     assert ".lg-quote { margin-left: 1.2em; margin-right: 1.2em; }" in compact_css
     assert ".lg-quote > .lg-src { text-indent: 0; }" in compact_css
-    assert "a.lg-backref {" in compact_css
+    assert "a.lg-backref" not in compact_css
+    assert ".lg-ipa-key-link" not in compact_css
+    assert "a.lg-ref-ipa" not in compact_css
     assert ".linguary-pronunciation-sources { font-size: 0.9em; }" in compact_css
 
     doc_id = "11111111-2222-4333-8444-555555555555"
@@ -562,9 +550,11 @@ def test_writer_frontmatter_landmark_blockquote_css_reset_and_epubcheck_usage_ze
     ]
     assert "blockquote { margin: 0.8em 0; padding: 0; }" in re.sub(r"\s+", " ", css_text)
 
-    # Verify blockquote wraps lg-quote and backlink resolves in ch1.xhtml
+    # Verify blockquote wraps lg-quote and no screen-only backrefs or (ключ) links leak into ch1.xhtml
     assert any(_local(el) == "blockquote" for el in ch1_root.iter())
-    assert any(_local(el) == "a" and "lg-backref" in _classes(el) for el in ch1_root.iter())
+    assert not any(_local(el) == "a" and "lg-backref" in _classes(el) for el in ch1_root.iter())
+    assert "↩" not in "".join(ch1_root.itertext())
+    assert "(ключ)" not in "".join(ch1_root.itertext())
 
     epubcheck = shutil.which("epubcheck") or (
         "/opt/homebrew/bin/epubcheck"

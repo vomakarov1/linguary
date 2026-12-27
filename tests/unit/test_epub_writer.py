@@ -2737,12 +2737,15 @@ def test_append_previously_normalizes_english_apostrophes() -> None:
     assert "King's Cross" not in paragraph_text
 
 
-def test_stylesheet_includes_example_ref_ipa_and_grouped_ipa_key_rules() -> None:
-    """EPUB `_STYLESHEET` defines `.lg-example-ref-ipa sup` and `tr.lg-key-group th` in parity with Web CSS."""
+def test_stylesheet_includes_grouped_ipa_key_and_omits_screen_only_rules() -> None:
+    """EPUB `_STYLESHEET` defines `tr.lg-key-group th` and omits removed letter-IPA / backref rules."""
     from linguary.adapters.epub.writer import _STYLESHEET
 
-    assert ".lg-example-ref-ipa sup" in _STYLESHEET
     assert "tr.lg-key-group th" in _STYLESHEET
+    assert ".lg-example-ref sup" in _STYLESHEET
+    assert ".lg-example-ref-ipa" not in _STYLESHEET
+    assert "a.lg-backref" not in _STYLESHEET
+    assert ".lg-ipa-key-link" not in _STYLESHEET
 
 
 

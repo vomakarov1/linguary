@@ -337,8 +337,8 @@ def test_legend_honest_ipa_variants_and_standalone_ipa_description() -> None:
     assert len(uk_only) == 2
     assert "Все транскрипции даны в британском варианте (UK)." in uk_only[1]
     assert "US" not in uk_only[1]
-    assert "Курсивная подчёркнутая буква после слова (a, b, c…)" in uk_only[1]
-    assert "Произношение:" in uk_only[1]
+    assert "Подсказки только произношения (без перевода) собраны в строке «Произношение:» под абзацем." in uk_only[1]
+    assert "a, b, c" not in uk_only[1]
     assert "Ключ к знакам — на следующей странице." in uk_only[1]
 
     us_only = legend_lines(
@@ -401,7 +401,8 @@ def test_legend_lines_english_help_no_translation() -> None:
     assert "В примечании «Говорит …» — кто произносит реплику, если это не названо в тексте." in joined
     assert "если она дана без перевода" not in joined
     assert "Стихи и песни в книге переведены" not in joined
-    assert "Курсивная подчёркнутая буква после слова (a, b, c…)" in joined
+    assert "Подсказки только произношения (без перевода) собраны в строке «Произношение:» под абзацем." in joined
+    assert "a, b, c" not in joined
     assert "Все транскрипции даны в британском варианте (UK)." in joined
     assert "US" not in joined
 

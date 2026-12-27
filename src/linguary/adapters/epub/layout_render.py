@@ -6,7 +6,7 @@ The writer passes units from ``request.layout`` and does not build them here.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import replace
 import math
 import re
@@ -33,7 +33,7 @@ from linguary.application.layout.sentences import (
     _is_word_final_apostrophe_stem,
     _right_single_closers_ahead,
 )
-from linguary.application.layout.units import LayoutUnit, NumberedNote, ipa_marker_label
+from linguary.application.layout.units import LayoutUnit, NumberedNote
 from linguary.domain import (
     BlockType,
     DocumentBlock,
@@ -368,7 +368,6 @@ def render_verse_stanza(
     source_language: str,
     target_language: str,
     show_ipa_variant: bool = True,
-    ipa_key_href: str | None = None,
 ) -> None:
     """Render a contiguous multi-block verse stanza as one or more ``div.lg-unit.lg-poem`` chunks."""
     if not stanza:
@@ -383,7 +382,6 @@ def render_verse_stanza(
             source_language=source_language,
             target_language=target_language,
             show_ipa_variant=show_ipa_variant,
-            ipa_key_href=ipa_key_href,
         )
         return
 
@@ -404,13 +402,12 @@ def render_verse_stanza(
         for block, _unit in chunk:
             _place_anchors(reading, block, state)
 
-        # Renumber notes sequentially within each chunk: regular 1..N, standalone IPA a..z.
+        # Renumber regular notes sequentially within each chunk (1..N); standalone IPA stays unnumbered.
         line_prepared: list[list[tuple[NumberedNote, tuple[str, ...], str]]] = [
             [] for _ in chunk
         ]
         all_prepared: list[tuple[NumberedNote, tuple[str, ...], str]] = []
         next_regular = 0
-        next_ipa = 0
         for line_index, (_block, unit) in enumerate(chunk):
             for numbered in unit.notes:
                 body = _visible_body(numbered.note)
@@ -421,21 +418,15 @@ def render_verse_stanza(
                     or body
                 ):
                     continue
-                if numbered.number is not None:
-                    if numbered.note.is_standalone_ipa:
-                        next_ipa += 1
-                        renumbered = replace(
-                            numbered,
-                            number=next_ipa,
-                            marker_label=ipa_marker_label(next_ipa),
-                        )
-                    else:
-                        next_regular += 1
-                        renumbered = replace(
-                            numbered,
-                            number=next_regular,
-                            marker_label=str(next_regular),
-                        )
+                if numbered.note.is_standalone_ipa:
+                    renumbered = replace(numbered, number=None, marker_label=None)
+                elif numbered.number is not None:
+                    next_regular += 1
+                    renumbered = replace(
+                        numbered,
+                        number=next_regular,
+                        marker_label=str(next_regular),
+                    )
                 else:
                     renumbered = numbered
                 state.notes += 1
@@ -451,7 +442,7 @@ def render_verse_stanza(
                 all_prepared.append(entry)
 
         source = _sub(reading, "p", {"class": "lg-src", **_lang_attrs(source_language)})
-        emitted_ref_ids: dict[str, str | None] = {}
+        emitted_noteref_ids: set[str] = set()
         for line_index, (block, unit) in enumerate(chunk):
             if line_index > 0:
                 _sub(source, "br")
@@ -465,13 +456,11 @@ def render_verse_stanza(
                 end=unit.end,
                 state=state,
             )
-            emitted_ref_ids.update(
+            emitted_noteref_ids.update(
                 _insert_markers(
                     temp,
                     unit,
                     line_prepared[line_index],
-                    is_long=False,
-                    state=state,
                 )
             )
             if temp.text:
@@ -506,8 +495,7 @@ def render_verse_stanza(
                 source_language=source_language,
                 target_language=target_language,
                 show_ipa_variant=show_ipa_variant,
-                emitted_ref_ids=emitted_ref_ids,
-                ipa_key_href=ipa_key_href,
+                emitted_noteref_ids=emitted_noteref_ids,
             )
 
 
@@ -521,7 +509,6 @@ def render_unit(
     target_language: str,
     show_ipa_variant: bool = True,
     compact: bool = False,
-    ipa_key_href: str | None = None,
 ) -> None:
     """Append one reading unit to ``host``."""
     classes = ["lg-unit"]
@@ -535,8 +522,7 @@ def render_unit(
         classes.append("lg-poem")
     if block.type is BlockType.QUOTE:
         classes.append("lg-quote")
-    is_long = _is_long_unit(block, unit)
-    if is_long:
+    if _is_long_unit(block, unit):
         classes.append("lg-unit-long")
     if block.attributes.get("align") == "center":
         classes.append("center")
@@ -566,14 +552,12 @@ def render_unit(
         state=state,
     )
     prepared = _prepare_notes(unit, state)
-    emitted_ref_ids = _insert_markers(
+    emitted_noteref_ids = _insert_markers(
         source,
         unit,
         prepared,
         render_start=render_start,
         render_end=render_end,
-        is_long=is_long,
-        state=state,
     )
     if heading and not unit.continues:
         _place_anchors(source, block, state)
@@ -588,8 +572,7 @@ def render_unit(
             source_language=source_language,
             target_language=target_language,
             show_ipa_variant=show_ipa_variant,
-            emitted_ref_ids=emitted_ref_ids,
-            ipa_key_href=ipa_key_href,
+            emitted_noteref_ids=emitted_noteref_ids,
         )
 
 
@@ -774,7 +757,6 @@ def _append_regular_note_item(
     target_language: str,
     show_ipa_variant: bool,
     is_noteref_target: bool = False,
-    backref_id: str | None = None,
 ) -> None:
     marker = numbered.display_marker
     attrs: dict[str, str] = {"id": note_id}
@@ -853,7 +835,6 @@ def _append_regular_note_item(
             body_attrs.update(_lang_attrs(body_lang))
         span = _sub(item, "span", body_attrs)
         _append_text(span, body[0])
-        previous = span
     else:
         for piece in body:
             paragraph = _sub(
@@ -863,23 +844,6 @@ def _append_regular_note_item(
             if previous is not None:
                 previous.tail = " — "
             previous = paragraph
-    if backref_id is not None:
-        if previous is not None:
-            previous.tail = " "
-        elif len(item) > 0:
-            last = item[-1]
-            if not (last.tail or "").endswith(" "):
-                last.tail = (last.tail or "") + " "
-        backref = _sub(
-            item,
-            "a",
-            {
-                "class": "lg-backref",
-                "href": f"#{backref_id}",
-                "aria-label": "Вернуться к тексту",
-            },
-        )
-        backref.text = "↩"
 
 
 def _append_notes(
@@ -889,8 +853,7 @@ def _append_notes(
     source_language: str,
     target_language: str,
     show_ipa_variant: bool = True,
-    emitted_ref_ids: Mapping[str, str | None] | None = None,
-    ipa_key_href: str | None = None,
+    emitted_noteref_ids: Collection[str] | None = None,
 ) -> None:
     """One list: regular notes, grouped standalone IPA, then speaker notes."""
     listing = _sub(
@@ -910,7 +873,7 @@ def _append_notes(
         if not entry[0].note.is_standalone_ipa and entry[0].note.origin == "speaker"
     ]
 
-    emitted = emitted_ref_ids or {}
+    emitted = emitted_noteref_ids or ()
     for numbered, body, note_id in regular:
         _append_regular_note_item(
             listing,
@@ -921,7 +884,6 @@ def _append_notes(
             target_language=target_language,
             show_ipa_variant=show_ipa_variant,
             is_noteref_target=note_id in emitted,
-            backref_id=emitted.get(note_id),
         )
 
     if standalone_ipa:
@@ -930,17 +892,11 @@ def _append_notes(
         kind.text = "Произношение:"
         kind.tail = " "
         last_idx = len(standalone_ipa) - 1
-        last_entry_el: etree._Element | None = None
         for index, (numbered, _body, note_id) in enumerate(standalone_ipa):
             note = numbered.note
             entry_el = _sub(
                 group_item, "span", {"class": "lg-ipa-item", "id": note_id}
             )
-            marker = numbered.display_marker
-            if marker is not None:
-                number = _sub(entry_el, "span", {"class": "lg-num"})
-                number.text = marker
-                number.tail = " "
             if note.term:
                 term = _sub(
                     entry_el,
@@ -957,20 +913,6 @@ def _append_notes(
                     pronunciation.tail = f" ({note.variant.upper()})"
             if index < last_idx:
                 entry_el.tail = "; "
-            last_entry_el = entry_el
-        if ipa_key_href is not None:
-            if last_entry_el is not None:
-                last_entry_el.tail = " "
-            key_link = _sub(
-                group_item,
-                "a",
-                {
-                    "class": "lg-ipa-key-link",
-                    "href": ipa_key_href,
-                    "title": "Ключ к знакам транскрипции",
-                },
-            )
-            key_link.text = "(ключ)"
 
     for numbered, body, note_id in speakers:
         _append_regular_note_item(
@@ -999,67 +941,50 @@ def _insert_markers(
     *,
     render_start: int | None = None,
     render_end: int | None = None,
-    is_long: bool = False,
-    state: _SectionState | None = None,
-) -> dict[str, str | None]:
-    """Marker links after each numbered marker that falls inside this slice.
+) -> set[str]:
+    """Insert superscript footnote links after each regular marked note in this slice.
 
-    Returns ``{note_id: ref_id | None}`` strictly for regular notes whose
-    ``noteref`` link was actually emitted into ``source``. ``ref_id`` is set
-    only when ``is_long=True``.
+    Standalone IPA notes are listed under ``Произношение:`` without inline markers.
+    Returns the set of ``note_id`` values whose ``noteref`` link was emitted into ``source``.
     """
     r_start = unit.start if render_start is None else render_start
     r_end = unit.end if render_end is None else render_end
-    grouped: dict[int, list[tuple[int, str, str, bool, bool]]] = {}
+    grouped: dict[int, list[tuple[int, str, str, bool]]] = {}
     for index, (numbered, _, note_id) in enumerate(prepared):
+        if numbered.note.is_standalone_ipa:
+            continue
         label = numbered.display_marker
         if label is None or numbered.note.marker_end is None:
             continue
         raw_offset = numbered.note.marker_end
         if unit.start < raw_offset <= unit.end:
             offset = min(max(raw_offset, r_start), r_end)
-            is_noteref = (
-                not numbered.note.is_standalone_ipa and numbered.note.origin != "speaker"
-            )
-            grouped.setdefault(offset, []).append(
-                (index, label, note_id, numbered.note.is_standalone_ipa, is_noteref)
-            )
-    emitted_ref_ids: dict[str, str | None] = {}
+            is_noteref = numbered.note.origin != "speaker"
+            grouped.setdefault(offset, []).append((index, label, note_id, is_noteref))
+    emitted_noteref_ids: set[str] = set()
     for offset in sorted(grouped, reverse=True):
-        group: list[tuple[str, str, bool, bool, str | None]] = []
-        for _, label, note_id, is_standalone_ipa, is_noteref in sorted(
+        group: list[tuple[str, str, bool]] = []
+        for _, label, note_id, is_noteref in sorted(
             grouped[offset], key=lambda item: item[0]
         ):
-            ref_id: str | None = None
             if is_noteref:
-                if is_long:
-                    ref_id = (
-                        _unique_id(f"ref-{note_id}", state.used_ids)
-                        if state is not None
-                        else f"ref-{note_id}"
-                    )
-                emitted_ref_ids[note_id] = ref_id
-            group.append((label, note_id, is_standalone_ipa, is_noteref, ref_id))
+                emitted_noteref_ids.add(note_id)
+            group.append((label, note_id, is_noteref))
         _insert_marker_group(source, offset - r_start, group)
     _separate_adjacent_markers(source)
-    return emitted_ref_ids
+    return emitted_noteref_ids
 
 
 def _marker_link(
     label: str,
     note_id: str,
     *,
-    is_standalone_ipa: bool = False,
     is_noteref: bool = False,
-    ref_id: str | None = None,
 ) -> etree._Element:
-    """Build one footnote reference link ``<a class="lg-ref[ lg-ref-ipa]"><sup>N</sup></a>``."""
-    css_class = "lg-ref lg-ref-ipa" if is_standalone_ipa else "lg-ref"
-    attrs: dict[str, str] = {"class": css_class, "href": f"#{note_id}"}
+    """Build one footnote reference link ``<a class="lg-ref"><sup>N</sup></a>``."""
+    attrs: dict[str, str] = {"class": "lg-ref", "href": f"#{note_id}"}
     if is_noteref:
         attrs[f"{{{_EPUB_NAMESPACE}}}type"] = "noteref"
-        if ref_id is not None:
-            attrs["id"] = ref_id
     link = _element("a", attrs)
     _sub(link, "sup").text = str(label)
     return link
@@ -1075,20 +1000,14 @@ def _marker_separator() -> etree._Element:
 def _insert_marker_group(
     source: etree._Element,
     position: int,
-    group: Sequence[tuple[str, str, bool, bool, str | None]],
+    group: Sequence[tuple[str, str, bool]],
 ) -> None:
     """Place a group of ``a.lg-ref`` links at ``position`` without nesting inside a link."""
     if not group:
         return
     links = [
-        _marker_link(
-            label,
-            note_id,
-            is_standalone_ipa=is_standalone_ipa,
-            is_noteref=is_noteref,
-            ref_id=ref_id,
-        )
-        for label, note_id, is_standalone_ipa, is_noteref, ref_id in group
+        _marker_link(label, note_id, is_noteref=is_noteref)
+        for label, note_id, is_noteref in group
     ]
     slots, length = _text_slots(source)
     if position >= length:

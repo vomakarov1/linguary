@@ -1129,7 +1129,7 @@ def test_cover_section_image_renders_clean_lg_cover_without_unit_chrome() -> Non
 
 
 def test_ipa_form_standalone_ipa_class_label_and_css_rules() -> None:
-    """WP1: inflected attached IPA renders `term (ipa_form /ipa/)`, standalone gets `lg-ref-ipa` + `Произношение.`."""
+    """WP1: inflected attached IPA renders `term (ipa_form /ipa/)`, standalone groups under `Произношение:` without inline markers."""
     text = "He yawned beside the colonel."
     block = _block(text)
     section = DocumentSection(
@@ -1159,7 +1159,7 @@ def test_ipa_form_standalone_ipa_class_label_and_css_rules() -> None:
             ),
         ),
         NumberedNote(
-            2,
+            None,
             LayoutNote(
                 labels=("Произношение.",),
                 term="colonel",
@@ -1178,9 +1178,9 @@ def test_ipa_form_standalone_ipa_class_label_and_css_rules() -> None:
     unit = _units(root)[0]
     source = _source(unit)
     refs = [node for node in _elements(source, "a") if "lg-ref" in _classes(node)]
-    assert len(refs) == 2
+    assert len(refs) == 1
     assert "lg-ref-ipa" not in _classes(refs[0])
-    assert {"lg-ref", "lg-ref-ipa"} <= _classes(refs[1])
+    assert _elements(refs[0], "sup")[0].text == "1"
 
     items = _elements(unit, "li")
     assert len(items) == 2
@@ -1192,15 +1192,15 @@ def test_ipa_form_standalone_ipa_class_label_and_css_rules() -> None:
     assert [k.text for k in kinds] == ["Произношение:"]
     ipa_items = [el for el in _elements(items[1], "span") if "lg-ipa-item" in _classes(el)]
     assert len(ipa_items) == 1
-    assert refs[1].get("href") == f"#{ipa_items[0].get('id')}"
-    assert "Произношение: 2 colonel /ˈkɜːnəl/ (UK)" in "".join(items[1].itertext())
+    assert [el for el in _elements(ipa_items[0], "span") if "lg-num" in _classes(el)] == []
+    assert "".join(items[1].itertext()) == "Произношение: colonel /ˈkɜːnəl/ (UK)"
 
     web = (
         Path(__file__).resolve().parents[4] / "src" / "linguary" / "web" / "static" / "linguary.css"
     ).read_text(encoding="utf-8")
     for sheet in (_STYLESHEET, web):
         assert "a.lg-ref + a.lg-ref" in sheet
-        assert "a.lg-ref-ipa" in sheet
+        assert "a.lg-ref-ipa" not in sheet
         assert "sup.lg-ref-sep" in sheet
         assert ".lg-ipa-form" in sheet
 
@@ -1303,8 +1303,7 @@ def test_standalone_ipa_grouped_and_ordered_before_speaker() -> None:
     root = _chapter(block, layout=layout)
     unit = _units(root)[0]
     refs = [node for node in _elements(_source(unit), "a") if "lg-ref" in _classes(node)]
-    assert [_elements(ref, "sup")[0].text for ref in refs] == ["1", "2", "3"]
-    assert all("lg-ref-ipa" in _classes(ref) for ref in refs)
+    assert refs == []
 
     items = _elements(unit, "li")
     assert len(items) == 2
@@ -1317,9 +1316,8 @@ def test_standalone_ipa_grouped_and_ordered_before_speaker() -> None:
     assert [k.text for k in kinds] == ["Произношение:"]
     ipa_items = [el for el in _elements(items[0], "span") if "lg-ipa-item" in _classes(el)]
     assert len(ipa_items) == 3
-    assert [ref.get("href") for ref in refs] == [f"#{el.get('id')}" for el in ipa_items]
     group_text = "".join(items[0].itertext())
-    assert group_text == "Произношение: 1 colonel /ˈkɜːnəl/; 2 queued /kjuːd/; 3 draught /drɑːft/"
+    assert group_text == "Произношение: colonel /ˈkɜːnəl/; queued /kjuːd/; draught /drɑːft/"
     assert "(UK)" not in group_text
 
 
@@ -1393,22 +1391,18 @@ def test_mixed_unit_monotonic_numbers_and_group_order() -> None:
     root = _chapter(block, layout=_layout(section, {block.id: (_unit(block, notes=notes),)}))
     unit = _units(root)[0]
     refs = [node for node in _elements(_source(unit), "a") if "lg-ref" in _classes(node)]
-    assert [_elements(ref, "sup")[0].text for ref in refs] == ["1", "2", "3"]
-    assert "lg-ref-ipa" not in _classes(refs[0])
-    assert "lg-ref-ipa" in _classes(refs[1])
-    assert "lg-ref-ipa" not in _classes(refs[2])
+    assert [_elements(ref, "sup")[0].text for ref in refs] == ["1", "3"]
+    assert all("lg-ref-ipa" not in _classes(ref) for ref in refs)
 
     items = _elements(unit, "li")
     assert len(items) == 4
     assert "blurted" in "".join(items[0].itertext())
     assert "stuff" in "".join(items[1].itertext())
     assert "lg-ipa-group" in _classes(items[2])
-    assert "2 colonel /ˈkɜːnəl/" in "".join(items[2].itertext())
+    assert "".join(items[2].itertext()) == "Произношение: colonel /ˈkɜːnəl/ (UK)"
     assert "Говорят близнецы." in "".join(items[3].itertext())
     assert refs[0].get("href") == f"#{items[0].get('id')}"
-    assert refs[2].get("href") == f"#{items[1].get('id')}"
-    ipa_span = next(el for el in _elements(items[2], "span") if "lg-ipa-item" in _classes(el))
-    assert refs[1].get("href") == f"#{ipa_span.get('id')}"
+    assert refs[1].get("href") == f"#{items[1].get('id')}"
 
 
 def test_show_ipa_variant_propagates_to_unit_and_both_verse_stanza_branches() -> None:
@@ -1704,25 +1698,24 @@ def test_stylesheet_e_ink_rules_order_and_cleanups() -> None:
     assert ipa_group_match is not None
     assert "margin-top: 0.25em;" in ipa_group_match.group(1)
 
-    # a.lg-ref sup, .lg-num sets font-style: normal strictly before a.lg-ref-ipa sup
+    # a.lg-ref sup, .lg-num sets upright regular-weight superscripts for screen and print
     ref_sup_match = re.search(
         r"a\.lg-ref\s+sup,\s*\.lg-num\s*\{([^}]+)\}", _STYLESHEET
     )
     assert ref_sup_match is not None
     assert "font-style: normal;" in ref_sup_match.group(1)
+    assert "font-weight: normal;" in ref_sup_match.group(1)
 
-    # a.lg-ref-ipa without opacity, crisp solid underline on sup and .lg-ipa-group .lg-num
-    ref_ipa_match = re.search(r"(?:^|\n)a\.lg-ref-ipa\s*\{([^}]+)\}", _STYLESHEET)
-    assert ref_ipa_match is not None
-    assert "opacity" not in ref_ipa_match.group(1).lower()
-    ipa_sup_match = re.search(
-        r"a\.lg-ref-ipa\s+sup,\s*\.lg-ipa-group\s+\.lg-num\s*\{([^}]+)\}", _STYLESHEET
-    )
-    assert ipa_sup_match is not None
-    assert ref_sup_match.end() < ipa_sup_match.start()
-    assert "font-style: italic;" in ipa_sup_match.group(1)
-    assert "border-bottom: 0.12em solid currentColor;" in ipa_sup_match.group(1)
-    assert "padding-bottom: 0.06em;" in ipa_sup_match.group(1)
+    sep_match = re.search(r"sup\.lg-ref-sep\s*\{([^}]+)\}", _STYLESHEET)
+    assert sep_match is not None
+    assert "font-style: normal;" in sep_match.group(1)
+    assert "font-weight: normal;" in sep_match.group(1)
+
+    # Obsolete screen-only / letter-IPA CSS rules are removed
+    assert "a.lg-ref-ipa" not in _STYLESHEET
+    assert "a.lg-backref" not in _STYLESHEET
+    assert ".lg-ipa-key-link" not in _STYLESHEET
+    assert ".lg-example-ref-ipa" not in _STYLESHEET
 
     assert "a.lg-ref:link" in _STYLESHEET
     assert ".lg-unit.lg-end.lg-unit-compact" in _STYLESHEET
@@ -1935,8 +1928,8 @@ def test_body_language_and_xml_lang_on_notes_source_and_translation() -> None:
     assert v_tr.get("lang") == "ru" and v_tr.get(_XML_LANG) == "ru"
 
 
-def test_standalone_ipa_renders_letter_markers_with_sequential_regular_numbers() -> None:
-    """Standalone IPA with `marker_label='a'` renders `<sup>a</sup>` and `<span class='lg-num'>a</span>`, while regular notes stay `1, 2, 3`."""
+def test_standalone_ipa_renders_without_inline_markers_while_regular_notes_stay_sequential() -> None:
+    """Standalone IPA renders cleanly under `Произношение:` with no inline marker, while regular notes stay `1, 2, 3`."""
     text = "He expected mysterious nonsense today."
     block = _block(text)
     section = DocumentSection(
@@ -1963,7 +1956,7 @@ def test_standalone_ipa_renders_letter_markers_with_sequential_regular_numbers()
             marker_label="1",
         ),
         NumberedNote(
-            1,
+            None,
             LayoutNote(
                 labels=("Произношение.",),
                 term="mysterious",
@@ -1975,7 +1968,6 @@ def test_standalone_ipa_renders_letter_markers_with_sequential_regular_numbers()
                 difficulty_kinds=(),
                 is_standalone_ipa=True,
             ),
-            marker_label="a",
         ),
         NumberedNote(
             2,
@@ -2009,9 +2001,8 @@ def test_standalone_ipa_renders_letter_markers_with_sequential_regular_numbers()
     root = _chapter(block, layout=_layout(section, {block.id: (_unit(block, notes=notes),)}))
     unit = _units(root)[0]
     refs = [node for node in _elements(_source(unit), "a") if "lg-ref" in _classes(node)]
-    assert [_elements(ref, "sup")[0].text for ref in refs] == ["1", "a", "2", "3"]
-    assert "lg-ref-ipa" in _classes(refs[1])
-    assert all("lg-ref-ipa" not in _classes(refs[i]) for i in (0, 2, 3))
+    assert [_elements(ref, "sup")[0].text for ref in refs] == ["1", "2", "3"]
+    assert all("lg-ref-ipa" not in _classes(ref) for ref in refs)
 
     items = _elements(unit, "li")
     assert len(items) == 4
@@ -2021,13 +2012,12 @@ def test_standalone_ipa_renders_letter_markers_with_sequential_regular_numbers()
     ipa_group = items[3]
     assert "lg-ipa-group" in _classes(ipa_group)
     ipa_item = next(el for el in _elements(ipa_group, "span") if "lg-ipa-item" in _classes(el))
-    ipa_num = next(el for el in _elements(ipa_item, "span") if "lg-num" in _classes(el))
-    assert ipa_num.text == "a"
-    assert refs[1].get("href") == f"#{ipa_item.get('id')}"
+    assert [el for el in _elements(ipa_item, "span") if "lg-num" in _classes(el)] == []
+    assert "".join(ipa_group.itertext()) == "Произношение: mysterious /mɪˈstɪərɪəs/ (UK)"
 
 
-def test_render_verse_stanza_dual_counters_a_b_and_1_2() -> None:
-    """2-line verse chunk with 1 regular + 1 standalone IPA per line renumbers regular `1, 2` and IPA `a, b` (never `a, a`)."""
+def test_render_verse_stanza_renumbers_regular_notes_and_keeps_ipa_unmarked() -> None:
+    """2-line verse chunk with regular + standalone IPA renumbers regular `1, 2` and groups IPA cleanly without markers."""
     from linguary.adapters.epub.layout_render import render_verse_stanza
     from linguary.adapters.epub.writer import _SectionState
 
@@ -2047,7 +2037,7 @@ def test_render_verse_stanza_dual_counters_a_b_and_1_2() -> None:
         lines=True,
         notes=(
             NumberedNote(
-                1,
+                None,
                 LayoutNote(
                     labels=("Произношение.",),
                     term="Colonel",
@@ -2059,7 +2049,6 @@ def test_render_verse_stanza_dual_counters_a_b_and_1_2() -> None:
                     difficulty_kinds=(),
                     is_standalone_ipa=True,
                 ),
-                marker_label="a",
             ),
             NumberedNote(
                 1,
@@ -2083,7 +2072,7 @@ def test_render_verse_stanza_dual_counters_a_b_and_1_2() -> None:
         lines=True,
         notes=(
             NumberedNote(
-                1,
+                None,
                 LayoutNote(
                     labels=("Произношение.",),
                     term="Queueing",
@@ -2095,7 +2084,6 @@ def test_render_verse_stanza_dual_counters_a_b_and_1_2() -> None:
                     difficulty_kinds=(),
                     is_standalone_ipa=True,
                 ),
-                marker_label="a",
             ),
             NumberedNote(
                 1,
@@ -2124,11 +2112,8 @@ def test_render_verse_stanza_dual_counters_a_b_and_1_2() -> None:
     )
     src = next(el for el in _elements(host, "p") if "lg-src" in _classes(el))
     refs = [el for el in _elements(src, "a") if "lg-ref" in _classes(el)]
-    assert [_elements(ref, "sup")[0].text for ref in refs] == ["a", "1", "b", "2"]
-    assert "lg-ref-ipa" in _classes(refs[0])
-    assert "lg-ref-ipa" not in _classes(refs[1])
-    assert "lg-ref-ipa" in _classes(refs[2])
-    assert "lg-ref-ipa" not in _classes(refs[3])
+    assert [_elements(ref, "sup")[0].text for ref in refs] == ["1", "2"]
+    assert all("lg-ref-ipa" not in _classes(ref) for ref in refs)
 
     items = _elements(host, "li")
     assert len(items) == 3
@@ -2139,13 +2124,13 @@ def test_render_verse_stanza_dual_counters_a_b_and_1_2() -> None:
     assert regular_nums == ["1", "2"]
     ipa_items = [el for el in _elements(items[2], "span") if "lg-ipa-item" in _classes(el)]
     assert len(ipa_items) == 2
-    ipa_nums = [
-        next(el for el in _elements(el, "span") if "lg-num" in _classes(el)).text
+    assert all(
+        [el for el in _elements(el, "span") if "lg-num" in _classes(el)] == []
         for el in ipa_items
-    ]
-    assert ipa_nums == ["a", "b"]
-    assert refs[0].get("href") == f"#{ipa_items[0].get('id')}"
-    assert refs[2].get("href") == f"#{ipa_items[1].get('id')}"
+    )
+    assert "".join(items[2].itertext()) == "Произношение: Colonel /ˈkɜːnəl/; Queueing /ˈkjuːɪŋ/"
+    assert refs[0].get("href") == f"#{items[0].get('id')}"
+    assert refs[1].get("href") == f"#{items[1].get('id')}"
 
 
 

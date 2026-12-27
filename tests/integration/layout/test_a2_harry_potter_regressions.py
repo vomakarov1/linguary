@@ -1595,6 +1595,7 @@ _SUPERSCRIPTS = (
     ".lg-num {\n"
     "  font-size: 0.7em;\n"
     "  font-style: normal;\n"
+    "  font-weight: normal;\n"
     "  vertical-align: super;\n"
     "  line-height: 0;\n"
     "}"

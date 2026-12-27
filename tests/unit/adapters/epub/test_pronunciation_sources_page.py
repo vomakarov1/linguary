@@ -283,8 +283,9 @@ def test_ipa_key_document_toggles_standalone_ipa_note() -> None:
         has_standalone_ipa=True,
     )
     with_text = _text(with_standalone)
-    assert "Курсивная подчёркнутая буква" in with_text
+    assert "Подсказки только произношения (без перевода)" in with_text
     assert "Произношение:" in with_text
+    assert "a, b, c" not in with_text
 
     without_standalone = ipa_key_document(
         symbols,
@@ -295,7 +296,7 @@ def test_ipa_key_document_toggles_standalone_ipa_note() -> None:
     )
     without_text = _text(without_standalone)
     assert "Здесь только знаки, которые встречаются в этой книге." in without_text
-    assert "Курсивная подчёркнутая буква" not in without_text
+    assert "Подсказки только произношения" not in without_text
     assert "Произношение:" not in without_text
 
 
@@ -352,8 +353,8 @@ def test_ipa_key_document_groups_symbols_cleans_uk_display_and_handles_missing_g
     assert [_text(_elements(row, "td")[0]) for row in data_rows] == ["ʊ", "ʔ"]
 
 
-def test_legend_document_english_help_example_has_no_translation_and_uses_letter_ipa() -> None:
-    """`legend_document` renders an original-only English-help mini-example without `<p class="lg-tr">` and with letter IPA marker `a`."""
+def test_legend_document_english_help_example_has_no_translation_and_clean_ipa() -> None:
+    """`legend_document` renders an original-only English-help mini-example without `<p class="lg-tr">` or inline IPA letters."""
     from linguary.adapters.epub.book_pages import legend_document
     from linguary.adapters.epub.writer import _XML_LANG
 
@@ -374,10 +375,9 @@ def test_legend_document_english_help_example_has_no_translation_and_uses_letter
     ipa_refs = [
         span
         for span in _elements(src, "span")
-        if {"lg-example-ref", "lg-example-ref-ipa"} <= set((span.get("class") or "").split())
+        if "lg-example-ref-ipa" in set((span.get("class") or "").split())
     ]
-    assert len(ipa_refs) == 1
-    assert [_text(sup) for sup in _elements(ipa_refs[0], "sup")] == ["a"]
+    assert ipa_refs == []
 
     ol = _elements(doc, "ol")[0]
     assert ol.get("lang") == "ru"
@@ -392,6 +392,6 @@ def test_legend_document_english_help_example_has_no_translation_and_uses_letter
     ipa_group = next(
         li for li in _elements(ol, "li") if "lg-ipa-group" in (li.get("class") or "").split()
     )
-    assert "Произношение: a mysterious /mɪˈstɪərɪəs/" in _text(ipa_group)
+    assert _text(ipa_group) == "Произношение: mysterious /mɪˈstɪərɪəs/"
 
 
