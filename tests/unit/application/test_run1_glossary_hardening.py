@@ -451,11 +451,28 @@ def test_sanitize_glossary_note_analysis_payload_and_review_preserve_user_decisi
         == "Дядя Гарри."
     )
     assert sanitize_glossary_note("Слово «магл» не склоняется (маглы, маглов).") == ""
+    assert sanitize_glossary_note("Не склоняется фамилия Поттер (у Поттера).") == ""
+    assert sanitize_glossary_note("Не склоняется «Дёрсли» (у Дёрслей).") == ""
+    assert sanitize_glossary_note("Не склоняется Поттер (у Поттера).") == ""
     gender_split = "Фамилия «Поттер» не склоняется для женщин, но склоняется для мужчин (Гарри Поттера)."
     assert sanitize_glossary_note(gender_split) == gender_split
     unchanged = "Фамилия «Грейнджер» не склоняется (Гермионы Грейнджер)."
     assert sanitize_glossary_note(unchanged) == unchanged
     assert sanitize_glossary_note("Имя не склоняется.") == "Имя не склоняется."
+
+    # 2b. Legitimate prepositional phrases and post-verb function words MUST NOT be erased.
+    for valid_note in (
+        "В переводе не склоняется, сохраняется форма перевода.",
+        "В тексте не склоняется, как и в других текстах.",
+        "В книге не склоняется, как и в остальных книгах.",
+        "У женщин не склоняется, в отличие от обычной фамилии женщины.",
+        "В русском переводе не склоняется, форма перевода неизменна.",
+        "Не склоняется как фамилия, в каком бы падеже ни стояла.",
+        "Не склоняется само слово, в самом тексте остаётся неизменным.",
+        "Не склоняется имя собственное, в собственном значении.",
+        "По-русски не склоняется, в русском языке.",
+    ):
+        assert sanitize_glossary_note(valid_note) == valid_note, valid_note
 
     # 3. prepare_analysis_payload sanitizes BEFORE ReaderTextPolicy.prepare (no protected_quote/erased errors).
     raw_payload = ChapterAnalysisResponse(

@@ -17,13 +17,19 @@ _LEADING_EN_DASH = re.compile(r'^– ', re.MULTILINE)
 _EXPLANATIONS = frozenset({'before_you_read.explanation', 'glossary_hint.note', 'language_note.note'})
 _GLOSSARY_NOTE_MONOLOGUE_RE = re.compile(r'\?\s*(?:Нет|Да|Или|Точнее|Хотя)\s*:', re.IGNORECASE)
 _INDECLINABLE_CLAIM_BEFORE_RE = re.compile(
-    r'(?:[«"\'„“]\s*)?(?P<word>[А-ЯЁа-яё]{3,})(?:\s*[»"\'”])?(?:\s*[—–-]\s*|\s+)'
-    r'(?:(?:обычно|здесь|как\s+правило)\s+)?не\s+склоня(?:ет|ют)ся\b',
+    r'(?<![А-ЯЁа-яё-])(?P<open>[«"\'„“]\s*)?(?P<word>[А-ЯЁа-яё]{3,})(?![А-ЯЁа-яё])(?P<close>\s*[»"\'”])?'
+    r'(?:\s*[—–-]\s*|\s+)(?:(?:обычно|здесь|как\s+правило)\s+)?не\s+склоня(?:ет|ют)ся\b',
     re.IGNORECASE,
 )
 _INDECLINABLE_CLAIM_AFTER_RE = re.compile(
-    r'\bне\s+склоня(?:ет|ют)ся\s+(?:(?:фамилия|имя|слово|название|прозвище|термин)\s+)?'
-    r'(?:[«"\'„“]\s*)?(?P<word>[А-ЯЁа-яё]{3,})(?:\s*[»"\'”])?',
+    r'\bне\s+склоня(?:ет|ют)ся\s+'
+    r'(?:(?P<meta>фамилия|имя|слово|название|прозвище|термин)\s+)?'
+    r'(?P<open>[«"\'„“]\s*)?(?P<word>[А-ЯЁа-яё]{3,})(?![А-ЯЁа-яё])(?P<close>\s*[»"\'”])?',
+    re.IGNORECASE,
+)
+_PREPOSITION_BEFORE_RE = re.compile(
+    r'(?:^|[^\wА-ЯЁа-яё])'
+    r'(?:в|во|на|у|для|при|по|о|об|от|из|к|с|со|без|под|над|перед|после|между|через)\s+$',
     re.IGNORECASE,
 )
 _CYRILLIC_WORD_RE = re.compile(r'[А-ЯЁа-яё]+')
@@ -31,7 +37,9 @@ _FEMALE_CAVEAT_RE = re.compile(r'(?:(?<!\w)жен\.(?!\w)|\b(?:женск\w*|ж�
 _MALE_CAVEAT_RE = re.compile(r'(?:(?<!\w)муж\.(?!\w)|\b(?:мужск\w*|мужчин\w*)\b)', re.IGNORECASE)
 _INDECLINABLE_META_WORDS: frozenset[str] = frozenset({
     'фамилия', 'имя', 'слово', 'название', 'прозвище', 'титул', 'термин',
-    'существительное', 'выражение', 'форма', 'вариант', 'перевод',
+    'существительное', 'выражение', 'форма', 'вариант', 'перевод', 'переводе',
+    'текст', 'тексте', 'книга', 'книге', 'контексте', 'случае',
+    'собственное', 'собственный', 'собственная', 'нарицательное',
     'она', 'оно', 'они', 'которое', 'которая', 'который', 'которые',
     'обычно', 'здесь', 'всегда', 'никогда', 'также', 'тоже',
 })
@@ -89,17 +97,23 @@ def _split_note_clauses(text: str) -> list[str]:
 
 def _is_contradictory_indeclinable_clause(clause: str) -> bool:
     """True when a clause claims `<word> не склоняется` yet contains a declined form of that word."""
-    claimed_words = [
-        m.group('word')
-        for pattern in (_INDECLINABLE_CLAIM_BEFORE_RE, _INDECLINABLE_CLAIM_AFTER_RE)
-        for m in pattern.finditer(clause)
-    ]
+    claimed_words: list[tuple[str, bool]] = []
+    for match in _INDECLINABLE_CLAIM_BEFORE_RE.finditer(clause):
+        is_quoted = bool(match.group('open') and match.group('close'))
+        if not is_quoted and _PREPOSITION_BEFORE_RE.search(clause[: match.start()]):
+            continue
+        claimed_words.append((match.group('word'), is_quoted))
+    for match in _INDECLINABLE_CLAIM_AFTER_RE.finditer(clause):
+        raw_word = match.group('word')
+        is_quoted = bool(match.group('open') and match.group('close'))
+        if match.group('meta') or is_quoted or raw_word[0].isupper():
+            claimed_words.append((raw_word, is_quoted))
     if not claimed_words or (_FEMALE_CAVEAT_RE.search(clause) and _MALE_CAVEAT_RE.search(clause)):
         return False
     tokens = [tok.casefold().replace('ё', 'е') for tok in _CYRILLIC_WORD_RE.findall(clause)]
-    for raw_word in claimed_words:
+    for raw_word, is_quoted in claimed_words:
         norm_word = raw_word.casefold().replace('ё', 'е')
-        if len(norm_word) < 3 or norm_word in _INDECLINABLE_META_WORDS:
+        if len(norm_word) < 3 or (not is_quoted and norm_word in _INDECLINABLE_META_WORDS):
             continue
         stems = (norm_word, norm_word[:-1]) if (len(norm_word) >= 4 and norm_word[-1] in 'аяеиоуыэюьй') else (norm_word,)
         if any(
