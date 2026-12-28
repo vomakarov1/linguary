@@ -331,6 +331,15 @@ def test_standalone_ipa_lowercases_common_words_and_preserves_days_and_languages
         draft = _pronunciation_draft(_pron(blk, raw, "/test/"))
         assert draft.term == expected, raw
 
+    names_blk = _block("Yvonne Hermione Seamus Potter.")
+    for name in ("Yvonne", "Hermione", "Seamus", "Potter"):
+        start = names_blk.text.index(name)
+        occ = PronunciationOccurrence(
+            f"ph-{name}", names_blk.id, start, start + len(name), name,
+            "/test/", "uk", "Synthetic", None, True, preserve_case=True,
+        )
+        assert _pronunciation_draft(occ).term == name
+
 
 def test_infinitive_anchor_matches_real_hp1_orphans_gave_me_a_lift_and_wasnt_having_much_more_luck() -> None:
     """Real HP1 orphan phrases anchor cleanly via indirect object pronoun and quantity fillers."""

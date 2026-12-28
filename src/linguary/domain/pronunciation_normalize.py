@@ -64,6 +64,20 @@ _VOICED_SD_ED_ERRATA: frozenset[str] = frozenset(
 )
 _VOICED_TH_ED_ERRATA: frozenset[str] = frozenset({"scythed", "seethed", "teethed"})
 
+_UK_DISPLAY_ERRATA: Mapping[str, str] = {
+    "berserk": "bəˈzɜːk",
+    "whisper": "ˈwɪspə",
+    "whispers": "ˈwɪspəz",
+    "whispering": "ˈwɪspərɪŋ",
+    "nephew": "ˈnɛfjuː",
+    "nephews": "ˈnɛfjuːz",
+    "portrait": "ˈpɔːtrət",
+    "portraits": "ˈpɔːtrəts",
+    "tureen": "tjʊəˈriːn",
+    "tureens": "tjʊəˈriːnz",
+    "merry": "ˈmɛri",
+}
+
 _VOWEL_CHARS: frozenset[str] = frozenset("ɪieɛæʌɒɑɔʊuəɜɝao")
 _STRESS_MARKS: frozenset[str] = frozenset("ˈˌ")
 _NON_CONSONANT_CHARS: frozenset[str] = _VOWEL_CHARS | _STRESS_MARKS | frozenset("ː. ,/-")
@@ -237,6 +251,62 @@ _EN_DERIVATIVE_MAP: Mapping[str, str] = {
     "thicken": "thick",
     "quicken": "quick",
 }
+_EST_NON_SUPERLATIVE_SUFFIXES: tuple[str, ...] = (
+    "forest", "modest", "honest", "arrest", "invest", "digest", "congest",
+    "interest", "harvest", "request", "protest", "contest", "conquest",
+    "bequest", "inquest", "priest", "armrest", "backrest", "headrest",
+    "footrest", "houseguest", "wildebeest", "hartebeest", "palimpsest",
+)
+_EST_STOPLIST: frozenset[str] = frozenset(
+    {
+        "earnest", "suggest", "tempest", "manifest",
+        "northwest", "southwest", "midwest", "farthest", "furthest",
+        "everest", "closest", "severest", "pretest", "anapest",
+        "anapaest", "arbalest", "budapest", "bucharest", "forrest",
+        "almagest",
+    }
+)
+_IRREGULAR_LEMMA_MAP: Mapping[str, str] = {
+    "forbade": "forbid", "forbidden": "forbid",
+    "shook": "shake", "shaken": "shake",
+    "woke": "wake", "woken": "wake",
+    "awoke": "awake", "awoken": "awake",
+    "froze": "freeze", "frozen": "freeze",
+    "chose": "choose", "chosen": "choose",
+    "stole": "steal", "stolen": "steal",
+    "spoke": "speak", "spoken": "speak",
+    "broke": "break", "broken": "break",
+    "drove": "drive", "driven": "drive",
+    "wrote": "write", "written": "write",
+    "rode": "ride", "ridden": "ride",
+    "forgave": "forgive", "forgiven": "forgive",
+    "forgot": "forget", "forgotten": "forget",
+    "began": "begin", "begun": "begin",
+    "drank": "drink", "drunk": "drink",
+    "sang": "sing", "sung": "sing",
+    "sank": "sink", "sunk": "sink",
+    "swam": "swim", "swum": "swim",
+    "threw": "throw", "thrown": "throw",
+    "grew": "grow", "grown": "grow",
+    "knew": "know", "known": "know",
+    "blew": "blow", "blown": "blow",
+    "flew": "fly", "flown": "fly",
+    "drew": "draw", "drawn": "draw",
+    "tore": "tear", "torn": "tear",
+    "wore": "wear", "worn": "wear",
+    "swore": "swear", "sworn": "swear",
+    "wove": "weave", "woven": "weave",
+    "struck": "strike", "stricken": "strike",
+    "trod": "tread", "trodden": "tread",
+    "arose": "arise", "arisen": "arise",
+    "mistook": "mistake", "mistaken": "mistake",
+    "undertook": "undertake", "undertaken": "undertake",
+    "withdrew": "withdraw", "withdrawn": "withdraw",
+    "gave": "give", "given": "give",
+    "took": "take", "taken": "take",
+    "hidden": "hide", "bitten": "bite", "eaten": "eat",
+    "fallen": "fall", "swollen": "swell", "understood": "understand",
+}
 
 #: Exact symbol inventory shared with `IPA_REFERENCE` (verified by unit tests to stay in sync).
 LEARNER_IPA_REFERENCE_SYMBOLS: tuple[str, ...] = (
@@ -317,11 +387,17 @@ def normalize_display_ipa(ipa: str, *, variant: str, form: str | None = None) ->
     raw = ipa.strip().strip("/")
     if not raw:
         return ""
-    alternatives = [part.strip() for part in raw.split(",")]
+    alternatives = [part.strip() for part in raw.split(",") if part.strip()]
+    if not alternatives:
+        return ""
+    if normalized_variant == "uk" and form is not None and len(alternatives) == 1:
+        words = alternatives[0].split()
+        if len(words) == 1:
+            override = _UK_DISPLAY_ERRATA.get(form.strip().casefold())
+            if override is not None:
+                return f"/{override}/"
     normalized_alternatives: list[str] = []
     for alternative in alternatives:
-        if not alternative:
-            continue
         words = alternative.split()
         normalized_words: list[str] = []
         last_index = len(words) - 1
@@ -561,6 +637,14 @@ def _has_opaque_spelling(letters: str, stem_no_tion: str, ipa_clean: str) -> boo
             "owl" in letters
             and ("əʊl" in ipa_clean or "oʊl" in ipa_clean or "aʊl" in ipa_clean)
         )
+        or (
+            "s" in stem_no_tion
+            and "sh" not in letters
+            and "ch" not in letters
+            and _PALATAL_SPELL_RE.search(letters) is None
+            and "ʃ" in ipa_clean
+            and "tʃ" not in ipa_clean
+        )
     )
 
 
@@ -627,10 +711,23 @@ def pronunciation_lemma_key(form: str) -> str:
         if len(stem) >= 2 and _has_ascii_vowel(stem):
             simplified = _simplify_doubled_tail(stem)
             word = simplified if simplified != stem else _restore_silent_e(stem)
+    elif word.endswith("iest"):
+        if len(word) > 6 and not word.endswith("priest"):
+            word = word[:-4] + "y"
+    elif (
+        word.endswith("est")
+        and word not in _EST_STOPLIST
+        and not word.endswith(_EST_NON_SUPERLATIVE_SUFFIXES)
+    ):
+        stem = word[:-3]
+        if len(stem) >= 4 and _has_ascii_vowel(stem):
+            simplified = _simplify_doubled_tail(stem)
+            word = simplified if simplified != stem else _restore_silent_e(stem)
     elif len(word) > 4 and word.endswith("oes") and word not in _OES_KEEP_E:
         word = word[:-2]
     elif word.endswith(("shes", "ches", "xes", "zes", "sses")):
         word = word[:-2]
     elif word.endswith("s") and not word.endswith(("ss", "us", "is")):
         word = word[:-1]
-    return _EN_DERIVATIVE_MAP.get(word, word)
+    word = _EN_DERIVATIVE_MAP.get(word, word)
+    return _IRREGULAR_LEMMA_MAP.get(word, word)

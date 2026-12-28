@@ -244,3 +244,55 @@ async def test_verify_candidates_rejects_new_single_entry_lexicon_homographs(wor
     )
     assert selection.accepted == ()
     assert [skip.reason for skip in selection.skipped] == ["missing_or_ambiguous"]
+
+
+@pytest.mark.asyncio
+async def test_ws3_confirmed_homographs_rejected_and_non_homographs_accepted_on_real_uk_dict() -> None:
+    from linguary.adapters.pronunciation.source import IpaDictPronunciationSource
+
+    source = IpaDictPronunciationSource()
+    confirmed_homographs = ("bowed", "bowing", "rowed", "lived")
+    non_homographs = ("wounded", "closed", "sowed", "sown")
+
+    for word in confirmed_homographs:
+        assert word in _LEXICON_HOMOGRAPH_STOPLIST, word
+    for word in non_homographs:
+        assert word not in _LEXICON_HOMOGRAPH_STOPLIST, word
+
+    homograph_cands = [
+        PronunciationCandidateResponse(
+            anchor=PronunciationAnchorResponse(block_id=f"h-{idx}", quote=word),
+            form=word,
+            context=PronunciationContextResponse(None, None, None, is_proper_name=False),
+            selection_reason="unpredictable_spelling",
+        )
+        for idx, word in enumerate(confirmed_homographs)
+    ]
+    homograph_sel = await verify_candidates(
+        homograph_cands,
+        source=source,
+        texts={f"h-{idx}": f"He {word} quietly." for idx, word in enumerate(confirmed_homographs)},
+        variant="uk",
+        scope_id="run-ws3",
+    )
+    assert homograph_sel.accepted == ()
+    assert [skip.reason for skip in homograph_sel.skipped] == ["missing_or_ambiguous"] * 4
+
+    ok_cands = [
+        PronunciationCandidateResponse(
+            anchor=PronunciationAnchorResponse(block_id=f"ok-{idx}", quote=word),
+            form=word,
+            context=PronunciationContextResponse(None, None, None, is_proper_name=False),
+            selection_reason="unpredictable_spelling",
+        )
+        for idx, word in enumerate(non_homographs)
+    ]
+    ok_sel = await verify_candidates(
+        ok_cands,
+        source=source,
+        texts={f"ok-{idx}": f"The {word} field waited." for idx, word in enumerate(non_homographs)},
+        variant="uk",
+        scope_id="run-ws3",
+    )
+    assert [item.form for item in ok_sel.accepted] == list(non_homographs)
+    assert ok_sel.skipped == ()

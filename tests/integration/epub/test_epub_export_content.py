@@ -1006,23 +1006,23 @@ def pronunciation_book(tmp_path):
     """Two sections, repeated invented form, second reading and unconfirmed name."""
     from linguary.domain.pronunciation import PronunciationAssistance, PronunciationEvidence
     source = build_epub(tmp_path / 'pronunciation.epub', documents={
-        'chapter1.xhtml': xhtml_document('<h1>Chapter One</h1><p>A <em>zorp</em>.</p>'
+        'chapter1.xhtml': xhtml_document('<h1>Chapter One</h1><p>A <em>zorph</em>.</p>'
             '<p id="linguary-pronunciation">An existing anchor.</p>'),
-        'chapter2.xhtml': xhtml_document('<h1>Chapter Two</h1><p>zorp again.</p>'
-            '<p>Yesterday zorp.</p><p>Unconfirmed Xyzzy.</p>'),
+        'chapter2.xhtml': xhtml_document('<h1>Chapter Two</h1><p>zorph again.</p>'
+            '<p>Yesterday zorph.</p><p>Unconfirmed Xyzzy.</p>'),
     }, toc=[('chapter1.xhtml', 'Chapter One'), ('chapter2.xhtml', 'Chapter Two')])
     document = run_export(source, tmp_path=tmp_path / 'dry').imported.document
     results = {}
     for section in document.ordered_sections:
         for block in section.ordered_blocks:
-            if 'zorp' not in block.text:
+            if 'zorph' not in block.text:
                 continue
             ipa = 'zɛp' if block.text.startswith('Yesterday') else 'zɔːp'
-            start = block.text.index('zorp')
-            item = PronunciationAssistance(SourceAnchor(block.id, start, start + 4, 'zorp'),
-                'zorp', ipa, 'uk', 'ph-past' if ipa == 'zɛp' else 'ph-present',
+            start = block.text.index('zorph')
+            item = PronunciationAssistance(SourceAnchor(block.id, start, start + 5, 'zorph'),
+                'zorph', ipa, 'uk', 'ph-past' if ipa == 'zɛp' else 'ph-present',
                 PronunciationEvidence('synthetic-private', 'test-1', 'entry-' + ipa, 'private-sense',
-                    'verb', 'zorp', ipa, 'Invented test data'))
+                    'verb', 'zorph', ipa, 'Invented test data'))
             results[block.id] = BlockProcessingResult(block_id=block.id, treatment=BlockTreatment.READ_AS_IS,
                                                      pronunciation_assistances=(item,))
     return source, document, results
@@ -1083,10 +1083,10 @@ def test_pronunciation_epub_backlinks(tmp_path):
 def test_pronunciation_epub_original_markup_unchanged(tmp_path):
     run, _, _ = pronunciation_export(tmp_path)
     first = next(root for name, root in documents_of(run.path).items() if name.endswith('chapter1.xhtml'))
-    original = next(p for p in elements(first, 'p') if _plain(p) == 'A zorp.')
+    original = next(p for p in elements(first, 'p') if _plain(p) == 'A zorph.')
     assert 'lg-src' in (original.get('class') or '').split()
     assert len(list(elements(original, 'em'))) == 1
-    assert _plain(elements(original, 'em')[0]) == 'zorp'
+    assert _plain(elements(original, 'em')[0]) == 'zorph'
     for marker in list(elements(original, 'a')):
         previous = marker.getprevious()
         if marker.tail:
@@ -1095,7 +1095,7 @@ def test_pronunciation_epub_original_markup_unchanged(tmp_path):
             else:
                 previous.tail = (previous.tail or '') + marker.tail
         marker.getparent().remove(marker)
-    assert _plain(original) == 'A zorp.'
+    assert _plain(original) == 'A zorph.'
     assert [etree.QName(node).localname for node in original.iter()] == ['p', 'em']
 
 
@@ -1156,6 +1156,58 @@ async def test_ipa_dict_epub_omits_pronunciation_sources_page_and_provenance(tmp
         if el.tag.rpartition('}')[2] == 'link' and el.get('rel') == 'record'
     ]
     assert record_links == []
+
+
+async def test_ws3_epub_export_ipa_key_friendly_wording_and_proper_name_case(tmp_path):
+    """WS-3 smoke: exported ipa-key.xhtml uses friendly Russian copy and preserves Yvonne/Hermione/Seamus case."""
+    from linguary.adapters.pronunciation.source import IpaDictPronunciationSource
+    from linguary.domain.pronunciation import PronunciationAssistance
+
+    filler = ' '.join(['calm'] * 750)
+    source_path = build_epub(
+        tmp_path / 'ws3-names.epub',
+        documents={
+            'chapter.xhtml': xhtml_document(
+                f'<h1>Chapter One</h1><p>Yvonne, Hermione, and Seamus loved onomatopoeia {filler}.</p>'
+            ),
+        },
+        toc=[('chapter.xhtml', 'Chapter One')],
+    )
+    document = run_export(source_path, tmp_path=tmp_path / 'dry').imported.document
+    source = IpaDictPronunciationSource()
+    results = {}
+    for block in document.blocks():
+        items = []
+        for form in ('Yvonne', 'Hermione', 'Seamus', 'onomatopoeia'):
+            if form not in block.text:
+                continue
+            entry, = (await source.lookup(form, 'uk')).entries
+            start = block.text.index(form)
+            items.append(
+                PronunciationAssistance(
+                    SourceAnchor(block.id, start, start + len(form), form),
+                    form,
+                    entry.ipa,
+                    'uk',
+                    f'ipa-{form}',
+                    entry.evidence,
+                )
+            )
+        if items:
+            results[block.id] = BlockProcessingResult(
+                block.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=tuple(items)
+            )
+    run = run_export(source_path, tmp_path=tmp_path / 'result', block_results=results)
+    docs = documents_of(run.path)
+    ipa_key_doc = next(root for name, root in docs.items() if name.endswith('ipa-key.xhtml'))
+    ipa_key_text = ''.join(ipa_key_doc.itertext())
+    assert 'слабый безударный звук между «а» и «э» (как «а» в «молоко»)' in ipa_key_text
+    assert 'второе, более слабое ударение в длинном слове' in ipa_key_text
+    assert 'неясн' not in ipa_key_text.casefold()
+    assert 'побочн' not in ipa_key_text.casefold()
+
+    terms = [node.text for _, node in pronunciation_nodes(run.path, 'span', 'lg-term')]
+    assert terms[:3] == ['Yvonne', 'Hermione', 'Seamus']
 
 
 async def test_ipa_dict_epub_original_and_backlinks_unchanged(tmp_path):

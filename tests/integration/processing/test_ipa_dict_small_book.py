@@ -116,9 +116,17 @@ async def _assert_small_book(tmp_path, monkeypatch, variant):
             whole = client.get('/books/book-1/result').json()
             actual = [item for chapter in whole['chapters'] for block in chapter['blocks']
                       for item in block['pronunciation_assistances']]
-            assert actual == [asdict(item) for item in projected]
+            public_projected = [
+                {k: v for k, v in asdict(item).items() if k != 'preserve_case'}
+                for item in projected
+            ]
+            assert actual == public_projected
             repeated = client.get(f'/books/book-1/blocks/{blocks[1].id}').json()
-            assert repeated['pronunciation_assistances'] == [asdict(item) for item in projected if item.block_id == blocks[1].id]
+            assert repeated['pronunciation_assistances'] == [
+                {k: v for k, v in asdict(item).items() if k != 'preserve_case'}
+                for item in projected
+                if item.block_id == blocks[1].id
+            ]
             assert client.get('/pronunciation-sources').status_code == 200
         target = tmp_path / f'ipa-dict-{variant}.epub'
         from linguary.application.layout.book import LayoutInputs, build_book_layout

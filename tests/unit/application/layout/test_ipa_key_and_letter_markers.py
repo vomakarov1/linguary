@@ -113,7 +113,7 @@ def test_ipa_symbol_display_cleans_uk_and_us_variant_noise() -> None:
 
     assert ipa_symbol_display(by_symbol["əʊ"], ipa_variants=frozenset({"uk"})) == (
         "go /ɡəʊ/",
-        "от неясного звука к «у»",
+        "от слабого «э»/«а» к «у»",
     )
     assert ipa_symbol_display(by_symbol["i"], ipa_variants=frozenset({"UK"})) == (
         "happy /ˈhæpi/",
@@ -170,7 +170,7 @@ def test_ipa_symbol_display_cleans_uk_and_us_variant_noise() -> None:
     # Alias `variants=` is also accepted.
     assert ipa_symbol_display(by_symbol["əʊ"], variants=frozenset({"uk"})) == (
         "go /ɡəʊ/",
-        "от неясного звука к «у»",
+        "от слабого «э»/«а» к «у»",
     )
 
 

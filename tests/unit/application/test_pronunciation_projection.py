@@ -53,9 +53,70 @@ def test_pronunciation_projection_primary_and_repeat_identity():
 
 def test_pronunciation_projection_exposes_only_allowed_attribution():
     item, = project_pronunciations([block('first')], {'first': result('first', assistance('first'))})
-    assert set(asdict(item)) == {'hint_id', 'block_id', 'start', 'end', 'quote', 'ipa', 'variant', 'source_label', 'source_ref', 'is_primary'}
+    assert set(asdict(item)) == {
+        'hint_id', 'block_id', 'start', 'end', 'quote', 'ipa', 'variant',
+        'source_label', 'source_ref', 'is_primary', 'preserve_case',
+    }
+    assert item.preserve_case is False
     assert item.source_label == 'Invented test data' and item.source_ref == 'entry-1'
     assert 'private' not in repr(asdict(item))
+
+
+def test_pronunciation_projection_sets_preserve_case_for_proper_nouns_and_capitalized_glossary():
+    from linguary.domain.pronunciation import (
+        GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+        GLOSSARY_PRONUNCIATION_SOURCE_ID,
+        GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+    )
+
+    text = 'Yvonne met Hermione and Bath with quidditch and whisper.'
+    b = block('b1', 0, text)
+
+    def _span(word: str) -> SourceAnchor:
+        start = text.index(word)
+        return SourceAnchor('b1', start, start + len(word), word)
+
+    uk_proper = PronunciationAssistance(
+        _span('Yvonne'), 'Yvonne', 'ɪˈvɒn', 'uk', 'h-yvonne',
+        PronunciationEvidence(
+            'wiktionary-kaikki', 'wiktionary-kaikki@2026-10-30:parser-1', 'uk:1:Yvonne',
+            None, 'proper_noun', 'Yvonne', 'ɪˈvɒn', 'Wiktionary',
+            kind='lexicon_form', license_id='CC-BY-SA-4.0',
+            source_uri='https://kaikki.org/dictionary/English/kaikki.org-dictionary-English.jsonl.gz',
+        ),
+    )
+    sense_proper = PronunciationAssistance(
+        _span('Bath'), 'Bath', 'bɑːθ', 'uk', 'h-bath',
+        PronunciationEvidence('synthetic', 'v1', 'e-bath', 's-1', 'proper noun', 'Bath', 'bɑːθ', 'Synthetic'),
+    )
+    gl_upper = PronunciationAssistance(
+        _span('Hermione'), 'Hermione', 'həˈmaɪəni', 'uk', 'h-hermione',
+        PronunciationEvidence(
+            GLOSSARY_PRONUNCIATION_SOURCE_ID, GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+            'glossary:Hermione:uk', None, None, 'Hermione', 'həˈmaɪəni',
+            GLOSSARY_PRONUNCIATION_ATTRIBUTION, kind='glossary_approved',
+        ),
+    )
+    gl_lower = PronunciationAssistance(
+        _span('quidditch'), 'quidditch', 'ˈkwɪdɪtʃ', 'uk', 'h-quid',
+        PronunciationEvidence(
+            GLOSSARY_PRONUNCIATION_SOURCE_ID, GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+            'glossary:quidditch:uk', None, None, 'quidditch', 'ˈkwɪdɪtʃ',
+            GLOSSARY_PRONUNCIATION_ATTRIBUTION, kind='glossary_approved',
+        ),
+    )
+    common = PronunciationAssistance(
+        _span('whisper'), 'whisper', 'ˈhwɪspə', 'uk', 'h-whisper',
+        PronunciationEvidence('synthetic', 'v1', 'e-whisper', 's-1', 'noun', 'whisper', 'ˈhwɪspə', 'Synthetic'),
+    )
+    projected = project_pronunciations([b], {'b1': result('b1', uk_proper, gl_upper, sense_proper, gl_lower, common)})
+    by_quote = {item.quote: item for item in projected}
+    assert by_quote['Yvonne'].preserve_case is True
+    assert by_quote['Hermione'].preserve_case is True
+    assert by_quote['Bath'].preserve_case is True
+    assert by_quote['quidditch'].preserve_case is False
+    assert by_quote['whisper'].preserve_case is False
+    assert by_quote['whisper'].ipa == '/ˈwɪspə/'
 
 
 @pytest.mark.parametrize('text,start', [('azorp', 1), ('zorps', 0), ('zorp\u0301', 0), ("zorp's", 0), ('a-zorp', 2)])
