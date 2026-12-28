@@ -321,3 +321,23 @@ def test_uk_snapshot_guards_against_truncated_compounds_unstressed_nurse_and_arc
         'Highgate': 'haɪɡeɪt',
     }.items():
         assert name in rows and rows[name][0] == (expected_ipa,), f'{name}: got {rows.get(name)}'
+
+    # WS-3 display errata normalize all 11 defective Kaikki UK entries with zero sanity issues.
+    ws3_uk_errata = {
+        'berserk': '/bəˈzɜːk/',
+        'whisper': '/ˈwɪspə/',
+        'whispers': '/ˈwɪspəz/',
+        'whispering': '/ˈwɪspərɪŋ/',
+        'nephew': '/ˈnɛfjuː/',
+        'nephews': '/ˈnɛfjuːz/',
+        'portrait': '/ˈpɔːtrət/',
+        'portraits': '/ˈpɔːtrəts/',
+        'tureen': '/tjʊəˈriːn/',
+        'tureens': '/tjʊəˈriːnz/',
+        'merry': '/ˈmɛri/',
+    }
+    for word, expected_display in ws3_uk_errata.items():
+        assert word in rows and len(rows[word][0]) == 1, (word, rows.get(word))
+        normalized = normalize_display_ipa(rows[word][0][0], variant='uk', form=word)
+        assert normalized == expected_display, (word, rows[word][0][0], normalized)
+        assert ipa_sanity_issues(normalized, variant='uk') == (), (word, normalized)

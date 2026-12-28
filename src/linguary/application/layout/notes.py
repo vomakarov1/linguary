@@ -2362,7 +2362,8 @@ def _pronunciation_draft(item: PronunciationOccurrence) -> _Draft:
     """A pronunciation that did not match a glossary hint."""
     term = item.quote
     if (
-        term[:1].isupper()
+        not item.preserve_case
+        and term[:1].isupper()
         and not term.isupper()
         and term.casefold() not in _ALWAYS_CAPITALIZED_IPA_WORDS
     ):

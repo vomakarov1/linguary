@@ -4011,15 +4011,15 @@ def test_standalone_ipa_lemma_dedup_a1_filter_and_chapter_budget() -> None:
         results[blk.id] = BlockProcessingResult(
             blk.id,
             BlockTreatment.READ_AS_IS,
-            pronunciation_assistances=(_p(blk, w, "kˈɜːnəl", f"h-q{idx}"),),
+            pronunciation_assistances=(_p(blk, w, "kəˈnɜːl", f"h-q{idx}"),),
         )
     results[b_ch2.id] = BlockProcessingResult(
         b_ch2.id,
         BlockTreatment.READ_AS_IS,
         pronunciation_assistances=(
             _p(b_ch2, "whisper", "wˈɪspɐ", "h-wh-ch2"),
-            _p(b_ch2, words[16], "kˈɜːnəl", "h-q16-ch2"),
-            _p(b_ch2, words[17], "kˈɜːnəl", "h-q17-ch2"),
+            _p(b_ch2, words[16], "kəˈnɜːl", "h-q16-ch2"),
+            _p(b_ch2, words[17], "kəˈnɜːl", "h-q17-ch2"),
         ),
     )
 
@@ -4918,7 +4918,7 @@ def test_glossary_approved_ipa_overrides_earlier_unselected_lexicon_candidate_of
     b2_notes = _notes(layout, b2.id)
     assert len(b2_notes) == 1
     assert b2_notes[0].is_standalone_ipa is True
-    assert b2_notes[0].term == "potter"
+    assert b2_notes[0].term == "Potter"
     assert b2_notes[0].ipa == "/ˈpəʊtə/"
     # Subsequent mention in b3 is deduplicated by seen_ipa_lemmas.
     assert _notes(layout, b3.id) == ()
@@ -5432,6 +5432,172 @@ def test_chapter_ipa_transfer_rejects_alien_inflections_non_hint_notes_irregular
     # Blocker 4: `glossary_approved` `"Potter"` is NOT stolen onto common noun `"potter"`.
     assert [(n.term, n.ipa) for n in _notes(layout_b234, b_potter_common.id)] == [("potter", None)]
     assert [(n.is_standalone_ipa, n.ipa) for n in _notes(layout_b234, b_potter_proper.id)] == [(True, "/ˈpəʊtə/")]
+
+
+def test_ws3_standalone_ipa_min_score_stoplist_and_glossary_proper_name_priority() -> None:
+    """WS-3: score>=2 enforced before len<=limit; basic/transparent words dropped; recurring glossary P-names get +2 and keep case."""
+    from linguary.application.layout.book import _OPAQUE_A1_IPA_EXCEPTIONS
+    from linguary.domain.pronunciation import (
+        GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+        GLOSSARY_PRONUNCIATION_SOURCE_ID,
+        GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+    )
+
+    for removed in ("wrong", "once", "whole"):
+        assert removed not in _OPAQUE_A1_IPA_EXCEPTIONS
+
+    def _lex(blk: DocumentBlock, word: str, ipa: str, pid: str, *, proper: bool = False) -> PronunciationAssistance:
+        start = blk.text.index(word)
+        return PronunciationAssistance(
+            SourceAnchor(blk.id, start, start + len(word), word),
+            word,
+            ipa,
+            "uk",
+            pid,
+            PronunciationEvidence(
+                source_id="wiktionary-kaikki",
+                source_version="wiktionary-kaikki@2026-10-30:parser-1",
+                entry_id=f"uk:1:{word}",
+                sense_id=None,
+                part_of_speech="proper_noun" if proper else None,
+                dictionary_form=word,
+                dictionary_ipa=ipa,
+                attribution="Wiktionary",
+                kind="lexicon_form",
+                license_id="CC-BY-SA-4.0",
+                source_uri="https://kaikki.org/dictionary/English/kaikki.org-dictionary-English.jsonl.gz",
+            ),
+        )
+
+    # 1) Small chapter (len <= limit=2): score<2 common word is dropped, while score<2 glossary_approved still passes.
+    b_low = _block("s-low", 0, "A wooden desk and a small bunk beside Ron.")
+    gl_ron = PronunciationAssistance(
+        SourceAnchor(b_low.id, b_low.text.index("Ron"), b_low.text.index("Ron") + 3, "Ron"),
+        "Ron",
+        "rɒn",
+        "uk",
+        "ph-gl-ron",
+        PronunciationEvidence(
+            GLOSSARY_PRONUNCIATION_SOURCE_ID,
+            GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+            "glossary:Ron:uk",
+            None,
+            None,
+            "Ron",
+            "rɒn",
+            GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+            kind="glossary_approved",
+        ),
+    )
+    low_layout = build_book_layout(
+        _inputs(
+            _document((_section("s-low", 0, "Chapter 1", (b_low,)),)),
+            results={
+                b_low.id: BlockProcessingResult(
+                    b_low.id,
+                    BlockTreatment.READ_AS_IS,
+                    pronunciation_assistances=(
+                        _lex(b_low, "desk", "dɛsk", "p-desk"),
+                        _lex(b_low, "bunk", "bʌŋk", "p-bunk"),
+                        gl_ron,
+                    ),
+                )
+            },
+            reader_level="a2",
+        )
+    )
+    assert [(n.term, n.ipa) for n in _notes(low_layout, b_low.id)] == [("Ron", "/rɒn/")]
+
+    # 2) Stoplist drops wrong/once/whole/umbrella/trolley/galoshes/events/shook/sight;
+    #    short chapter (limit=2) prefers approved/locked glossary P-names Hermione (5+2=7) & Seamus (3+2=5)
+    #    over non-glossary Yvonne (4) & score-4 common word `fascinating` (4).
+    filler = " ".join(["calm"] * 45)
+    b_stop = _block(
+        "s-pri", 0,
+        f"Wrong once whole umbrella trolley galoshes events shook sight {filler}.",
+    )
+    b_yvonne = _block("s-pri", 1, f"Yvonne met fascinating strangers {filler}.")
+    b_names = _block("s-pri", 2, f"Hermione greeted Seamus warmly {filler}.")
+    concepts = (
+        TermConcept(
+            "c-herm", DOCUMENT_ID, ConceptType.PERSON, "Hermione Granger", TermStatus.APPROVED,
+            (TermVariant("c-herm", "ru", "Гермиона Грейнджер", TermStatus.APPROVED),),
+        ),
+        TermConcept(
+            "c-seamus", DOCUMENT_ID, ConceptType.PERSON, "Seamus Finnigan", TermStatus.LOCKED,
+            (TermVariant("c-seamus", "ru", "Шеймус Финниган", TermStatus.LOCKED),),
+        ),
+        TermConcept(
+            "c-yvonne", DOCUMENT_ID, ConceptType.PERSON, "Yvonne", TermStatus.SUGGESTED,
+            (TermVariant("c-yvonne", "ru", "Ивонна", TermStatus.SUGGESTED),),
+        ),
+    )
+    pri_layout = build_book_layout(
+        _inputs(
+            _document((_section("s-pri", 0, "Chapter 1", (b_stop, b_yvonne, b_names)),)),
+            results={
+                b_stop.id: BlockProcessingResult(
+                    b_stop.id,
+                    BlockTreatment.READ_AS_IS,
+                    pronunciation_assistances=(
+                        _lex(b_stop, "Wrong", "rɒŋ", "p-wrong"),
+                        _lex(b_stop, "once", "wʌns", "p-once"),
+                        _lex(b_stop, "whole", "həʊl", "p-whole"),
+                        _lex(b_stop, "umbrella", "ʌmˈbrɛlə", "p-umb"),
+                        _lex(b_stop, "trolley", "ˈtrɒli", "p-trol"),
+                        _lex(b_stop, "galoshes", "ɡəˈlɒʃɪz", "p-gal"),
+                        _lex(b_stop, "events", "ɪˈvɛnts", "p-ev"),
+                        _lex(b_stop, "shook", "ʃʊk", "p-shook"),
+                        _lex(b_stop, "sight", "saɪt", "p-sight"),
+                    ),
+                ),
+                b_yvonne.id: BlockProcessingResult(
+                    b_yvonne.id,
+                    BlockTreatment.READ_AS_IS,
+                    pronunciation_assistances=(
+                        _lex(b_yvonne, "Yvonne", "ɪˈvɒn", "p-yvonne", proper=True),
+                        _lex(b_yvonne, "fascinating", "ˈfæsɪneɪtɪŋ", "p-fasc"),
+                    ),
+                ),
+                b_names.id: BlockProcessingResult(
+                    b_names.id,
+                    BlockTreatment.READ_AS_IS,
+                    pronunciation_assistances=(
+                        _lex(b_names, "Hermione", "həˈmaɪəni", "p-herm", proper=True),
+                        _lex(b_names, "Seamus", "ˈʃeɪməs", "p-seamus", proper=True),
+                    ),
+                ),
+            },
+            concepts=concepts,
+            reader_level="a2",
+        )
+    )
+    assert _notes(pri_layout, b_stop.id) == ()
+    chosen = [
+        (item.note.term, item.note.ipa)
+        for grouped in pri_layout.chapters["s-pri"].units.values()
+        for unit in grouped
+        for item in unit.notes
+        if item.note.is_standalone_ipa
+    ]
+    assert chosen == [("Hermione", "/həˈmaɪəni/"), ("Seamus", "/ˈʃeɪməs/")]
+
+    # 3) When chapter budget allows, non-glossary UK P-name Yvonne also keeps capitalization.
+    b_yvonne_only = _block("s-yv", 0, f"Yvonne met strangers {filler}.")
+    yvonne_only = build_book_layout(
+        _inputs(
+            _document((_section("s-yv", 0, "Chapter 1", (b_yvonne_only,)),)),
+            results={
+                b_yvonne_only.id: BlockProcessingResult(
+                    b_yvonne_only.id,
+                    BlockTreatment.READ_AS_IS,
+                    pronunciation_assistances=(_lex(b_yvonne_only, "Yvonne", "ɪˈvɒn", "p-yvonne-only", proper=True),),
+                ),
+            },
+            reader_level="a2",
+        )
+    )
+    assert [(n.term, n.ipa) for n in _notes(yvonne_only, b_yvonne_only.id)] == [("Yvonne", "/ɪˈvɒn/")]
 
 
 

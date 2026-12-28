@@ -70,7 +70,10 @@ from linguary.domain.content_plan import (
     SourceAnchor,
 )
 from linguary.domain.dialogue_quotes import has_dialogue_quotes, strip_dialogue_quotes
-from linguary.domain.pronunciation import GLOSSARY_PRONUNCIATION_ENTRY_PREFIX
+from linguary.domain.pronunciation import (
+    GLOSSARY_PRONUNCIATION_ENTRY_PREFIX,
+    canonicalize_pronunciation_apostrophes,
+)
 from linguary.domain.pronunciation_normalize import (
     phonetic_difficulty_score,
     pronunciation_lemma_key,
@@ -80,20 +83,29 @@ _logger = logging.getLogger(__name__)
 
 MAX_STANDALONE_IPA_PER_CHAPTER = 15
 _STANDALONE_IPA_BUCKETS = 5
+_MIN_STANDALONE_IPA_SCORE = 2
+_GLOSSARY_PROPER_NAME_TYPES: frozenset[ConceptType] = frozenset(
+    {ConceptType.PERSON, ConceptType.PLACE, ConceptType.ORGANIZATION}
+)
+_GLOSSARY_PROPER_NAME_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "mr", "mrs", "ms", "miss", "dr", "prof", "professor", "sir", "lord", "lady",
+        "madam", "madame", "captain", "colonel", "general", "king", "queen",
+        "prince", "princess", "uncle", "aunt", "saint", "st", "the", "of", "and",
+    }
+)
 _OPAQUE_A1_IPA_EXCEPTIONS: frozenset[str] = frozenset(
     {
         "laugh",
         "laughed",
         "laughing",
         "clothes",
-        "whole",
         "island",
         "climb",
         "comb",
         "knife",
         "knee",
         "knock",
-        "wrong",
         "honest",
         "autumn",
         "castle",
@@ -107,7 +119,6 @@ _OPAQUE_A1_IPA_EXCEPTIONS: frozenset[str] = frozenset(
         "bought",
         "brought",
         "daughter",
-        "once",
         "blood",
         "flood",
         "shoe",
@@ -157,10 +168,14 @@ _BASIC_A1_IPA_STOPLIST: frozenset[str] = frozenset(
         "during",
         "each",
         "either",
+        "event",
+        "events",
         "everybody",
         "everyone",
         "everything",
         "everywhere",
+        "galosh",
+        "galoshes",
         "half",
         "herself",
         "himself",
@@ -170,12 +185,15 @@ _BASIC_A1_IPA_STOPLIST: frozenset[str] = frozenset(
         "neither",
         "nobody",
         "nowhere",
+        "once",
         "other",
         "others",
         "ourselves",
         "outside",
         "several",
+        "shook",
         "should",
+        "sight",
         "since",
         "somebody",
         "someone",
@@ -184,6 +202,8 @@ _BASIC_A1_IPA_STOPLIST: frozenset[str] = frozenset(
         "themselves",
         "though",
         "through",
+        "trolley",
+        "umbrella",
         "until",
         "which",
         "while",
@@ -552,6 +572,8 @@ class _StandaloneCandidate:
     score: int
     is_read_as_is: bool = False
     seen_in_prior_chapters: bool = False
+    is_proper_noun: bool = False
+    is_glossary_proper_name: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -658,6 +680,44 @@ def _occ_is_read_as_is(
     return bool(treatments) and treatments[0] is BlockTreatment.READ_AS_IS
 
 
+def _is_glossary_approved_occ(occ: PronunciationOccurrence) -> bool:
+    return (
+        occ.source_ref is not None
+        and occ.source_ref.startswith(GLOSSARY_PRONUNCIATION_ENTRY_PREFIX)
+    )
+
+
+def _proper_name_lookup_token(text: str) -> str:
+    cleaned = (
+        canonicalize_pronunciation_apostrophes(text)
+        .strip()
+        .casefold()
+        .strip(".,;:!?\"'()[]")
+    )
+    if cleaned.endswith("'s") and len(cleaned) > 2:
+        cleaned = cleaned[:-2]
+    return cleaned
+
+
+def _glossary_proper_name_tokens(concepts: Sequence[TermConcept]) -> frozenset[str]:
+    """Tokens of approved/locked `PERSON`/`PLACE`/`ORGANIZATION` glossary concepts."""
+    tokens: set[str] = set()
+    for concept in concepts:
+        if concept.type not in _GLOSSARY_PROPER_NAME_TYPES:
+            continue
+        if not concept.status.is_user_decision:
+            continue
+        parts = canonicalize_pronunciation_apostrophes(
+            concept.canonical_source_text
+        ).strip().split()
+        min_len = 2 if len(parts) == 1 else 3
+        for part in parts:
+            tok = _proper_name_lookup_token(part)
+            if len(tok) >= min_len and tok not in _GLOSSARY_PROPER_NAME_STOPWORDS:
+                tokens.add(tok)
+    return frozenset(tokens)
+
+
 def _select_chapter_standalone_ipa(
     candidates: Sequence[_StandaloneCandidate],
     *,
@@ -668,14 +728,21 @@ def _select_chapter_standalone_ipa(
     """Select up to `limit` standalone IPA occurrences evenly across 5 chapter quintiles."""
     if limit <= 0 or not candidates:
         return set()
-    if len(candidates) <= limit:
-        return {(cand.block_id, cand.occ.start, cand.occ.end) for cand in candidates}
+    eligible = [
+        cand
+        for cand in candidates
+        if cand.score >= _MIN_STANDALONE_IPA_SCORE or _is_glossary_approved_occ(cand.occ)
+    ]
+    if not eligible:
+        return set()
+    if len(eligible) <= limit:
+        return {(cand.block_id, cand.occ.start, cand.occ.end) for cand in eligible}
 
     buckets: list[list[_StandaloneCandidate]] = [
         [] for _ in range(_STANDALONE_IPA_BUCKETS)
     ]
     denom = max(1, total_blocks)
-    for cand in candidates:
+    for cand in eligible:
         bucket = min(
             _STANDALONE_IPA_BUCKETS - 1,
             (cand.block_index * _STANDALONE_IPA_BUCKETS) // denom,
@@ -684,7 +751,9 @@ def _select_chapter_standalone_ipa(
 
     def _effective_score(cand: _StandaloneCandidate) -> int:
         eff = cand.score
-        if mixed_treatments and cand.is_read_as_is and cand.score >= 2:
+        if mixed_treatments and cand.is_read_as_is and cand.score >= _MIN_STANDALONE_IPA_SCORE:
+            eff += 2
+        if cand.is_glossary_proper_name and cand.score >= _MIN_STANDALONE_IPA_SCORE:
             eff += 2
         if cand.seen_in_prior_chapters:
             eff -= 2
@@ -702,7 +771,11 @@ def _select_chapter_standalone_ipa(
         taken = 0
         if mixed_treatments:
             best_read = next(
-                (cand for cand in bucket_items if cand.is_read_as_is and cand.score >= 2),
+                (
+                    cand
+                    for cand in bucket_items
+                    if cand.is_read_as_is and cand.score >= _MIN_STANDALONE_IPA_SCORE
+                ),
                 None,
             )
             if best_read is not None:
@@ -720,7 +793,7 @@ def _select_chapter_standalone_ipa(
     if len(chosen_keys) < limit:
         remaining = [
             cand
-            for cand in candidates
+            for cand in eligible
             if (cand.block_id, cand.occ.start, cand.occ.end) not in chosen_keys
         ]
         remaining.sort(key=_rank)
@@ -776,6 +849,7 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
     plans = _plans_by_section(inputs.analyses)
     block_positions = _block_positions(document)
     pronunciations = project_pronunciations(tuple(document.blocks()), inputs.results)
+    glossary_proper_tokens = _glossary_proper_name_tokens(inputs.concepts)
     chapters: dict[str, ChapterLayout] = {}
     hint_history: dict[str, _HintSeen] = {}
     grammar_history: dict[str, _GrammarSeen] = {}
@@ -877,6 +951,11 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                     ):
                         continue
                     chapter_seen_lemmas.add(lemma)
+                    is_proper_noun = occ.preserve_case
+                    is_glossary_proper_name = (
+                        is_proper_noun
+                        and _proper_name_lookup_token(occ.quote) in glossary_proper_tokens
+                    )
                     chapter_candidates.append(
                         _StandaloneCandidate(
                             block_index=block_index,
@@ -886,6 +965,8 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                             score=phonetic_difficulty_score(occ.quote, occ.ipa),
                             is_read_as_is=_occ_is_read_as_is(block, treatments, occ),
                             seen_in_prior_chapters=lemma in prior_chapter_lemmas,
+                            is_proper_noun=is_proper_noun,
+                            is_glossary_proper_name=is_glossary_proper_name,
                         )
                     )
             block_seq += 1

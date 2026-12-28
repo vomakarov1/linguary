@@ -10,10 +10,25 @@ from linguary.application.validators.pronunciation import (
 )
 from linguary.domain import BlockProcessingResult, DocumentBlock
 from linguary.domain.errors import DomainError
+from linguary.domain.pronunciation import (
+    GLOSSARY_PRONUNCIATION_ENTRY_PREFIX,
+    PronunciationAssistance,
+)
 from linguary.domain.pronunciation_normalize import (
     normalize_display_ipa,
     pronunciation_lemma_key,
 )
+
+
+def _should_preserve_case(item: PronunciationAssistance) -> bool:
+    """Preserve surface capitalization for confirmed proper nouns and capitalized glossary IPAs."""
+    pos = (item.evidence.part_of_speech or "").strip().casefold()
+    if pos in {"proper_noun", "proper noun"}:
+        return True
+    return (
+        item.evidence.kind == "glossary_approved"
+        or item.evidence.entry_id.startswith(GLOSSARY_PRONUNCIATION_ENTRY_PREFIX)
+    ) and item.form[:1].isupper()
 
 
 def pronunciation_projection_key(item) -> tuple[str, str, str]:
@@ -38,6 +53,7 @@ class PronunciationOccurrence:
     source_label: str
     source_ref: str | None
     is_primary: bool
+    preserve_case: bool = False
 
 
 def project_pronunciations(
@@ -83,5 +99,6 @@ def project_pronunciations(
                 hint_id, anchor.block_id, anchor.start, anchor.end, anchor.quote,
                 display_ipa, item.variant, item.evidence.attribution, item.evidence.entry_id,
                 prior_hint_id is None and item is group.primary,
+                _should_preserve_case(item),
             ))
     return tuple(sorted(projected, key=lambda item: (order[item.block_id], item.start, item.end)))

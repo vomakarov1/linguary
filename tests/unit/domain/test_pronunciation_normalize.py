@@ -354,6 +354,77 @@ def test_ipa_sanity_issues() -> None:
 def test_uk_display_errata_audit_fixes_do_not_affect_us() -> None:
     assert normalize_display_ipa("/ˈpɔɹtɹət/", variant="us", form="portrait") == "/ˈpɔrtrət/"
     assert normalize_display_ipa("/ɔlˈðoʊ/", variant="us", form="although") == "/ɔlˈðoʊ/"
+    assert normalize_display_ipa("/ˈmɛɹi/", variant="us", form="merry") == "/ˈmɛri/"
+    assert normalize_display_ipa("/ˈnɛfju/", variant="us", form="nephew") == "/ˈnɛfju/"
+    # Multi-alternative, multi-word, and form=None inputs bypass single-word UK errata.
+    assert normalize_display_ipa("/ˈhwɪspə, ˈwɪspə/", variant="uk", form="whisper") == "/ˈhwɪspə, ˈwɪspə/"
+    assert normalize_display_ipa("/ə ˈhwɪspə/", variant="uk", form="whisper") == "/ə ˈhwɪspə/"
+    assert normalize_display_ipa("/ˈpɔːtreɪt/", variant="uk") == "/ˈpɔːtreɪt/"
+
+
+@pytest.mark.parametrize(
+    ("raw_ipa", "form", "expected"),
+    [
+        ("/ˈbɜːsɜːk/", "berserk", "/bəˈzɜːk/"),
+        ("/ˈhwɪspə/", "whisper", "/ˈwɪspə/"),
+        ("/ˈhwɪspəz/", "whispers", "/ˈwɪspəz/"),
+        ("/ˈhwɪspərɪŋ/", "whispering", "/ˈwɪspərɪŋ/"),
+        ("/ˈnɛfjʊ/", "nephew", "/ˈnɛfjuː/"),
+        ("/ˈnɛfjʊz/", "nephews", "/ˈnɛfjuːz/"),
+        ("/ˈpɔːtreɪt/", "portrait", "/ˈpɔːtrət/"),
+        ("/ˈpɔːtreɪts/", "portraits", "/ˈpɔːtrəts/"),
+        ("/təˈriːn/", "tureen", "/tjʊəˈriːn/"),
+        ("/təˈriːnz/", "tureens", "/tjʊəˈriːnz/"),
+        ("/ˈmʌri/", "merry", "/ˈmɛri/"),
+    ],
+)
+def test_uk_display_errata_all_eleven_entries(raw_ipa: str, form: str, expected: str) -> None:
+    normalized = normalize_display_ipa(raw_ipa, variant="uk", form=form)
+    assert normalized == expected
+    assert ipa_sanity_issues(normalized, variant="uk") == ()
+
+
+def test_phonetic_difficulty_score_s_to_sh_opacity_with_tion_guard() -> None:
+    assert phonetic_difficulty_score("Seamus", "/ˈʃeɪməs/") >= 3
+    assert phonetic_difficulty_score("sugar", "/ˈʃʊɡə/") >= 3
+    # Regular -tion, sh, ch, and tʃ words stay calibrated.
+    assert phonetic_difficulty_score("solutions", "/səˈluːʃənz/") == 3
+    assert phonetic_difficulty_score("direction", "/dɪˈrɛkʃən/") == 3
+    assert phonetic_difficulty_score("ship", "/ʃɪp/") == 0
+
+
+def test_pronunciation_lemma_key_irregular_verbs_and_safe_est_superlatives() -> None:
+    for group in (
+        ("forbid", "forbids", "forbidding", "forbade", "forbidden"),
+        ("shake", "shakes", "shook", "shaken", "unshaken"),
+        ("wake", "wakes", "woke", "woken"),
+        ("freeze", "froze", "frozen", "unfrozen"),
+        ("choose", "chose", "chosen"),
+        ("steal", "steals", "stealing", "stole", "stolen"),
+        ("speak", "spoke", "spoken", "unspoken"),
+        ("break", "broke", "broken", "unbroken"),
+        ("write", "wrote", "written", "unwritten"),
+        ("slight", "slightest"),
+        ("bright", "brightest"),
+        ("strong", "strongest"),
+        ("big", "biggest"),
+        ("thin", "thinnest"),
+        ("brave", "bravest"),
+        ("gentle", "gentlest"),
+        ("heavy", "heaviest"),
+        ("happy", "happiest"),
+    ):
+        assert len({pronunciation_lemma_key(form) for form in group}) == 1, group
+
+    # Non-superlative -est words and -er words must NOT be over-stripped.
+    for intact in (
+        "interest", "harvest", "earnest", "suggest", "request", "protest", "contest",
+        "tempest", "manifest", "forest", "modest", "honest", "arrest",
+        "priest", "dishonest", "whisper", "brother", "flower", "daughter", "corner", "master",
+    ):
+        assert pronunciation_lemma_key(intact) == intact
+    assert pronunciation_lemma_key("honestly") == "honest"
+    assert pronunciation_lemma_key("earnestly") == "earnest"
 
 
 @pytest.mark.parametrize(

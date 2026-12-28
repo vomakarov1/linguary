@@ -1126,13 +1126,13 @@ def _pronunciation_results(application):
     from linguary.domain.content_plan import SourceAnchor
     from linguary.domain.pronunciation import PronunciationAssistance, PronunciationEvidence
 
-    scenario = store_book(application, status=BookStatus.COMPLETED, chapters=(('zorp',), ('zorp',)))
+    scenario = store_book(application, status=BookStatus.COMPLETED, chapters=(('zorph',), ('zorph',)))
     results = []
     for section in scenario.document.ordered_sections:
         block, = section.ordered_blocks
-        item = PronunciationAssistance(SourceAnchor(block.id, 0, 4, 'zorp'), 'zorp', 'zɔːp', 'uk', f'ph-synthetic-{block.id}',
+        item = PronunciationAssistance(SourceAnchor(block.id, 0, 5, 'zorph'), 'zorph', 'zɔːp', 'uk', f'ph-synthetic-{block.id}',
             PronunciationEvidence('private-source', 'private-version', 'entry-1', 'private-sense', 'verb',
-                                  'zorp', 'zɔːp', 'Invented test data'))
+                                  'zorph', 'zɔːp', 'Invented test data'))
         results.append(BlockProcessingResult(block_id=block.id, treatment=BlockTreatment.READ_AS_IS,
                                              pronunciation_assistances=(item,)))
     start_run(application, scenario, results=tuple(reversed(results)))
@@ -1229,7 +1229,7 @@ def test_pronunciation_result_and_fragment_contract(client, application, monkeyp
                           headers={'accept': 'text/html', 'x-linguary-fragment': 'result-block'})
     assert response.status_code == 200
     assert captured[-1].model_dump(mode='json')['pronunciation_assistances'] == [repeated]
-    assert fragment['original_text'] == 'zorp'
+    assert fragment['original_text'] == 'zorph'
 
 
 def test_pronunciation_fragment_uses_book_snapshot(client, application, monkeypatch):
@@ -3009,7 +3009,7 @@ def test_result_groups_renders_grouped_ipa_key_without_us_noise_for_uk_book(
 
     by_symbol = {row["symbol"]: row for row in ipa_rows}
     assert by_symbol["əʊ"]["example"] == "go /ɡəʊ/"
-    assert by_symbol["əʊ"]["description"] == "от неясного звука к «у»"
+    assert by_symbol["əʊ"]["description"] == "от слабого «э»/«а» к «у»"
     assert by_symbol["tʃ"]["example"] == "chin /tʃɪn/"
     assert by_symbol["ˈ"]["example"] == "begin /bɪˈɡɪn/"
     assert "US" not in by_symbol["i"]["description"]
@@ -3050,13 +3050,13 @@ def test_result_groups_renders_grouped_ipa_key_without_us_noise_for_uk_book(
             book=book_rec,
             conditions={"pronunciation_variant": "uk"},
             ipa_key=(
-                IpaSymbol("əʊ", "go /ɡəʊ/ (UK)", "от неясного звука к «у»; в US — /oʊ/", "diphthongs"),
+                IpaSymbol("əʊ", "go /ɡəʊ/ (UK)", "от слабого «э»/«а» к «у»; в US — /oʊ/", "diphthongs"),
                 IpaSymbol("ʔ", "uh-oh /ˈʌʔəʊ/", "гортанная смычка"),
             ),
         )
     )
     assert fallback_dto.ipa_key[0].example == "go /ɡəʊ/"
-    assert fallback_dto.ipa_key[0].description == "от неясного звука к «у»"
+    assert fallback_dto.ipa_key[0].description == "от слабого «э»/«а» к «у»"
     assert fallback_dto.ipa_key[0].group == "diphthongs"
     assert fallback_dto.ipa_key[0].group_label == "Дифтонги"
     assert fallback_dto.ipa_key[1].group == "other"

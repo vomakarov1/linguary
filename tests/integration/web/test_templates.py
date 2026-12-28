@@ -78,7 +78,7 @@ def _plain_source(node) -> str:
 def _pronunciation_book(
     application: Application,
     *,
-    texts: tuple[str, ...] = ("zorp", "zorp"),
+    texts: tuple[str, ...] = ("zorph", "zorph"),
     variant: Literal["uk", "us"] = "uk",
     meaning: bool = False,
     source_label: str = "Invented test data",
@@ -96,22 +96,22 @@ def _pronunciation_book(
         block, = section.ordered_blocks
         positions = [
             index for index in range(len(block.text))
-            if block.text.startswith("zorp", index)
+            if block.text.startswith("zorph", index)
         ]
         pronunciations = tuple(
             PronunciationAssistance(
-                anchor=SourceAnchor(block.id, index, index + 4, "zorp"),
-                form="zorp", ipa="ˈzɔːp", variant=variant, hint_id="ph-invented",
+                anchor=SourceAnchor(block.id, index, index + 5, "zorph"),
+                form="zorph", ipa="ˈzɔːp", variant=variant, hint_id="ph-invented",
                 evidence=PronunciationEvidence(
                     "private-source", "private-version", "entry-invented", "private-sense",
-                    "noun", "zorp", "ˈzɔːp", source_label,
+                    "noun", "zorph", "ˈzɔːp", source_label,
                 ),
             )
             for index in positions
         )
         results.append(BlockProcessingResult(
             block_id=block.id, treatment=treatment,
-            glossary_hints=(GlossaryHint("zorp", "выдуманное значение", "тестовая помета"),) if meaning else (),
+            glossary_hints=(GlossaryHint("zorph", "выдуманное значение", "тестовая помета"),) if meaning else (),
             pronunciation_assistances=pronunciations,
         ))
     start_run(application, scenario, results=tuple(reversed(results)))
@@ -135,7 +135,7 @@ def test_pronunciation_template_shows_one_ipa_note_per_block_without_repeat_or_a
     ipa_item, = note.xpath('./span[@class="lg-ipa-item"]')
     term = ipa_item.xpath('./span[@class="lg-term"]')[0]
     ipa = ipa_item.xpath('./span[@class="lg-ipa"]')[0]
-    assert term.text == "zorp"
+    assert term.text == "zorph"
     assert ipa.text == "/zɔːp/"
     assert (ipa.tail or "").strip() == ""
     assert f"({variant.upper()})" not in note.text_content()
@@ -150,7 +150,7 @@ def test_pronunciation_template_shows_one_ipa_note_per_block_without_repeat_or_a
 def test_pronunciation_template_without_translation(
     client: TestClient, application: Application
 ) -> None:
-    scenario = _pronunciation_book(application, texts=("zorp",))
+    scenario = _pronunciation_book(application, texts=("zorph",))
     tree = html.fromstring(client.get(f"/books/{scenario.book_id}/result", headers=HTML_HEADERS).text)
 
     assert tree.xpath('//span[@class="lg-ipa"]')
@@ -161,7 +161,7 @@ def test_pronunciation_template_without_translation(
 def test_pronunciation_template_combines_dictionary_meaning(
     client: TestClient, application: Application
 ) -> None:
-    scenario = _pronunciation_book(application, texts=("A zorp.",), meaning=True)
+    scenario = _pronunciation_book(application, texts=("A zorph.",), meaning=True)
     tree = html.fromstring(client.get(f"/books/{scenario.book_id}/result", headers=HTML_HEADERS).text)
     ipa, = tree.xpath('//span[@class="lg-ipa"]')
     item = ipa.getparent()
@@ -180,7 +180,7 @@ def test_pronunciation_template_separates_pieces_of_one_note(
     client: TestClient, application: Application
 ) -> None:
     """Two pieces of one note do not run together. EPUB already inserts this dash."""
-    scenario = _pronunciation_book(application, texts=("A zorp.",), meaning=True)
+    scenario = _pronunciation_book(application, texts=("A zorph.",), meaning=True)
     response = client.get(f"/books/{scenario.book_id}/result", headers=HTML_HEADERS)
     tree = html.fromstring(response.text)
     ipa, = tree.xpath('//span[@class="lg-ipa"]')
@@ -197,7 +197,7 @@ def test_pronunciation_template_separates_pieces_of_one_note(
 def test_pronunciation_template_folds_a_repeated_quote_into_one_note(
     client: TestClient, application: Application
 ) -> None:
-    scenario = _pronunciation_book(application, texts=("zorp and zorp",), meaning=True)
+    scenario = _pronunciation_book(application, texts=("zorph and zorph",), meaning=True)
     tree = html.fromstring(client.get(f"/books/{scenario.book_id}/result", headers=HTML_HEADERS).text)
     note, = tree.xpath('//ol[@class="lg-notes"]/li')
 
@@ -211,7 +211,7 @@ def test_pronunciation_template_folds_a_repeated_quote_into_one_note(
 def test_pronunciation_template_original_unchanged(
     client: TestClient, application: Application
 ) -> None:
-    original = '“zorp” <em> & zorp…'
+    original = '“zorph” <em> & zorph…'
     scenario = _pronunciation_book(application, texts=(original,))
     tree = html.fromstring(client.get(f"/books/{scenario.book_id}/result", headers=HTML_HEADERS).text)
     source, = tree.xpath('//p[@class="lg-src"]')
@@ -242,7 +242,7 @@ def test_pronunciation_template_fragment_refresh(
         # Second occurrence of the same lemma `zorp` is deduplicated from standalone notes.
         assert tree.xpath('//span[@class="lg-ipa"]') == []
         assert not tree.xpath('//a[@class="pronunciation-repeat"] | //details[@class="ipa-guide"] | //table[@class="lg-key"]')
-        assert _plain_source(tree.xpath('//p[@class="lg-src"]')[0]) == "zorp"
+        assert _plain_source(tree.xpath('//p[@class="lg-src"]')[0]) == "zorph"
 
     identifier = scenario.block_ids()[0]
     with application.unit_of_work.transaction() as uow:
@@ -259,13 +259,13 @@ def test_pronunciation_template_fragment_refresh(
     tree = html.fromstring(response.text)
     assert tree.xpath('//span[@class="lg-ipa"]')[0].text == "/zɛp/"
     assert not tree.xpath('//a[@class="pronunciation-repeat"] | //details[@class="ipa-guide"] | //table[@class="lg-key"]')
-    assert _plain_source(tree.xpath('//p[@class="lg-src"]')[0]) == "zorp"
+    assert _plain_source(tree.xpath('//p[@class="lg-src"]')[0]) == "zorph"
 
 
 def test_ipa_key_is_visible_once_and_the_block_fragment_has_no_guide(
     client: TestClient, application: Application
 ) -> None:
-    scenario = _pronunciation_book(application, texts=("zorp",))
+    scenario = _pronunciation_book(application, texts=("zorph",))
     response = client.get(f"/books/{scenario.book_id}/result", headers=HTML_HEADERS)
     fragment = client.get(
         f"/books/{scenario.book_id}/blocks/{scenario.block_ids()[0]}", headers=RESULT_FRAGMENT_HEADERS,
@@ -287,7 +287,7 @@ def test_pronunciation_template_omits_attribution_without_injecting_markup(
     client: TestClient, application: Application
 ) -> None:
     label = '<script>alert("source")</script>'
-    scenario = _pronunciation_book(application, texts=("zorp",), source_label=label)
+    scenario = _pronunciation_book(application, texts=("zorph",), source_label=label)
     response = client.get(f"/books/{scenario.book_id}/result", headers=HTML_HEADERS)
     tree = html.fromstring(response.text)
 
@@ -967,12 +967,12 @@ def test_result_groups_wrapper_and_refresh_url(client, application):
 
 
 def test_result_groups_template_keeps_original_and_one_ipa_key(client, application):
-    original = '  A zorp.\n'
-    scenario = _pronunciation_book(application, texts=(original, 'zorp'))
+    original = '  A zorph.\n'
+    scenario = _pronunciation_book(application, texts=(original, 'zorph'))
     tree = html.fromstring(client.get(f'/books/{scenario.book_id}/result', headers={
         **HTML_HEADERS, 'x-linguary-fragment': 'result-groups'}).text)
     root, = tree.xpath('//*[@data-result-page]')
-    assert [_plain_source(source) for source in root.xpath('.//p[@class="lg-src"]')] == [original.rstrip(" \t\r\n"), 'zorp']
+    assert [_plain_source(source) for source in root.xpath('.//p[@class="lg-src"]')] == [original.rstrip(" \t\r\n"), 'zorph']
     assert len(root.xpath('.//table[@class="lg-key"]')) == 1
     assert not root.xpath('.//details[@class="ipa-guide"] | .//a[@class="pronunciation-repeat"]')
     assert len(root.xpath('.//span[@class="lg-ipa"]')) == 1
@@ -1541,7 +1541,7 @@ def test_result_block_shows_variant_on_mixed_book_and_hides_on_single_variant_fr
     assert "(US)" in frag_us.text_content()
 
     # Batch fragment `/books/{id}/blocks` on single-variant book also hides `(UK)`.
-    single = _pronunciation_book(application, texts=("zorp",), variant="uk")
+    single = _pronunciation_book(application, texts=("zorph",), variant="uk")
     single_bid = single.block_ids()[0]
     batch = html.fromstring(
         client.get(

@@ -109,3 +109,22 @@ def test_ipa_reference_non_diphthong_examples_introduce_no_foreign_diphthongs() 
             f"Non-diphthong sign {item.symbol!r} example {item.example!r} introduces diphthongs "
             f"{sorted(used_in_example & diphthongs)}"
         )
+
+
+def test_ipa_reference_uses_accessible_russian_wording_without_jargon() -> None:
+    from linguary.application.layout.ipa_reference import ipa_symbol_display
+
+    by_symbol = {item.symbol: item for item in IPA_REFERENCE}
+    assert by_symbol["ə"].description == "слабый безударный звук между «а» и «э» (как «а» в «молоко»)"
+    assert by_symbol["ˌ"].description == "второе, более слабое ударение в длинном слове"
+    assert by_symbol["əʊ"].description == "от слабого «э»/«а» к «у»; в US — /oʊ/"
+    assert by_symbol["ɪə"].description == "от краткого «и» к слабому «э»/«а»"
+    assert by_symbol["eə"].description == "от «э» к слабому «э»/«а»"
+    assert by_symbol["ʊə"].description == "от краткого «у» к слабому «э»/«а»"
+
+    for item in IPA_REFERENCE:
+        for variants in (None, frozenset({"uk"}), frozenset({"us"})):
+            _, desc = ipa_symbol_display(item, ipa_variants=variants)
+            folded = desc.casefold()
+            assert "неясн" not in folded, (item.symbol, variants, desc)
+            assert "побочн" not in folded, (item.symbol, variants, desc)

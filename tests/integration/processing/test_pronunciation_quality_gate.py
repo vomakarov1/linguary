@@ -18,6 +18,7 @@ def acceptance_source():
     base = entry()
     rule = InflectionRule('synthetic-plural', '1', 'plural', 's', 's')
     return SyntheticSource((base, entry(variant='us', ipa='zɔp'), entry(ipa='zɛp', grammar='past'),
+        entry(form='zorph', ipa='zɔːp'), entry(form='zorph', ipa='zɛp', grammar='past'),
         entry(form='zorple', ipa='ˈzɔːpəl'), entry(form='Xyzzy', ipa='zɪzi'),
         replace(base, form='zorps', ipa='zɔːps', grammatical_form='plural', inflection_rule=rule,
                 evidence=replace(base.evidence, rule_id=rule.id, rule_version=rule.version))))
@@ -135,7 +136,7 @@ async def test_pronunciation_repeat_and_export_regression(tmp_path, monkeypatch)
     source = acceptance_source()
     results = {}
     for block in reversed(blocks):
-        form = 'zorp' if 'zorp' in block.text else 'Xyzzy' if 'Xyzzy' in block.text else None
+        form = 'zorph' if 'zorph' in block.text else 'Xyzzy' if 'Xyzzy' in block.text else None
         if form is None:
             continue
         proposed = candidate(form, block=block.id, start=block.text.index(form),
@@ -160,19 +161,20 @@ async def test_pronunciation_repeat_and_export_regression(tmp_path, monkeypatch)
         assert [p.ipa for p in projected] == ['/zɔːp/', '/zɔːp/', '/zɛp/']
         assert [p.is_primary for p in projected] == [True, False, True]
         assert projected[0].hint_id == projected[1].hint_id != projected[2].hint_id
-        assert all(texts[p.block_id][p.start:p.end] == p.quote == 'zorp' for p in projected)
+        assert all(texts[p.block_id][p.start:p.end] == p.quote == 'zorph' for p in projected)
+        public_projected = [{k: v for k, v in asdict(p).items() if k != 'preserve_case'} for p in projected]
         web = BookResultResponse.of_result(book_result(app.unit_of_work, 'book-1'))
         assert [p.model_dump() for chapter in web.chapters for block in chapter.blocks
-                for p in block.pronunciation_assistances] == [asdict(p) for p in projected]
+                for p in block.pronunciation_assistances] == public_projected
         def no_network(*args, **kwargs):
             raise AssertionError('Reading/export must not use the network')
         monkeypatch.setattr(socket, 'create_connection', no_network)
         with TestClient(create_app(application=app, run_background_worker=False), base_url=app.settings.server.base_url) as client:
             whole = client.get('/books/book-1/result').json()
             assert [p for chapter in whole['chapters'] for block in chapter['blocks']
-                    for p in block['pronunciation_assistances']] == [asdict(p) for p in projected]
+                    for p in block['pronunciation_assistances']] == public_projected
             repeated = client.get(f'/books/book-1/blocks/{projected[1].block_id}').json()
-            assert repeated['pronunciation_assistances'] == [asdict(projected[1])]
+            assert repeated['pronunciation_assistances'] == [public_projected[1]]
             target = tmp_path / 'synthetic-export.epub'
             from linguary.application.layout.book import LayoutInputs, build_book_layout
             layout = build_book_layout(LayoutInputs(document, stored, (), (), None))
