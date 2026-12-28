@@ -1725,12 +1725,17 @@ def _worded_for_the_model(error: Exception, context: TranslationContext) -> Exce
     )
 
 
+PRIOR_GLOSSED_DIFFICULTY_KINDS: frozenset[str] = frozenset(
+    {"vocabulary", "false_friend", "idiom", "speech_style", "cultural_reference"}
+)
+
+
 def prior_glossed_lemmas_from_analyses(
     document: CanonicalDocument,
     section: DocumentSection,
     all_analyses: Sequence[ChapterAnalysis],
 ) -> frozenset[str]:
-    """Deterministically collect normalized vocabulary lemmas from all earlier story chapters."""
+    """Deterministically collect normalized glossed lemmas from all earlier story chapters."""
     is_non_story = getattr(
         document,
         "is_non_story_section",
@@ -1757,7 +1762,7 @@ def prior_glossed_lemmas_from_analyses(
         plan = chapter.content_plan
         if plan is not None:
             for difficulty in plan.difficulties:
-                if difficulty.kind != "vocabulary":
+                if difficulty.kind not in PRIOR_GLOSSED_DIFFICULTY_KINDS:
                     continue
                 for anchor in difficulty.anchors:
                     key = vocabulary_dedup_key(anchor.quote)
@@ -1767,6 +1772,7 @@ def prior_glossed_lemmas_from_analyses(
 
 
 __all__ = [
+    "PRIOR_GLOSSED_DIFFICULTY_KINDS",
     "BlockProcessingError",
     "Sleep",
     "TranslationCall",

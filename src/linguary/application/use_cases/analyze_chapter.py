@@ -78,6 +78,7 @@ from linguary.application.analysis_pass_inputs import (
     is_illustrable_content_section,
 )
 from linguary.application.block_labels import without_block_labels
+from linguary.application.block_processing import PRIOR_GLOSSED_DIFFICULTY_KINDS
 from linguary.application.context_builder import (
     ChapterAnalysisContext,
     ContextBuilder,
@@ -1002,7 +1003,8 @@ class AnalyzeChapter:
                 source_texts=tuple(b.text for b in blocks), source_language=document.source_language,
                 language_detector=self._language_detector,
                 narrative_summary=narrative.chapter_summary,
-                known_names=resolved_known_names)
+                known_names=resolved_known_names,
+                source_dialect=getattr(self._context_builder, '_pronunciation_variant', None))
         mandatory_facts = glossary_context_constraints((*concepts, *user_decisions))
         payload = combine_staged_analysis_responses(
             narrative,
@@ -1375,6 +1377,7 @@ class AnalyzeChapter:
                         language_detector=self._language_detector,
                         narrative_summary=narrative.chapter_summary,
                         known_names=ped_known_names or _fragment_known_names,
+                        source_dialect=getattr(self._context_builder, '_pronunciation_variant', None),
                     )
                 _ensure_plan_covers_chapter(combined, _context)
                 resolved_plan = self._validate_pedagogical(combined, _context, _fragment.blocks)
@@ -2241,6 +2244,7 @@ class AnalyzeChapter:
                                 source_language=source_language,
                                 language_detector=self._language_detector,
                                 known_names=response_known_names,
+                                source_dialect=getattr(self._context_builder, '_pronunciation_variant', None),
                             )
                         if request.contract_version in {3, 5}:
                             record_reader_warnings(self._unit_of_work, response,
@@ -3725,7 +3729,7 @@ def _prior_explained_topics(
     return tuple(selected)
 
 
-DEFAULT_PRIOR_CHAPTER_TOPICS_WINDOW = 5
+DEFAULT_PRIOR_CHAPTER_TOPICS_WINDOW = 0
 DEFAULT_MAX_PRIOR_CHAPTER_TOPICS = 60
 
 
@@ -3832,7 +3836,7 @@ def _prior_glossed_lemmas(
         plan = analysis.content_plan
         if plan is not None:
             for difficulty in plan.difficulties:
-                if difficulty.kind != "vocabulary":
+                if difficulty.kind not in PRIOR_GLOSSED_DIFFICULTY_KINDS:
                     continue
                 for anchor in difficulty.anchors:
                     key = vocabulary_dedup_key(anchor.quote)

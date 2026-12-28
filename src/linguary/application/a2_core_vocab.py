@@ -534,7 +534,7 @@ key kind known korean
 large last late latin lazy leading left less level light limited liquid little
 live lively living local lonely long loose lost loud lovely low lucky
 mad magic magical main major male manual many married maximum mean medical medium
-messy metal mexican middle mild minimal minimum minus missing mixed mobile modern
+merry messy metal mexican middle mild minimal minimum minus missing mixed mobile modern
 monthly more most mother motor muddy musical
 narrow national natural nearby neat necessary negative new next nice noisy normal
 northern
@@ -753,10 +753,10 @@ lake lamp leg letter life light lunch
 map market meat milk mistake money moon mother mountain mouth mum mummy man mouse
 name newspaper nose number
 office oil
-page paper parent party pen pencil person pet picture piece pig plant plate price
+page paper parent party pen pencil person pet picture piece pig plant plate present price
 question
 rain ring roof room
-salt sand school sea seat sheep shirt shoe shop silver sister sky snow soap sock song sound soup
+salt sand school sea seat sheep shirt shoe shop silver sister sky snow soap sock son song sound soup
 star story street sugar sun
 table tea teacher thing ticket time tooth town train tree
 uncle
@@ -776,13 +776,13 @@ happy hard healthy heavy high hot hungry
 ill important interesting
 kind
 large last late lazy light little long loud low lucky
-main married modern
+main married merry modern
 new nice noisy normal
 old open orange
 perfect pink poor popular possible pretty purple
 quick quiet
 ready real red rich right
-sad safe same short sick simple slow small smart soft sorry special strong sweet
+sad safe same short sick simple slow small smart soft sorry special strong sure sweet
 tall terrible thick thin thirsty tired true
 ugly unusual useful
 violet warm weak wet white whole wide wild wrong

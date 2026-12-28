@@ -209,7 +209,7 @@ _A2_IRREGULAR_PAST = (
     r"bought|brought|caught|taught|thought|knew|heard|lost|sent|spent|grew|"
     r"flew|drew|drove|rode|fell|broke|chose|ate|drank|sang|swam|won|hid|"
     r"woke|hung|dug|bit|fed|bled|fled|slid|shone|swore|dealt|meant|burnt|"
-    r"learnt|dreamt|knelt|crept|wept|swept|leapt|wove|shrank|rang|sprang|"
+    r"learnt|dreamt|spelt|smelt|leant|spilt|spoilt|knelt|crept|wept|swept|leapt|wove|shrank|rang|sprang|"
     r"stole|froze|forgave|forbade|trod|tore|wore|blew|withdrew|stung|swung|"
     r"clung|flung|wrung|struck|stuck|spun|shook|threw|forgot|paid|laid|lit|"
     r"led|shot"
@@ -242,6 +242,7 @@ _A2_SUMMARY_PP_V3 = (
     r"had|begun|become|run|sat|stood|slept|built|bought|taught|sent|spent|grown|"
     r"flown|drawn|driven|ridden|risen|fallen|chosen|eaten|drunk|sung|swum|won|"
     r"hidden|shown|shaken|thrown|worn|held|paid|laid|understood|"
+    r"learnt|burnt|dreamt|spelt|smelt|leant|leapt|spilt|spoilt|"
     r"woken|read|put|cut|shut|hit|hurt|set|let|beat|burst|cast|cost|split|spread|"
     rf"{_A2_SUMMARY_NON_PARTICIPLE_ED}[a-z]{{3,}}ed)\b"
 )
@@ -773,6 +774,56 @@ def _in_allowed_story_words(word: str, allowed: frozenset[str]) -> bool:
     return False
 
 
+_A2_SUMMARY_US_PAST_TO_UK: dict[str, str] = {
+    "learned": "learnt",
+    "dreamed": "dreamt",
+    "burned": "burnt",
+    "spelled": "spelt",
+}
+_A2_SUMMARY_US_PAST_RE = re.compile(
+    r"\b(learned|dreamed|burned|spelled)\b",
+    re.IGNORECASE,
+)
+_A2_LEARNED_PRENOMINAL_BEFORE_RE = re.compile(
+    r"\b(?:a|an|the|this|that|these|those|my|your|his|her|its|our|their|"
+    r"some|many|very|most|more|quite|truly|deeply|highly)\s+$",
+    re.IGNORECASE,
+)
+_A2_LEARNED_PRENOMINAL_AFTER_RE = re.compile(
+    r"^(?:,\s+|\s+)(?!(?:to|that|about|from|of|by|in|on|at|with|for|how|what|why|when|"
+    r"where|who|if|whether|it|him|her|them|more|much|nothing|everything|"
+    r"something|anything|all|a|an|the|his|her|their|my|our|your|this|that)\b)[a-z]+",
+    re.IGNORECASE,
+)
+
+
+def _find_us_past_form_in_uk_summary(
+    text_outside_quotes: str,
+    source_texts: tuple[str, ...],
+) -> tuple[str, str] | None:
+    """Find a US past form (`learned`/`dreamed`/`burned`/`spelled`) outside quotes and source_texts."""
+    source_us_words = {
+        match.group(1).lower()
+        for source in source_texts
+        for match in _A2_SUMMARY_US_PAST_RE.finditer(source)
+    }
+    for match in _A2_SUMMARY_US_PAST_RE.finditer(text_outside_quotes):
+        raw = match.group(1)
+        lowered = raw.lower()
+        if lowered in source_us_words:
+            continue
+        if lowered == "learned":
+            before = text_outside_quotes[: match.start()]
+            after = text_outside_quotes[match.end() :]
+            if (
+                _A2_LEARNED_PRENOMINAL_BEFORE_RE.search(before) is not None
+                and _A2_LEARNED_PRENOMINAL_AFTER_RE.match(after) is not None
+            ):
+                continue
+        return raw, _A2_SUMMARY_US_PAST_TO_UK[lowered]
+    return None
+
+
 def validate_a2_summary(
     body: str,
     *,
@@ -781,6 +832,7 @@ def validate_a2_summary(
     language_detector: LanguageDetector,
     narrative_summary: str | None = None,
     known_names: Sequence[str] = (),
+    source_dialect: str | None = None,
 ) -> None:
     """Validate an A2 chapter summary.
 
@@ -903,7 +955,8 @@ def validate_a2_summary(
                     ),
                 )
     if source_language.strip().lower() == 'en':
-        tense_sentences = _split_sentences(_strip_direct_quotes_for_tense(paragraph))
+        outside_quotes = _strip_direct_quotes_for_tense(paragraph)
+        tense_sentences = _split_sentences(outside_quotes)
         present_issue = _has_disallowed_present_tense_in_a2_summary(tense_sentences)
         if present_issue is not None:
             idx, verb = present_issue
@@ -914,6 +967,17 @@ def validate_a2_summary(
                     'перепишите пересказ в прошедшем времени (Past Simple)'
                 ),
             )
+        if (source_dialect or '').strip().lower() == 'uk':
+            us_issue = _find_us_past_form_in_uk_summary(outside_quotes, source_texts)
+            if us_issue is not None:
+                us_form, uk_form = us_issue
+                raise ReaderTextError(
+                    'a2_summary_us_spelling_in_uk_book',
+                    detail=(
+                        f'обнаружена американская форма ({us_form!r}) в британской книге (uk); '
+                        f'используйте британскую форму {uk_form!r}'
+                    ),
+                )
         allowed_story = _allowed_story_words(source_texts, narrative_summary, known_names)
         extra_b1 = [
             word

@@ -3143,11 +3143,11 @@ def test_a2_ch1_ch7_reading_quality_fixes_end_to_end(tmp_path: Path) -> None:
     assert len(layout.chapters[sec_ids[4]].units[ch5_must_3.id][0].notes) == 1
     assert layout.chapters[sec_ids[6]].units[ch7_must_4.id][0].notes == ()
 
-    # P1.T2: speech_style keeps first 2 in first scene + unique later dialect anchor, suppresses repeated "yeh"
+    # P1.T2: speech_style keeps 1st in first scene + 1 unique lexeme up to _SPEECH_STYLE_BOOK_CAP = 2, suppresses repeats & >2
     assert len(layout.chapters[sec_ids[0]].units[ch1_hagrid_1.id][0].notes) == 1
     assert len(layout.chapters[sec_ids[0]].units[ch1_hagrid_2.id][0].notes) == 1
     assert layout.chapters[sec_ids[1]].units[ch2_hagrid_rep.id][0].notes == ()
-    assert len(layout.chapters[sec_ids[1]].units[ch2_hagrid_new.id][0].notes) == 1
+    assert layout.chapters[sec_ids[1]].units[ch2_hagrid_new.id][0].notes == ()
 
     # Export EPUB and verify legend.xhtml, lg-cont superscripts, CSS geometry, README sync
     epub_path = tmp_path / "hp-ch1-ch7-e2e.epub"

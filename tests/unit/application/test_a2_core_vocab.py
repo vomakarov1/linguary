@@ -722,3 +722,19 @@ def test_wp6_a2_vocab_includes_quickly_never_mind_keeps_magic_unique_and_exclude
     assert is_core_a2_word("com") is False
     assert is_trivial_a1_hint("com") is False
 
+
+def test_ws4_a1_stoplist_son_sure_present_merry_and_vocab_budget() -> None:
+    """WS-4: son, sure, present, merry are trivial A1 hints and merry is in A2 core within budget."""
+    from linguary.application.a2_core_vocab import A1_TRIVIAL_HINT_WORDS, is_trivial_a1_hint
+
+    assert 2_500 <= len(A2_CORE_VOCABULARY) <= 3_100
+    assert A1_TRIVIAL_HINT_WORDS <= A2_CORE_VOCABULARY
+    assert "merry" in A2_CORE_VOCABULARY
+    for word in ("son", "sure", "present", "merry"):
+        assert word in A1_TRIVIAL_HINT_WORDS
+        assert is_trivial_a1_hint(word) is True
+    assert is_trivial_a1_hint("presents") is True
+    assert is_trivial_a1_hint("a present") is True
+    assert is_trivial_a1_hint("to present") is False
+
+

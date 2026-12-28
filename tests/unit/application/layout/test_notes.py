@@ -1244,7 +1244,7 @@ def test_hint_note_strips_unquoted_leading_translation_duplicate() -> None:
         "map",
         GlossaryHint("map", "Лондонское метро", "Лондонское метро — схема линий."),
     )
-    assert dashed[0].body == ("Лондонское метро", "схема линий.")
+    assert dashed[0].body == ("Лондонское метро", "Схема линий.")
     for mark in (".", "!", "?", "—", "–", "-", ":", ";"):
         marked = _hint_notes(
             "stop",
@@ -1252,7 +1252,7 @@ def test_hint_note_strips_unquoted_leading_translation_duplicate() -> None:
         )
         assert marked[0].body == ("Лондонское метро", "дальше")
     prefix = _hint_notes("station", GlossaryHint("station", "метро", "метрополитен в Лондоне."))
-    assert prefix[0].body == ("метро", "метрополитен в Лондоне.")
+    assert prefix[0].body == ("метро", "Метрополитен в Лондоне.")
 
 
 def test_body_strips_unconfirmed_wordplay_disclaimer_and_fixes_are_there_ellipsis() -> None:
@@ -2535,6 +2535,26 @@ def test_pass2_only_merges_span_overlap_for_compact_notes_or_exact_marker_end() 
     assert base_single[0].ipa == "/ˈmɛdəʊ/"
     assert base_single[0].ipa_form == "meadow"
     assert unmatched_single == ()
+
+
+def test_ws4_tautological_gloss_and_selective_body1_casing() -> None:
+    """WS-4: tightened tautology check and selective capitalization of sentence `body[1]`."""
+    from linguary.application.layout.notes import _is_tautological_gloss
+
+    assert _is_tautological_gloss("взрослые", "это взрослые люди.") is True
+    assert _is_tautological_gloss("исчезнуть", "означает исчезнуть.") is True
+    assert _is_tautological_gloss("нахмуриться, насупиться", "нахмуриться.") is True
+    assert _is_tautological_gloss("устать", "сильно устать") is False
+    assert _is_tautological_gloss("вещь", "странная вещь") is False
+
+    # Full sentence ending in .!? -> capitalized; quoted lowercase headword -> untouched; short appositive -> lowercase.
+    sent = _hint_notes("actually", GlossaryHint("actually", "на самом деле", "указывает на контраст."))
+    assert sent[0].body == ("на самом деле", "Указывает на контраст.")
+    quoted = _hint_notes("actually", GlossaryHint("actually", "на самом деле", "«actually» — не «актуально»."))
+    assert quoted[0].body == ("на самом деле", "«actually» — не «актуально».")
+    appositive = _hint_notes("tale", GlossaryHint("tale", "сказка", "история"))
+    assert appositive[0].body == ("сказка", "история")
+
 
 
 
