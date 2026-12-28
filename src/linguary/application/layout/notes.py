@@ -846,14 +846,15 @@ _TAUTOLOGY_FILLER_STEMS = (
     "процесс",
     "буквал",
     "означ",
-    "знач",
+    "значен",
     "слов",
     "выражен",
     "глагол",
     "форм",
-    "прост",
 )
-_TAUTOLOGY_FILLER_EXACT = frozenset({"это", "здесь", "тут", "то", "есть"})
+_TAUTOLOGY_FILLER_EXACT = frozenset(
+    {"это", "здесь", "тут", "то", "есть", "просто", "значит", "значат"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -3469,7 +3470,7 @@ def _strip_duplicate_kind_prefixes(
 
 
 def _normalize_secondary_body_casing(body: tuple[str, ...]) -> tuple[str, ...]:
-    """Capitalize secondary full sentences ending in `.!?`; keep short appositives untouched."""
+    """Capitalize Cyrillic secondary sentences ending in `.!?`; keep Latin headwords and short appositives untouched."""
     if len(body) < 2:
         return body
     normalized = [body[0]]
@@ -3478,7 +3479,7 @@ def _normalize_secondary_body_casing(body: tuple[str, ...]) -> tuple[str, ...]:
         stripped = piece.strip()
         if (
             stripped
-            and stripped[0].islower()
+            and ("а" <= stripped[0] <= "я" or stripped[0] == "ё")
             and stripped.rstrip("»\"')").endswith((".", "!", "?"))
         ):
             normalized.append(stripped[0].upper() + stripped[1:])

@@ -5999,6 +5999,8 @@ def _is_leading_list_header(block: DocumentBlock) -> bool:
     """Whether `block` is a tight adjacent list header (<=5 words, no `.!?:`, Title Case or ALL CAPS)."""
     if block.type not in (_HOMOGENEOUS_LIST_BLOCK_TYPES | {BlockType.HEADING}):
         return False
+    if block.type is BlockType.HEADING and not _is_meaningful_chapter_title(block.text):
+        return False
     if _homogeneous_list_kind(block) is not None:
         return False
     stripped = block.text.strip()

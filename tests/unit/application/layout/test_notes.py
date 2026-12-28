@@ -2538,18 +2538,31 @@ def test_pass2_only_merges_span_overlap_for_compact_notes_or_exact_marker_end() 
 
 
 def test_ws4_tautological_gloss_and_selective_body1_casing() -> None:
-    """WS-4: tightened tautology check and selective capitalization of sentence `body[1]`."""
+    """WS-4: tightened tautology check and selective Cyrillic-only capitalization of sentence `body[1]`."""
     from linguary.application.layout.notes import _is_tautological_gloss
 
     assert _is_tautological_gloss("взрослые", "это взрослые люди.") is True
+    assert _is_tautological_gloss("взрослые", "просто взрослые люди.") is True
     assert _is_tautological_gloss("исчезнуть", "означает исчезнуть.") is True
+    assert _is_tautological_gloss("исчезнуть", "значит исчезнуть.") is True
     assert _is_tautological_gloss("нахмуриться, насупиться", "нахмуриться.") is True
     assert _is_tautological_gloss("устать", "сильно устать") is False
     assert _is_tautological_gloss("вещь", "странная вещь") is False
+    # Adjectives `простой`/`значительный`/`значимый` must NOT be misclassified as filler stems.
+    assert _is_tautological_gloss("камень", "простой камень.") is False
+    assert _is_tautological_gloss("история", "простая история.") is False
+    assert _is_tautological_gloss("роль", "значительная роль.") is False
+    assert _is_tautological_gloss("успех", "значимый успех.") is False
 
-    # Full sentence ending in .!? -> capitalized; quoted lowercase headword -> untouched; short appositive -> lowercase.
+    # Full Cyrillic sentence ending in .!? -> capitalized; Latin headwords, quoted headwords & short appositives -> untouched.
     sent = _hint_notes("actually", GlossaryHint("actually", "на самом деле", "указывает на контраст."))
     assert sent[0].body == ("на самом деле", "Указывает на контраст.")
+    yo_sent = _hint_notes("shiver", GlossaryHint("shiver", "дрожать", "ёжится от холода."))
+    assert yo_sent[0].body == ("дрожать", "Ёжится от холода.")
+    latin_head = _hint_notes("still", GlossaryHint("still", "неподвижный", "still означает также «всё ещё»."))
+    assert latin_head[0].body == ("неподвижный", "still означает также «всё ещё».")
+    latin_inf = _hint_notes("present", GlossaryHint("present", "вручить", "to present — представлять, вручать."))
+    assert latin_inf[0].body == ("вручить", "to present — представлять, вручать.")
     quoted = _hint_notes("actually", GlossaryHint("actually", "на самом деле", "«actually» — не «актуально»."))
     assert quoted[0].body == ("на самом деле", "«actually» — не «актуально».")
     appositive = _hint_notes("tale", GlossaryHint("tale", "сказка", "история"))

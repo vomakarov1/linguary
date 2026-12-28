@@ -6413,16 +6413,17 @@ def test_ws4_homogeneous_list_promotes_tight_leading_header_and_first_numbered_i
         BlockTreatment.TRANSLATE,
     ]
 
-    # Reject non-adjacent, colon-ending, >5-word, or lowercase prose headers.
-    for bad_header, header_order in (
-        ("Other Equipment:", 0),
-        ("Here is the list.", 0),
-        ("Course Books for All First Year Students", 0),
-        ("Course Books", 0),  # gap: list starts at order 2
+    # Reject non-adjacent, colon-ending, >5-word, lowercase prose headers, or generic chapter headings (`Chapter 1`).
+    for bad_header, header_order, header_type in (
+        ("Other Equipment:", 0, BlockType.PARAGRAPH),
+        ("Here is the list.", 0, BlockType.PARAGRAPH),
+        ("Course Books for All First Year Students", 0, BlockType.PARAGRAPH),
+        ("Course Books", 0, BlockType.PARAGRAPH),  # gap: list starts at order 2
+        ("Chapter 1", 0, BlockType.HEADING),
     ):
         start_order = 2 if bad_header == "Course Books" else 1
         guard_blocks = (
-            make_analysis_block(section_id=SECTION_ID, order=header_order, text=bad_header),
+            replace(make_analysis_block(section_id=SECTION_ID, order=header_order, text=bad_header), type=header_type),
             make_analysis_block(section_id=SECTION_ID, order=start_order, text="1. First list item"),
             make_analysis_block(section_id=SECTION_ID, order=start_order + 1, text="2. Second list item"),
             make_analysis_block(section_id=SECTION_ID, order=start_order + 2, text="3. Third list item"),

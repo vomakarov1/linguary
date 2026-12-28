@@ -5627,39 +5627,110 @@ def test_ws4_present_primary_gift_suppressed_while_secondary_senses_preserved() 
 
 
 def test_ws4_grammar_note_dedup_folds_uk_us_ise_ize_and_short_wrappers() -> None:
-    """WS-4: `_deduplicate_grammar_notes` folds `-ise`/`-ize` and short wrappers without colliding idioms."""
+    """WS-4: `_deduplicate_grammar_notes` folds `-ise`/`-ize` & false-friend wrappers without colliding general idioms."""
     from linguary.domain import LanguageNote
 
-    b1 = _block("c1", 0, "He didn't realise what actually happened, and he didn't mind.")
-    b2 = _block("c2", 0, "Later she realized it. Actually, I saw her mind work.")
+    b1 = _block(
+        "c1",
+        0,
+        "He didn't realise what actually happened; she realises the matter, doesn't matter, I'm afraid, not really, not likely.",
+    )
+    b1_hint = _block("c1", 1, "Dark matter filled the hall, though it doesn't matter now.")
+    b2 = _block(
+        "c2",
+        0,
+        "Later she realizes it. Actually, I saw the matter, felt afraid, really, likely.",
+    )
     n1_realise = LanguageNote("n1", b1.id, "didn't realise", "Ложный друг: «понять, осознать».")
     n1_actually = LanguageNote("n2", b1.id, "actually", "Ложный друг: «на самом деле».")
-    n1_mind = LanguageNote("n3", b1.id, "don't mind", "«Не возражать».")
-    n2_realize = LanguageNote("n4", b2.id, "realized", "Повтор: «осознала».")
-    n2_actually = LanguageNote("n5", b2.id, "Actually, I...", "Повтор: «на самом деле».")
-    n2_mind = LanguageNote("n6", b2.id, "mind", "Здесь: «разум, рассудок».")
+    n1_realises = LanguageNote("n3", b1.id, "recognises", "«Узнаёт».")
+    n1_dm = LanguageNote("n4", b1.id, "doesn't matter", "«Не имеет значения».")
+    n1_afraid = LanguageNote("n5", b1.id, "I'm afraid", "Вежливое «боюсь, что…».")
+    n1_nr = LanguageNote("n6", b1.id, "not really", "«Не совсем».")
+    n1_nl = LanguageNote("n7", b1.id, "not likely", "«Как бы не так!»")
 
-    s1 = _section("c1", 0, "Chapter 1", (b1,))
+    # Same chapter: GlossaryHint("matter", "вещество") MUST NOT suppress LanguageNote("doesn't matter")!
+    b1_b2 = _block("c1", 2, "It doesn't matter at all.")
+    n_dm_after_hint = LanguageNote("n-dm-h", b1_b2.id, "doesn't matter", "«Не важно».")
+
+    n2_realizes = LanguageNote("n8", b2.id, "realizes", "Повтор: «осознаёт».")
+    n2_actually = LanguageNote("n9", b2.id, "Actually, I...", "Повтор: «на самом деле».")
+    n2_recognizes = LanguageNote("n10", b2.id, "recognizes", "Повтор: «узнаёт».")
+    n2_matter = LanguageNote("n11", b2.id, "the matter", "«В чём дело».")
+    n2_afraid = LanguageNote("n12", b2.id, "afraid", "«Испуганный».")
+    n2_really = LanguageNote("n13", b2.id, "really", "«Действительно».")
+    n2_likely = LanguageNote("n14", b2.id, "likely", "«Вероятно».")
+
+    s1 = _section("c1", 0, "Chapter 1", (b1, b1_hint, b1_b2))
     s2 = _section("c2", 1, "Chapter 2", (b2,))
     results = {
         b1.id: BlockProcessingResult(
             b1.id,
             BlockTreatment.TRANSLATE,
             translated_text="Он не осознал, что на самом деле случилось.",
-            language_notes=(n1_realise, n1_actually, n1_mind),
+            language_notes=(n1_realise, n1_actually, n1_realises, n1_dm, n1_afraid, n1_nr, n1_nl),
+        ),
+        b1_hint.id: BlockProcessingResult(
+            b1_hint.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("matter", "вещество"),),
+        ),
+        b1_b2.id: BlockProcessingResult(
+            b1_b2.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Это совсем не важно.",
+            language_notes=(n_dm_after_hint,),
         ),
         b2.id: BlockProcessingResult(
             b2.id,
             BlockTreatment.TRANSLATE,
             translated_text="Позже она осознала это.",
-            language_notes=(n2_realize, n2_actually, n2_mind),
+            language_notes=(n2_realizes, n2_actually, n2_recognizes, n2_matter, n2_afraid, n2_really, n2_likely),
         ),
     }
     layout = build_book_layout(_inputs(_document((s1, s2)), results, reader_level="a2"))
-    assert len(_notes(layout, b1.id)) == 3
-    # `realized` and `Actually, I...` are deduplicated against Ch1; `mind` stays distinct from `don't mind`.
+    # `realizes`, `Actually, I...`, and `recognizes` deduplicate against Ch1;
+    # `the matter`, `afraid`, `really`, `likely` MUST all stay visible!
     c2_bodies = [n.body for n in _notes(layout, b2.id)]
-    assert c2_bodies == [("Здесь: «разум, рассудок».",)]
+    assert c2_bodies == [
+        ("«В чём дело».",),
+        ("«Испуганный».",),
+        ("«Действительно».",),
+        ("«Вероятно».",),
+    ]
+
+    # Verify separately that GlossaryHint("matter") in the same chapter does NOT drop LanguageNote("doesn't matter").
+    bh0 = _block("h1", 0, "Dark matter filled the hall.")
+    bh1 = _block("h1", 1, "It doesn't matter at all.")
+    sh = _section("h1", 0, "Chapter 1", (bh0, bh1))
+    h_layout = build_book_layout(
+        _inputs(
+            _document((sh,)),
+            {
+                bh0.id: BlockProcessingResult(
+                    bh0.id,
+                    BlockTreatment.GLOSSARY_ONLY,
+                    glossary_hints=(GlossaryHint("matter", "вещество"),),
+                ),
+                bh1.id: BlockProcessingResult(
+                    bh1.id,
+                    BlockTreatment.TRANSLATE,
+                    translated_text="Это совсем не важно.",
+                    language_notes=(LanguageNote("nh1", bh1.id, "doesn't matter", "«Не имеет значения»."),),
+                ),
+            },
+            reader_level="a2",
+        )
+    )
+    assert [n.body for n in _notes(h_layout, bh1.id)] == [("«Не имеет значения».",)]
+
+    # Verify `realises` and `realizes` (and `realise`/`realized`) fold to the exact same key.
+    from linguary.application.layout.book import _fold_uk_us_vocab_key
+
+    assert {
+        _fold_uk_us_vocab_key(form)
+        for form in ("realise", "realises", "realised", "realising", "realize", "realizes", "realized", "realizing")
+    } == {"realize"}
 
 
 def test_ws4_speech_style_required_points_fallback_and_book_cap_two() -> None:

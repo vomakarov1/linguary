@@ -3659,6 +3659,25 @@ def _note_is_critical(
     )
 
 
+_FALSE_FRIEND_WRAPPER_CORES = frozenset(
+    {
+        "actual",
+        "actually",
+        "accurate",
+        "brilliant",
+        "eventually",
+        "fabric",
+        "familiar",
+        "intelligent",
+        "magazine",
+        "nervous",
+        "pretend",
+        "realize",
+        "sensible",
+        "spectacles",
+        "sympathetic",
+    }
+)
 _NOTE_TERM_LEADING_WRAPPERS = frozenset(
     {
         "i", "you", "he", "she", "it", "we", "they",
@@ -3688,31 +3707,62 @@ _NOTE_TERM_FF_EXTRA_TRAILING_WRAPPERS = frozenset(
 
 
 def _normalize_uk_us_term_word(word: str) -> str:
-    """Fold UK `-ise`/`-yse`/`-isation` spellings onto `-ize`/`-yze`/`-ization` for dedup keys."""
+    """Fold UK `-ise`/`-yse`/`-isation` spellings (and inflections) onto `-ize`/`-yze`/`-ization`."""
+    if len(word) < 5 or word.startswith("pris"):
+        return word
+    if word.endswith("iz") and not word.endswith(("quiz", "whiz", "biz")):
+        return f"{word}e"
+    if word.endswith("yz"):
+        return f"{word}e"
     if len(word) < 6:
         return word
-    if word.endswith("isation"):
-        return f"{word[:-7]}ization"
-    if word.endswith("isations"):
-        return f"{word[:-8]}izations"
-    if word.endswith("ise"):
-        return f"{word[:-3]}ize"
-    if word.endswith("yse"):
-        return f"{word[:-3]}yze"
+    for uk_suffix, us_suffix in (
+        ("isations", "izations"),
+        ("isation", "ization"),
+        ("ising", "izing"),
+        ("ised", "ized"),
+        ("ises", "izes"),
+        ("ise", "ize"),
+        ("ysing", "yzing"),
+        ("ysed", "yzed"),
+        ("yses", "yzes"),
+        ("yse", "yze"),
+    ):
+        if word.endswith(uk_suffix):
+            return f"{word[:-len(uk_suffix)]}{us_suffix}"
     return word
+
+
+def _fold_uk_us_vocab_key(text: str) -> str:
+    """Compute `vocabulary_dedup_key` with UK/US `-ise`/`-ize` spelling normalization."""
+    words = expression_words(text)
+    if not words:
+        return ""
+    pre_folded = " ".join(_normalize_uk_us_term_word(word) for word in words)
+    base_key = vocabulary_dedup_key(pre_folded)
+    if not base_key:
+        return ""
+    return " ".join(_normalize_uk_us_term_word(token) for token in base_key.split())
 
 
 def _grammar_note_term_key(
     excerpt: str,
     *,
-    allow_wrapper_strip: bool,
+    allow_false_friend_wrappers: bool,
     is_false_friend: bool,
-) -> tuple[str, str]:
-    """Return `(normalized_key, raw_vocab_key)` with UK/US and short-wrapper folding."""
+) -> tuple[str, str, str]:
+    """Return `(dedup_key, exact_uk_us_key, raw_vocab_key)`.
+
+    UK/US spelling folding applies to all notes; short-wrapper stripping (`didn't realise`,
+    `Actually, I...`) applies only to `false_friend` notes or known false-friend cores so
+    general polarity/idiom phrases (`doesn't matter`, `I'm afraid`, `not really`, `not likely`)
+    never collapse onto bare words.
+    """
     raw_key = vocabulary_dedup_key(excerpt)
+    exact_key = _fold_uk_us_vocab_key(excerpt)
+    dedup_key = exact_key
     words = expression_words(excerpt)
-    effective_base = raw_key
-    if allow_wrapper_strip and len(words) >= 2:
+    if (is_false_friend or allow_false_friend_wrappers) and len(words) >= 2:
         start = 0
         while start < len(words) - 1 and words[start] in _NOTE_TERM_LEADING_WRAPPERS:
             start += 1
@@ -3726,16 +3776,12 @@ def _grammar_note_term_key(
             end -= 1
         core = words[start:end]
         if len(core) == 1:
-            core_key = vocabulary_dedup_key(core[0])
-            min_len = 4 if is_false_friend else 6
-            if len(core_key) >= min_len:
-                effective_base = core_key
-    if not effective_base:
-        return "", raw_key
-    normalized = " ".join(
-        _normalize_uk_us_term_word(token) for token in effective_base.split()
-    )
-    return normalized, raw_key
+            core_folded = _fold_uk_us_vocab_key(core[0])
+            if is_false_friend and len(core_folded) >= 4:
+                dedup_key = core_folded
+            elif allow_false_friend_wrappers and core_folded in _FALSE_FRIEND_WRAPPER_CORES:
+                dedup_key = core_folded
+    return dedup_key, exact_key, raw_key
 
 
 def _deduplicate_grammar_notes(
@@ -3779,15 +3825,15 @@ def _deduplicate_grammar_notes(
             if not is_cultural and not is_false_friend:
                 if (linked_kinds and not is_lexical_linked) or not (0 < len(words) <= 4):
                     continue
-            term_key, raw_term_key = _grammar_note_term_key(
+            term_key, exact_term_key, raw_term_key = _grammar_note_term_key(
                 note.original_excerpt,
-                allow_wrapper_strip=(not is_cultural and "idiom" not in linked_kinds),
+                allow_false_friend_wrappers=(not is_cultural and "idiom" not in linked_kinds),
                 is_false_friend=is_false_friend,
             )
             if not term_key:
                 continue
             if not linked_kinds and chapter_num > 0 and hint_history is not None:
-                hint_state = hint_history.get(raw_term_key) or hint_history.get(term_key)
+                hint_state = hint_history.get(raw_term_key) or hint_history.get(exact_term_key)
                 if (
                     hint_state is not None
                     and hint_state.last_shown_chapter == chapter_num
