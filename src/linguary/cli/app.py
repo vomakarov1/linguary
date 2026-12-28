@@ -306,6 +306,11 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="show only items flagged for review by the model",
     )
+    glossary_list.add_argument(
+        "--full",
+        action="store_true",
+        help="show full glossary notes without truncation",
+    )
     glossary_list.add_argument("--json", dest="json_output", action="store_true")
     glossary_list.set_defaults(handler=_glossary_list)
 
@@ -1113,6 +1118,7 @@ def _glossary_list(args: argparse.Namespace) -> int:
             f"awaiting_decision={policy_summary['awaiting_decision']}, "
             f"model_flagged_review={policy_summary['model_flagged_review']}"
         )
+        note_max_chars = None if getattr(args, "full", False) else 80
         for item in items:
             if item.decision is not None:
                 state = item.decision.status.value
@@ -1125,7 +1131,7 @@ def _glossary_list(args: argparse.Namespace) -> int:
             flag = " [review]" if item.requires_review and not item.is_decided else ""
             translation = _review_item_translation(item)
             ipa_suffix = f" {item.pronunciation_ipa}" if item.pronunciation_ipa else ""
-            note_suffix = _format_glossary_note_suffix(item.note)
+            note_suffix = _format_glossary_note_suffix(item.note, max_chars=note_max_chars)
             print(
                 f"- {item.concept_id}: {item.source_text} -> {translation} "
                 f"({state}){flag}{ipa_suffix}{note_suffix}"
@@ -1182,12 +1188,12 @@ def _review_item_translation(item: Any) -> str:
     return item.suggested_translation
 
 
-def _format_glossary_note_suffix(note: str, *, max_chars: int = 80) -> str:
+def _format_glossary_note_suffix(note: str, *, max_chars: int | None = 80) -> str:
     """Compact single-line suffix for displaying an active glossary note."""
     compact = " ".join(note.split())
     if not compact:
         return ""
-    if len(compact) > max_chars:
+    if max_chars is not None and len(compact) > max_chars:
         compact = f"{compact[: max_chars - 1].rstrip()}…"
     return f" — {compact}"
 
@@ -1339,7 +1345,8 @@ def _parse_glossary_batch_operations(
             raise ApplicationError(f"элемент #{index} пакета глоссария: отсутствует строковое поле 'action'")
         action = raw_action.strip()
         concept_id = _optional_str_field(raw, "concept_id", index=index)
-        source_text = _optional_str_field(raw, "source_text", index=index)
+        source_alias = _optional_str_field(raw, "source", index=index)
+        source_text = _optional_str_field(raw, "source_text", index=index) or source_alias
         if not (concept_id and concept_id.strip()) and not (source_text and source_text.strip()):
             raise ApplicationError(
                 f"элемент #{index} пакета глоссария: укажите 'concept_id' или 'source_text'"
@@ -1475,6 +1482,21 @@ def _candidate_snippet(candidate: Any) -> tuple[str | None, str | None]:
     return reason, prop_text
 
 
+def _candidate_context_texts(candidate: Any) -> tuple[str | None, str | None]:
+    orig_text: str | None = None
+    curr_text: str | None = None
+    if isinstance(candidate.payload, Mapping):
+        original = candidate.payload.get("original")
+        if isinstance(original, Mapping):
+            raw_orig = original.get("text")
+            if isinstance(raw_orig, str) and raw_orig.strip():
+                orig_text = raw_orig
+        current_result = candidate.payload.get("current_result")
+        if isinstance(current_result, Mapping):
+            curr_text = _extract_candidate_text(current_result)
+    return orig_text, curr_text
+
+
 def _corrections_list(args: argparse.Namespace) -> int:
     """List chapter correction candidates for the active processing run."""
     application = _application(args)
@@ -1489,9 +1511,39 @@ def _corrections_list(args: argparse.Namespace) -> int:
                 if run is not None
                 else ()
             )
+            contexts = [_candidate_context_texts(cand) for cand in candidates]
+            doc_blocks: dict[str, str] = {}
+            if any(orig is None for orig, _ in contexts):
+                document = tx.documents.get(args.book_id)
+                if document is not None:
+                    doc_blocks = {
+                        block.id: block.text
+                        for section in document.ordered_sections
+                        for block in section.blocks
+                    }
+            missing_result_ids = [
+                cand.block_id
+                for cand, (_, curr) in zip(candidates, contexts, strict=True)
+                if curr is None
+            ]
+            fallback_results = (
+                tx.results.get_many(run.id, missing_result_ids)
+                if run is not None and missing_result_ids
+                else {}
+            )
         serialized = []
-        for cand in candidates:
+        for cand, (original_text, current_text) in zip(candidates, contexts, strict=True):
             review_reason, proposed_text = _candidate_snippet(cand)
+            if original_text is None:
+                original_text = doc_blocks.get(cand.block_id)
+            if current_text is None and cand.block_id in fallback_results:
+                res = fallback_results[cand.block_id]
+                current_text = _extract_candidate_text(
+                    {
+                        "translated_text": res.translated_text,
+                        "segment_translations": res.segment_translations,
+                    }
+                )
             serialized.append(
                 {
                     "candidate_id": cand.candidate_id,
@@ -1501,6 +1553,8 @@ def _corrections_list(args: argparse.Namespace) -> int:
                     "proposal_sha256": cand.proposal_sha256,
                     "input_sha256": cand.input_sha256,
                     "review_reason": review_reason,
+                    "original_text": original_text,
+                    "current_text": current_text,
                     "proposed_text": proposed_text,
                 }
             )

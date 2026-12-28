@@ -310,3 +310,42 @@ def test_save_system_settings_rejects_invalid_reader_level(configured_client):
     data = response.json()
     assert 'reader_level' in data['field_errors']
 
+
+def test_save_clear_and_reset_correction_review_model(configured_client, configured_application):
+    # 1. Save distinct correction_model and correction_review_model.
+    saved = configured_client.post(
+        '/system/config',
+        json=payload(
+            correction_model='corr-v1',
+            correction_review_model='rev-v1',
+            expected_revision=0,
+        ),
+    )
+    assert saved.status_code == 200
+    assert saved.json()['llm']['correction_model'] == 'corr-v1'
+    assert saved.json()['llm']['correction_review_model'] == 'rev-v1'
+    assert configured_application.settings.llm.effective_correction_review_model == 'rev-v1'
+    assert configured_application.settings_store.load().overrides['correction_review_model'] == 'rev-v1'
+    assert configured_client.get('/system/config').json()['llm']['correction_review_model'] == 'rev-v1'
+
+    # 2. Clear correction_review_model -> fallback to correction_model.
+    cleared = configured_client.post(
+        '/system/config',
+        json=payload(
+            correction_model='corr-v1',
+            correction_review_model='',
+            expected_revision=1,
+        ),
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()['llm']['correction_review_model'] is None
+    assert configured_application.settings.llm.correction_review_model == ''
+    assert configured_application.settings.llm.effective_correction_review_model == 'corr-v1'
+
+    # 3. Reset restores baseline.
+    reset = configured_client.post('/system/config/reset', json={'expected_revision': 2})
+    assert reset.status_code == 200
+    assert reset.json()['llm']['correction_review_model'] is None
+    assert configured_application.settings.llm.effective_correction_review_model == 'fake-model'
+
+

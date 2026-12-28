@@ -945,3 +945,62 @@ def test_cli_glossary_decide_rejects_ipa_for_multiword_term_diagon_alley(
     assert rc_clear == 0
     assert json.loads(capsys.readouterr().out)["pronunciation_ipa"] is None
 
+
+def test_cli_glossary_list_full_and_apply_source_alias(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """WS-2.5: `glossary list --full` shows untruncated notes and `glossary apply --file` accepts `source` alias."""
+    config_path = _seed_noted_glossary_book(tmp_path / "ux", book_id="book-ux")
+    long_note = (
+        "Очень подробная переводческая заметка для проверки вывода целиком без обрезки "
+        "после восьмидесяти символов — КОНЕЦ_ЗАМЕТКИ"
+    )
+    assert len(long_note) > 80
+
+    # Apply via `"source"` alias (both decision and note actions).
+    batch_file = tmp_path / "source_alias_batch.json"
+    batch_file.write_text(
+        json.dumps([
+            {"source": "Harry Potter", "action": "accept", "note": long_note},
+            {"source": "Privet Drive", "action": "lock"},
+            {"source": "Hogwarts", "action": "accept"},
+            {"source": "Hogwarts", "action": "note", "note": "Школа чародейства"},
+        ]),
+        encoding="utf-8",
+    )
+    rc = cli_app.main(
+        [
+            "glossary", "apply", "book-ux", "--file", str(batch_file),
+            "--config", str(config_path), "--json",
+        ]
+    )
+    assert rc == 0
+    applied = json.loads(capsys.readouterr().out)
+    assert applied["applied_count"] == 4
+    assert applied["book_status"] == "READY_TO_PROCESS"
+
+    # Default `glossary list` truncates >80-char notes with ellipsis.
+    assert cli_app.main(["glossary", "list", "book-ux", "--config", str(config_path)]) == 0
+    short_out = capsys.readouterr().out
+    assert "КОНЕЦ_ЗАМЕТКИ" not in short_out
+    assert "…" in short_out
+
+    # `glossary list --full` prints the complete note untruncated.
+    assert cli_app.main(["glossary", "list", "book-ux", "--full", "--config", str(config_path)]) == 0
+    full_out = capsys.readouterr().out
+    assert long_note in full_out
+    assert "Школа чародейства" in full_out
+
+    # Invalid non-string `"source"` fails cleanly.
+    bad_alias = tmp_path / "bad_source_alias.json"
+    bad_alias.write_text(json.dumps([{"source": 42, "action": "accept"}]), encoding="utf-8")
+    assert (
+        cli_app.main(
+            ["glossary", "apply", "book-ux", "--file", str(bad_alias), "--config", str(config_path)]
+        )
+        == 1
+    )
+    assert capsys.readouterr().err.strip() != ""
+
+

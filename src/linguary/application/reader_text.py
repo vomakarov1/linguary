@@ -15,6 +15,127 @@ _SERVICE_TOKEN = re.compile(r'\b(?:b\d+|source_block_id|difficulty_id|artifact_i
 _EXPLANATION_LABEL = re.compile(r'\[b\d+\]\s*(?:[:—–-]\s*)?', re.IGNORECASE)
 _LEADING_EN_DASH = re.compile(r'^– ', re.MULTILINE)
 _EXPLANATIONS = frozenset({'before_you_read.explanation', 'glossary_hint.note', 'language_note.note'})
+_GLOSSARY_NOTE_MONOLOGUE_RE = re.compile(r'\?\s*(?:Нет|Да|Или|Точнее|Хотя)\s*:', re.IGNORECASE)
+_INDECLINABLE_CLAIM_BEFORE_RE = re.compile(
+    r'(?<![А-ЯЁа-яё-])(?P<open>[«"\'„“]\s*)?(?P<word>[А-ЯЁа-яё]{3,})(?![А-ЯЁа-яё])(?P<close>\s*[»"\'”])?'
+    r'(?:\s*[—–-]\s*|\s+)(?:(?:обычно|здесь|как\s+правило)\s+)?не\s+склоня(?:ет|ют)ся\b',
+    re.IGNORECASE,
+)
+_INDECLINABLE_CLAIM_AFTER_RE = re.compile(
+    r'\bне\s+склоня(?:ет|ют)ся\s+'
+    r'(?:(?P<meta>фамилия|имя|слово|название|прозвище|термин)\s+)?'
+    r'(?P<open>[«"\'„“]\s*)?(?P<word>[А-ЯЁа-яё]{3,})(?![А-ЯЁа-яё])(?P<close>\s*[»"\'”])?',
+    re.IGNORECASE,
+)
+_PREPOSITION_BEFORE_RE = re.compile(
+    r'(?:^|[^\wА-ЯЁа-яё])'
+    r'(?:в|во|на|у|для|при|по|о|об|от|из|к|с|со|без|под|над|перед|после|между|через)\s+$',
+    re.IGNORECASE,
+)
+_CYRILLIC_WORD_RE = re.compile(r'[А-ЯЁа-яё]+')
+_FEMALE_CAVEAT_RE = re.compile(r'(?:(?<!\w)жен\.(?!\w)|\b(?:женск\w*|женщин\w*)\b)', re.IGNORECASE)
+_MALE_CAVEAT_RE = re.compile(r'(?:(?<!\w)муж\.(?!\w)|\b(?:мужск\w*|мужчин\w*)\b)', re.IGNORECASE)
+_INDECLINABLE_META_WORDS: frozenset[str] = frozenset({
+    'фамилия', 'имя', 'слово', 'название', 'прозвище', 'титул', 'термин',
+    'существительное', 'выражение', 'форма', 'вариант', 'перевод', 'переводе',
+    'текст', 'тексте', 'книга', 'книге', 'контексте', 'случае',
+    'собственное', 'собственный', 'собственная', 'нарицательное',
+    'она', 'оно', 'они', 'которое', 'которая', 'который', 'которые',
+    'обычно', 'здесь', 'всегда', 'никогда', 'также', 'тоже',
+})
+_RU_DECLENSION_ENDINGS: frozenset[str] = frozenset({
+    'а', 'я', 'у', 'ю', 'е', 'и', 'ы',
+    'ом', 'ем', 'ой', 'ей', 'ою', 'ею', 'ью',
+    'ов', 'ев', 'ам', 'ям', 'ами', 'ями', 'ах', 'ях',
+})
+
+
+def _top_level_clause_ends(text: str) -> list[int]:
+    """Indices of `.`, `!`, or `;` at parenthesis depth 0 followed by whitespace or end."""
+    ends: list[int] = []
+    depth = 0
+    for idx, ch in enumerate(text):
+        if ch == '(':
+            depth += 1
+        elif ch == ')' and depth > 0:
+            depth -= 1
+        elif depth == 0 and ch in '.!;' and (idx + 1 == len(text) or text[idx + 1].isspace()):
+            ends.append(idx)
+    return ends
+
+
+def _strip_note_monologue(text: str) -> str:
+    """Drop internal LLM monologue leakage (`? Нет:` / `? Да:` / `? Или:` / `? Точнее:` / `? Хотя:`)."""
+    match = _GLOSSARY_NOTE_MONOLOGUE_RE.search(text)
+    if match is None:
+        return text
+    prefix = text[: match.start()]
+    open_paren = prefix.rfind('(')
+    if open_paren != -1 and ')' not in prefix[open_paren:]:
+        return prefix[:open_paren].rstrip(' ,;:-—–')
+    ends = _top_level_clause_ends(prefix)
+    if not ends:
+        return ''
+    kept = prefix[: ends[-1] + 1].strip()
+    return kept.rstrip(';').strip() if kept.endswith(';') else kept
+
+
+def _split_note_clauses(text: str) -> list[str]:
+    """Split note into top-level sentence/semicolon clauses without breaking inside parentheses."""
+    clauses: list[str] = []
+    start = 0
+    for end in _top_level_clause_ends(text):
+        segment = text[start : end + 1].strip()
+        if segment:
+            clauses.append(segment)
+        start = end + 1
+    tail = text[start:].strip()
+    if tail:
+        clauses.append(tail)
+    return clauses
+
+
+def _is_contradictory_indeclinable_clause(clause: str) -> bool:
+    """True when a clause claims `<word> не склоняется` yet contains a declined form of that word."""
+    claimed_words: list[tuple[str, bool]] = []
+    for match in _INDECLINABLE_CLAIM_BEFORE_RE.finditer(clause):
+        is_quoted = bool(match.group('open') and match.group('close'))
+        if not is_quoted and _PREPOSITION_BEFORE_RE.search(clause[: match.start()]):
+            continue
+        claimed_words.append((match.group('word'), is_quoted))
+    for match in _INDECLINABLE_CLAIM_AFTER_RE.finditer(clause):
+        raw_word = match.group('word')
+        is_quoted = bool(match.group('open') and match.group('close'))
+        if match.group('meta') or is_quoted or raw_word[0].isupper():
+            claimed_words.append((raw_word, is_quoted))
+    if not claimed_words or (_FEMALE_CAVEAT_RE.search(clause) and _MALE_CAVEAT_RE.search(clause)):
+        return False
+    tokens = [tok.casefold().replace('ё', 'е') for tok in _CYRILLIC_WORD_RE.findall(clause)]
+    for raw_word, is_quoted in claimed_words:
+        norm_word = raw_word.casefold().replace('ё', 'е')
+        if len(norm_word) < 3 or (not is_quoted and norm_word in _INDECLINABLE_META_WORDS):
+            continue
+        stems = (norm_word, norm_word[:-1]) if (len(norm_word) >= 4 and norm_word[-1] in 'аяеиоуыэюьй') else (norm_word,)
+        if any(
+            tok != norm_word and tok.startswith(stem) and tok[len(stem):] in _RU_DECLENSION_ENDINGS
+            for tok in tokens for stem in stems
+        ):
+            return True
+    return False
+
+
+def sanitize_glossary_note(note: str) -> str:
+    """Remove leaked LLM self-talk and self-contradictory indeclinability claims from a glossary note."""
+    if not note or not note.strip():
+        return ''
+    cleaned = _strip_note_monologue(note.strip())
+    if not cleaned:
+        return ''
+    kept = [clause for clause in _split_note_clauses(cleaned) if not _is_contradictory_indeclinable_clause(clause)]
+    if not kept:
+        return ''
+    joined = ' '.join(kept).strip()
+    return joined.rstrip(';').strip() if joined.endswith(';') else joined
 # Keep short but informative paragraphs; lower scores mean the expected language is unlikely.
 _A2_SUMMARY_LANGUAGE_MIN_PROBABILITY = 0.05
 _A2_SUMMARY_HEADING_PREFIX_RE = re.compile(
@@ -919,10 +1040,26 @@ def prepare_analysis_payload(payload):
     summary = policy.prepare('summary', payload.chapter_summary, protected)
     entries = tuple(replace(entry, explanation=policy.prepare('before_you_read.explanation',
         entry.explanation, (entry.expression,))) for entry in payload.before_you_read)
-    candidates = tuple(replace(candidate,
-        suggested_translation=policy.prepare('glossary_hint.translation', candidate.suggested_translation, (candidate.source_text,)),
-        note=policy.prepare('glossary_hint.note', candidate.note, (candidate.source_text,)) if candidate.note else candidate.note)
-        for candidate in payload.glossary_candidates)
+    candidates = []
+    for candidate in payload.glossary_candidates:
+        cleaned_note = sanitize_glossary_note(candidate.note) if candidate.note else ''
+        prepared_note = (
+            policy.prepare('glossary_hint.note', cleaned_note, (candidate.source_text,))
+            if cleaned_note
+            else ''
+        )
+        candidates.append(
+            replace(
+                candidate,
+                suggested_translation=policy.prepare(
+                    'glossary_hint.translation',
+                    candidate.suggested_translation,
+                    (candidate.source_text,),
+                ),
+                note=prepared_note,
+            )
+        )
+    candidates = tuple(candidates)
     plan = payload.content_plan
     if plan is not None:
         evidence = []

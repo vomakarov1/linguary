@@ -95,6 +95,7 @@ _LLM_FIELDS: Mapping[str, Callable[[object, str], object]] = {
     "staged_analysis": _as_bool,
     "processing_model": _as_str,
     "correction_model": _as_str,
+    "correction_review_model": _as_str,
     "api_key": _as_str,
     "proxy_mode": _as_str,
     "proxy_url": _as_str,

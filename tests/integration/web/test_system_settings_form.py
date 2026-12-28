@@ -294,3 +294,58 @@ def test_config_html_includes_new_fields(configured_client):
     assert after_inputs['temperature']['value'] == '0.7'
     assert after_inputs['timeout_seconds']['value'] == '45.0'
 
+
+def test_config_html_correction_review_model_save_clear_reset_and_inline_error(configured_client, configured_application):
+    # Field renders with fallback hint.
+    initial = page(configured_client)
+    assert 'correction_review_model' in FormPage(initial.text).forms['/system/config']['inputs']
+    assert 'Если поле пустое, используется модель исправления' in initial.text
+
+    # Save and reload preserves value.
+    res_save = post(
+        configured_client,
+        correction_model='gpt-corr',
+        correction_review_model='gpt-review',
+        expected_revision=0,
+    )
+    assert res_save.status_code == 303
+    reloaded = page(configured_client)
+    reloaded_inputs = FormPage(reloaded.text).forms['/system/config']['inputs']
+    assert reloaded_inputs['correction_review_model']['value'] == 'gpt-review'
+    assert configured_application.settings.llm.effective_correction_review_model == 'gpt-review'
+
+    # Validation error renders inline under field WITHOUT duplicate top-level notice.
+    err_res = post(
+        configured_client,
+        correction_review_model='sk-secretvalue12345',
+        expected_revision=1,
+    )
+    assert err_res.status_code == 422
+    assert 'id="settings-error-correction_review_model"' in err_res.text
+    assert 'aria-invalid="true"' in err_res.text
+    assert err_res.text.count('Укажите значение без ключа и учётных данных') == 1
+
+    # Clear and save restores fallback to correction_model.
+    res_clear = post(
+        configured_client,
+        correction_model='gpt-corr',
+        correction_review_model='',
+        expected_revision=1,
+    )
+    assert res_clear.status_code == 303
+    cleared_inputs = FormPage(page(configured_client).text).forms['/system/config']['inputs']
+    assert cleared_inputs['correction_review_model']['value'] == ''
+    assert configured_application.settings.llm.effective_correction_review_model == 'gpt-corr'
+
+    # Reset clears override back to baseline.
+    res_reset = configured_client.post(
+        '/system/config/reset',
+        data={'expected_revision': 2},
+        headers=HTML,
+        follow_redirects=False,
+    )
+    assert res_reset.status_code == 303
+    assert configured_application.settings.llm.correction_review_model == ''
+    assert configured_application.settings.llm.effective_correction_review_model == 'fake-model'
+
+

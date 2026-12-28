@@ -85,6 +85,33 @@ _IRREGULAR_RUSSIAN_FORMS: dict[str, str] = {
     "тот": "(?:тот|того|тому|тем|том|та|ту|той|то|те|тех|теми)",
 }
 _RUSSIAN_CONSONANTS = frozenset("бвгджзйклмнпрстфхцчшщ")
+_CONTEXT_DEPENDENT_NOTE_RE = re.compile(
+    r"(?:\bв\s+значении\b|\bв\s+контексте\b|\bперевод\w*\s+как\b[^.\n]{0,80}\bа\s+не\b"
+    r"|\bтолько\s+(?:когда|если|при\s+упоминании)\b|\bв\s+(?:обычном|буквальном)\s+значении\b)",
+    re.IGNORECASE,
+)
+_POLYSEMOUS_LOWERCASE_GLOSSARY_TERMS: frozenset[str] = frozenset({
+    "house", "point", "order", "head", "case", "line", "part", "place",
+    "right", "side", "turn", "set", "play", "pass", "charge", "post",
+    "board", "match", "state", "ground", "fair", "fine", "mean", "kind",
+})
+_POLYSEMOUS_ELIGIBLE_TYPES: frozenset[ConceptType] = frozenset(
+    {ConceptType.TERM, ConceptType.FICTIONAL_CONCEPT}
+)
+
+
+def _is_polysemous_glossary_term(
+    entry: GlossarySnapshotEntry, source_term: str
+) -> bool:
+    """Return True when a lowercase single-word term is too polysemous for blind drift warnings."""
+    if entry.type not in _POLYSEMOUS_ELIGIBLE_TYPES:
+        return False
+    term = source_term.strip()
+    if not term or not term.islower() or not term.isalpha():
+        return False
+    if entry.note and _CONTEXT_DEPENDENT_NOTE_RE.search(entry.note) is not None:
+        return True
+    return term.casefold() in _POLYSEMOUS_LOWERCASE_GLOSSARY_TERMS
 
 
 def language_violation(
@@ -609,6 +636,8 @@ def _glossary_mismatch_warnings(
     )
     covered_spans: list[tuple[int, int]] = []
     for source_term, entry, is_mandatory, is_alias in ordered_terms:
+        if _is_polysemous_glossary_term(entry, source_term):
+            continue
         spans = _source_term_spans(source_text, source_term, entry_type=entry.type)
         uncovered = [
             span

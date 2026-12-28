@@ -124,11 +124,15 @@ CORRECTION_REVIEW_PROMPT = """Оцени каждое неизменяемое �
 def correction_snapshot(settings) -> CorrectionSnapshotV2:
     """Capture the current correction role even when the book analysis is older."""
     llm = settings.llm
+    model = llm.effective_correction_model
+    effective_review = getattr(llm, 'effective_correction_review_model', model)
+    review_model = effective_review if effective_review != model else ''
     return CorrectionSnapshotV2(
-        model=llm.effective_correction_model, route=route_snapshot(llm),
+        model=model, route=route_snapshot(llm),
         parameters={name: getattr(llm, name) for name in CORRECTION_PARAMETERS},
         prompt=CORRECTION_PROMPT_V2, review_prompt=CORRECTION_REVIEW_PROMPT,
         versions=CORRECTION_VERSIONS_V3, policy_version=CORRECTION_POLICY_VERSION_V3,
+        review_model=review_model,
     )
 
 
@@ -187,6 +191,7 @@ class CorrectionRuntimeResolver:
         return (
             getattr(conditions, 'revision', None),
             snapshot.model,
+            getattr(snapshot, 'review_model', ''),
             thaw(snapshot.route),
             thaw(snapshot.parameters),
             getattr(snapshot, 'policy_version', None),
@@ -235,6 +240,7 @@ class CorrectionRuntimeResolver:
         llm_kwargs: dict[str, Any] = {
             **thaw(snapshot.parameters),
             'model': snapshot.model,
+            'correction_review_model': getattr(snapshot, 'review_model', ''),
             'provider': snapshot.route['provider'],
             **_operational_llm_overrides(current.llm),
         }
@@ -271,7 +277,7 @@ class CorrectionRuntimeResolver:
         to_close: list[_CachedCorrectionRuntime] = []
         for cache_key, cached in tuple(self._cache.items()):
             if cache_key != key and (
-                cached.fingerprint[5:] != runtime_fp
+                cached.fingerprint[-len(runtime_fp):] != runtime_fp
                 or (book_id is not None and cached.book_id == book_id)
                 or cache_key[0] == run_id
             ):
@@ -300,9 +306,23 @@ class CorrectionRuntimeResolver:
                     debug_payloads=llm.debug_llm_payloads, on_logged=self.on_logged, pricing=pricing,
                     secrets=settings_secrets(llm),
                 )
+                effective_review_model = getattr(snapshot, 'effective_review_model', snapshot.model)
+                review_client = None
+                if effective_review_model != snapshot.model:
+                    review_inner = (
+                        self.injected_client
+                        if self.injected_client is not None
+                        else configured.client_for(effective_review_model)
+                    )
+                    review_logged = LoggingLLMClient(
+                        inner=review_inner, unit_of_work=self.service.uow, provider=llm.provider,
+                        model=effective_review_model, debug_payloads=llm.debug_llm_payloads,
+                        on_logged=self.on_logged, pricing=pricing, secrets=settings_secrets(llm),
+                    )
+                    review_client = RateLimitedLLMClient(inner=review_logged, limiter=self.limiter)
                 client = CorrectionProvenanceClient(
                     RateLimitedLLMClient(inner=logged, limiter=self.limiter), self.service,
-                    run_id, conditions.id, snapshot,
+                    run_id, conditions.id, snapshot, review_inner=review_client,
                 )
                 correction_rt = CorrectionRuntime(client, snapshot, settings, conditions.id)
             except BaseException:
@@ -361,11 +381,17 @@ class CorrectionRuntimeResolver:
 class CorrectionProvenanceClient:
     """Keep correction model, route and task-attempt ownership tied to the run."""
 
-    def __init__(self, inner, service, run_id, conditions_id, snapshot):
+    def __init__(self, inner, service, run_id, conditions_id, snapshot, *, review_inner=None):
         self.inner, self.service = inner, service
+        self.review_inner = review_inner
         self.run_id, self.conditions_id, self.snapshot = run_id, conditions_id, snapshot
         self._attempts: ContextVar[tuple[str, ...]] = ContextVar(f'correction_attempts_{id(self)}', default=())
         self._responses: ContextVar[tuple[Any, ...]] = ContextVar(f'correction_responses_{id(self)}', default=())
+
+    def _expected_model(self, *, reviewing: bool) -> str:
+        if reviewing:
+            return getattr(self.snapshot, 'effective_review_model', self.snapshot.model)
+        return self.snapshot.model
 
     @property
     def attempts(self):
@@ -411,10 +437,12 @@ class CorrectionProvenanceClient:
         return task, payload
 
     def _context(self, request, task):
+        reviewing = request.kind == LLMResponseKind.CHAPTER_CORRECTION_REVIEW
         return CallContext(
             conditions_id=self.conditions_id, stage=request.stage.value,
             scope_id=request.scope_id, ordered_block_ids=request.ordered_block_ids,
-            attempt_id=str(uuid4()), generation=task.attempts, assigned_model=self.snapshot.model,
+            attempt_id=str(uuid4()), generation=task.attempts,
+            assigned_model=self._expected_model(reviewing=reviewing),
             prompt_hash=sha256(request.instructions.encode()).hexdigest(), run_id=self.run_id,
             task_id=task.id, policy_version=self.snapshot.policy_version,
         )
@@ -433,6 +461,7 @@ class CorrectionProvenanceClient:
                 or request.stage != expected_stage or request.instructions != expected_prompt
                 or request.contract_version != expected_version):
             raise ConditionsError('correction_policy_unavailable')
+        expected_model = self._expected_model(reviewing=reviewing)
         with self.service.uow.transaction() as transaction:
             task, binding = self._ownership(transaction, request)
             context = request.call_context or self._context(request, task)
@@ -440,7 +469,7 @@ class CorrectionProvenanceClient:
             if (context.conditions_id != self.conditions_id or context.task_id != task.id
                     or context.run_id != self.run_id or context.stage != request.stage.value
                     or context.scope_id != request.scope_id or context.ordered_block_ids != request.ordered_block_ids
-                    or context.assigned_model != self.snapshot.model or context.root_id is not None
+                    or context.assigned_model != expected_model or context.root_id is not None
                     or context.policy_version != self.snapshot.policy_version
                     or context.generation != task.attempts
                     or context.prompt_hash != sha256(request.instructions.encode()).hexdigest()):
@@ -459,11 +488,12 @@ class CorrectionProvenanceClient:
                     or attempt.task_id != task.id or thaw(attempt.context) != expected):
                 raise RecoveryError('interrupted')
         request = replace(request, call_context=context)
+        selected_inner = self.review_inner if (reviewing and self.review_inner is not None) else self.inner
         limiter = None
-        target = self.inner
-        if isinstance(self.inner, RateLimitedLLMClient):
-            limiter = self.inner._limiter
-            target = self.inner._inner
+        target = selected_inner
+        if isinstance(selected_inner, RateLimitedLLMClient):
+            limiter = selected_inner._limiter
+            target = selected_inner._inner
         acquired = False
         received_response = False
         try:
