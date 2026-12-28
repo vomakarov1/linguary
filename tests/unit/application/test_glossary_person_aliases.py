@@ -35,6 +35,7 @@ from linguary.domain import (
     TranslationUnit,
     TreatmentPlan,
 )
+from linguary.domain.content_plan import ContentPlan, ContextFact, SourceAnchor
 from linguary.domain.glossary import glossary_key
 
 
@@ -46,6 +47,7 @@ def _candidate(
     *,
     concept_type: ConceptType = ConceptType.PERSON,
     confidence: float = 0.95,
+    note: str = "",
 ) -> GlossaryCandidate:
     return GlossaryCandidate(
         id=cid,
@@ -56,10 +58,16 @@ def _candidate(
         confidence=confidence,
         model_flagged_review=False,
         requires_review=True,
+        note=note,
     )
 
 
-def _analysis(aid: str, section_id: str, *candidates: GlossaryCandidate) -> ChapterAnalysis:
+def _analysis(
+    aid: str,
+    section_id: str,
+    *candidates: GlossaryCandidate,
+    content_plan: ContentPlan | None = None,
+) -> ChapterAnalysis:
     return ChapterAnalysis(
         id=aid,
         section_id=section_id,
@@ -68,6 +76,7 @@ def _analysis(aid: str, section_id: str, *candidates: GlossaryCandidate) -> Chap
         translation_instructions="",
         chapter_summary="Summary.",
         glossary_candidates=candidates,
+        content_plan=content_plan,
     )
 
 
@@ -670,3 +679,202 @@ def test_language_validator_expects_first_name_for_first_name_person_aliases() -
     )
     assert len(bad_warnings) == 1
     assert "'Neville'" in bad_warnings[0]
+
+
+def test_pass1_blocks_gendered_title_last_into_single_first_last_on_conflict_or_unknown_gender() -> None:
+    """`Mr Dursley` never merges into single `Petunia Dursley` (note, context_facts, or unknown gender)."""
+    # 1. Gender from candidate.note blocks Mr Dursley -> Petunia Dursley.
+    a_note = _analysis(
+        "a-note",
+        "sec-1",
+        _candidate("c1", "a-note", "Mr Dursley", "мистер Дёрсли", note="мужской род"),
+        _candidate("c2", "a-note", "Petunia Dursley", "Петуния Дёрсли", note="женский род"),
+    )
+    rev_note = build_glossary_review(book_id="book-1", analyses=(a_note,), confidence_threshold=0.8)
+    assert {item.source_text for item in rev_note.items} == {"Mr Dursley", "Petunia Dursley"}
+
+    # 2. Gender from context_facts (full name or unique first name) blocks merge too.
+    for subject in ("Petunia Dursley", "Petunia"):
+        plan = ContentPlan(
+            version=3,
+            profile="content-plan-v3",
+            difficulties=(),
+            context_facts=(
+                ContextFact(
+                    id="cf-1",
+                    kind="gender",
+                    anchors=(SourceAnchor("b1", 0, len(subject), subject),),
+                    subject_anchor=SourceAnchor("b1", 0, len(subject), subject),
+                    value="female",
+                    certainty="explicit",
+                ),
+            ),
+        )
+        a_cf = _analysis(
+            "a-cf",
+            "sec-1",
+            _candidate("c1", "a-cf", "Mr Dursley", "мистер Дёрсли"),
+            _candidate("c2", "a-cf", "Petunia Dursley", "Петуния Дёрсли"),
+            content_plan=plan,
+        )
+        rev_cf = build_glossary_review(book_id="book-1", analyses=(a_cf,), confidence_threshold=0.8)
+        assert {item.source_text for item in rev_cf.items} == {"Mr Dursley", "Petunia Dursley"}
+
+    # 3. Unknown gender (no note, no context_facts) blocks gendered Title Last -> First Last.
+    for title_last, tr in (("Mr Dursley", "мистер Дёрсли"), ("Mrs Dursley", "миссис Дёрсли")):
+        a_unk = _analysis(
+            "a-unk",
+            "sec-1",
+            _candidate("c1", "a-unk", title_last, tr),
+            _candidate("c2", "a-unk", "Petunia Dursley", "Петуния Дёрсли"),
+        )
+        rev_unk = build_glossary_review(book_id="book-1", analyses=(a_unk,), confidence_threshold=0.8)
+        assert {item.source_text for item in rev_unk.items} == {title_last, "Petunia Dursley"}
+
+
+def test_pass1_fallback_and_pass3_single_first_last_merge_compatible_title_last() -> None:
+    """Exact `(first, surname)` merges even when Pass 1 blocks family merge; Pass 3 merges compatible `Title Last`."""
+    # 1. Mrs Petunia Dursley + Petunia Dursley merge in Pass 1 fallback while Mr Dursley stays separate.
+    a_exact = _analysis(
+        "a-ex",
+        "sec-1",
+        _candidate("c1", "a-ex", "Mrs Petunia Dursley", "миссис Петуния Дёрсли"),
+        _candidate("c2", "a-ex", "Petunia Dursley", "Петуния Дёрсли"),
+        _candidate("c3", "a-ex", "Mrs Dursley", "миссис Дёрсли"),
+        _candidate("c4", "a-ex", "Mr Dursley", "мистер Дёрсли"),
+    )
+    rev_exact = build_glossary_review(book_id="book-1", analyses=(a_exact,), confidence_threshold=0.8)
+    by_exact = {item.source_text: item for item in rev_exact.items}
+    assert set(by_exact) == {"Petunia Dursley", "Mr Dursley"}
+    assert set(by_exact["Petunia Dursley"].spellings) == {
+        "Petunia Dursley",
+        "Mrs Petunia Dursley",
+        "Mrs Dursley",
+    }
+    assert by_exact["Petunia Dursley"].has_translation_conflict is False
+
+    # 2. Gender resolved in Pass 2 via Aunt Petunia (no note on Petunia Dursley) enables Pass 3
+    #    to merge Mrs Dursley into Petunia Dursley while keeping Mr Dursley and bare Dursley separate.
+    a_p2_p3 = _analysis(
+        "a-p23",
+        "sec-1",
+        _candidate("c1", "a-p23", "Petunia Dursley", "Петуния Дёрсли"),
+        _candidate("c2", "a-p23", "Aunt Petunia", "тётя Петуния"),
+        _candidate("c3", "a-p23", "Mrs Dursley", "миссис Дёрсли"),
+        _candidate("c4", "a-p23", "Mr Dursley", "мистер Дёрсли"),
+        _candidate("c5", "a-p23", "Dursley", "Дёрсли"),
+    )
+    rev_p2_p3 = build_glossary_review(book_id="book-1", analyses=(a_p2_p3,), confidence_threshold=0.8)
+    by_p2_p3 = {item.source_text: item for item in rev_p2_p3.items}
+    assert set(by_p2_p3) == {"Petunia Dursley", "Mr Dursley", "Dursley"}
+    assert set(by_p2_p3["Petunia Dursley"].spellings) == {
+        "Petunia Dursley",
+        "Aunt Petunia",
+        "Mrs Dursley",
+    }
+    assert by_p2_p3["Petunia Dursley"].has_translation_conflict is False
+
+    # 3. Same with note on Petunia Dursley (and without Aunt Petunia): Mrs Dursley merges, Mr Dursley stays separate.
+    a_note_p3 = _analysis(
+        "a-np3",
+        "sec-1",
+        _candidate("c1", "a-np3", "Petunia Dursley", "Петуния Дёрсли", note="женский род"),
+        _candidate("c2", "a-np3", "Mrs Dursley", "миссис Дёрсли"),
+        _candidate("c3", "a-np3", "Mr Dursley", "мистер Дёрсли"),
+        _candidate("c4", "a-np3", "Dursley", "Дёрсли"),
+    )
+    rev_note_p3 = build_glossary_review(book_id="book-1", analyses=(a_note_p3,), confidence_threshold=0.8)
+    by_note_p3 = {item.source_text: item for item in rev_note_p3.items}
+    assert set(by_note_p3) == {"Petunia Dursley", "Mr Dursley", "Dursley"}
+    assert set(by_note_p3["Petunia Dursley"].spellings) == {"Petunia Dursley", "Mrs Dursley"}
+
+
+def test_pass1_and_pass3_preserve_short_only_neutral_title_and_legacy_decided_guards() -> None:
+    """`Mr Smith` + `Smith`, neutral titles, and legacy `decided` protection on `Title Last` stay intact."""
+    # 1. `Mr Smith` + `Smith` (no First Last, no gender conflict) still merges in Pass 1.
+    a_short = _analysis(
+        "a-short",
+        "sec-1",
+        _candidate("c1", "a-short", "Mr Smith", "мистер Смит"),
+        _candidate("c2", "a-short", "Smith", "Смит"),
+    )
+    rev_short = build_glossary_review(book_id="book-1", analyses=(a_short,), confidence_threshold=0.8)
+    assert len(rev_short.items) == 1
+    assert rev_short.items[0].source_text == "Mr Smith"
+    assert set(rev_short.items[0].spellings) == {"Mr Smith", "Smith"}
+
+    # 2. `Mr Smith` + `Smith` with conflicting female note on `Smith` does NOT merge.
+    a_short_conflict = _analysis(
+        "a-sc",
+        "sec-1",
+        _candidate("c1", "a-sc", "Mr Smith", "мистер Смит"),
+        _candidate("c2", "a-sc", "Smith", "Смит", note="женский род"),
+    )
+    rev_short_conflict = build_glossary_review(
+        book_id="book-1", analyses=(a_short_conflict,), confidence_threshold=0.8
+    )
+    assert {item.source_text for item in rev_short_conflict.items} == {"Mr Smith", "Smith"}
+
+    # 3. Neutral title (`Professor Snape`) + `Severus Snape` + `Snape` still merges even with unknown gender.
+    a_neutral = _analysis(
+        "a-neu",
+        "sec-1",
+        _candidate("c1", "a-neu", "Professor Snape", "профессор Снегг", note="мужской род"),
+        _candidate("c2", "a-neu", "Severus Snape", "Северус Снегг"),
+        _candidate("c3", "a-neu", "Snape", "Снегг"),
+    )
+    rev_neutral = build_glossary_review(book_id="book-1", analyses=(a_neutral,), confidence_threshold=0.8)
+    assert len(rev_neutral.items) == 1
+    assert rev_neutral.items[0].source_text == "Severus Snape"
+    assert set(rev_neutral.items[0].spellings) == {"Severus Snape", "Professor Snape", "Snape"}
+
+    # 4. Legacy DB manual decision ONLY on `Mrs Dursley` blocks Pass 3 absorption into undecided `Petunia Dursley`.
+    a_leg = _analysis(
+        "a-leg",
+        "sec-1",
+        _candidate("c1", "a-leg", "Petunia Dursley", "Петуния Дёрсли"),
+        _candidate("c2", "a-leg", "Aunt Petunia", "тётя Петуния"),
+        _candidate("c3", "a-leg", "Mrs Dursley", "миссис Дёрсли"),
+        _candidate("c4", "a-leg", "Mr Dursley", "мистер Дёрсли"),
+    )
+    mrs_decision = _decision("tc-mrs", "Mrs Dursley", "миссис Дёрсли")
+    rev_leg = build_glossary_review(
+        book_id="book-1",
+        analyses=(a_leg,),
+        confidence_threshold=0.8,
+        decisions=(mrs_decision,),
+    )
+    assert {item.source_text for item in rev_leg.items} == {
+        "Petunia Dursley",
+        "Mrs Dursley",
+        "Mr Dursley",
+    }
+
+    # 5. Conflicting manual decisions on `Petunia Dursley` and `Mrs Dursley` also block Pass 3 merge.
+    petunia_decision = _decision("tc-pet", "Petunia Dursley", "Петуния Дурсль")
+    rev_conflict = build_glossary_review(
+        book_id="book-1",
+        analyses=(a_leg,),
+        confidence_threshold=0.8,
+        decisions=(petunia_decision, mrs_decision),
+    )
+    assert {item.source_text for item in rev_conflict.items} == {
+        "Petunia Dursley",
+        "Mrs Dursley",
+        "Mr Dursley",
+    }
+
+    # 6. Manual decision on `Petunia Dursley` (none on `Mrs Dursley`) allows Pass 3 merge of `Mrs Dursley`.
+    rev_decided_target = build_glossary_review(
+        book_id="book-1",
+        analyses=(a_leg,),
+        confidence_threshold=0.8,
+        decisions=(petunia_decision,),
+    )
+    by_target = {item.source_text: item for item in rev_decided_target.items}
+    assert set(by_target) == {"Petunia Dursley", "Mr Dursley"}
+    assert set(by_target["Petunia Dursley"].spellings) == {
+        "Petunia Dursley",
+        "Aunt Petunia",
+        "Mrs Dursley",
+    }

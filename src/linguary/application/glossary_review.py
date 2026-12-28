@@ -595,6 +595,7 @@ def _merge_person_alias_groups(
 ) -> set[str]:
     """Conservatively merge PERSON alias groups (`Title Last` / `Title First` / `Short` with `First Last`)."""
     key_order = {key: idx for idx, key in enumerate(grouped)}
+    cf_genders = _context_fact_genders(context_facts)
 
     def _collect_parsed() -> dict[str, _ParsedPersonKey]:
         parsed_map: dict[str, _ParsedPersonKey] = {}
@@ -621,8 +622,73 @@ def _merge_person_alias_groups(
     merged_canonical_keys: set[str] = set()
     inferred_gender: dict[str, str] = {}
 
+    def _infer_genders(parsed_map: dict[str, _ParsedPersonKey]) -> None:
+        first_surnames: dict[str, set[str]] = {}
+        surnames: set[str] = set()
+        for parsed in parsed_map.values():
+            if parsed.first is not None:
+                first_surnames.setdefault(parsed.first, set()).add(parsed.surname)
+                surnames.add(parsed.surname)
+            elif parsed.kind == 2 and parsed.title not in _FIRST_NAME_TITLES:
+                surnames.add(parsed.surname)
+        for key, parsed in parsed_map.items():
+            if key in inferred_gender:
+                continue
+            title_g = _title_gender(parsed.title)
+            if title_g is not None:
+                inferred_gender[key] = title_g
+                continue
+            found_genders: set[str] = set()
+            for candidate in grouped[key]:
+                note_g = _note_gender(candidate.note)
+                if note_g is not None:
+                    found_genders.add(note_g)
+            if cf_genders:
+                lookup_keys = {key, *(glossary_key(c.source_text) for c in grouped[key])}
+                if (
+                    parsed.first is not None
+                    and len(first_surnames.get(parsed.first, ())) == 1
+                    and parsed.first not in surnames
+                ):
+                    lookup_keys.add(parsed.first)
+                for lookup in lookup_keys:
+                    found_genders.update(cf_genders.get(lookup, ()))
+            if len(found_genders) == 1:
+                inferred_gender[key] = next(iter(found_genders))
+
+    def _merge_exact_first_surname(
+        entries: Sequence[tuple[str, _ParsedPersonKey]],
+    ) -> None:
+        by_first_in_family: dict[str, list[tuple[str, _ParsedPersonKey]]] = {}
+        for key, parsed in entries:
+            if parsed.first is not None:
+                by_first_in_family.setdefault(parsed.first, []).append((key, parsed))
+        for same_person in by_first_in_family.values():
+            if len(same_person) < 2:
+                continue
+            genders = {
+                g
+                for k, p in same_person
+                if (g := inferred_gender.get(k) or _title_gender(p.title)) is not None
+            }
+            if len(genders) > 1:
+                continue
+            if not _can_merge_decisions([k for k, _ in same_person], decided):
+                continue
+            canonical_key = _pick_canonical(same_person)
+            _absorb_alias_keys(
+                canonical_key,
+                [k for k, _ in same_person if k != canonical_key],
+                grouped,
+                decided,
+                merged_canonical_keys,
+            )
+            if len(genders) == 1:
+                inferred_gender[canonical_key] = next(iter(genders))
+
     # Pass 1: Surname-based merging (single first name per surname, or exact (first, surname) pairs).
     parsed_map = _collect_parsed()
+    _infer_genders(parsed_map)
     by_surname: dict[str, list[tuple[str, _ParsedPersonKey]]] = {}
     for key, parsed in parsed_map.items():
         by_surname.setdefault(parsed.surname, []).append((key, parsed))
@@ -632,10 +698,28 @@ def _merge_person_alias_groups(
             continue
         first_names = {parsed.first for _, parsed in entries if parsed.first is not None}
         if len(first_names) <= 1:
-            titles = {parsed.title for _, parsed in entries if parsed.title is not None}
-            if (titles & _MALE_TITLES) and (titles & _FEMALE_TITLES):
+            entry_genders = {
+                g
+                for k, p in entries
+                if (g := inferred_gender.get(k) or _title_gender(p.title)) is not None
+            }
+            full_entries = [(k, p) for k, p in entries if p.first is not None]
+            full_genders = {
+                g
+                for k, p in full_entries
+                if (g := inferred_gender.get(k) or _title_gender(p.title)) is not None
+            }
+            has_gendered_title_last = any(
+                p.kind == 2 and _title_gender(p.title) is not None
+                for _, p in entries
+            )
+            if len(entry_genders) > 1 or (
+                full_entries and has_gendered_title_last and not full_genders
+            ):
+                _merge_exact_first_surname(entries)
                 continue
             if not _can_merge_decisions([k for k, _ in entries], decided):
+                _merge_exact_first_surname(entries)
                 continue
             canonical_key = _pick_canonical(entries)
             _absorb_alias_keys(
@@ -645,45 +729,17 @@ def _merge_person_alias_groups(
                 decided,
                 merged_canonical_keys,
             )
-            genders = {g for _, p in entries if (g := _title_gender(p.title)) is not None}
-            if len(genders) == 1:
-                inferred_gender[canonical_key] = next(iter(genders))
+            if len(entry_genders) == 1:
+                inferred_gender[canonical_key] = next(iter(entry_genders))
         else:
             # Multi-first-name surname (e.g. Harry/James Potter, Vernon/Petunia Dursley):
             # merge exact (first, surname) variants like "Professor Severus Snape" + "Severus Snape".
-            by_first_in_family: dict[str, list[tuple[str, _ParsedPersonKey]]] = {}
-            for key, parsed in entries:
-                if parsed.first is not None:
-                    by_first_in_family.setdefault(parsed.first, []).append((key, parsed))
-            for same_person in by_first_in_family.values():
-                if len(same_person) < 2:
-                    continue
-                titles = {parsed.title for _, parsed in same_person if parsed.title is not None}
-                if (titles & _MALE_TITLES) and (titles & _FEMALE_TITLES):
-                    continue
-                if not _can_merge_decisions([k for k, _ in same_person], decided):
-                    continue
-                canonical_key = _pick_canonical(same_person)
-                _absorb_alias_keys(
-                    canonical_key,
-                    [k for k, _ in same_person if k != canonical_key],
-                    grouped,
-                    decided,
-                    merged_canonical_keys,
-                )
-                genders = {g for _, p in same_person if (g := _title_gender(p.title)) is not None}
-                if len(genders) == 1:
-                    inferred_gender[canonical_key] = next(iter(genders))
+            _merge_exact_first_surname(entries)
 
     # Pass 2: Atomic unique first-name aliases (`Neville` -> `Neville Longbottom`,
     # `Uncle Vernon` -> `Vernon Dursley`, `Aunt Petunia` -> `Petunia Dursley`).
     # Surname titles (`Mr`, `Mrs`, `Professor`, etc.) are NEVER treated as `Title First`.
     parsed_map = _collect_parsed()
-    for key, parsed in parsed_map.items():
-        g = _title_gender(parsed.title)
-        if g is not None and key not in inferred_gender:
-            inferred_gender[key] = g
-
     multi_by_first: dict[str, list[tuple[str, _ParsedPersonKey]]] = {}
     all_surnames: set[str] = set()
     for key, parsed in parsed_map.items():
@@ -725,6 +781,7 @@ def _merge_person_alias_groups(
             for g in (
                 inferred_gender.get(target_key),
                 _title_gender(target_parsed.title),
+                *(inferred_gender.get(k) for k, _ in alias_entries),
                 *(_title_gender(p.title) for _, p in alias_entries),
             )
             if g is not None
@@ -738,40 +795,12 @@ def _merge_person_alias_groups(
         if len(genders) == 1:
             inferred_gender[target_key] = next(iter(genders))
 
-    # Pass 3: Atomic gender-disambiguated `Title Last` inside multi-first-name surnames
-    # (e.g. `Mrs Smith` -> `Jane Smith` ONLY when every `First Last` of that surname
-    # has a known gender from title, candidate.note, or gender context_facts and
-    # exactly one matches the title's gender).
+    # Pass 3: Atomic gender-disambiguated `Title Last` for surnames with >= 1 `First Last`
+    # (e.g. `Mrs Smith` -> `Jane Smith`, or `Mrs Dursley` -> `Petunia Dursley` when `Mr Dursley`
+    # blocked Pass 1 or gender was resolved in Pass 2), ONLY when every `First Last` of that
+    # surname has a known gender and exactly one matches the title's gender.
     parsed_map = _collect_parsed()
-    cf_genders = _context_fact_genders(context_facts)
-    pass3_first_counts: Counter[str] = Counter()
-    pass3_surnames: set[str] = set()
-    for parsed in parsed_map.values():
-        if parsed.first is not None:
-            pass3_first_counts[parsed.first] += 1
-            pass3_surnames.add(parsed.surname)
-        elif parsed.kind == 2 and parsed.title not in _FIRST_NAME_TITLES:
-            pass3_surnames.add(parsed.surname)
-    for key, parsed in parsed_map.items():
-        if key in inferred_gender:
-            continue
-        found_genders: set[str] = set()
-        for candidate in grouped[key]:
-            note_g = _note_gender(candidate.note)
-            if note_g is not None:
-                found_genders.add(note_g)
-        if cf_genders:
-            lookup_keys = {key, *(glossary_key(c.source_text) for c in grouped[key])}
-            if (
-                parsed.first is not None
-                and pass3_first_counts[parsed.first] == 1
-                and parsed.first not in pass3_surnames
-            ):
-                lookup_keys.add(parsed.first)
-            for lookup in lookup_keys:
-                found_genders.update(cf_genders.get(lookup, ()))
-        if len(found_genders) == 1:
-            inferred_gender[key] = next(iter(found_genders))
+    _infer_genders(parsed_map)
 
     by_surname = {}
     for key, parsed in parsed_map.items():
@@ -779,7 +808,7 @@ def _merge_person_alias_groups(
 
     for entries in by_surname.values():
         full_entries = [(k, p) for k, p in entries if p.first is not None]
-        if len(full_entries) < 2:
+        if not full_entries:
             continue
         if any(inferred_gender.get(k) is None for k, _ in full_entries):
             continue
