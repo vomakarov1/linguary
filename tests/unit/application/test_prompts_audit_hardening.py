@@ -136,12 +136,21 @@ def test_analysis_prompts_stay_under_budget_with_margin_and_book_neutral() -> No
     assert "Shaking," in a2_guidance
     assert "Lucky this" in a2_guidance
     assert "≤10 слов" in a2_guidance
+    assert "How wrong he was" not in a2_guidance
+    assert "восклицательная инверсия" not in a2_guidance
+    assert "глагольная инверсия (Never had he..., On went...)" in a2_guidance
+    assert "восклицания ≤15 слов" in a2_guidance
+    assert "каждое B1-слово покрывай lexical_hint" in a2_guidance
 
     for text in (ped_a2, mono_a2_frag):
         assert "≥2 сегментов" in text
         assert "не более 1 заметки на главу" in text
         assert "pretend" in text and "realise" in text and "nervous" in text
         assert "portrait" in text
+        assert "обманчивым идиомам и бытовым культурным реалиям" in text
+
+    assert "обманчивые идиомы и бытовые культурные реалии" in note_a2
+    assert "разговорно-просторечное звучание диалектных реплик без сглаживания" in dialogue_ru
 
     for text in (narr, mono_a2):
         assert "дубл" in text.lower()

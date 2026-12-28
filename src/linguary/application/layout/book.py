@@ -25,9 +25,11 @@ from linguary.application.layout.notes import (
     _evidences,
     _hint_anchor_spans,
     _hint_evidence_keys,
+    _hint_matches_pronunciation,
     _hint_only_dropped,
     _ids_for,
     _last_anchor_end,
+    _mismatching_ipa_form,
     _note_evidence_key,
     _note_only_dropped,
     _note_span_in_block,
@@ -566,6 +568,7 @@ class _GrammarSeen:
     count: int
     last_chapter: int
     seen_excerpt_stems: set[str] = field(default_factory=set)
+    last_block_seq: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -796,6 +799,7 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
         chapter_candidates: list[_StandaloneCandidate] = []
         glossary_selected_by_block: dict[str, list[PronunciationOccurrence]] = {}
         chapter_seen_lemmas: set[str] = set()
+        seen_ipa_before_section = frozenset(seen_ipa_lemmas)
         has_read_as_is = False
         has_non_read_as_is = False
         turn_tracker = SpeakerTurnTracker()
@@ -831,6 +835,7 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                     plan=plan,
                     reader_level=inputs.reader_level,
                     suppressed_note_indices=suppressed_notes,
+                    grammar_history=grammar_history,
                 )
                 base_notes, unmatched = collect_block_notes_and_standalone_candidates(
                     block,
@@ -930,6 +935,15 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                     speakers=speakers,
                 )
             )
+        # Between Pass 1 and Pass 2: transfer later-block verified IPA onto the first visible
+        # glossary_hint of that lemma in the same chapter (avoiding lost or repeat-only IPA).
+        _transfer_chapter_ipa_to_first_glossary_hints(
+            staged_blocks,
+            pronunciations,
+            seen_ipa_before_section=seen_ipa_before_section,
+            seen_ipa_lemmas=seen_ipa_lemmas,
+            glossary_selected_by_block=glossary_selected_by_block,
+        )
         # Pass 2: select chapter standalone IPA across 5 quintiles and build block units.
         chapter_candidates = [
             cand for cand in chapter_candidates if cand.lemma not in seen_ipa_lemmas
@@ -3104,6 +3118,182 @@ def _bucket_has_other_visible_help(
     return False
 
 
+_IPA_WORD_RE = re.compile(r"[A-Za-z]+(?:[-'’][A-Za-z]+)*")
+_TRAILING_IPA_WORD_RE = re.compile(r"[A-Za-z]+(?:[-'’][A-Za-z]+)*$")
+_PAREN_IRREGULAR_TERM_RE = re.compile(
+    r"^to\s+([A-Za-z]+(?:[-'’][A-Za-z]+)*)\s+\(([A-Za-z]+(?:[-'’][A-Za-z]+)*)\)$",
+    re.IGNORECASE,
+)
+
+
+def _hint_transfer_forms(
+    note: LayoutNote,
+    block_text: str,
+) -> tuple[str, str, tuple[str, ...]] | None:
+    """Return `(vkey, headword, allowed_forms)` for a single-word `glossary_hint`, else `None`."""
+    if note.origin != "glossary_hint" or not note.term:
+        return None
+    term = note.term.strip()
+    if m := _PAREN_IRREGULAR_TERM_RE.fullmatch(term):
+        vkey = vocabulary_dedup_key(f"to {m.group(1)}")
+        return (vkey, m.group(2), (m.group(2),)) if vkey and " " not in vkey else None
+    if "(" in term or ")" in term:
+        return None
+    parts = term.split()
+    vkey = vocabulary_dedup_key(term)
+    if not vkey or " " in vkey:
+        return None
+    if len(parts) == 1 and _IPA_WORD_RE.fullmatch(parts[0]):
+        return vkey, parts[0], (parts[0],)
+    if len(parts) == 2 and _IPA_WORD_RE.fullmatch(parts[1]):
+        prefix, headword = parts[0].casefold(), parts[1]
+        if prefix == "to" and vkey == vocabulary_dedup_key(headword):
+            forms: list[str] = [headword]
+            if note.marker_end and 0 < note.marker_end <= len(block_text):
+                w = _TRAILING_IPA_WORD_RE.search(block_text[: note.marker_end])
+                if w and w.group(0).casefold() != headword.casefold() and _hint_matches_pronunciation(term, w.group(0)):
+                    forms.append(w.group(0))
+            return vkey, headword, tuple(forms)
+        if prefix in {"a", "an", "the"}:
+            return vkey, headword, (headword,)
+    return None
+
+
+def _occ_matches_hint_transfer(
+    occ: PronunciationOccurrence,
+    headword: str,
+    allowed_forms: tuple[str, ...],
+) -> bool:
+    """Strict form check for chapter IPA transfer, with case match for `glossary_approved`."""
+    quote = occ.quote.strip()
+    if not quote:
+        return False
+    if occ.source_ref and occ.source_ref.startswith(GLOSSARY_PRONUNCIATION_ENTRY_PREFIX):
+        return quote in allowed_forms and quote[0].isupper() == headword[0].isupper()
+    return quote.casefold() in {form.casefold() for form in allowed_forms}
+
+
+def _attached_note_ipa_lemma(
+    note: LayoutNote,
+    block_prons: Sequence[PronunciationOccurrence],
+) -> str | None:
+    """Lemma key of an IPA already attached to `note` on this block."""
+    if note.ipa is None:
+        return None
+    if note.ipa_form:
+        return pronunciation_lemma_key(note.ipa_form) or None
+    base = note.term.partition("(")[0].strip() if note.term else ""
+    for occ in block_prons:
+        if occ.ipa == note.ipa and occ.variant == note.variant and (
+            note.origin != "glossary_hint" or _hint_matches_pronunciation(base, occ.quote)
+        ):
+            return pronunciation_lemma_key(occ.quote) or None
+    vkey = vocabulary_dedup_key(base) if base else ""
+    return pronunciation_lemma_key(vkey) or None if vkey and " " not in vkey else None
+
+
+def _transfer_chapter_ipa_to_first_glossary_hints(
+    staged_blocks: list[_StagedBlock],
+    pronunciations: Sequence[PronunciationOccurrence],
+    *,
+    seen_ipa_before_section: frozenset[str],
+    seen_ipa_lemmas: set[str],
+    glossary_selected_by_block: dict[str, list[PronunciationOccurrence]],
+) -> None:
+    """Move later-block verified IPA onto the first visible `glossary_hint` of that form in the chapter."""
+    if not pronunciations or not staged_blocks:
+        return
+    block_index_by_id = {staged.block.id: idx for idx, staged in enumerate(staged_blocks)}
+    section_prons = [occ for occ in pronunciations if occ.block_id in block_index_by_id]
+    if not section_prons:
+        return
+    prons_by_block: dict[str, list[PronunciationOccurrence]] = {}
+    for occ in section_prons:
+        prons_by_block.setdefault(occ.block_id, []).append(occ)
+
+    first_hint_by_vkey: dict[str, tuple[int, int, str, tuple[str, ...]]] = {}
+    attached_hints_by_key: dict[tuple[str, str], list[tuple[int, int]]] = {}
+    earliest_shown_by_lemma: dict[str, tuple[int, int]] = {}
+    non_hint_ipa_forms: set[str] = set()
+    for b_idx, staged in enumerate(staged_blocks):
+        block_prons = prons_by_block.get(staged.block.id, ())
+        for n_idx, note in enumerate(staged.base_notes):
+            parsed = _hint_transfer_forms(note, staged.block.text)
+            if parsed is not None:
+                first_hint_by_vkey.setdefault(parsed[0], (b_idx, n_idx, parsed[1], parsed[2]))
+            if note.ipa is None:
+                continue
+            lemma = _attached_note_ipa_lemma(note, block_prons)
+            if note.origin == "glossary_hint":
+                if parsed is not None and lemma:
+                    attached_hints_by_key.setdefault((parsed[0], lemma), []).append((b_idx, n_idx))
+            elif note.ipa_form:
+                non_hint_ipa_forms.add(note.ipa_form.casefold())
+            if lemma and lemma not in earliest_shown_by_lemma:
+                earliest_shown_by_lemma[lemma] = (b_idx, n_idx)
+    if not first_hint_by_vkey:
+        return
+
+    for block_id, items in glossary_selected_by_block.items():
+        if (b_idx := block_index_by_id.get(block_id)) is None:
+            continue
+        for occ in items:
+            lemma = pronunciation_lemma_key(occ.quote)
+            if lemma and (b_idx, -1) < earliest_shown_by_lemma.get(lemma, (10**9, 0)):
+                earliest_shown_by_lemma[lemma] = (b_idx, -1)
+
+    def _set_note_ipa(
+        b_idx: int, n_idx: int, ipa: str | None, variant: str | None, ipa_form: str | None
+    ) -> None:
+        notes = list(staged_blocks[b_idx].base_notes)
+        notes[n_idx] = replace(notes[n_idx], ipa=ipa, variant=variant, ipa_form=ipa_form)
+        staged_blocks[b_idx] = replace(staged_blocks[b_idx], base_notes=tuple(notes))
+
+    for target_vkey, (target_b_idx, target_n_idx, headword, allowed) in first_hint_by_vkey.items():
+        target_note = staged_blocks[target_b_idx].base_notes[target_n_idx]
+        if target_note.ipa is not None or not target_note.term:
+            continue
+        target_pos = (target_b_idx, target_n_idx)
+        matching = [
+            occ
+            for occ in section_prons
+            if block_index_by_id[occ.block_id] > target_b_idx
+            and occ.quote.strip().casefold() not in non_hint_ipa_forms
+            and (occ_lemma := pronunciation_lemma_key(occ.quote))
+            and occ_lemma not in seen_ipa_before_section
+            and earliest_shown_by_lemma.get(occ_lemma, (10**9, 0)) > target_pos
+            and _occ_matches_hint_transfer(occ, headword, allowed)
+        ]
+        if not matching:
+            continue
+        target_term = target_note.term
+        chosen = min(
+            matching,
+            key=lambda item: (
+                0 if item.source_ref and item.source_ref.startswith(GLOSSARY_PRONUNCIATION_ENTRY_PREFIX) else 1,
+                0 if _mismatching_ipa_form(target_term, item.quote) is None else 1,
+            ),
+        )
+        chosen_lemma = pronunciation_lemma_key(chosen.quote)
+        _set_note_ipa(target_b_idx, target_n_idx, chosen.ipa, chosen.variant, _mismatching_ipa_form(target_term, chosen.quote))
+        seen_ipa_lemmas.add(chosen_lemma)
+        earliest_shown_by_lemma[chosen_lemma] = target_pos
+        for b_idx, n_idx in attached_hints_by_key.get((target_vkey, chosen_lemma), ()):
+            if (b_idx, n_idx) > target_pos:
+                _set_note_ipa(b_idx, n_idx, None, None, None)
+        for block_id in list(glossary_selected_by_block):
+            if block_index_by_id.get(block_id, -1) <= target_b_idx:
+                continue
+            kept = [
+                occ for occ in glossary_selected_by_block[block_id]
+                if not (pronunciation_lemma_key(occ.quote) == chosen_lemma and _occ_matches_hint_transfer(occ, headword, allowed))
+            ]
+            if kept:
+                glossary_selected_by_block[block_id] = kept
+            else:
+                del glossary_selected_by_block[block_id]
+
+
 def _deduplicate_glossary_hints(
     block: DocumentBlock,
     result: BlockProcessingResult,
@@ -3115,6 +3305,7 @@ def _deduplicate_glossary_hints(
     plan: ContentPlan | None = None,
     reader_level: str | None = None,
     suppressed_note_indices: frozenset[int] = frozenset(),
+    grammar_history: Mapping[str, _GrammarSeen] | None = None,
 ) -> tuple[frozenset[int], frozenset[int]]:
     """Book-wide 3-stage deduplication for glossary hints without mutating `result`.
 
@@ -3201,6 +3392,20 @@ def _deduplicate_glossary_hints(
             continue
         tr_senses = _normalized_translation_senses(hint.translation, hint.original)
         state = history.get(key)
+        if chapter_num > 0 and grammar_history is not None:
+            term_state = grammar_history.get(f"term:{key}")
+            if (
+                term_state is not None
+                and term_state.last_chapter == chapter_num
+                and (term_state.last_block_seq is None or term_state.last_block_seq < block_seq)
+            ):
+                suppressed.add(index)
+                if hint_glossary_only:
+                    count = state.count if state is not None else term_state.count
+                    glossary_only_rescue_by_bucket.setdefault(bucket, []).append(
+                        (1 if only_dropped else 0, count, index, key)
+                    )
+                continue
         if state is None:
             history[key] = _HintSeen(
                 count=1,
@@ -3279,6 +3484,14 @@ def _deduplicate_glossary_hints(
             state.last_shown_block = block_seq
             state.last_shown_chapter = chapter_num
             state.last_counted_block = block_seq
+        else:
+            history[rescue_key] = _HintSeen(
+                count=1,
+                last_shown_block=block_seq,
+                last_shown_chapter=chapter_num,
+                last_counted_block=block_seq,
+                seen_translations=set(rescue_senses),
+            )
     return frozenset(suppressed), frozenset(stripped)
 
 
@@ -3433,6 +3646,7 @@ def _deduplicate_grammar_notes(
                 count=1,
                 last_chapter=chapter_num,
                 seen_excerpt_stems=set(excerpt_stems),
+                last_block_seq=block_seq,
             )
             continue
         sense_shift = (
@@ -3465,6 +3679,7 @@ def _deduplicate_grammar_notes(
             continue
         state.count += 1
         state.last_chapter = chapter_num
+        state.last_block_seq = block_seq
         if excerpt_stems:
             state.seen_excerpt_stems.update(excerpt_stems)
     return frozenset(suppressed)

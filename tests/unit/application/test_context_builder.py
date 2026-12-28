@@ -1706,9 +1706,10 @@ def test_a2_instructions_require_help_for_winked_and_forbid_trivial_translate_no
 
     guidance = compact_treatment_guidance("a2")
     b1_guidance = compact_treatment_guidance("b1")
-    for phrase in ("winked", "groaned", "chuckled", "peered", "What brings you here", "I suppose so", "How wrong he was", "без грамматических сносок"):
+    for phrase in ("winked", "groaned", "chuckled", "peered", "What brings you here", "I suppose so", "Never had he...", "без грамматических сносок"):
         assert phrase in guidance
         assert phrase not in b1_guidance
+    assert "How wrong he was" not in guidance
 
     templates = snapshot_prompt_templates(
         source_language="en",
@@ -1716,8 +1717,9 @@ def test_a2_instructions_require_help_for_winked_and_forbid_trivial_translate_no
         reader_level="a2",
         profile="content-plan-v3",
     )
-    for phrase in ("winked", "groaned", "chuckled", "peered", "What brings you here", "I suppose so", "How wrong he was", "без грамматических сносок"):
+    for phrase in ("winked", "groaned", "chuckled", "peered", "What brings you here", "I suppose so", "Never had he...", "без грамматических сносок"):
         assert phrase in templates["pedagogical_analysis"]
+    assert "How wrong he was" not in templates["pedagogical_analysis"]
     for phrase in ("original_excerpt", "третья форма глагола", "to nod", "помета к глаголу речи", "страдательный оборот", "превосходная степень", "причастие прошедшего времени", "целое предложение"):
         assert phrase in templates["translation"]
     for phrase in ('type="person"', "бытовые предметы", "упоминается впервые"):
