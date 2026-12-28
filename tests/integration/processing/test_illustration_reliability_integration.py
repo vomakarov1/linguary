@@ -3164,5 +3164,392 @@ async def test_per_stage_model_routing_provenance_and_selective_scope_reuse(
     assert seen_calls == [(LLMResponseKind.ILLUSTRATION_PROMPT, "m-prompt-v2")]
 
 
+async def test_mr1_legacy_design_retry_recovers_via_assumption_skips_old_cache_and_keeps_confirmed_fact(
+    tmp_path: Path,
+) -> None:
+    """MR 1: retry of a persisted pre-MR1 DESIGN scope skips old cache, rejects fake source_fact, recovers via assumption, and preserves confirmed registry fact."""
+    from linguary.adapters.db.illustration_models import IllustrationScopeRow
 
+    design_requests: list[dict[str, Any]] = []
+    phase = {"mode": "fail_initial"}
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            mentions = []
+            facts = []
+            for u in data["units"]:
+                for blk in u["blocks"]:
+                    bid, text = str(blk["block_id"]), str(blk["text"])
+                    if bid == "sec0-b0":
+                        mentions.append(IllustrationMentionV2DTO(
+                            "m-a0", "Alice", "person", None, TextEvidenceDTO(bid, text, "Alice", 1),
+                            IllustrationFormEvidenceDTO("human", "woman", "adult", TextEvidenceDTO(bid, text, "a young woman", 1)),
+                        ))
+                        facts.append(IllustrationFactV2DTO(
+                            "f-sil", "m-a0", "permanent", "Стройная молодая женщина", "Compact slender woman",
+                            ("silhouette",), "set", TextEvidenceDTO(bid, text, "a young woman", 1),
+                        ))
+                    elif bid == "sec1-b0":
+                        mentions.append(IllustrationMentionV2DTO(
+                            "m-a1", "young woman", "person", "Alice", TextEvidenceDTO(bid, text, "young woman", 1), None,
+                        ))
+            return IllustrationExtractV2Response(
+                mentions=tuple(mentions), facts=tuple(facts),
+                covered_source_unit_ids=tuple(u["source_unit_id"] for u in data["units"]), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return IllustrationAliasResponse(
+                decisions=tuple(IllustrationAliasDecisionDTO(p["pair_id"], "same_entity", ()) for p in data["pairs"])
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
+            design_requests.append(data)
+            if phase["mode"] == "fail_initial":
+                # Fail initial activation so we can mutate the persisted scope to pre-MR1 legacy format.
+                return IllustrationDesignV2Response(
+                    data["form_key"],
+                    (IllustrationVisualPartDTO(("silhouette",), "Alice walks", "design_assumption", (), "Невалидно"),),
+                )
+            # On retry attempt 1: send opposite text as fake source_fact referencing legacy descriptionless f1 -> rejected.
+            if not req.repair_turns:
+                return IllustrationDesignV2Response(
+                    data["form_key"],
+                    (IllustrationVisualPartDTO(("silhouette",), "Huge broad giant", "source_fact", ("f1",), None),),
+                )
+            # On retry repair turn: recover via design_assumption (with common noun "woman") -> accepted!
+            return IllustrationDesignV2Response(
+                data["form_key"],
+                (
+                    IllustrationVisualPartDTO(("silhouette",), "Small woman silhouette", "design_assumption", (), "Силуэт женщины"),
+                    IllustrationVisualPartDTO(("face",), "Calm gentle features", "design_assumption", (), "Черты лица"),
+                ),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            blk = data["blocks"][0]
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"],
+                events=(IllustrationCandidateEventV2DTO(
+                    event_id="ev-0", title_ru="Алиса во дворе", event_ru="Алиса идёт по двору.",
+                    significance_ru="Ключевая сцена", event_kind="action",
+                    action=TextEvidenceDTO(blk["block_id"], blk["text"], blk["text"], 1),
+                    participants=(TextEvidenceDTO(blk["block_id"], blk["text"], "Alice", 1),),
+                    location_names=(), insert_after_block_id=blk["block_id"],
+                ),),
+                zero_reason_ru=None,
+                covered_source_unit_ids=(blk["source_unit_id"],),
+                complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=(cid,),
+                selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Сильный кадр"),),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
+            return IllustrationPromptV2Response(
+                "Subject 1 walks forward", "Centered", "Stone courtyard", "Medium shot", "Soft ink light",
+                caption_en="A woman crosses the quiet courtyard",
+            )
+        raise AssertionError(req.kind)
+
+    _engine, uow, source, _rt, ref, ch, _coord, svc, book_id, rev = _setup_two_chapter_app(
+        tmp_path, _handler, policy=IllustrationPolicy(max_repair_turns=2, max_calls_per_scope_activation=3),
+    )
+    view0 = await svc.prepare(book_id, expected_revision=rev.revision, section_id="sec-0")
+    gen_id = view0.active_generation_id
+    assert gen_id is not None
+    await _drain(uow, book_id, ref, ch)
+
+    # Check failed status is visible on GET when attempts are exhausted.
+    failed_view = svc.get(book_id, section_id="sec-0")
+    assert failed_view.state == "failed"
+    assert failed_view.reason_code == IllustrationReasonCode.MODEL_OUTPUT_INVALID.value
+    assert failed_view.registry_progress.state == "failed"
+    assert failed_view.registry_progress.reason_code == IllustrationReasonCode.MODEL_OUTPUT_INVALID.value
+    assert "retry" in failed_view.allowed_actions
+
+    # Mutate persisted DESIGN scope into a pre-MR1 legacy request (no card_rules_version, descriptionless set f1)
+    # AND seed an older revoked generation with an ACCEPTED old-rules card sharing the same legacy input_sha256!
+    legacy_sha = "e" * 64
+    with uow.transaction() as tx:
+        design_scope = tx.illustrations.list_scopes(gen_id, stage=IllustrationScopeStage.DESIGN)[0]
+        row = tx.illustrations._session.get(IllustrationScopeRow, design_scope.id)
+        assert row is not None
+        legacy_summary = dict(row.summary_json)
+        legacy_summary.pop("card_rules_version", None)
+        legacy_summary["entity_names"] = ["Alice", "young woman", "woman"]
+        legacy_req = dict(legacy_summary["request_input"])
+        legacy_req["facts"] = [{"fact_id": "f1", "slots": ["silhouette"], "operation": "set"}]
+        legacy_summary["request_input"] = legacy_req
+        row.input_sha256 = legacy_sha
+        row.summary_json = legacy_summary
+
+        # Seed an older generation's accepted old-rules card with the EXACT same legacy_sha (must be skipped on retry!).
+        snap = source.snapshot(tx, book_id)
+        old_gen = tx.illustrations.get_generation(book_id, gen_id)
+        assert old_gen is not None
+        from linguary.adapters.db.illustration_models import IllustrationGenerationRow
+        stale_gen_id = str(uuid4())
+        now = datetime.now(UTC)
+        tx.illustrations._session.add(IllustrationGenerationRow(
+            id=stale_gen_id, book_id=book_id, generation_number=99, settings_id=rev.id,
+            request_key="legacy-old-cache-gen", source_sha256=snap.source_sha256 or "",
+            source_authority_json=thaw(snap.source_authority or {}), requested_sections_json=["sec-0"],
+            state=IllustrationGenerationState.REVOKED.value, reason_code="settings_changed",
+            created_at=now, updated_at=now,
+        ))
+        tx.illustrations._session.flush()
+        tx.illustrations.upsert_scopes(stale_gen_id, [IllustrationScopeSpec(
+            stage=IllustrationScopeStage.DESIGN, scope_key=design_scope.scope_key,
+            input_sha256=legacy_sha, state=IllustrationScopeState.ACCEPTED,
+            summary=legacy_summary, output_sha256="f" * 64,
+            payload={
+                "schema_version": 2, "entity_id": legacy_summary["entity_id"], "form_key": legacy_req["form_key"],
+                "family": legacy_req["family"], "age_band": legacy_req["age_band"], "form_class_en": legacy_req["form_class_en"],
+                "design_cutoff_position_key": legacy_summary["design_cutoff_position_key"],
+                "parts": [{"slots": ["silhouette"], "description_en": "Stale bad cached text", "origin": "source_fact",
+                           "fact_ids": [legacy_summary["fact_aliases"]["f1"]], "assumption_ru": None}],
+                "visual_anchor_en": "Stale bad cached text.",
+            },
+        )])
+
+    # Retry active generation via real service: skips old-rules cache, preserves legacy request, rejects fake source_fact,
+    # recovers via design_assumption, and chapter assembly gives priority to the confirmed registry fact!
+    design_requests.clear()
+    phase["mode"] = "retry_recover"
+    await svc.retry(book_id, expected_revision=rev.revision, expected_generation_id=gen_id)
+    await _drain(uow, book_id, ref, ch)
+
+    assert len(design_requests) == 2  # attempt 1 rejected fake source_fact; attempt 2 accepted design_assumption
+    assert design_requests[0]["facts"] == [{"fact_id": "f1", "slots": ["silhouette"], "operation": "set"}]
+    ready_view = svc.get(book_id, section_id="sec-0")
+    assert ready_view.state == "ready"
+    assert ready_view.selected_chapter is not None and ready_view.selected_chapter.state == "ready"
+    moment = ready_view.selected_chapter.moments[0]
+    assert "Compact slender woman" in moment.prompt_en
+    assert "Calm gentle features" in moment.prompt_en
+    assert "Huge broad giant" not in moment.prompt_en
+    assert "Stale bad cached text" not in moment.prompt_en
+    sil_part = next(p for p in moment.character_descriptions[0].parts if p.slots == ("silhouette",))
+    assert sil_part.origin == "source_fact" and sil_part.sources
+
+
+async def test_mr1_design_late_unsafe_set_excludes_stale_clear_in_request_and_resolves_chapter(
+    tmp_path: Path,
+) -> None:
+    """MR 1: skipping a late unsafe set omits stale earlier clear from serialized DESIGN request and resolves chapter cleanly."""
+    seen_design_requests: list[dict[str, Any]] = []
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            mentions = []
+            facts = []
+            for u in data["units"]:
+                for blk in u["blocks"]:
+                    bid, text = str(blk["block_id"]), str(blk["text"])
+                    if bid == "sec0-b0":
+                        mentions.append(IllustrationMentionV2DTO(
+                            "m-a0", "Alice", "person", None, TextEvidenceDTO(bid, text, "Alice", 1),
+                            IllustrationFormEvidenceDTO("human", "woman", "adult", TextEvidenceDTO(bid, text, "scene 0", 1)),
+                        ))
+                        # Earlier clear on headwear ("Alice"), later unsafe set on headwear leaking proper name "Alice"!
+                        facts.append(IllustrationFactV2DTO(
+                            "f-clear-hat", "m-a0", "permanent", "Без шляпы", "No hat",
+                            ("headwear",), "clear", TextEvidenceDTO(bid, text, "Alice", 1),
+                        ))
+                        facts.append(IllustrationFactV2DTO(
+                            "f-set-hat", "m-a0", "permanent", "Шляпа Алисы", "Alice wears a wool hood",
+                            ("headwear",), "set", TextEvidenceDTO(bid, text, "walks through courtyard", 1),
+                        ))
+                        facts.append(IllustrationFactV2DTO(
+                            "f-sil", "m-a0", "permanent", "Стройная", "Slender woman",
+                            ("silhouette",), "set", TextEvidenceDTO(bid, text, "a young woman", 1),
+                        ))
+                    elif bid == "sec1-b0":
+                        mentions.append(IllustrationMentionV2DTO(
+                            "m-a1", "Alice", "person", None, TextEvidenceDTO(bid, text, "Alice", 1), None,
+                        ))
+            return IllustrationExtractV2Response(
+                mentions=tuple(mentions), facts=tuple(facts),
+                covered_source_unit_ids=tuple(u["source_unit_id"] for u in data["units"]), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return IllustrationAliasResponse(
+                decisions=tuple(IllustrationAliasDecisionDTO(p["pair_id"], "same_entity", ()) for p in data["pairs"])
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
+            seen_design_requests.append(data)
+            sil_fid = next(f["fact_id"] for f in data["facts"] if f["slots"] == ["silhouette"])
+            # Would FAIL validation if stale clear(headwear) had leaked into DESIGN request!
+            return IllustrationDesignV2Response(
+                data["form_key"],
+                (
+                    IllustrationVisualPartDTO(("silhouette",), "Slender woman", "source_fact", (sil_fid,), None),
+                    IllustrationVisualPartDTO(("headwear",), "Simple cloth hood", "design_assumption", (), "Капюшон"),
+                ),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            blk = data["blocks"][0]
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"],
+                events=(IllustrationCandidateEventV2DTO(
+                    event_id="ev-0", title_ru="Двор", event_ru="Алиса идёт по двору.",
+                    significance_ru="Сцена", event_kind="action",
+                    action=TextEvidenceDTO(blk["block_id"], blk["text"], blk["text"], 1),
+                    participants=(TextEvidenceDTO(blk["block_id"], blk["text"], "Alice", 1),),
+                    location_names=(), insert_after_block_id=blk["block_id"],
+                ),),
+                zero_reason_ru=None,
+                covered_source_unit_ids=(blk["source_unit_id"],),
+                complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=(cid,),
+                selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Кадр"),),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
+            return IllustrationPromptV2Response(
+                "Subject 1 walks", "Centered", "Courtyard", "Medium shot", "Daylight",
+                caption_en="A woman crosses the stone courtyard",
+            )
+        raise AssertionError(req.kind)
+
+    _engine, uow, _src, _rt, ref, ch, _coord, svc, book_id, rev = _setup_two_chapter_app(tmp_path, _handler)
+    await svc.prepare(book_id, expected_revision=rev.revision, section_id="sec-0")
+    await _drain(uow, book_id, ref, ch)
+
+    # Serialized DESIGN request must NOT contain stale clear(headwear) or unsafe set(headwear).
+    assert len(seen_design_requests) == 1
+    assert [f["slots"] for f in seen_design_requests[0]["facts"]] == [["silhouette"]]
+
+    view = svc.get(book_id, section_id="sec-0")
+    assert view.state == "ready"
+    assert view.selected_chapter is not None
+    prompt = view.selected_chapter.moments[0].prompt_en
+    assert "Slender woman" in prompt
+    assert "Alice wears a wool hood" in prompt
+    assert "No hat" not in prompt
+
+
+async def test_mr1_design_fingerprint_reuses_warm_card_and_matches_cold_after_glossary_change(
+    tmp_path: Path,
+) -> None:
+    """MR 1: warm runs reuse verified v2 cards (plan & claim), while changing an approved glossary name matches cold run."""
+    from linguary.domain.glossary import ConceptType, TermConcept, TermStatus, TermVariant
+
+    def _make_handler(design_calls: list[int]) -> Callable[[LLMRequest[Any], int], Any]:
+        def _handler(req: LLMRequest[Any], _n: int) -> Any:
+            if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
+                design_calls.append(1)
+                data = json.loads(req.input_text)
+                return IllustrationDesignV2Response(
+                    data["form_key"],
+                    (IllustrationVisualPartDTO(("silhouette",), "Slender figure", "design_assumption", (), "Силуэт Элис"),),
+                )
+            base = _ok_extract_and_design(req)
+            if base is not None:
+                return base
+            data = json.loads(req.input_text)
+            if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+                return IllustrationCandidatesV2Response(
+                    scene_id=data["scene_id"], events=(), zero_reason_ru="Тихо.",
+                    covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]), complete=True,
+                )
+            raise AssertionError(req.kind)
+        return _handler
+
+    warm_design_calls: list[int] = []
+    _e, uow, _src, _rt, ref, ch, _coord, svc, book_id, rev = _setup_two_chapter_app(
+        tmp_path / "warm", _make_handler(warm_design_calls),
+    )
+    with uow.transaction() as tx:
+        tx.glossary.save(TermConcept(
+            id="c-alice", book_id=book_id, type=ConceptType.PERSON, canonical_source_text="Alice",
+            status=TermStatus.APPROVED,
+            variants=(TermVariant(concept_id="c-alice", language="ru", text="Алиса", status=TermStatus.APPROVED),),
+        ))
+
+    # Gen 1 (cold): "Элис" is not yet an approved glossary name -> card accepted with 1 DESIGN call.
+    v1 = await svc.prepare(book_id, expected_revision=rev.revision, section_id="sec-0")
+    gen1_id = v1.active_generation_id
+    assert gen1_id is not None
+    await _drain(uow, book_id, ref, ch)
+    assert svc.get(book_id).state == "ready"
+    assert len(warm_design_calls) == 1
+
+    # Gen 2 (warm, glossary unchanged): reuses verified card at planning time with 0 DESIGN calls.
+    v2 = await svc.prepare(
+        book_id, expected_revision=rev.revision, expected_generation_id=gen1_id,
+        section_id="sec-0", force_new_generation=True,
+    )
+    gen2_id = v2.active_generation_id
+    assert gen2_id is not None and gen2_id != gen1_id
+    await _drain(uow, book_id, ref, ch)
+    assert svc.get(book_id).state == "ready"
+    assert len(warm_design_calls) == 1
+    with uow.read_transaction() as tx:
+        g2_design = tx.illustrations.list_scopes(gen2_id, stage=IllustrationScopeStage.DESIGN)[0]
+        assert "reused_from_scope_id" in g2_design.summary
+
+    # Verify reuse on claim as well: a PENDING compatible DESIGN scope accepts without calling LLM.
+    with uow.transaction() as tx:
+        g1_design = tx.illustrations.list_scopes(gen1_id, stage=IllustrationScopeStage.DESIGN)[0]
+        from linguary.adapters.db.illustration_models import IllustrationScopeRow
+        row = tx.illustrations._session.get(IllustrationScopeRow, g2_design.id)
+        assert row is not None
+        row.state = IllustrationScopeState.PENDING.value
+        row.payload_json = None
+        row.output_sha256 = None
+        row.summary_json = {k: v for k, v in row.summary_json.items() if k != "reused_from_scope_id"}
+        tx.illustrations._session.flush()
+        from linguary.application.illustrations import dispatch_scope_task
+        task = dispatch_scope_task(
+            tx, tx.illustrations.get_scope(g2_design.id),  # type: ignore[arg-type]
+            generation_id=gen2_id, task_type=TaskType.PREPARE_ILLUSTRATION_REFERENCE,
+            id_factory=lambda: str(uuid4()), book_id=book_id,
+        )
+    await ref.run_task(task)
+    assert len(warm_design_calls) == 1
+    with uow.read_transaction() as tx:
+        reclaimed = tx.illustrations.get_scope(g2_design.id)
+        assert reclaimed is not None and reclaimed.state is IllustrationScopeState.ACCEPTED
+        assert reclaimed.summary.get("reused_from_scope_id") == g1_design.id
+
+    # Now update approved glossary translation to "Элис" -> warm Gen 3 MUST invalidate cache and match cold run!
+    with uow.transaction() as tx:
+        tx.glossary.save(TermConcept(
+            id="c-alice", book_id=book_id, type=ConceptType.PERSON, canonical_source_text="Alice",
+            status=TermStatus.APPROVED,
+            variants=(TermVariant(concept_id="c-alice", language="ru", text="Элис", status=TermStatus.APPROVED),),
+        ))
+    warm_design_calls.clear()
+    await svc.prepare(
+        book_id, expected_revision=rev.revision, expected_generation_id=gen2_id,
+        section_id="sec-0", force_new_generation=True,
+    )
+    await _drain(uow, book_id, ref, ch)
+    warm_after = svc.get(book_id, section_id="sec-0")
+
+    # Cold run on a fresh DB with the exact same approved glossary name "Элис".
+    cold_design_calls: list[int] = []
+    _ec, uow_c, _sc, _rtc, ref_c, ch_c, _cc, svc_c, bid_c, rev_c = _setup_two_chapter_app(
+        tmp_path / "cold", _make_handler(cold_design_calls),
+    )
+    with uow_c.transaction() as tx:
+        tx.glossary.save(TermConcept(
+            id="c-alice", book_id=bid_c, type=ConceptType.PERSON, canonical_source_text="Alice",
+            status=TermStatus.APPROVED,
+            variants=(TermVariant(concept_id="c-alice", language="ru", text="Элис", status=TermStatus.APPROVED),),
+        ))
+    await svc_c.prepare(bid_c, expected_revision=rev_c.revision, section_id="sec-0")
+    await _drain(uow_c, bid_c, ref_c, ch_c)
+    cold_after = svc_c.get(bid_c, section_id="sec-0")
+
+    assert warm_after.state == cold_after.state == "failed"
+    assert warm_after.reason_code == cold_after.reason_code == IllustrationReasonCode.MODEL_OUTPUT_INVALID.value
+    assert warm_after.registry_progress.state == cold_after.registry_progress.state == "failed"
+    assert len(warm_design_calls) == len(cold_design_calls) == 2  # 1 initial + max_repair_turns=1
 
