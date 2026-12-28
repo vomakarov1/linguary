@@ -101,7 +101,7 @@ def _batch_max_candidates(scene_count: int, policy: IllustrationPolicy) -> int:
         return policy.max_candidates_per_scene
     return min(
         scene_count * policy.max_candidates_per_scene,
-        max(policy.max_candidates_per_scene, policy.selection_fan_in),
+        max(policy.max_candidates_per_scene, _MAX_V2_CANDIDATE_SCENES_PER_BATCH),
     )
 
 
@@ -1993,30 +1993,34 @@ class IllustrationSelection:
                         )
                         person_entities_by_name.setdefault(norm, []).append((entity, alias_pos))
 
-        for ev in dto.events:
+        def _validate_event(
+            ev: Any,
+        ) -> tuple[dict[str, Any] | None, tuple[str, str] | None]:
             if ev.event_id in seen_local_ids:
-                return _ValidationOutcome(
-                    ok=False, repair_reason=f"дублируется event_id {ev.event_id}"
+                return None, (
+                    IllustrationReasonCode.MODEL_OUTPUT_INVALID.value,
+                    f"дублируется event_id {ev.event_id}",
                 )
             if not ev.significance_ru.strip():
-                return _ValidationOutcome(
-                    ok=False,
-                    repair_reason=f"для события {ev.event_id} требуется непустое significance_ru",
+                return None, (
+                    IllustrationReasonCode.MODEL_OUTPUT_INVALID.value,
+                    f"для события {ev.event_id} требуется непустое significance_ru",
                 )
             anchored = isinstance(ev, IllustrationCandidateEventV2DTO)
             quotes = (ev.action,) if anchored else ev.quote_anchors
             if not quotes:
-                return _ValidationOutcome(
-                    ok=False,
-                    repair_reason=f"для события {ev.event_id} требуется хотя бы одна цитатная опора",
+                return None, (
+                    IllustrationReasonCode.MODEL_OUTPUT_INVALID.value,
+                    f"для события {ev.event_id} требуется хотя бы одна цитатная опора",
                 )
 
             resolved_anchors: list[SelectedAnchor] = []
+            action_known_at: str | None = None
             for qa in quotes:
                 if qa.block_id not in allowed_blocks or qa.block_id not in block_lookup:
-                    return _ValidationOutcome(
-                        ok=False,
-                        repair_reason=f"опора события {ev.event_id} ссылается на недопустимый блок {qa.block_id}",
+                    return None, (
+                        IllustrationReasonCode.MODEL_OUTPUT_INVALID.value,
+                        f"опора события {ev.event_id} ссылается на недопустимый блок {qa.block_id}",
                     )
                 sec_order, blk_order, blk = block_lookup[qa.block_id]
                 if anchored:
@@ -2028,15 +2032,16 @@ class IllustrationSelection:
                         blk, qa.quote, section_order=sec_order, block_order=blk_order,
                     )
                 if res.status == "ambiguous":
-                    return _ValidationOutcome(
-                        ok=False,
-                        repair_reason=f"цитата события {ev.event_id} повторяется в блоке {qa.block_id}; дай более длинную уникальную подстроку",
+                    return None, (
+                        IllustrationReasonCode.MODEL_OUTPUT_INVALID.value,
+                        f"цитата события {ev.event_id} повторяется в блоке {qa.block_id}; дай более длинную уникальную подстроку",
                     )
                 if res.status != "resolved" or res.anchor is None or res.position_key is None:
-                    return _ValidationOutcome(
-                        ok=False,
-                        repair_reason=f"цитата события {ev.event_id} не найдена в блоке {qa.block_id}",
+                    return None, (
+                        IllustrationReasonCode.MODEL_OUTPUT_INVALID.value,
+                        f"цитата события {ev.event_id} не найдена в блоке {qa.block_id}",
                     )
+                action_known_at = res.known_at_position_key
                 resolved_anchors.append(
                     SelectedAnchor(
                         block_id=res.anchor.block_id,
@@ -2050,12 +2055,15 @@ class IllustrationSelection:
             event_pos = max(a.position_key for a in resolved_anchors)
             participant_names: dict[str, str] = {}
             if anchored:
-                assert res.known_at_position_key is not None
-                event_pos = res.known_at_position_key
+                assert action_known_at is not None
+                event_pos = action_known_at
                 participants = []
                 for evidence in ev.participants:
                     if evidence.block_id not in allowed_blocks or evidence.block_id not in block_lookup:
-                        return _ValidationOutcome(ok=False, repair_reason="недопустимый блок участника")
+                        return None, (
+                            IllustrationReasonCode.MODEL_OUTPUT_INVALID.value,
+                            "недопустимый блок участника",
+                        )
                     sec_order, blk_order, blk = block_lookup[evidence.block_id]
                     hit = resolve_text_evidence(
                         blk, evidence, section_order=sec_order, block_order=blk_order,
@@ -2065,7 +2073,10 @@ class IllustrationSelection:
                         or hit.known_at_position_key is None
                         or hit.known_at_position_key > event_pos
                     ):
-                        return _ValidationOutcome(ok=False, repair_reason="нужна точная опора участника до конца действия")
+                        return None, (
+                            IllustrationReasonCode.MODEL_OUTPUT_INVALID.value,
+                            "нужна точная опора участника до конца действия",
+                        )
                     participants.append(hit)
                 participants.sort(key=lambda hit: hit.position_key or "")
                 for hit in participants:
@@ -2093,16 +2104,15 @@ class IllustrationSelection:
                         if len(eligible) == 1:
                             matches = [eligible[0]["occurrences"][0]]
                     if len(matches) != 1:
-                        return _ValidationOutcome(
-                            ok=False, reason_code=IllustrationReasonCode.PARTICIPANT_UNRESOLVED.value,
-                            repair_reason=(
+                        return None, (
+                            IllustrationReasonCode.PARTICIPANT_UNRESOLVED.value,
+                            (
                                 f"укажи точное упоминание участника (не удалось сопоставить «{anchor.quote}»), "
                                 "которое однозначно относится к персонажу"
                             ),
                         )
                     participant_names.setdefault(matches[0]["occurrence_key"], anchor.quote)
 
-            seen_local_ids.add(ev.event_id)
             matched_scene = scene_by_block.get(resolved_anchors[-1].block_id)
             ev_scene_id = str(matched_scene["scene_id"]) if matched_scene is not None else expected_scene_id
             ev_scene_start = str(matched_scene["scene_start_block_id"]) if matched_scene is not None else scene_start
@@ -2120,9 +2130,9 @@ class IllustrationSelection:
                     or cand_idx < last_anchor_idx
                     or cand_idx > ev_scene_end_idx
                 ):
-                    return _ValidationOutcome(
-                        ok=False,
-                        repair_reason=(
+                    return None, (
+                        IllustrationReasonCode.MODEL_OUTPUT_INVALID.value,
+                        (
                             f"insert_after_block_id {insert_after_candidate} для события {ev.event_id} "
                             "должен быть текстовым блоком этой сцены не раньше последней цитатной опоры"
                         ),
@@ -2159,17 +2169,46 @@ class IllustrationSelection:
                 scene_start_block_id=ev_scene_start,
                 scene_end_block_id=ev_scene_end,
             )
-            cards.append(card.to_dict())
+            return card.to_dict(), None
 
-        return _ValidationOutcome(
-            ok=True,
-            payload={
-                "schema_version": dto.contract_version,
-                "scene_id": expected_scene_id,
-                "cards": cards,
-                "zero_reason_ru": None,
-            },
-        )
+        dropped_events: list[dict[str, str]] = []
+        first_error: tuple[str, str] | None = None
+        for ev in dto.events:
+            card_dict, ev_error = _validate_event(ev)
+            if ev_error is not None:
+                reason_code, repair_reason = ev_error
+                if first_error is None:
+                    first_error = ev_error
+                dropped_events.append(
+                    {
+                        "event_id": ev.event_id,
+                        "reason_code": reason_code,
+                        "detail": compact_safe_detail(repair_reason, max_bytes=256),
+                    }
+                )
+                continue
+            assert card_dict is not None
+            seen_local_ids.add(ev.event_id)
+            cards.append(card_dict)
+
+        if not cards:
+            assert first_error is not None
+            fail_reason_code, fail_repair_reason = first_error
+            return _ValidationOutcome(
+                ok=False,
+                reason_code=fail_reason_code,
+                repair_reason=fail_repair_reason,
+            )
+
+        payload: dict[str, Any] = {
+            "schema_version": dto.contract_version,
+            "scene_id": expected_scene_id,
+            "cards": cards,
+            "zero_reason_ru": None,
+        }
+        if dropped_events:
+            payload["dropped_events"] = dropped_events
+        return _ValidationOutcome(ok=True, payload=payload)
 
     def _validate_selection(
         self,

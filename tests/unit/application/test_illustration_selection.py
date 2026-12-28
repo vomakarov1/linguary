@@ -576,7 +576,13 @@ async def test_tournament_bounded_and_resumable(tmp_path: Path) -> None:
         (f"Сцена {i}", [(f"b-{i}", f"Dramatic scene {i} unfolded across the courtyard.")])
         for i in range(10)
     ]
-    harness = _setup_chapter(tmp_path, scenes_spec=scenes, handler=_handler, max_per_chapter=3)
+    harness = _setup_chapter(
+        tmp_path,
+        scenes_spec=scenes,
+        handler=_handler,
+        max_per_chapter=3,
+        policy=IllustrationPolicy(selection_fan_in=8),
+    )
     await _drain_selection_tasks(harness)
 
     # Round 1: (8 -> cap 3) and (2 -> cap 1); Round 2: (4 -> cap 3)
@@ -694,7 +700,11 @@ async def test_tournament_singleton_and_all_zero_round_with_zero_reason(tmp_path
         for i in range(9)
     ]
     h1 = _setup_chapter(
-        tmp_path, scenes_spec=scenes9, handler=_handler_singleton, book_id="book-single"
+        tmp_path,
+        scenes_spec=scenes9,
+        handler=_handler_singleton,
+        policy=IllustrationPolicy(selection_fan_in=8),
+        book_id="book-single",
     )
     await _drain_selection_tasks(h1)
     sel1 = h1.selection.selected_moments(h1.generation_id, h1.section_id)
@@ -761,7 +771,13 @@ async def test_shortlist_lifo_by_round_and_excludes_winners_and_duplicates(tmp_p
         (f"Сцена {i}", [(f"b-{i}", f"Scene {i} revealed a secret map.")])
         for i in range(10)
     ]
-    harness = _setup_chapter(tmp_path, scenes_spec=scenes, handler=_handler, max_per_chapter=3)
+    harness = _setup_chapter(
+        tmp_path,
+        scenes_spec=scenes,
+        handler=_handler,
+        max_per_chapter=3,
+        policy=IllustrationPolicy(selection_fan_in=8),
+    )
     await _drain_selection_tasks(harness)
 
     selected = harness.selection.selected_moments(harness.generation_id, harness.section_id)
@@ -2129,6 +2145,298 @@ async def test_v2_candidates_scene_batching_split_and_selection_glossary_wire_bu
     for winner in selected.winners:
         assert winner.scene_start_block_id == winner.anchors[0].block_id
         assert winner.scene_end_block_id == winner.anchors[0].block_id
+
+
+async def test_batch_max_candidates_decoupled_from_selection_fan_in_and_default_fan_in_single_round(
+    tmp_path: Path,
+) -> None:
+    """MR 1: _batch_max_candidates stays capped at 8 while default selection_fan_in=16 runs 12 cards in 1 round."""
+    from linguary.application.illustration_selection import _batch_max_candidates
+
+    default_policy = IllustrationPolicy()
+    assert default_policy.selection_fan_in == 16
+    assert _batch_max_candidates(1, default_policy) == 2
+    assert _batch_max_candidates(4, default_policy) == 8
+    assert _batch_max_candidates(8, default_policy) == 8
+
+    cand_max_values: list[int] = []
+    sel_rounds: list[tuple[int, int]] = []
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            cand_max_values.append(int(data["max_candidates"]))
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"],
+                events=tuple(
+                    IllustrationCandidateEventV2DTO(
+                        event_id=f"ev-{blk['block_id']}",
+                        title_ru=f"Событие {blk['block_id']}",
+                        event_ru=f"Действие в {blk['block_id']}.",
+                        significance_ru=f"Важность {blk['block_id']}.",
+                        event_kind="action",
+                        action=_text_evidence(blk["block_id"], blk["text"][:14]),
+                        participants=(),
+                        location_names=(),
+                        insert_after_block_id=blk["block_id"],
+                    )
+                    for blk in data["blocks"]
+                ),
+                zero_reason_ru=None,
+                covered_source_unit_ids=tuple(blk["source_unit_id"] for blk in data["blocks"]),
+                complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cands = data["candidates"]
+            sel_rounds.append((int(data["round"]), len(cands)))
+            chosen = [c["candidate_id"] for c in cands[: data["group_cap"]]]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=tuple(chosen),
+                selection_reasons_ru=tuple(
+                    IllustrationSelectionReasonDTO(cid, "Сильный кадр") for cid in chosen
+                ),
+            )
+        raise AssertionError(req.kind)
+
+    scenes = [
+        (f"Сцена {i}", [(f"b-{i}", f"Scene {i} opened across the courtyard.")])
+        for i in range(12)
+    ]
+    harness = _setup_chapter(
+        tmp_path,
+        scenes_spec=scenes,
+        handler=_handler,
+        max_per_chapter=3,
+        book_id="book-fanin-16",
+    )
+    await _drain_selection_tasks(harness)
+
+    # 8-scene batch + 4-scene batch -> both capped at max_candidates=8 (not 16)!
+    assert cand_max_values == [8, 8]
+    # All 12 candidates evaluated in ONE single SELECTION round under default selection_fan_in=16!
+    assert sel_rounds == [(1, 12)]
+    selected = harness.selection.selected_moments(harness.generation_id, harness.section_id)
+    assert len(selected.winners) == 3
+
+
+async def test_v2_candidates_per_event_isolation_drops_bad_event_and_keeps_strict_anchor_rule(
+    tmp_path: Path,
+) -> None:
+    """MR 1: bad individual events drop into dropped_events without repair/split; 0 valid events trigger repair; systemic errors still reject."""
+    from linguary.domain.illustrations import (
+        TIMELESS_POSITION_KEY,
+        IllustrationRegistryKind,
+        RegistryItem,
+    )
+
+    def _seed_with_alice(book_id: str, mode: str) -> tuple[_Harness, str, list[list[tuple[str | None, str]]]]:
+        seen_repairs: list[list[tuple[str | None, str]]] = []
+        cand_calls = 0
+
+        def _handler(req: LLMRequest[Any], _n: int) -> Any:
+            nonlocal cand_calls
+            data = json.loads(req.input_text)
+            if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+                cand_calls += 1
+                seen_repairs.append(list(req.repair_turns))
+                b0, b1 = data["blocks"][0], data["blocks"][1]
+                valid_ev = IllustrationCandidateEventV2DTO(
+                    event_id="ev-good",
+                    title_ru="Алиса у ворот",
+                    event_ru="Алиса открывает ворота.",
+                    significance_ru="Начало эпизода.",
+                    event_kind="entry",
+                    action=TextEvidenceDTO(b0["block_id"], b0["text"], "Alice opened the gate", 1),
+                    participants=(TextEvidenceDTO(b0["block_id"], b0["text"], "Alice", 1),),
+                    location_names=(),
+                    insert_after_block_id=b0["block_id"],
+                )
+                if mode == "mixed_pronoun":
+                    bad_ev = IllustrationCandidateEventV2DTO(
+                        event_id="ev-pronoun",
+                        title_ru="Он уходит",
+                        event_ru="Он оглядывается на сову.",
+                        significance_ru="Повтор.",
+                        event_kind="departure",
+                        action=TextEvidenceDTO(b1["block_id"], b1["text"], "He glanced at the owl", 1),
+                        participants=(TextEvidenceDTO(b1["block_id"], b1["text"], "He", 1),),
+                        location_names=(),
+                        insert_after_block_id=b1["block_id"],
+                    )
+                    events = (valid_ev, bad_ev)
+                elif mode == "mixed_after_action":
+                    bad_ev = IllustrationCandidateEventV2DTO(
+                        event_id="ev-after",
+                        title_ru="Свет в окне",
+                        event_ru="Свет мелькает до появления Алисы.",
+                        significance_ru="Поздно упомянут.",
+                        event_kind="detail",
+                        action=TextEvidenceDTO(b1["block_id"], b1["text"], "He glanced at the owl", 1),
+                        participants=(TextEvidenceDTO(b1["block_id"], b1["text"], "Alice", 1),),
+                        location_names=(),
+                        insert_after_block_id=b1["block_id"],
+                    )
+                    events = (valid_ev, bad_ev)
+                elif mode == "all_bad_after_action":
+                    if not req.repair_turns:
+                        bad_only = IllustrationCandidateEventV2DTO(
+                            event_id="ev-late",
+                            title_ru="Свет в окне",
+                            event_ru="Сова пролетает мимо.",
+                            significance_ru="Поздно упомянута Алиса.",
+                            event_kind="detail",
+                            action=TextEvidenceDTO(b1["block_id"], b1["text"], "He glanced at the owl", 1),
+                            participants=(TextEvidenceDTO(b1["block_id"], b1["text"], "Alice", 1),),
+                            location_names=(),
+                            insert_after_block_id=b1["block_id"],
+                        )
+                        events = (bad_only,)
+                    else:
+                        events = (valid_ev,)
+                else:
+                    assert mode == "systemic_bad_covered"
+                    covered = (b0["source_unit_id"],) if not req.repair_turns else tuple(b["source_unit_id"] for b in data["blocks"])
+                    return IllustrationCandidatesV2Response(
+                        scene_id=data["scene_id"],
+                        events=(valid_ev,),
+                        zero_reason_ru=None,
+                        covered_source_unit_ids=covered,
+                        complete=True,
+                    )
+                return IllustrationCandidatesV2Response(
+                    scene_id=data["scene_id"],
+                    events=events,
+                    zero_reason_ru=None,
+                    covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]),
+                    complete=True,
+                )
+            if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+                cid = data["candidates"][0]["candidate_id"]
+                return IllustrationSelectionResponse(
+                    selected_candidate_ids=(cid,),
+                    selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Ключевой кадр"),),
+                )
+            raise AssertionError(req.kind)
+
+        b0_text = "Alice opened the gate at dusk."
+        b1_text = "He glanced at the owl before Alice stepped forward."
+        h = _setup_chapter(
+            tmp_path,
+            scenes_spec=[("Сцена 1", [("b-0", b0_text), ("b-1", b1_text)])],
+            handler=_handler,
+            max_per_chapter=2,
+            book_id=book_id,
+        )
+        alice_b0_occ = {
+            "occurrence_key": canonical_sha(("b-0", 0, 5, "person")),
+            "block_id": "b-0",
+            "char_start": 0,
+            "char_end": 5,
+        }
+        alice_b1_start = b1_text.index("Alice")
+        alice_b1_occ = {
+            "occurrence_key": canonical_sha(("b-1", alice_b1_start, alice_b1_start + 5, "person")),
+            "block_id": "b-1",
+            "char_start": alice_b1_start,
+            "char_end": alice_b1_start + 5,
+        }
+        alice_pay = {
+            "entity_id": "ent-alice",
+            "entity_kind": "person",
+            "canonical_name": "Alice",
+            "aliases": [],
+            "section_orders": [0],
+            "mention_count": 2,
+            "first_position_key": format_position_key(0, 0, 0),
+            "occurrences": [alice_b0_occ, alice_b1_occ],
+        }
+        with h.uow.transaction() as tx:
+            gen = tx.illustrations.get_generation(h.book_id, h.generation_id)
+            assert gen is not None
+            snap = h.source.snapshot(tx, h.book_id)
+            head = tx.illustrations.get_head(h.book_id)
+            assert head.settings_id is not None and snap.manifest is not None and snap.manifest_sha256 is not None
+            tx.illustrations.revoke_generation(h.book_id, gen.id, reason_code="settings_changed")
+            gen2, _ = tx.illustrations.create_or_get_generation(
+                h.book_id,
+                settings_id=head.settings_id,
+                request_key=f"req-{book_id}-2",
+                source_sha256=gen.source_sha256,
+                source_authority=gen.source_authority,
+                requested_sections=(h.section_id,),
+            )
+            gen2 = tx.illustrations.seal_manifest(
+                h.book_id, gen2.id, manifest=snap.manifest, manifest_sha256=snap.manifest_sha256
+            )
+            tx.illustrations.upsert_registry_items(
+                gen2.id,
+                [
+                    RegistryItem(
+                        generation_id=gen2.id,
+                        kind=IllustrationRegistryKind.ENTITY,
+                        item_key="ent-alice",
+                        entity_id="ent-alice",
+                        position_key=TIMELESS_POSITION_KEY,
+                        is_back_applicable=False,
+                        payload_sha256=canonical_sha(alice_pay),
+                        payload=alice_pay,
+                    )
+                ],
+            )
+            gen2 = tx.illustrations.seal_registry(h.book_id, gen2.id, registry_sha256="a" * 64)
+            gen2 = tx.illustrations.update_generation_state(
+                h.book_id, gen2.id, state=IllustrationGenerationState.QUEUED
+            )
+            new_gen_id = gen2.id
+        h.selection.plan_scopes(new_gen_id, h.section_id)
+        return h, new_gen_id, seen_repairs
+
+    # Case A: 1 valid + 1 pronoun participant -> accepted in 1 call (0 repairs, 0 splits) with dropped_events!
+    h_a, gen_a, repairs_a = _seed_with_alice("book-iso-pronoun", "mixed_pronoun")
+    await _drain_selection_tasks(h_a)
+    assert repairs_a == [[]]
+    with h_a.uow.read_transaction() as tx:
+        scopes_a = tx.illustrations.list_scopes(gen_a, stage=IllustrationScopeStage.CANDIDATES)
+    assert len(scopes_a) == 1
+    assert scopes_a[0].state is IllustrationScopeState.ACCEPTED
+    assert scopes_a[0].payload is not None
+    assert len(scopes_a[0].payload["cards"]) == 1
+    assert len(scopes_a[0].payload["dropped_events"]) == 1
+    dropped_a = scopes_a[0].payload["dropped_events"][0]
+    assert dropped_a["event_id"] == "ev-pronoun"
+    assert dropped_a["reason_code"] == IllustrationReasonCode.PARTICIPANT_UNRESOLVED.value
+    assert dropped_a["detail"]
+
+    # Case B: 1 valid + 1 participant after action end -> strict rule drops bad event, keeps valid in 1 call!
+    h_b, gen_b, repairs_b = _seed_with_alice("book-iso-after", "mixed_after_action")
+    await _drain_selection_tasks(h_b)
+    assert repairs_b == [[]]
+    with h_b.uow.read_transaction() as tx:
+        scopes_b = tx.illustrations.list_scopes(gen_b, stage=IllustrationScopeStage.CANDIDATES)
+    assert len(scopes_b) == 1 and scopes_b[0].payload is not None
+    assert len(scopes_b[0].payload["cards"]) == 1
+    assert scopes_b[0].payload["dropped_events"][0]["event_id"] == "ev-after"
+    assert "нужна точная опора участника до конца действия" in scopes_b[0].payload["dropped_events"][0]["detail"]
+
+    # Case C: 0 valid events (only participant after action end) -> triggers normal repair with exact message!
+    h_c, gen_c, repairs_c = _seed_with_alice("book-iso-zero", "all_bad_after_action")
+    await _drain_selection_tasks(h_c)
+    assert len(repairs_c) == 2
+    assert repairs_c[0] == []
+    assert "нужна точная опора участника до конца действия" in repairs_c[1][0][1]
+    with h_c.uow.read_transaction() as tx:
+        scopes_c = tx.illustrations.list_scopes(gen_c, stage=IllustrationScopeStage.CANDIDATES)
+    assert len(scopes_c) == 1 and scopes_c[0].payload is not None
+    assert "dropped_events" not in scopes_c[0].payload
+
+    # Case D: systemic covered_source_unit_ids mismatch STILL rejects even when event is valid!
+    h_d, gen_d, repairs_d = _seed_with_alice("book-iso-sys", "systemic_bad_covered")
+    await _drain_selection_tasks(h_d)
+    assert len(repairs_d) == 2
+    assert "covered_source_unit_ids" in repairs_d[1][0][1]
+    with h_d.uow.read_transaction() as tx:
+        scopes_d = tx.illustrations.list_scopes(gen_d, stage=IllustrationScopeStage.CANDIDATES)
+    assert len(scopes_d) == 1 and scopes_d[0].state is IllustrationScopeState.ACCEPTED
 
 
 

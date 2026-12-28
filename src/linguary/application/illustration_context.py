@@ -1037,6 +1037,17 @@ class IllustrationContext:
                 val = input_payload.get(opt_key)
                 if isinstance(val, str) and val.strip():
                     v2_prompt_payload[opt_key] = val.strip()
+            raw_context_blocks = input_payload.get("local_context_blocks")
+            if isinstance(raw_context_blocks, Sequence) and not isinstance(
+                raw_context_blocks, (str, bytes)
+            ):
+                cleaned_blocks = [
+                    cleaned
+                    for item in raw_context_blocks
+                    if isinstance(item, str) and (cleaned := item.strip())
+                ]
+                if cleaned_blocks:
+                    v2_prompt_payload["local_context_blocks"] = cleaned_blocks
             input_payload = v2_prompt_payload
         wire_payload, _, canonical_to_alias = encode_wire_id_aliases(stage, input_payload)
         instructions = v2_instructions or _STAGE_INSTRUCTIONS[stage]

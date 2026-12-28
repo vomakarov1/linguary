@@ -736,6 +736,22 @@ _STATIC_VALUE_ERROR_HINTS: tuple[tuple[str, str], ...] = (
         "для вердикта needs_human нужна непустая причина",
         "для вердикта needs_human нужна непустая причина",
     ),
+    (
+        "два слота допустимы только для цельной одежды",
+        'два слота допустимы только для цельной одежды ["upper", "lower"]; для остальных признаков указывай 0 или 1 слот',
+    ),
+    (
+        "отсутствие признака должно указывать слот",
+        'отсутствие признака должно указывать слот: при operation="clear" заполни slots',
+    ),
+    (
+        "подтверждённый признак должен ссылаться на факты",
+        'подтверждённый признак должен ссылаться на факты: при origin="source_fact" заполни fact_ids и укажи assumption_ru=null',
+    ),
+    (
+        "для допущения требуется пояснение без ссылок на факты",
+        'для допущения требуется пояснение без ссылок на факты: при origin="design_assumption" верни fact_ids=[] и непустой assumption_ru',
+    ),
 )
 
 
@@ -768,6 +784,17 @@ def _schema_hints(error: ValidationError) -> list[str]:
         elif err_type == "string_too_short":
             min_length = ctx.get("min_length", 1)
             hint = f"{prefix}строка не может быть пустой, минимум {min_length}"
+        elif err_type == "string_too_long":
+            max_length = ctx.get("max_length")
+            if max_length is not None:
+                hint = f"{prefix}строка слишком длинная, максимум {max_length} символов"
+        elif err_type in {"too_long", "list_too_long"}:
+            max_length = ctx.get("max_length")
+            if max_length is not None:
+                hint = f"{prefix}слишком много элементов, максимум {max_length}"
+        elif err_type == "string_pattern_mismatch":
+            if ctx.get("pattern") == r"\S":
+                hint = f"{prefix}строка не может быть пустой"
         elif err_type == "greater_than_equal":
             if path.endswith(".index") and (".segments[" in path or path.startswith("segments[")):
                 hint = (

@@ -10,7 +10,11 @@ from typing import Any
 from uuid import uuid4
 
 from linguary.application.analysis_pass_cache import encode_illustration_pass
-from linguary.application.context_builder import textual_blocks
+from linguary.application.context_builder import (
+    _analysis_visible_origins,
+    source_text_for_model,
+    textual_blocks,
+)
 from linguary.application.illustration_context import (
     IllustrationContext,
     _collect_book_glossary_terms_ru,
@@ -132,6 +136,13 @@ _MAX_APPLICABLE_FACTS = 32
 _MAX_FAST_PATH_PERMANENT_FACTS = 4
 _MAX_FAST_PATH_DESC_EN = 400
 _MAX_FAST_PATH_DESC_RU = 600
+_DEFAULT_PROMPT_CONTEXT_BLOCK_CHARS = 700
+_PROMPT_CONTEXT_TIERS: tuple[tuple[int, bool], ...] = (
+    (_DEFAULT_PROMPT_CONTEXT_BLOCK_CHARS, True),
+    (350, True),
+    (350, False),
+    (180, False),
+)
 _DEFAULT_ZERO_UNRESOLVED_RU = (
     "Не удалось однозначно определить образы ключевых участников для выбранных моментов главы."
 )
@@ -192,6 +203,51 @@ def _select_english_name_at_position(
         ]
         return choose_canonical_name(eligible_en) or None
     return _select_english_name(entity)
+
+
+def _trim_tail(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 3:
+        return text[-max_chars:]
+    return "..." + text[-(max_chars - 3) :].lstrip()
+
+
+def _extract_local_context_blocks(
+    section_blocks: Sequence[Any],
+    block_order_by_id: Mapping[str, int],
+    card: SelectedMomentCard,
+    *,
+    max_chars_per_block: int = _DEFAULT_PROMPT_CONTEXT_BLOCK_CHARS,
+    include_previous: bool = True,
+) -> tuple[str, ...]:
+    """Build spoiler-free chronological `local_context_blocks` (preceding block + action block up to action end)."""
+    indexed_anchors = [
+        (block_order_by_id[a.block_id], a)
+        for a in card.anchors
+        if a.block_id in block_order_by_id
+    ]
+    if not indexed_anchors:
+        return ()
+    action_idx, action_anchor = max(indexed_anchors, key=lambda item: (item[0], item[1].end))
+    scene_start_idx = (
+        block_order_by_id.get(card.scene_start_block_id, action_idx)
+        if card.scene_start_block_id
+        else 0
+    )
+    out: list[str] = []
+    if include_previous and action_idx > scene_start_idx:
+        prev_raw = " ".join(source_text_for_model(section_blocks[action_idx - 1]).split()).strip()
+        if prev_raw:
+            out.append(_trim_tail(prev_raw, max_chars_per_block))
+    visible, origins = _analysis_visible_origins(section_blocks[action_idx])
+    visible_prefix = "".join(
+        ch for ch, orig in zip(visible, origins, strict=True) if orig < action_anchor.end
+    )
+    action_raw = " ".join(visible_prefix.split()).strip()
+    if action_raw:
+        out.append(_trim_tail(action_raw, max_chars_per_block))
+    return tuple(out)
 
 
 def _resolve_scene_context(
@@ -792,6 +848,7 @@ def _build_prompt_scope_spec(
     scene_location_ru: str | None = None,
     scene_summary: str | None = None,
     anchor_quotes: Sequence[str] | None = None,
+    local_context_blocks: Sequence[str] | None = None,
     glossary_terms_ru: Mapping[str, str] | None = None,
     revision: IllustrationSettingsRevision,
     route_id: str,
@@ -837,6 +894,14 @@ def _build_prompt_scope_spec(
     cleaned_quotes = raw_quotes if anchored else [q.strip()[:240] for q in raw_quotes if q.strip()][:3]
     if cleaned_quotes:
         request_input["anchor_quotes"] = cleaned_quotes
+    if local_context_blocks:
+        cleaned_ctx = [
+            cleaned
+            for item in local_context_blocks
+            if isinstance(item, str) and (cleaned := item.strip())
+        ]
+        if cleaned_ctx:
+            request_input["local_context_blocks"] = cleaned_ctx
     if glossary_terms_ru:
         cleaned_gloss = {
             str(k): str(v)
@@ -2218,7 +2283,8 @@ class IllustrationChapter:
             for occurrence in entity.get("occurrences", ()):
                 by_occurrence.setdefault(occurrence["occurrence_key"], []).append(entity)
 
-        block_order_by_id = {b.id: idx for idx, b in enumerate(textual_blocks(section))}
+        section_blocks = textual_blocks(section)
+        block_order_by_id = {b.id: idx for idx, b in enumerate(section_blocks)}
         min_block_gap = 2 if len(entry.block_digests) >= 12 else 0
         prompt_by_key = {
             s.scope_key: s
@@ -2263,22 +2329,48 @@ class IllustrationChapter:
                 return None, existing_p.reason_code or IllustrationReasonCode.MODEL_OUTPUT_INVALID.value
             if existing_p is None:
                 scene_loc_ru, scene_summary = _resolve_scene_context(entry, section_id, card.scene_id)
-                draft = _build_prompt_scope_spec(
-                    section_id=section_id, section_order=entry.order, section_title=entry.title,
-                    scope_key=pkey, moment_card=card, characters=char_apps, locations=(),
-                    allowed_fact_ids=list(dict.fromkeys(fid for app in char_apps for fid in app.fact_ids)),
-                    allowed_design_keys=(),
-                    scene_location_ru=scene_loc_ru,
-                    scene_summary=scene_summary,
-                    anchor_quotes=[a.quote for a in card.anchors if a.quote and a.quote.strip()][:3],
-                    revision=revision, route_id=route_id,
-                )
-                probe = IllustrationContext.build_for_kind(
-                    kind=LLMResponseKind.ILLUSTRATION_PROMPT, stage=IllustrationScopeStage.PROMPT,
-                    input_payload=draft.summary["request_input"], book_id=snapshot.book_id,
-                    conditions_id=snapshot.conditions_id, policy=policy,
-                )
-                if sizer.measure(probe).size_bytes > policy.initial_target_bytes:
+                anchor_quotes = [a.quote for a in card.anchors if a.quote and a.quote.strip()][:3]
+
+                def _build_and_measure(ctx_blocks: Sequence[str]) -> tuple[IllustrationScopeSpec, int]:
+                    spec = _build_prompt_scope_spec(
+                        section_id=section_id, section_order=entry.order, section_title=entry.title,
+                        scope_key=pkey, moment_card=card, characters=char_apps, locations=(),
+                        allowed_fact_ids=list(dict.fromkeys(fid for app in char_apps for fid in app.fact_ids)),
+                        allowed_design_keys=(),
+                        scene_location_ru=scene_loc_ru,
+                        scene_summary=scene_summary,
+                        anchor_quotes=anchor_quotes,
+                        local_context_blocks=ctx_blocks,
+                        revision=revision, route_id=route_id,
+                    )
+                    probe = IllustrationContext.build_for_kind(
+                        kind=LLMResponseKind.ILLUSTRATION_PROMPT, stage=IllustrationScopeStage.PROMPT,
+                        input_payload=spec.summary["request_input"], book_id=snapshot.book_id,
+                        conditions_id=snapshot.conditions_id, policy=policy,
+                    )
+                    return spec, sizer.measure(probe).size_bytes
+
+                ctx_candidates: list[tuple[str, ...]] = []
+                for max_chars, include_prev in _PROMPT_CONTEXT_TIERS:
+                    candidate_ctx = _extract_local_context_blocks(
+                        section_blocks,
+                        block_order_by_id,
+                        card,
+                        max_chars_per_block=max_chars,
+                        include_previous=include_prev,
+                    )
+                    if candidate_ctx and candidate_ctx not in ctx_candidates:
+                        ctx_candidates.append(candidate_ctx)
+                ctx_candidates.append(())
+
+                draft: IllustrationScopeSpec | None = None
+                draft_size = 0
+                for candidate_ctx in ctx_candidates:
+                    draft, draft_size = _build_and_measure(candidate_ctx)
+                    if draft_size <= policy.initial_target_bytes:
+                        break
+                assert draft is not None
+                if draft_size > policy.initial_target_bytes:
                     prompt_by_key[pkey] = tx.illustrations.upsert_scopes(
                         generation.id, [replace(draft, state=IllustrationScopeState.FAILED, reason_code=IllustrationReasonCode.ATOMIC_INPUT_TOO_LARGE.value)]
                     )[0]
