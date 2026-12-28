@@ -2558,6 +2558,32 @@ def test_exported_epub_passes_epubcheck_usage_zero_messages(tmp_path) -> None:
             _block("sec-ch1", "c1-p", "The colonel waited in the queue.", BlockType.PARAGRAPH, 1),
         ),
     )
+    ch2_long_src = (
+        "The evening wind moved steadily across the quiet courtyard while the lanterns flickered "
+        "along the stone arcade and the watchman checked every bolted gate before dusk settled over "
+        "the old hillside town. "
+        "Meanwhile the traveller opened a weathered leather notebook beside the warm hearth and "
+        "carefully copied the final directions so that no turning along the narrow coastal road "
+        "would be missed at dawn."
+    )
+    ch2_long_tr = (
+        "Вечерний ветер ровно дул через тихий двор, пока фонари мерцали вдоль каменной галереи, "
+        "а сторож проверял каждые запертые ворота, прежде чем сумерки опустились на старый город "
+        "на склоне холма. "
+        "Тем временем путник раскрыл потёртую кожаную записную книжку у тёплого очага и аккуратно "
+        "переписал последние указания, чтобы на рассвете не пропустить ни одного поворота на узкой "
+        "прибрежной дороге."
+    )
+    ch2_verse_blocks = tuple(
+        _block(
+            "sec-ch2",
+            f"c2-v{idx}",
+            f"Stanza line number {idx}, ending softly." if idx % 4 == 0 else f"Stanza line number {idx},",
+            BlockType.POEM,
+            idx + 1,
+        )
+        for idx in range(1, 11)
+    )
     ch2 = DocumentSection(
         id="sec-ch2",
         document_id="book-ec",
@@ -2566,7 +2592,8 @@ def test_exported_epub_passes_epubcheck_usage_zero_messages(tmp_path) -> None:
         source_resource_path="ch2.xhtml",
         blocks=(
             _block("sec-ch2", "c2-h", "Chapter Two", BlockType.HEADING, 0),
-            _block("sec-ch2", "c2-p", "The story continued.", BlockType.PARAGRAPH, 1),
+            _block("sec-ch2", "c2-p", ch2_long_src, BlockType.PARAGRAPH, 1),
+            *ch2_verse_blocks,
         ),
     )
     doc = CanonicalDocument(
@@ -2608,7 +2635,20 @@ def test_exported_epub_passes_epubcheck_usage_zero_messages(tmp_path) -> None:
             treatment=BlockTreatment.TRANSLATE,
             translated_text="Полковник ждал в очереди.",
             pronunciation_assistances=(pa,),
-        )
+        ),
+        "c2-p": BlockProcessingResult(
+            block_id="c2-p",
+            treatment=BlockTreatment.TRANSLATE,
+            translated_text=ch2_long_tr,
+        ),
+        **{
+            vb.id: BlockProcessingResult(
+                block_id=vb.id,
+                treatment=BlockTreatment.TRANSLATE,
+                translated_text=f"Строка стиха {idx}.",
+            )
+            for idx, vb in enumerate(ch2_verse_blocks, 1)
+        },
     }
     materials = {
         ch1.id: LearningMaterial.for_chapter(
@@ -2635,6 +2675,41 @@ def test_exported_epub_passes_epubcheck_usage_zero_messages(tmp_path) -> None:
             layout=layout,
         )
     )
+
+    import zipfile
+    from lxml import etree
+
+    xhtml_ns = "http://www.w3.org/1999/xhtml"
+    with zipfile.ZipFile(out) as archive:
+        ch2_name = next(name for name in archive.namelist() if name.endswith("ch2.xhtml"))
+        ch2_root = etree.fromstring(archive.read(ch2_name))
+        ch2_units = [
+            node
+            for node in ch2_root.iter(f"{{{xhtml_ns}}}div")
+            if "lg-unit" in (node.get("class") or "").split()
+        ]
+        c2_p_units = [node for node in ch2_units if node.get("data-block-id") == "c2-p"]
+        assert len(c2_p_units) >= 2
+        assert any("lg-cont" in (node.get("class") or "").split() for node in c2_p_units[1:])
+        verse_units = [
+            node for node in ch2_units if "lg-poem" in (node.get("class") or "").split()
+        ]
+        assert len(verse_units) >= 2
+        expected_verse_ids = [vb.id for vb in ch2_verse_blocks]
+        chunk_id_lists = [(node.get("data-block-ids") or "").split() for node in verse_units]
+        assert all(ids and ids != expected_verse_ids for ids in chunk_id_lists)
+        assert [bid for ids in chunk_id_lists for bid in ids] == expected_verse_ids
+        assert all(node.get("data-block-id") is None for node in verse_units)
+
+        legend_names = [name for name in archive.namelist() if "legend" in name and name.endswith(".xhtml")]
+        assert legend_names
+        for legend_name in legend_names:
+            legend_root = etree.fromstring(archive.read(legend_name))
+            for node in legend_root.iter(f"{{{xhtml_ns}}}div"):
+                if "lg-unit" in (node.get("class") or "").split():
+                    assert node.get("data-block-id") is None
+                    assert node.get("data-block-ids") is None
+
     report_path = tmp_path / "epubcheck.json"
     proc = subprocess.run(
         [epubcheck, "--usage", "--json", str(report_path), str(out)],

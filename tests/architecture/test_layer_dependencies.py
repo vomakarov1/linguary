@@ -1,6 +1,6 @@
 """Architectural tests: dependency direction between `linguary` layers.
 
-Layers depend inward only: `domain` ← `application` ← `adapters` / `web` / `cli`.
+Layers depend inward only: `domain` ← `application` ← `adapters` / `web` / `cli` / `comparison`.
 `domain` and `application` additionally do not depend on third-party libraries, nor on
 standard library modules providing access to filesystem, network, processes, or database,
 and do not read files directly.
@@ -8,11 +8,14 @@ and do not read files directly.
 
 from __future__ import annotations
 
+import ast
+
 import pytest
 from import_rules import (
     ADAPTERS_RULE,
     APPLICATION_RULE,
     CLI_RULE,
+    COMPARISON_RULE,
     COMPOSITION_RULE,
     DOMAIN_RULE,
     PACKAGE_ROOT,
@@ -22,16 +25,17 @@ from import_rules import (
     check_layer,
     check_module,
     format_violations,
+    iter_modules,
     iter_public_modules,
 )
 
-LAYER_PACKAGES = ("domain", "application", "adapters", "web", "cli")
+LAYER_PACKAGES = ("domain", "application", "adapters", "composition", "web", "cli", "comparison")
 
 INNER_RULES = (DOMAIN_RULE, APPLICATION_RULE)
 
 #: Outer layers: third-party libraries are permitted, but dependencies on peer
 #: layers or inward dependencies from more inner layers are forbidden.
-OUTER_RULES = (ADAPTERS_RULE, COMPOSITION_RULE, WEB_RULE, CLI_RULE)
+OUTER_RULES = (ADAPTERS_RULE, COMPOSITION_RULE, WEB_RULE, CLI_RULE, COMPARISON_RULE)
 
 
 def source_module(source: str) -> SourceModule:
@@ -147,6 +151,30 @@ def test_rules_detect_violation(source: str) -> None:
             "from linguary.cli.app import main\n",
             id="composition-imports-cli",
         ),
+        pytest.param(
+            COMPOSITION_RULE,
+            "linguary.composition",
+            "from linguary.comparison.runner import run_comparison\n",
+            id="composition-imports-comparison",
+        ),
+        pytest.param(
+            COMPARISON_RULE,
+            "linguary.comparison",
+            "from linguary.adapters.config import AppSettings\n",
+            id="comparison-imports-adapters",
+        ),
+        pytest.param(
+            COMPARISON_RULE,
+            "linguary.comparison",
+            "from linguary.web.app import create_app\n",
+            id="comparison-imports-web",
+        ),
+        pytest.param(
+            COMPARISON_RULE,
+            "linguary.comparison",
+            "from linguary.cli.app import main\n",
+            id="comparison-imports-cli",
+        ),
     ],
 )
 def test_outer_rules_detect_dependency_on_a_sibling_layer(
@@ -158,6 +186,28 @@ def test_outer_rules_detect_dependency_on_a_sibling_layer(
     violations = check_module(module, rule)
 
     assert violations, f"violation was not detected in the source:\n{source}"
+
+
+def test_comparison_layer_uses_public_composition_facade_only() -> None:
+    """`comparison` modules are non-empty and never import private names from `composition`."""
+    modules = iter_public_modules(COMPARISON_RULE.directory)
+    assert modules, "layer comparison is empty, there are no imports to check"
+    private_imports: list[str] = []
+    for path in iter_modules(COMPARISON_RULE.directory):
+        source = SourceModule.from_path(path)
+        for node in ast.walk(ast.parse(source.source)):
+            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
+                "linguary.composition"
+            ):
+                for alias in node.names:
+                    if alias.name.startswith("_"):
+                        private_imports.append(
+                            f"{source.module}:{node.lineno}: {node.module}.{alias.name}"
+                        )
+    assert not private_imports, (
+        "comparison must consume composition through public facade APIs:\n"
+        + "\n".join(f"  {item}" for item in private_imports)
+    )
 
 
 @pytest.mark.parametrize(

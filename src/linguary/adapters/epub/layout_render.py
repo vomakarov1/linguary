@@ -398,7 +398,14 @@ def render_verse_stanza(
         if all(block.attributes.get("align") == "center" for block, _unit in chunk):
             classes.append("center")
 
-        reading = _sub(host, "div", {"class": " ".join(classes)})
+        reading_attrs: dict[str, str] = {"class": " ".join(classes)}
+        chunk_ids = list(dict.fromkeys(block.id for block, _unit in chunk))
+        if len(chunk_ids) == 1:
+            reading_attrs["data-block-id"] = chunk_ids[0]
+        elif chunk_ids:
+            reading_attrs["data-block-ids"] = " ".join(chunk_ids)
+
+        reading = _sub(host, "div", reading_attrs)
         for block, _unit in chunk:
             _place_anchors(reading, block, state)
 
@@ -526,7 +533,7 @@ def render_unit(
         classes.append("lg-unit-long")
     if block.attributes.get("align") == "center":
         classes.append("center")
-    reading = _sub(host, "div", {"class": " ".join(classes)})
+    reading = _sub(host, "div", {"class": " ".join(classes), "data-block-id": block.id})
     heading = block.type is BlockType.HEADING
     if not heading and not unit.continues:
         _place_anchors(reading, block, state)

@@ -13,7 +13,13 @@ from typing import Any
 
 import httpx
 
-from linguary.adapters.config import AppSettings, CheckSettings, LLMSettings, StorageSettings, WorkerPoolSettings
+from linguary.composition.comparison_facade import (
+    AppSettings,
+    CheckSettings,
+    LLMSettings,
+    StorageSettings,
+    WorkerPoolSettings,
+)
 from linguary.comparison.llm import ObservedLLMClient
 from linguary.comparison.protocol import ComparisonManifest, ProtocolApproval, ProtocolError, build_manifest, file_hash, load_protocol, settings_projection, stable_hash, validate_for_live
 from linguary.comparison.report import aggregate_blind_reviews, anonymize_epubs, build_report, evaluate_candidate, write_report

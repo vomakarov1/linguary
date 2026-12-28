@@ -13,10 +13,6 @@ from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
 
-from linguary.adapters.epub import EpubExportWriter
-from linguary.adapters.llm import FakeLLMClient, LoggingLLMClient, RateLimitedLLMClient
-from linguary.adapters.validation import Py3LangidDetector
-from linguary.adapters.runtime import TaskWorkerPool, WorkerSettings
 from linguary.application.book_conditions import effective_content_plan_profile
 from linguary.application.context_builder import ContextBuilder
 from linguary.application.retry_policy import RetryPolicy
@@ -29,8 +25,19 @@ from linguary.application.use_cases.register_book import RegisterBookCommand
 from linguary.comparison.llm import BudgetGuard, CallObservation, ComparisonStopped, ObservationLedger, ObservedLLMClient
 from linguary.comparison.protocol import ComparisonManifest, ComparisonProtocol, ValidatedProtocol, build_manifest, file_hash, settings_projection, stable_hash, validate_for_live
 from linguary.comparison.workspace import AnalysisArtifact, fork_processing, freeze_analysis, prepare_workspace
-from linguary.composition import drain_tasks
-from linguary.composition.container import _llm_snapshot, _validator
+from linguary.composition.comparison_facade import (
+    EpubExportWriter,
+    FakeLLMClient,
+    LoggingLLMClient,
+    ProvenanceClient,
+    Py3LangidDetector,
+    RateLimitedLLMClient,
+    TaskWorkerPool,
+    WorkerSettings,
+    build_llm_settings_snapshot,
+    build_translation_validator,
+    drain_tasks,
+)
 from linguary.domain import BookEvent, TaskIdentity, TaskType, apply_book_event
 
 
@@ -196,8 +203,6 @@ class _BookProvenanceClient:
         self.conditions_service = conditions_service
 
     async def generate(self, request):
-        from linguary.composition.book_runtime import ProvenanceClient
-
         conditions = self.conditions_service.require(request.book_id)
         return await ProvenanceClient(
             self.inner, self.conditions_service, conditions.id
@@ -450,7 +455,7 @@ async def _run_processing(protocol, client_factory, result, budget, simulated, s
             glossary_confidence_threshold=application.settings.checks.glossary_confidence_threshold,
             glossary_review_min_mentions=application.settings.checks.glossary_review_min_mentions,
             glossary_review_min_chapters=application.settings.checks.glossary_review_min_chapters,
-            llm_settings_snapshot=_llm_snapshot(application.settings),
+            llm_settings_snapshot=build_llm_settings_snapshot(application.settings),
         )
         processing_client = _BookProvenanceClient(_model(application, inner, ledger), application.book_conditions)
         sequences = {}
@@ -463,7 +468,7 @@ async def _run_processing(protocol, client_factory, result, budget, simulated, s
                     unit_of_work=selected_uow,
                     llm_client=processing_client,
                     retry_policy=RetryPolicy(max_attempts=application.settings.llm.max_attempts),
-                    validator=_validator(application.settings),
+                    validator=build_translation_validator(application.settings),
                     max_unit_source_chars=application.settings.llm.max_unit_source_chars,
                     max_unit_blocks=application.settings.llm.max_unit_blocks,
                     context_builder=_ObservedContext(

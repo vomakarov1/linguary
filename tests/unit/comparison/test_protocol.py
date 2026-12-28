@@ -223,3 +223,16 @@ def test_old_continuation_protocol_json_is_rejected(tmp_path):
     path.write_text(json.dumps(document))
     with pytest.raises(ProtocolError):
         load_protocol(path)
+
+
+def test_protocol_import_keeps_heavy_adapters_lazy():
+    import subprocess
+    import sys
+
+    script = (
+        "import sys, linguary.comparison.protocol\n"
+        "loaded = [name for name in ('sqlalchemy', 'ebooklib', 'linguary.composition.comparison_facade') if name in sys.modules]\n"
+        "assert not loaded, f'eagerly imported: {loaded}'\n"
+    )
+    proc = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stdout + proc.stderr

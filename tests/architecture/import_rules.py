@@ -188,6 +188,22 @@ CLI_RULE = LayerRule(
     allow_third_party=True,
 )
 
+#: Local comparison harness: consumes adapters and runtime wiring through `composition`
+#: and does not depend on `adapters`, Web UI, or CLI directly.
+COMPARISON_RULE = LayerRule(
+    layer="comparison",
+    package=f"{ROOT_PACKAGE}.comparison",
+    allowed_internal=frozenset(
+        {
+            f"{ROOT_PACKAGE}.domain",
+            f"{ROOT_PACKAGE}.application",
+            f"{ROOT_PACKAGE}.composition",
+            f"{ROOT_PACKAGE}.comparison",
+        }
+    ),
+    allow_third_party=True,
+)
+
 
 def iter_modules(directory: Path) -> list[Path]:
     """All `.py` files in the layer, sorted for deterministic output."""
