@@ -947,16 +947,15 @@ def collect_block_notes_and_standalone_candidates(
         if _note_only_dropped(note, evidences, dropped_difficulty_ids):
             continue
         visible_notes.append(note)
+    deduped_assistances = _deduplicate_fragment_assistances(
+        [a for a in result.fragment_assistances if a.resolved and a.difficulty_id not in dropped_difficulty_ids],
+        block.id, block.text, known,
+    )
     preferred_spans = _preferred_hint_spans(block, result)
     visible_hints = _suppress_hints_covered_by_notes(
-        block,
-        result,
-        visible_hints,
-        visible_notes,
-        evidences,
-        known,
-        dropped_difficulty_ids=dropped_difficulty_ids,
-        preferred_spans=preferred_spans,
+        block, result, visible_hints, visible_notes, evidences, known,
+        dropped_difficulty_ids=dropped_difficulty_ids, preferred_spans=preferred_spans,
+        visible_assistances=deduped_assistances,
     )
     hint_targets: list[_PronunciationTarget] = []
     for hint, strip_note in visible_hints:
@@ -994,17 +993,6 @@ def collect_block_notes_and_standalone_candidates(
                 spans=() if n_span is None else (n_span,),
             )
         )
-    active_assistances = [
-        assistance
-        for assistance in result.fragment_assistances
-        if assistance.resolved and assistance.difficulty_id not in dropped_difficulty_ids
-    ]
-    deduped_assistances = _deduplicate_fragment_assistances(
-        active_assistances,
-        block.id,
-        block.text,
-        known,
-    )
     for assistance in deduped_assistances:
         a_draft = _assistance_draft(
             assistance,
@@ -1872,6 +1860,7 @@ def _suppress_hints_covered_by_notes(
     *,
     dropped_difficulty_ids: frozenset[str] = frozenset(),
     preferred_spans: Sequence[tuple[int, int]] = (),
+    visible_assistances: Sequence[FragmentAssistance] = (),
 ) -> list[tuple[GlossaryHint, bool]]:
     """Suppress glossary hints already covered by an overlapping visible language note.
 
@@ -1885,7 +1874,7 @@ def _suppress_hints_covered_by_notes(
     `GLOSSARY_ONLY` segment (or whole block) keeps at least one visible
     hint/note/assistance inside its bounds.
     """
-    if not visible_hints or not visible_notes:
+    if not visible_hints or (not visible_notes and not visible_assistances):
         return visible_hints
 
     active_notes: list[tuple[tuple[int, int], int, int, frozenset[str], str]] = []
@@ -1903,7 +1892,12 @@ def _suppress_hints_covered_by_notes(
         word_count = len(expression_words(note.original_excerpt))
         active_notes.append((span, marker, word_count, note_ids, note.note))
 
-    if not active_notes:
+    active_assistances = [
+        (a_span, a.difficulty_id, a.text or "")
+        for a in visible_assistances
+        if _body(a.text or "") and (a_span := _assistance_block_span(a, block.id, len(block.text))) is not None
+    ]
+    if not active_notes and not active_assistances:
         return visible_hints
 
     hint_meta: list[tuple[tuple[int, int] | None, int | None, frozenset[str], bool]] = []
@@ -1941,6 +1935,12 @@ def _suppress_hints_covered_by_notes(
                 ):
                     covered = True
                     break
+            if not covered:
+                covered = any(
+                    max(hs, a_span[0]) < min(he, a_span[1])
+                    and (a_id in hint_ids or _note_covers_hint_translation(a_text, hint))
+                    for a_span, a_id, a_text in active_assistances
+                )
         hint_meta.append((h_span, h_marker, hint_ids, covered))
 
     if not any(covered for _, _, _, covered in hint_meta):
@@ -2085,12 +2085,72 @@ def _clause_matches_tautology(clause_words: Sequence[str], note_words: Sequence[
     )
 
 
+_NOTE_GLOSS_CONTEXT_RE = re.compile(r"^(?:здесь|тут)\s+", re.IGNORECASE)
+_NOTE_GLOSS_INTRO_RE = re.compile(r"^(?:слово|глагол|выражение|имя|название|термин|прозвище)\s+", re.IGNORECASE)
+_NOTE_GLOSS_LINK_RE = re.compile(r"^(?:[—–:-]\s*|(?:это\s+)?(?:означает|значит|переводится\s+как)\s+)", re.IGNORECASE)
+_RU_INFLECTION_SUFFIXES: tuple[str, ...] = (
+    "аться", "яться", "иться", "еться", "уться", "оться", "ыться",
+    "ешься", "ишься", "ается", "яется", "аются", "яются",
+    "аями", "ьями", "аете", "яете", "аешь", "яешь",
+    "ются", "ятся", "атся", "утся", "ется", "ится", "тесь", "ться",
+    "лась", "лось", "лись",
+    "ами", "ями", "ыми", "ими", "ого", "его", "ому", "ему",
+    "аях", "ьев", "ьям", "ьях", "ать", "ять", "ить", "еть", "уть", "оть", "ыть",
+    "ает", "яет", "ают", "яют", "аем", "яем", "ешь", "ишь", "ете", "ите",
+    "ах", "ях", "ых", "их", "ов", "ев", "ей", "ой", "ою", "ею",
+    "ый", "ий", "ая", "яя", "ое", "ее", "ые", "ие", "ую", "юю",
+    "ом", "ем", "ым", "им", "ам", "ям", "ья", "ье", "ью", "ьи",
+    "ют", "ят", "ся", "сь",
+    "а", "я", "о", "е", "у", "ю", "ы", "и", "ь", "й",
+)
+
+
+def ru_inflection_stem(word: str) -> str:
+    """Strip one standard Russian inflectional ending while preserving a >=3-char stem."""
+    norm = word.casefold().replace("ё", "е")
+    for suffix in _RU_INFLECTION_SUFFIXES:
+        if norm.endswith(suffix) and len(norm) - len(suffix) >= 3:
+            return norm[: -len(suffix)]
+    return norm
+
+
+_RU_PAST_L_ENDINGS: tuple[str, ...] = ("ал", "ял", "ел", "ил", "ул", "ол", "ыл")
+
+
+def ru_words_same_lexeme(left: str, right: str) -> bool:
+    """Whether two Russian words share an inflectional stem (including fleeting о/е and past -л)."""
+    a = left.casefold().replace("ё", "е")
+    b = right.casefold().replace("ё", "е")
+    if a == b:
+        return True
+    sa, sb = ru_inflection_stem(a), ru_inflection_stem(b)
+    if sa == sb:
+        return True
+    fa, fb = sa.replace("ь", ""), sb.replace("ь", "")
+    if fa == fb and len(fa) >= 3:
+        return True
+    longer, shorter = (fa, fb) if len(fa) >= len(fb) else (fb, fa)
+    if (
+        len(shorter) >= 4
+        and len(longer) == len(shorter) + 2
+        and longer.startswith(shorter)
+        and longer[-2:] in _RU_PAST_L_ENDINGS
+    ):
+        return True
+    return (
+        len(longer) == len(shorter) + 1
+        and len(shorter) >= 3
+        and longer[-2] in "ое"
+        and (longer[:-2] + longer[-1]) == shorter
+    )
+
+
 def _is_tautological_gloss(translation: str, note: str) -> bool:
     """Whether a short 1-4 word note only restates `translation` (or one synonym) plus empty filler."""
     norm_tr = translation.casefold().replace("ё", "е")
     tr_words = _TAUTOLOGY_WORD_RE.findall(norm_tr)
     note_words = _TAUTOLOGY_WORD_RE.findall(note.casefold().replace("ё", "е"))
-    if not tr_words or not (1 <= len(note_words) <= 4):
+    if not tr_words or not (1 <= len(note_words) <= max(4, len(tr_words) + 2)):
         return False
     if _clause_matches_tautology(tr_words, note_words):
         return True
@@ -2102,6 +2162,55 @@ def _is_tautological_gloss(translation: str, note: str) -> bool:
     return len(clauses) > 1 and any(
         _clause_matches_tautology(clause, note_words) for clause in clauses
     )
+
+
+def extract_translation_gloss_text(note_text: str, excerpt: str) -> str:
+    """Strip context/introducer/headword/link wrappers from a short gloss note."""
+    pieces = _body(note_text)
+    if not pieces:
+        return ""
+    text = _NOTE_GLOSS_CONTEXT_RE.sub("", " ".join(pieces).strip()).strip()
+    text = _NOTE_GLOSS_INTRO_RE.sub("", text).strip()
+    unquoted = text.lstrip("«\"'“‘")
+    norm_unquoted = unquoted.translate(_APOSTROPHE_CHARS)
+    for head in _headwords(excerpt):
+        m = re.match(
+            rf"{re.escape(head.translate(_APOSTROPHE_CHARS))}[»\"'”’]?\s*",
+            norm_unquoted,
+            re.IGNORECASE,
+        )
+        if m is not None and (rest := _NOTE_GLOSS_LINK_RE.sub("", unquoted[m.end() :].lstrip()).strip()):
+            text = rest
+            break
+    return text.strip(" .!?;:«»\"'“”‘’()")
+
+
+def is_pure_translation_gloss_hint(
+    hint: GlossaryHint, block_id: str, evidences: Sequence[HelpEvidence],
+    known: Mapping[str, Difficulty], dropped_difficulty_ids: frozenset[str],
+) -> bool:
+    """True when `hint` carries only a translation without linguistic/cultural explanation."""
+    ids = tuple(i for i in _ids_for(evidences, _hint_evidence_keys(hint, block_id)) if i not in dropped_difficulty_ids)
+    if any(i in known and known[i].kind != "vocabulary" for i in ids):
+        return False
+    cleaned = _cleaned_hint_note(hint.note)
+    if not cleaned:
+        return True
+    base_tr = _strip_leading_headword(hint.translation, hint.original)
+    if note_matches_translation_gloss(cleaned, hint.original, base_tr):
+        return True
+    candidate = _NOTE_GLOSS_CONTEXT_RE.sub("", cleaned).strip()
+    candidate = _strip_leading_headword(candidate, hint.original)
+    stripped = _strip_leading_translation(candidate, base_tr)
+    return not stripped or _is_tautological_gloss(base_tr, stripped)
+
+
+def note_matches_translation_gloss(note_text: str, excerpt: str, translation: str) -> bool:
+    """True when `note_text` only restates `translation` for `excerpt` without extra explanation."""
+    if not translation.strip():
+        return False
+    text = extract_translation_gloss_text(note_text, excerpt)
+    return bool(text) and _is_tautological_gloss(translation, text)
 
 
 def _hint_draft_with_span(

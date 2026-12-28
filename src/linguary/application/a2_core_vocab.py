@@ -710,6 +710,8 @@ monday tuesday wednesday thursday friday saturday sunday
 january february march april may june july august september october november december
 morning afternoon evening night today tonight tomorrow yesterday
 day week month year hour minute time summer winter spring autumn
+weekend nobody someone somebody something everyone everybody everything anyone anybody anything
+somewhere anywhere everywhere nowhere another other
 """)
 
 _A1_VERBS: frozenset[str] = _words("""
@@ -733,6 +735,7 @@ take talk teach telephone tell text thank think touch travel try turn
 understand use
 visit
 wait wake walk want wash watch wear win wish work worry write
+bake count hurt invite join kick lock pull shout throw
 """)
 
 _A1_NOUNS: frozenset[str] = _words("""
@@ -762,6 +765,9 @@ table tea teacher thing ticket time tooth town train tree
 uncle
 vacation view village voice
 wall water weather wife window wine woman word worker world
+aunt boot bottle bowl bridge candy class clock cookie cousin driver east farmer gift glove gold
+grandma grandpa granny homework king lesson midnight mom mommy noon north notebook nurse
+plane pocket policeman prince princess queen scarf ship skirt south stone supper west wood
 """)
 
 _A1_ADJECTIVES_AND_ADVERBS: frozenset[str] = _words("""
@@ -791,6 +797,8 @@ again ago ahead almost already also always angrily away
 carefully down easily enough even ever far happily here just later loudly much
 nearly now often only perhaps probably quickly quietly quite really
 slowly sometimes soon still suddenly then there together too usually very well yet
+alive asleep awake correct false horrible huge polite rude sleepy stupid unhappy
+usual wonderful worried downstairs inside maybe outside upstairs
 """)
 
 _A1_INTERNATIONALISMS: frozenset[str] = _words("""
@@ -912,6 +920,8 @@ _A1_IRREGULAR_TO_BASE: dict[str, str] = {
     "took": "take",
     "taken": "take",
     "taught": "teach",
+    "threw": "throw",
+    "thrown": "throw",
     "told": "tell",
     "thought": "think",
     "understood": "understand",
@@ -966,6 +976,7 @@ again ago almost already also always angrily away
 carefully down easily enough even ever far happily here just later loudly much
 nearly now often only perhaps probably quickly quietly quite really
 slowly sometimes soon still suddenly then there together too usually very well yet
+downstairs inside maybe outside upstairs
 """)
 _A1_COMPOUND_MODIFIER_ROOTS: frozenset[str] = (
     (_A1_NOUNS | _A1_INTERNATIONALISMS | _A1_ADJECTIVES_AND_ADVERBS)
@@ -973,6 +984,7 @@ _A1_COMPOUND_MODIFIER_ROOTS: frozenset[str] = (
     - _A1_VERBS
     - _A1_FUNCTION_AND_TIME
     - _A1_COMPOUND_ADVERBS
+    - frozenset({"boot"})
 )
 
 
