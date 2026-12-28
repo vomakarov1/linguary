@@ -37,7 +37,7 @@ IPA_GROUP_LABELS: tuple[tuple[str, str], ...] = (
 )
 
 IPA_REFERENCE: tuple[IpaSymbol, ...] = (
-    IpaSymbol("tʃ", "chair /tʃeə/", "более твёрдое, чем русское «ч»", "consonants"),
+    IpaSymbol("tʃ", "chin /tʃɪn/", "более твёрдое, чем русское «ч»", "consonants"),
     IpaSymbol("dʒ", "jump /dʒʌmp/", "звонкое «дж»", "consonants"),
     IpaSymbol("eɪ", "day /deɪ/", "«эй»", "diphthongs"),
     IpaSymbol("aɪ", "my /maɪ/", "«ай»", "diphthongs"),
@@ -58,14 +58,14 @@ IPA_REFERENCE: tuple[IpaSymbol, ...] = (
         "долгое напряжённое «э» (похоже на «ё» без «й», губы не округлять)",
         "long_vowels",
     ),
-    IpaSymbol("ˈ", "about /əˈbaʊt/", "ударение на следующем слоге", "stress"),
+    IpaSymbol("ˈ", "begin /bɪˈɡɪn/", "ударение на следующем слоге", "stress"),
     IpaSymbol("ˌ", "afternoon /ˌɑːftəˈnuːn/", "побочное ударение на следующем слоге", "stress"),
     IpaSymbol("ː", "see /siː/", "звук долгий", "stress"),
     IpaSymbol("ɪ", "sit /sɪt/", "краткий, между «и» и «ы»", "short_vowels"),
     IpaSymbol(
         "i",
         "happy /ˈhæpi/",
-        "чистое «и» (в UK безударное в конце слова или перед гласным; в US также долгое)",
+        "чистое «и» (в UK безударное, обычно в конце слова; в US также долгое)",
         "short_vowels",
     ),
     IpaSymbol("e", "bed /bed/", "краткое «э»", "short_vowels"),
@@ -76,7 +76,7 @@ IPA_REFERENCE: tuple[IpaSymbol, ...] = (
     IpaSymbol("ɑ", "father /ˈfɑðɝ/ (US)", "глубокое «а»", "short_vowels"),
     IpaSymbol("ɔ", "law /lɔ/ (US)", "открытое «о»", "short_vowels"),
     IpaSymbol("ʊ", "book /bʊk/", "краткое «у»", "short_vowels"),
-    IpaSymbol("ə", "about /əˈbaʊt/", "безударный неясный звук", "short_vowels"),
+    IpaSymbol("ə", "cinema /ˈsɪnəmə/", "безударный неясный звук", "short_vowels"),
     IpaSymbol("ɜ", "nurse /nɜs/", "как /ɜː/, но короткий", "short_vowels"),
     IpaSymbol("ɝ", "bird /bɝd/ (US)", "«ё» с призвуком «р» (US)", "short_vowels"),
     IpaSymbol("θ", "think /θɪŋk/", "глухой: кончик языка между зубами", "consonants"),
@@ -84,7 +84,7 @@ IPA_REFERENCE: tuple[IpaSymbol, ...] = (
     IpaSymbol("ʃ", "ship /ʃɪp/", "«ш»", "consonants"),
     IpaSymbol("ʒ", "vision /ˈvɪʒən/", "мягкое «ж»", "consonants"),
     IpaSymbol("ŋ", "sing /sɪŋ/", "«н» задней частью языка, без «г»", "consonants"),
-    IpaSymbol("ɡ", "go /ɡəʊ/", "твёрдое «г»", "consonants"),
+    IpaSymbol("ɡ", "big /bɪɡ/", "твёрдое «г»", "consonants"),
     IpaSymbol("j", "yes /jɛs/", "«й» (как в «йод», не «дж»)", "consonants"),
     IpaSymbol("w", "well /wɛl/", "губы трубочкой, краткое «у»", "consonants"),
 )
@@ -93,13 +93,13 @@ _GROUP_BY_SYMBOL: dict[str, str] = {item.symbol: item.group for item in IPA_REFE
 
 _UK_ONLY_DISPLAY: dict[str, tuple[str, str]] = {
     "əʊ": ("go /ɡəʊ/", "от неясного звука к «у»"),
-    "i": ("happy /ˈhæpi/", "чистое безударное «и» (в конце слова или перед гласным)"),
+    "i": ("happy /ˈhæpi/", "чистое безударное «и» (обычно в конце слова)"),
     "ɒ": ("hot /hɒt/", "краткое открытое «о»"),
 }
 
 _US_ONLY_DISPLAY: dict[str, tuple[str, str]] = {
     "oʊ": ("go /ɡoʊ/", "от «о» к «у»"),
-    "i": ("happy /ˈhæpi/", "чистое «и» (безударное в конце слова/перед гласным или долгое)"),
+    "i": ("happy /ˈhæpi/", "чистое «и» (безударное в конце слова или долгое)"),
     "ɑ": ("father /ˈfɑðɝ/", "глубокое «а»"),
     "ɔ": ("law /lɔ/", "открытое «о»"),
     "ɝ": ("bird /bɝd/", "«ё» с призвуком «р»"),

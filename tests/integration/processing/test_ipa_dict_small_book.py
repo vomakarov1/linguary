@@ -129,25 +129,26 @@ async def _assert_small_book(tmp_path, monkeypatch, variant):
         assert verify_exported_epub(target) == ()
         parser = etree.XMLParser(resolve_entities=False, load_dtd=False, no_network=True)
         with zipfile.ZipFile(target) as archive:
+            names = archive.namelist()
+            assert not any('pronunciation-sources' in name for name in names)
             roots = [
                 etree.fromstring(archive.read(name), parser=parser)
-                for name in archive.namelist()
+                for name in names
                 if name.endswith('.xhtml') and not name.endswith('linguary/legend.xhtml')
             ]
-            provenance, = [json.loads(archive.read(name)) for name in archive.namelist() if name.endswith('pronunciation-sources.json')]
+            opf = etree.fromstring(archive.read('OEBPS/content.opf'), parser=parser)
         references = [node for root in roots for node in root.iter() if 'lg-ref' in (node.get('class') or '').split()]
         notes = [node for root in roots for node in root.iter() if 'lg-ipa' in (node.get('class') or '').split()]
         # Standalone IPA deduplicates repeated lemmas (`queue` shown once across the book) without inline markers.
         assert references == [] and len(notes) == len(expected)
+        assert sorted(node.text for node in notes) == sorted(expected_display.values())
         assert sum(node.get('{http://www.idpf.org/2007/ops}type') == 'backlink' for root in roots for node in root.iter()) == 0
-        assert provenance['schema_version'] == 2
-        assert {entry['form']: entry['ipa'] for entry in provenance['entries']} == expected
-        assert {entry['form']: entry['display_ipa'] for entry in provenance['entries']} == expected_display
-        sources = provenance['sources']
-        assert all(
-            sources[entry['source_idx']]['license_id'] == ('CC-BY-SA-4.0' if variant == 'uk' else 'MIT')
-            for entry in provenance['entries']
-        )
+        record_links = [
+            el
+            for el in opf.iter()
+            if el.tag.rpartition('}')[2] == 'link' and el.get('rel') == 'record'
+        ]
+        assert record_links == []
         for request in fake.requests:
             outgoing = request.instructions + request.input_text
             assert SOURCE_VERSION not in outgoing and 'raw.githubusercontent.com' not in outgoing
@@ -360,7 +361,7 @@ async def test_glossary_approved_pronunciation_end_to_end_epub_and_epubcheck(tmp
         key_symbols = {item.symbol for item in layout.ipa_key}
         assert {'ˈ', 'ɡ', 'ə', 'ɒ', 'æ', 'ɪ', 'ɔː', 'ʌ', 'ː'} <= key_symbols
 
-        # Export EPUB and inspect ipa-key.xhtml, pronunciation-sources.json, pronunciation-sources.xhtml.
+        # Export EPUB and inspect ipa-key.xhtml (no pronunciation-sources artifacts or record links).
         target = tmp_path / 'glossary-approved-uk.epub'
         export_doc = replace(
             document,
@@ -381,43 +382,25 @@ async def test_glossary_approved_pronunciation_end_to_end_epub_and_epubcheck(tmp
 
         parser = etree.XMLParser(resolve_entities=False, load_dtd=False, no_network=True)
         with zipfile.ZipFile(target) as archive:
+            names = archive.namelist()
+            assert not any('pronunciation-sources' in name for name in names)
             ipa_key_bytes = next(
-                archive.read(name) for name in archive.namelist() if name.endswith('ipa-key.xhtml')
+                archive.read(name) for name in names if name.endswith('ipa-key.xhtml')
             )
-            sources_xhtml_bytes = next(
-                archive.read(name)
-                for name in archive.namelist()
-                if name.endswith('pronunciation-sources.xhtml')
-            )
-            provenance = json.loads(
-                next(
-                    archive.read(name)
-                    for name in archive.namelist()
-                    if name.endswith('pronunciation-sources.json')
-                )
-            )
+            opf = etree.fromstring(archive.read('OEBPS/content.opf'), parser=parser)
 
-        ipa_key_text = ''.join(etree.fromstring(ipa_key_bytes, parser=parser).itertext())
+        ipa_key_root = etree.fromstring(ipa_key_bytes, parser=parser)
+        ipa_key_text = ''.join(ipa_key_root.itertext())
         for sym in ('ˈ', 'ɡ', 'ə', 'ɒ', 'æ', 'ɪ', 'ɔː', 'ʌ', 'ː'):
             assert sym in ipa_key_text
-
-        sources_text = ''.join(etree.fromstring(sources_xhtml_bytes, parser=parser).itertext())
-        assert 'Утверждённый глоссарий книги' in sources_text
-        assert 'book-glossary' in sources_text
-        assert 'GPL' not in sources_text
-        assert 'GNU GENERAL PUBLIC LICENSE' not in sources_text
-
-        assert provenance['schema_version'] == 2
-        assert provenance['sources'] == [
-            {
-                'source_id': 'book-glossary',
-                'source_version': 'book-glossary:v1',
-                'license_id': None,
-                'source_uri': None,
-            }
-        ]
-        assert {e['form']: e['display_ipa'] for e in provenance['entries']} == approved_ipas
-        assert all(e['source_idx'] == 0 for e in provenance['entries'])
+        assert 'Слова только с произношением' not in ipa_key_text
+        assert 'Источники транскрипций' not in ipa_key_text
+        assert [el for el in ipa_key_root.iter() if el.tag.rpartition('}')[2] == 'a'] == []
+        assert [
+            el
+            for el in opf.iter()
+            if el.tag.rpartition('}')[2] == 'link' and el.get('rel') == 'record'
+        ] == []
 
         # Run real epubcheck when installed in the environment (must be 0 fatals / 0 errors / 0 warnings).
         validator = EpubCheckValidator()

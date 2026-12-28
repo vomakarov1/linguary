@@ -4,7 +4,7 @@
     {% if data.legend %}
       <h3>Как устроена эта книга</h3>
       {% for line in data.legend %}
-        <p>{% if data.ipa_key and 'Ключ к знакам' in line %}{{ line.partition('Ключ к знакам')[0] }}<a href="#ipa-key">Ключ к знакам</a>{{ line.partition('Ключ к знакам')[2] }}{% else %}{{ line }}{% endif %}</p>
+        <p>{{ line }}</p>
       {% endfor %}
     {% endif %}
     {% if data.ipa_key %}

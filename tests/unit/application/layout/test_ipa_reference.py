@@ -91,3 +91,21 @@ def test_ipa_reference_drops_t_adds_i_and_uses_epsilon_examples() -> None:
 
     assert by_symbol["j"].example == "yes /jɛs/"
     assert by_symbol["w"].example == "well /wɛl/"
+
+
+def test_ipa_reference_non_diphthong_examples_introduce_no_foreign_diphthongs() -> None:
+    by_symbol = {item.symbol: item for item in IPA_REFERENCE}
+    assert by_symbol["tʃ"].example == "chin /tʃɪn/"
+    assert by_symbol["ˈ"].example == "begin /bɪˈɡɪn/"
+    assert by_symbol["ə"].example == "cinema /ˈsɪnəmə/"
+    assert by_symbol["ɡ"].example == "big /bɪɡ/"
+
+    diphthongs = {item.symbol for item in IPA_REFERENCE if item.group == "diphthongs"}
+    for item in IPA_REFERENCE:
+        if item.group == "diphthongs":
+            continue
+        used_in_example = {sym.symbol for sym in ipa_key((item.example,))}
+        assert not (used_in_example & diphthongs), (
+            f"Non-diphthong sign {item.symbol!r} example {item.example!r} introduces diphthongs "
+            f"{sorted(used_in_example & diphthongs)}"
+        )

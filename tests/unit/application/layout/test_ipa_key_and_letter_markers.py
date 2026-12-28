@@ -117,7 +117,7 @@ def test_ipa_symbol_display_cleans_uk_and_us_variant_noise() -> None:
     )
     assert ipa_symbol_display(by_symbol["i"], ipa_variants=frozenset({"UK"})) == (
         "happy /ˈhæpi/",
-        "чистое безударное «и» (в конце слова или перед гласным)",
+        "чистое безударное «и» (обычно в конце слова)",
     )
     assert ipa_symbol_display(by_symbol["ɒ"], ipa_variants=frozenset({"uk"})) == (
         "hot /hɒt/",
@@ -134,7 +134,7 @@ def test_ipa_symbol_display_cleans_uk_and_us_variant_noise() -> None:
     )
     assert ipa_symbol_display(by_symbol["i"], ipa_variants=frozenset({"us"})) == (
         "happy /ˈhæpi/",
-        "чистое «и» (безударное в конце слова/перед гласным или долгое)",
+        "чистое «и» (безударное в конце слова или долгое)",
     )
     assert ipa_symbol_display(by_symbol["ɑ"], ipa_variants=frozenset({"us"})) == (
         "father /ˈfɑðɝ/",

@@ -3010,10 +3010,21 @@ def test_result_groups_renders_grouped_ipa_key_without_us_noise_for_uk_book(
     by_symbol = {row["symbol"]: row for row in ipa_rows}
     assert by_symbol["əʊ"]["example"] == "go /ɡəʊ/"
     assert by_symbol["əʊ"]["description"] == "от неясного звука к «у»"
+    assert by_symbol["tʃ"]["example"] == "chin /tʃɪn/"
+    assert by_symbol["ˈ"]["example"] == "begin /bɪˈɡɪn/"
     assert "US" not in by_symbol["i"]["description"]
+    assert "перед гласным" not in by_symbol["i"]["description"]
     assert "(UK)" not in by_symbol["ɒ"]["example"]
 
     tree = _groups_tree(client, scenario)
+    # Legend key notice is plain text inside <p>, without an <a href="#ipa-key"> hyperlink.
+    legend_key_paragraphs = [
+        p for p in tree.xpath('.//section[@class="lg-sec"]/p') if "Ключ к знакам" in p.text_content()
+    ]
+    assert len(legend_key_paragraphs) == 1
+    assert legend_key_paragraphs[0].xpath('.//a') == []
+    assert tree.xpath('.//a[@href="#ipa-key"]') == []
+
     table, = tree.xpath('.//table[@class="lg-key"]')
     group_headers = [
         cell.text_content().strip()
@@ -3023,6 +3034,11 @@ def test_result_groups_renders_grouped_ipa_key_without_us_noise_for_uk_book(
     table_text = table.text_content()
     assert "US" not in table_text
     assert "(UK)" not in table_text
+    assert "chin /tʃɪn/" in table_text
+    assert "begin /bɪˈɡɪn/" in table_text
+    assert tree.xpath('.//a[@class="pronunciation-source-notices"]/@href') == [
+        f"{client.base_url}/pronunciation-sources"
+    ]
 
     # Fallback to `conditions["pronunciation_variant"]` when pronunciations are empty,
     # plus fallback group for custom 3-arg IpaSymbol.

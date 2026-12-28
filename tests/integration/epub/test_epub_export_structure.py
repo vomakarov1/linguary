@@ -297,18 +297,13 @@ def test_pronunciation_epub_generated_ids_preserve_author_anchors(tmp_path):
     assert len([node for node in first.iter() if node.get("id") == "linguary-pronunciation"]) == 1
 
 
-async def test_ipa_dict_epub_notice_links_are_internal_and_unique(tmp_path):
+async def test_ipa_dict_epub_does_not_generate_pronunciation_sources_page(tmp_path):
     from test_epub_export_content import ipa_dict_export, pronunciation_nodes
 
     run, _, _ = await ipa_dict_export(tmp_path, chapter_path='linguary/pronunciation-sources.xhtml')
-    pages = pronunciation_nodes(run.path, 'section', 'linguary-pronunciation-sources')
-    assert len(pages) == 1 and pages[0][0] != 'OEBPS/linguary/pronunciation-sources.xhtml'
-    assert verify_exported_epub(run.path, expected_spine=spine_hrefs(run.path)) == ()
-    section = pages[0][1]
-    assert section.get('id') == 'pronunciation-sources'
+    assert pronunciation_nodes(run.path, 'section', 'linguary-pronunciation-sources') == []
     assert pronunciation_nodes(run.path, 'a', 'linguary-pronunciation-sources-link') == []
-    for link in elements(section, 'a'):
-        assert not link.get('href', '').startswith(('http:', 'https:'))
+    assert verify_exported_epub(run.path, expected_spine=spine_hrefs(run.path)) == ()
 
 
 def test_scene_divider_elements_preserved_opaque_without_lost_warning(tmp_path: Path) -> None:

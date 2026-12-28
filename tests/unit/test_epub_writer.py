@@ -1870,8 +1870,8 @@ def test_multibook_front_matter_preserves_chapter_numbering_and_previous_recap()
     assert "Must not recap" not in ch2_text
 
 
-def test_verify_exported_epub_accepts_linear_no_pronunciation_sources(tmp_path) -> None:
-    """WP1: `pronunciation-sources.xhtml` gets `linear="no"` in OPF spine and passes `verify_exported_epub`."""
+def test_export_omits_pronunciation_sources_pages_and_record_links(tmp_path) -> None:
+    """Exported EPUB omits pronunciation-sources XHTML/JSON and `<link rel="record">` while keeping linear spine items."""
     import zipfile
     from lxml import etree
 
@@ -1950,6 +1950,7 @@ def test_verify_exported_epub_accepts_linear_no_pronunciation_sources(tmp_path) 
     )
     assert verify_exported_epub(target) == ()
     with zipfile.ZipFile(target) as zf:
+        names = set(zf.namelist())
         opf = etree.fromstring(zf.read("OEBPS/content.opf"))
         manifest_by_id = {
             item.get("id"): item.get("href")
@@ -1959,26 +1960,21 @@ def test_verify_exported_epub_accepts_linear_no_pronunciation_sources(tmp_path) 
             (manifest_by_id.get(ref.get("idref")), ref.get("linear"))
             for ref in opf.iter(f"{{{_OPF_NAMESPACE}}}itemref")
         ]
-    sources_entries = [
-        (href, linear)
-        for href, linear in itemrefs
-        if href and href.endswith("pronunciation-sources.xhtml")
-    ]
-    assert sources_entries == [("linguary/pronunciation-sources.xhtml", "no")]
-    assert all(
-        linear is None
-        for href, linear in itemrefs
-        if href and not href.endswith("pronunciation-sources.xhtml")
-    )
+        record_links = [
+            el
+            for el in opf.iter(f"{{{_OPF_NAMESPACE}}}link")
+            if el.get("rel") == "record"
+        ]
+    assert not any("pronunciation-sources" in name for name in names)
+    assert record_links == []
+    assert all(linear is None for _, linear in itemrefs)
 
 
-def test_pronunciation_sources_json_filters_to_layout_visible_ipa(tmp_path) -> None:
-    """WP1 (MINOR-2): pronunciation-sources.json keeps only IPA actually rendered in BookLayout."""
-    import json
+def test_standalone_ipa_layout_cap_exports_without_pronunciation_sources_json(tmp_path) -> None:
+    """Exported EPUB keeps only layout-capped standalone IPA without generating `pronunciation-sources.json`."""
     import zipfile
 
-    from linguary.adapters.epub.pronunciation_notices import pronunciation_notice_bundle
-    from linguary.adapters.epub.writer import EpubExportWriter
+    from linguary.adapters.epub.writer import EpubExportWriter, verify_exported_epub
     from linguary.adapters.pronunciation.source import (
         UK_SOURCE_ID,
         UK_SOURCE_URI,
@@ -2008,7 +2004,6 @@ def test_pronunciation_sources_json_filters_to_layout_visible_ipa(tmp_path) -> N
             source_uri=UK_SOURCE_URI,
         )
 
-    # 18 rare standalone words in one chapter (cap is MAX_STANDALONE_IPA_PER_CHAPTER = 15) plus 1 trivial A1 word ("water").
     rare_words = [
         ("colonel", "kˈɜːnəl"),
         ("draught", "dɹˈɑːft"),
@@ -2073,19 +2068,15 @@ def test_pronunciation_sources_json_filters_to_layout_visible_ipa(tmp_path) -> N
         LayoutInputs(document=doc, results=results, analyses=(), concepts=(), reader_level="a2")
     )
     target = tmp_path / "pruned-ipa.epub"
-    req_with_layout = EpubWriteRequest(
-        document=doc,
-        target_path=str(target),
-        block_results=results,
-        layout=layout,
+    EpubExportWriter().write(
+        EpubWriteRequest(
+            document=doc,
+            target_path=str(target),
+            block_results=results,
+            layout=layout,
+        )
     )
-    EpubExportWriter().write(req_with_layout)
-    with zipfile.ZipFile(target) as zf:
-        provenance = json.loads(zf.read("OEBPS/linguary/pronunciation-sources.json"))
-    exported_forms = {e["form"] for e in provenance["entries"]}
-    assert "water" not in exported_forms
-    assert len(exported_forms) == MAX_STANDALONE_IPA_PER_CHAPTER
-    assert exported_forms <= {w for w, _ in rare_words}
+    assert verify_exported_epub(target) == ()
     layout_visible_forms = {
         item.note.term
         for chapter in layout.chapters.values()
@@ -2094,18 +2085,11 @@ def test_pronunciation_sources_json_filters_to_layout_visible_ipa(tmp_path) -> N
         for item in unit.notes
         if item.note.is_standalone_ipa and item.note.term is not None
     }
-    assert exported_forms == layout_visible_forms
-
-    # Without layout (request.layout is None), fallback keeps all projected pronunciations.
-    req_no_layout = EpubWriteRequest(
-        document=doc,
-        target_path=str(target),
-        block_results=results,
-        layout=None,
-    )
-    bundle_no_layout = pronunciation_notice_bundle(req_no_layout)
-    assert bundle_no_layout is not None
-    assert len(bundle_no_layout.entries) == len(rare_words) + 1
+    assert "water" not in layout_visible_forms
+    assert len(layout_visible_forms) == MAX_STANDALONE_IPA_PER_CHAPTER
+    assert layout_visible_forms <= {w for w, _ in rare_words}
+    with zipfile.ZipFile(target) as zf:
+        assert not any("pronunciation-sources" in name for name in zf.namelist())
 
 
 def test_chapter_heading_order_with_vignettes_and_aside_previously(tmp_path) -> None:
@@ -2407,10 +2391,10 @@ def test_opf_record_link_languages_xml_lang_landmarks_and_semantic_sources(tmp_p
 
     with zipfile.ZipFile(out) as zf:
         names = set(zf.namelist())
-        assert "OEBPS/linguary/pronunciation-sources.json" in names
+        assert "OEBPS/linguary/pronunciation-sources.json" not in names
+        assert "OEBPS/linguary/pronunciation-sources.xhtml" not in names
         opf = etree.fromstring(zf.read("OEBPS/content.opf"))
         nav = etree.fromstring(zf.read("OEBPS/nav.xhtml"))
-        sources_doc = etree.fromstring(zf.read("OEBPS/linguary/pronunciation-sources.xhtml"))
         title_doc = etree.fromstring(zf.read("OEBPS/title.xhtml"))
         ded_doc = etree.fromstring(zf.read("OEBPS/dedication.xhtml"))
         copy_doc = etree.fromstring(zf.read("OEBPS/copyright.xhtml"))
@@ -2423,7 +2407,7 @@ def test_opf_record_link_languages_xml_lang_landmarks_and_semantic_sources(tmp_p
                 assert root.get("lang")
                 assert root.get(xml_lang) == root.get("lang")
 
-    # OPF: both dc:language elements, <link rel="record">, JSON excluded from <manifest>.
+    # OPF: both dc:language elements, no <link rel="record"> and no pronunciation-sources manifest item.
     langs = [el.text for el in opf.iter() if el.tag.rpartition("}")[2] == "language"]
     assert langs == ["en", "ru"]
     record_links = [
@@ -2431,22 +2415,12 @@ def test_opf_record_link_languages_xml_lang_landmarks_and_semantic_sources(tmp_p
         for el in opf.iter()
         if el.tag.rpartition("}")[2] == "link" and el.get("rel") == "record"
     ]
-    assert len(record_links) == 1
-    assert record_links[0].get("href") == "linguary/pronunciation-sources.json"
-    assert record_links[0].get("media-type") == "application/json"
+    assert record_links == []
     manifest_hrefs = {
         el.get("href") for el in opf.iter() if el.tag.rpartition("}")[2] == "item"
     }
     assert "linguary/pronunciation-sources.json" not in manifest_hrefs
-
-    # Semantic pronunciation-sources.xhtml: lang="ru", xml:lang="ru", 0 <pre>, relative json in <code>.
-    assert sources_doc.get("lang") == "ru"
-    assert sources_doc.get(xml_lang) == "ru"
-    assert [el for el in sources_doc.iter() if el.tag.rpartition("}")[2] == "pre"] == []
-    sources_sec = next(el for el in sources_doc.iter() if el.tag.rpartition("}")[2] == "section")
-    assert {"lg-sec", "linguary-pronunciation-sources"} <= set((sources_sec.get("class") or "").split())
-    codes = [el.text for el in sources_sec.iter() if el.tag.rpartition("}")[2] == "code"]
-    assert "pronunciation-sources.json" in codes
+    assert "linguary/pronunciation-sources.xhtml" not in manifest_hrefs
 
     # nav.xhtml: lang="ru" xml:lang="ru" on Russian TOC items; landmarks with cover/bodymatter/backmatter, no nav.xhtml#toc.
     navs = [el for el in nav.iter() if el.tag.rpartition("}")[2] == "nav"]
@@ -2457,7 +2431,7 @@ def test_opf_record_link_languages_xml_lang_landmarks_and_semantic_sources(tmp_p
         for li in toc_nav.iter()
         if li.tag.rpartition("}")[2] == "li" and li.get("lang") == "ru"
     ]
-    assert len(ru_lis) >= 3  # legend, ipa-key, who-is-who, pronunciation-sources
+    assert len(ru_lis) == 3  # legend, ipa-key, who-is-who
     assert all(li.get(xml_lang) == "ru" for li in ru_lis)
     landmark_links = [a for a in landmarks_nav.iter() if a.tag.rpartition("}")[2] == "a"]
     landmark_types = {a.get(epub_type): a.get("href") for a in landmark_links}

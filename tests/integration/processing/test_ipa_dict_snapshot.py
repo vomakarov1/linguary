@@ -24,7 +24,11 @@ from linguary.adapters.pronunciation.source import (
     known_english_words,
 )
 from linguary.application.layout.ipa_reference import IPA_REFERENCE
-from linguary.domain.pronunciation_normalize import ipa_sanity_issues
+from linguary.domain.pronunciation_normalize import (
+    _STRESSED_SCHWA_RE,
+    ipa_sanity_issues,
+    normalize_display_ipa,
+)
 
 SNAPSHOT_DIR = resources.files('linguary.adapters.pronunciation').joinpath('data', SNAPSHOT)
 _POSTVOCALIC_R_RE = re.compile(r'r(?![ˈˌ]?[ɪieɛæʌɒɑɔʊuəɜao])')
@@ -145,8 +149,15 @@ def test_uk_snapshot_phonological_invariants_zero_sanity_issues_and_non_rhotic()
     assert len(rows) > 100_000
     for form, (ipas, _flag) in rows.items():
         for ipa in ipas:
-            issues = ipa_sanity_issues(f'/{ipa}/', variant='uk')
-            assert issues == (), f'Sanity issues for {form} /{ipa}/: {issues}'
+            raw_issues = tuple(
+                issue
+                for issue in ipa_sanity_issues(f'/{ipa}/', variant='uk')
+                if issue != 'secondary_without_primary_stress'
+            )
+            assert raw_issues == (), f'Raw sanity issues for {form} /{ipa}/: {raw_issues}'
+            normalized = normalize_display_ipa(ipa, variant='uk', form=form)
+            norm_issues = ipa_sanity_issues(normalized, variant='uk')
+            assert norm_issues == (), f'Normalized sanity issues for {form} {normalized}: {norm_issues}'
             assert 'ɝ' not in ipa and 'ɚ' not in ipa and 'oʊ' not in ipa, (form, ipa)
             assert 'ʌɪ' not in ipa, f'Archaic PRICE diphthong ʌɪ in {form} /{ipa}/'
             assert _POSTVOCALIC_R_RE.search(ipa) is None, f'Rhotic UK IPA: {form} /{ipa}/'
@@ -158,6 +169,50 @@ def test_uk_snapshot_phonological_invariants_zero_sanity_issues_and_non_rhotic()
                 else:
                     assert ipa[idx] in _ASCII_CONSONANTS, f'Uncovered symbol {ipa[idx]!r} in {form} /{ipa}/'
                     idx += 1
+
+
+def test_all_uk_and_us_rows_normalized_zero_secondary_without_primary_and_zero_new_stressed_schwa():
+    """All 256,721 UK + US dictionary rows normalize with 0 secondary-without-primary and 0 new stressed schwas."""
+    total_rows = 0
+    secondary_without_primary: list[tuple[str, str, str]] = []
+    new_stressed_schwas: list[tuple[str, str, str]] = []
+    observed: dict[tuple[str, str], tuple[str, ...]] = {}
+    targets = {
+        ('uk', 'moustache'),
+        ('us', 'supplemented'),
+        ('us', 'unpaved'),
+        ('us', 'des'),
+    }
+
+    for filename, variant in (('en_UK.tsv.gz', 'uk'), ('en_US.txt.gz', 'us')):
+        lines = gzip.decompress(SNAPSHOT_DIR.joinpath(filename).read_bytes()).decode('utf-8').splitlines()
+        total_rows += len(lines)
+        for line in lines:
+            parts = line.split('\t')
+            form, ipa_field = parts[0], parts[1]
+            normalized_parts: list[str] = []
+            for raw_part in ipa_field.split(','):
+                stripped = raw_part.strip().strip('/')
+                if not stripped:
+                    continue
+                had_stressed_schwa = _STRESSED_SCHWA_RE.search(stripped.replace('ɐ', 'ə')) is not None
+                normalized = normalize_display_ipa(stripped, variant=variant, form=form)
+                normalized_parts.append(normalized)
+                issues = ipa_sanity_issues(normalized, variant=variant)
+                if 'secondary_without_primary_stress' in issues:
+                    secondary_without_primary.append((variant, form, normalized))
+                if not had_stressed_schwa and 'stressed_schwa' in issues:
+                    new_stressed_schwas.append((variant, form, normalized))
+            if (variant, form) in targets:
+                observed[(variant, form)] = tuple(normalized_parts)
+
+    assert total_rows == 256_721
+    assert secondary_without_primary == []
+    assert new_stressed_schwas == []
+    assert observed[('uk', 'moustache')] == ('/məˈstɑːʃ/',)
+    assert observed[('us', 'supplemented')] == ('/ˌsəpləˈmɛntɪd/',)
+    assert observed[('us', 'unpaved')] == ('/ˌəˈpeɪvd/',)
+    assert observed[('us', 'des')] == ('/dɛs/', '/dɪ/')
 
 
 def test_uk_snapshot_control_words_homographs_proper_nouns_and_known_words():

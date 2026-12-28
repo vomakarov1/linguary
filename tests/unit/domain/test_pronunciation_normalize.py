@@ -77,6 +77,15 @@ from linguary.domain.pronunciation_normalize import (
         ("/wˈɪspɐ/", "uk", "whisper", "/ˈwɪspə/"),
         ("/ˈkæsəɫ/", "us", "castle", "/ˈkæsəl/"),
         ("/jˈɔːnd/", "uk", "yawned", "/jɔːnd/"),
+        # Secondary stress `ˌ` without primary `ˈ` promotes to primary before monosyllable strip.
+        ("/məˌstɑːʃ/", "uk", "moustache", "/məˈstɑːʃ/"),
+        ("/ˌsəpləˌmɛntɪd/", "us", "supplemented", "/ˌsəpləˈmɛntɪd/"),
+        ("/ˌəˌpeɪvd/", "us", "unpaved", "/ˌəˈpeɪvd/"),
+        ("/ˌdɪ/", "us", "des", "/dɪ/"),
+        ("/ˌkrɪŋklˌkrɪtə/", "uk", "crinklecritter", "/ˈkrɪŋklˌkrɪtə/"),
+        # Fallback to first `ˌ` only when every `ˌ` precedes schwa.
+        ("/ˌəbə/", "uk", None, "/ˈəbə/"),
+        ("/ˌəˌə/", "uk", None, "/ˈəˌə/"),
     ],
 )
 def test_normalize_display_ipa(
@@ -319,6 +328,12 @@ def test_ipa_sanity_issues() -> None:
     assert "stress_inside_cluster" in ipa_sanity_issues("/dʒˈjɔː/", variant="uk")
     assert "uk_palatal_yod" in ipa_sanity_issues("/tʃjuːd/", variant="uk")
     assert "uk_palatal_yod" in ipa_sanity_issues("/ˈkæʃjuː/", variant="uk")
+    assert "secondary_without_primary_stress" in ipa_sanity_issues("/məˌstɑːʃ/", variant="uk")
+    assert "secondary_without_primary_stress" in ipa_sanity_issues("/ˌdɪ/", variant="us")
+    multi_sec = ipa_sanity_issues("/ˈkɜːnəl məˌstɑːʃ, ˌdɪ/", variant="uk")
+    assert multi_sec.count("secondary_without_primary_stress") == 1
+    assert ipa_sanity_issues("/ˌɑːftəˈnuːn/", variant="uk") == ()
+    assert ipa_sanity_issues("/ˌsəpləˈmɛntɪd/", variant="us") == ()
     assert ipa_sanity_issues("/tʃjuːd/", variant="us") == ()
     assert ipa_sanity_issues("", variant="uk") == ()
     # Valid RP forms (including /əʊ/ diphthong) must report zero issues.
@@ -471,6 +486,8 @@ def test_validate_learner_ipa_accepts_and_canonicalizes(
         ("/tʃjuːd/", "uk"),  # uk_palatal_yod
         ("/ˈbiːstlinəs/", "uk"),  # uk_nonfinal_tense_i
         ("/kˈɒfd/", "uk"),  # voiceless_voiced_cluster
+        ("/məˌstɑːʃ/", "uk"),  # secondary_without_primary_stress
+        ("/ˌdɪ/", "us"),  # secondary_without_primary_stress
         ("/məˈɡɒnəɡəl/", "au"),  # invalid variant
     ],
 )
