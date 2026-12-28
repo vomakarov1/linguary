@@ -118,6 +118,8 @@ def test_analysis_prompts_stay_under_budget_with_margin_and_book_neutral() -> No
     # 4) Both Previously in… places (pedagogical_prompt & monolithic_v5_prompt) are synchronized
     for text in (ped_a2, mono_a2, mono_a2_frag):
         assert "термины мира/глоссария и заголовка главы" in text
+        assert "любую лексику уровня B1–C1 заменяй простыми словами" in text
+        assert "знакомых героев" in text.lower() and "однозначно" in text and "«the boy/man»" in text and "«he/she»" in text
 
     # 5) Compact context_facts rules: no explicit speaker for explicitly named attribution,
     #    pronoun attributions use certainty="inferred", ambiguous pronoun_referent & once-per-chapter gender.

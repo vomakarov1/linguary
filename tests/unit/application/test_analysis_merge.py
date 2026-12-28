@@ -6440,6 +6440,248 @@ def test_ws4_homogeneous_list_promotes_tight_leading_header_and_first_numbered_i
         assert out[0].treatment is BlockTreatment.READ_AS_IS, bad_header
 
 
+def test_mr4_a2_grammar_ever_seen_remember_ving_could_have_mixed_polite_would_and_quote_list() -> None:
+    """MR 4: Ever seen…?, remember + V-ing, full-path could have + V3, MIXED grammar backing,
+    polite A1 'Would you like tea?' preservation, and QUOTE numbered list unification."""
+    from linguary.application.analysis_merge import (
+        FragmentAnalysis,
+        _has_a2_nonlexical_stoplist,
+        merge_chapter_analysis,
+        normalize_pedagogical_response,
+        unify_homogeneous_list_treatments,
+    )
+    from linguary.application.llm_dto import (
+        ChapterAnalysisResponse,
+        QuotedContentPlanResponse,
+        QuotedDifficultyResponse,
+        QuotedSourceAnchorResponse,
+        SegmentTreatmentResponse,
+    )
+    from linguary.domain import BlockSegment
+    from linguary.domain.content_plan import RequiredPoint
 
+    # 1. Stoplist positives & false-positive negative controls.
+    positives = (
+        "Ever seen a dragon?",
+        "  Ever seen a dragon?",
+        "—Ever seen a dragon?",
+        "Wait... ever seen one?",
+        "‘Ever seen a dragon?’ he asked.",
+        "‘Harry, ever seen one?’",
+        "Hey, you ever seen a dragon?",
+        "Harry, you ever seen one?",
+        "Uncle Vernon, ever heard of him?",
+        "Mr. Dursley, ever been there?",
+        "‘You ever been on a broom?’",
+        "Ever heard of him?",
+        "Ever read this book?",
+        "Ever got lost?",
+        "Ever hurt yourself?",
+        "Ever used a wand?",
+        "I remember seeing him.",
+        "He remembered going to the zoo.",
+        "Do you remember meeting her?",
+        "I remember not liking him.",
+        "I remember him saying that.",
+        "I remember him not liking it.",
+        "You could have woken Aunt Petunia!",
+        "You could've woken Aunt Petunia!",
+        "You could’ve woken Aunt Petunia!",
+        "You could have got us killed!",
+        "He could easily have hurt himself.",
+        "Could he have put it there?",
+        "They could have sold it.",
+        "Could anyone have proven it?",
+        "He might well have fought back.",
+        "She would stay.",
+        "I'd come with you.",
+        "Would you mind waiting?",
+        "Would you like tea, or would you rather leave?",
+        "Would you like to have seen it?",
+        "Would you like to have got it?",
+        "Would you like it if I stayed?",
+        "Would you like to be told?",
+        "Would you like me to help?",
+    )
+    for text in positives:
+        assert _has_a2_nonlexical_stoplist(text) is True, text
+
+    negatives = (
+        "Would you like tea?",
+        "‘Would you like tea?’ she asked.",
+        "Would you like a cup of tea?",
+        "Would you like to come in?",
+        "Would you like to have a cup of tea?",
+        "You could have a cup of tea.",
+        "Could I have some water?",
+        "You could have speed.",
+        "He might have greed.",
+        "Did you ever see him?",
+        "Do you ever go there?",
+        "If you ever tried that, tell me.",
+        "Nobody ever told me.",
+        "Ever since he left, she was sad.",
+        "Ever tired, he sat down.",
+        "Ever tired, he asked, 'Where is it?'",
+        "Ever remembered, never forgotten!",
+        "I remember him.",
+        "I remember everything.",
+        "I don't remember anything.",
+        "I remember the morning.",
+        "I remember the meeting.",
+        "I remember to lock the door.",
+        "I remember interesting stories.",
+        "I remember wedding photos.",
+        "I remember terrifying stories.",
+        "I remember freezing weather.",
+    )
+    for text in negatives:
+        assert _has_a2_nonlexical_stoplist(text) is False, text
+
+    # 2. Full analysis path: READ_AS_IS / GLOSSARY_ONLY / MIXED + merge_chapter_analysis.
+    s1 = "He closed the door softly. "
+    s2_ever = "Ever seen a dragon?"
+    s2_rem = "I remember seeing him."
+    s2_could = "Yeh could have woken Aunt Petunia!"
+    s2_polite = "Would you like tea?"
+
+    def _mixed(order: int, second: str) -> DocumentBlock:
+        return replace(
+            make_analysis_block(section_id=SECTION_ID, order=order, text=s1 + second),
+            segments=(
+                BlockSegment(0, len(s1), 0),
+                BlockSegment(len(s1), len(s1) + len(second), 1),
+            ),
+        )
+
+    b_could_ve = make_analysis_block(section_id=SECTION_ID, order=0, text="You could’ve woken Aunt Petunia!")
+    b_could_got = make_analysis_block(section_id=SECTION_ID, order=1, text="You could have got us killed!")
+    b_polite_read = make_analysis_block(section_id=SECTION_ID, order=2, text="‘Would you like tea?’ she asked.")
+    b_polite_gl = make_analysis_block(section_id=SECTION_ID, order=3, text="Would you like tea or scones?")
+    b_mix_ever_backed = _mixed(4, s2_ever)
+    b_mix_rem_unbacked = _mixed(5, s2_rem)
+    b_mix_speech_only = _mixed(6, s2_could)
+    b_mix_polite = _mixed(7, s2_polite)
+    b_idiom_overlap = make_analysis_block(section_id=SECTION_ID, order=8, text="He's gone mad!")
+    b_idiom_better = make_analysis_block(section_id=SECTION_ID, order=9, text="You'd better run!")
+    b_idiom_bet = make_analysis_block(section_id=SECTION_ID, order=10, text="I wouldn't bet on it.")
+    b_idiom_upto = make_analysis_block(section_id=SECTION_ID, order=11, text="What are you up to?")
+    b_idiom_time = make_analysis_block(section_id=SECTION_ID, order=12, text="It's high time we left.")
+    b_idiom_aback = make_analysis_block(section_id=SECTION_ID, order=13, text="He was taken aback.")
+    b_idiom_disjoint = make_analysis_block(
+        section_id=SECTION_ID, order=14, text="Break a leg, you could have woken Aunt Petunia!"
+    )
+
+    blocks = (
+        b_could_ve, b_could_got, b_polite_read, b_polite_gl,
+        b_mix_ever_backed, b_mix_rem_unbacked, b_mix_speech_only, b_mix_polite,
+        b_idiom_overlap, b_idiom_better, b_idiom_bet, b_idiom_upto, b_idiom_time, b_idiom_aback, b_idiom_disjoint,
+    )
+    aliases = {f"b{i + 1}": b.id for i, b in enumerate(blocks)}
+    pt = (RequiredPoint("p1", "Пояснить конструкцию."),)
+
+    payload = ChapterAnalysisResponse(
+        translation_instructions="Keep dialogue clear.",
+        chapter_summary="Summary.",
+        treatment_plan=(
+            TreatmentPlanItemResponse("b1", BlockTreatment.READ_AS_IS),
+            TreatmentPlanItemResponse("b2", BlockTreatment.READ_AS_IS),
+            TreatmentPlanItemResponse("b3", BlockTreatment.READ_AS_IS),
+            TreatmentPlanItemResponse("b4", BlockTreatment.GLOSSARY_ONLY),
+            TreatmentPlanItemResponse(
+                "b5", BlockTreatment.TRANSLATE,
+                (SegmentTreatmentResponse(1, BlockTreatment.TRANSLATE), SegmentTreatmentResponse(2, BlockTreatment.GLOSSARY_ONLY)),
+            ),
+            TreatmentPlanItemResponse(
+                "b6", BlockTreatment.TRANSLATE,
+                (SegmentTreatmentResponse(1, BlockTreatment.TRANSLATE), SegmentTreatmentResponse(2, BlockTreatment.GLOSSARY_ONLY)),
+            ),
+            TreatmentPlanItemResponse(
+                "b7", BlockTreatment.TRANSLATE,
+                (SegmentTreatmentResponse(1, BlockTreatment.TRANSLATE), SegmentTreatmentResponse(2, BlockTreatment.GLOSSARY_ONLY)),
+            ),
+            TreatmentPlanItemResponse(
+                "b8", BlockTreatment.TRANSLATE,
+                (SegmentTreatmentResponse(1, BlockTreatment.TRANSLATE), SegmentTreatmentResponse(2, BlockTreatment.READ_AS_IS)),
+            ),
+            TreatmentPlanItemResponse("b9", BlockTreatment.GLOSSARY_ONLY),
+            TreatmentPlanItemResponse("b10", BlockTreatment.GLOSSARY_ONLY),
+            TreatmentPlanItemResponse("b11", BlockTreatment.GLOSSARY_ONLY),
+            TreatmentPlanItemResponse("b12", BlockTreatment.GLOSSARY_ONLY),
+            TreatmentPlanItemResponse("b13", BlockTreatment.GLOSSARY_ONLY),
+            TreatmentPlanItemResponse("b14", BlockTreatment.GLOSSARY_ONLY),
+            TreatmentPlanItemResponse("b15", BlockTreatment.GLOSSARY_ONLY),
+        ),
+        content_plan=QuotedContentPlanResponse(
+            difficulties=(
+                QuotedDifficultyResponse("d-scones", (QuotedSourceAnchorResponse("b4", "scones"),), "b4", "vocabulary", "useful", "lexical_hint", pt),
+                QuotedDifficultyResponse("d-ever", (QuotedSourceAnchorResponse("b5", "Ever seen"),), "b5", "grammar", "critical", "explanation", pt),
+                # Grammar diff on seg 1 does NOT back unexplained remember + V-ing in seg 2!
+                QuotedDifficultyResponse("d-seg1-only", (QuotedSourceAnchorResponse("b6", "closed"),), "b6", "grammar", "useful", "explanation", pt),
+                # Speech_style diff on Yeh does NOT back unexplained could have woken in seg 2!
+                QuotedDifficultyResponse("d-yeh", (QuotedSourceAnchorResponse("b7", "Yeh"),), "b7", "speech_style", "useful", "explanation", pt),
+                # Overlapping idioms still back grammar-stoplist idioms in GLOSSARY_ONLY!
+                QuotedDifficultyResponse("d-mad", (QuotedSourceAnchorResponse("b9", "gone mad"),), "b9", "idiom", "useful", "explanation", pt),
+                QuotedDifficultyResponse("d-better", (QuotedSourceAnchorResponse("b10", "You'd better"),), "b10", "idiom", "useful", "explanation", pt),
+                QuotedDifficultyResponse("d-bet", (QuotedSourceAnchorResponse("b11", "wouldn't bet on it"),), "b11", "idiom", "useful", "explanation", pt),
+                QuotedDifficultyResponse("d-upto", (QuotedSourceAnchorResponse("b12", "What are you up to"),), "b12", "idiom", "useful", "explanation", pt),
+                QuotedDifficultyResponse("d-time", (QuotedSourceAnchorResponse("b13", "high time"),), "b13", "idiom", "useful", "explanation", pt),
+                QuotedDifficultyResponse("d-aback", (QuotedSourceAnchorResponse("b14", "taken aback"),), "b14", "idiom", "useful", "explanation", pt),
+                # Non-overlapping idiom ("Break a leg") does NOT mask unexplained `could have woken`!
+                QuotedDifficultyResponse("d-leg", (QuotedSourceAnchorResponse("b15", "Break a leg"),), "b15", "idiom", "useful", "explanation", pt),
+            ),
+        ),
+    )
+    normalized = normalize_pedagogical_response(
+        payload, blocks, aliases, reader_level="a2", english_help=False, known_names=("Aunt Petunia",),
+    )
+    assert isinstance(normalized, ChapterAnalysisResponse)
+    frag = FragmentAnalysis.of_response(
+        normalized, order=0, block_ids_by_alias=aliases, texts={b.id: b.text for b in blocks}, blocks=blocks,
+    )
+    merged = merge_chapter_analysis(
+        (frag,), id="an-mr4", section_id=SECTION_ID, expected_block_ids=tuple(b.id for b in blocks),
+        glossary_confidence_threshold=0.8, id_factory=lambda: "id-1",
+    )
+    plan_by_id = {item.block_id: item for item in merged.treatment_plan.items}
+    assert plan_by_id[b_could_ve.id].treatment is BlockTreatment.TRANSLATE
+    assert plan_by_id[b_could_got.id].treatment is BlockTreatment.TRANSLATE
+    assert plan_by_id[b_polite_read.id].treatment is BlockTreatment.READ_AS_IS
+    assert plan_by_id[b_polite_gl.id].treatment is BlockTreatment.GLOSSARY_ONLY
+    assert plan_by_id[b_mix_ever_backed.id].segment_treatments == (BlockTreatment.TRANSLATE, BlockTreatment.GLOSSARY_ONLY)
+    assert plan_by_id[b_mix_rem_unbacked.id].treatment is BlockTreatment.TRANSLATE
+    assert plan_by_id[b_mix_rem_unbacked.id].segment_treatments == ()
+    assert plan_by_id[b_mix_speech_only.id].treatment is BlockTreatment.TRANSLATE
+    assert plan_by_id[b_mix_speech_only.id].segment_treatments == ()
+    assert plan_by_id[b_mix_polite.id].segment_treatments == (BlockTreatment.TRANSLATE, BlockTreatment.READ_AS_IS)
+    for b_id in (b_idiom_overlap, b_idiom_better, b_idiom_bet, b_idiom_upto, b_idiom_time, b_idiom_aback):
+        assert plan_by_id[b_id.id].treatment is BlockTreatment.GLOSSARY_ONLY, b_id.text
+    assert plan_by_id[b_idiom_disjoint.id].treatment is BlockTreatment.TRANSLATE
+
+    # 3. Uniform numbered list inside BlockType.QUOTE lifts adjacent header + first item, keeps middle GLOSSARY_ONLY.
+    quote_blocks = (
+        replace(make_analysis_block(section_id=SECTION_ID, order=0, text="OTHER EQUIPMENT"), type=BlockType.QUOTE),
+        replace(make_analysis_block(section_id=SECTION_ID, order=1, text="1. One plain silver wand"), type=BlockType.QUOTE),
+        replace(make_analysis_block(section_id=SECTION_ID, order=2, text="2. One heavy pewter cauldron"), type=BlockType.QUOTE),
+        replace(make_analysis_block(section_id=SECTION_ID, order=3, text="3. One pair of warm gloves"), type=BlockType.QUOTE),
+        replace(make_analysis_block(section_id=SECTION_ID, order=4, text="4. One set of brass scales"), type=BlockType.QUOTE),
+    )
+    q_aliases = {f"b{i + 1}": b.id for i, b in enumerate(quote_blocks)}
+    q_items = (
+        TreatmentPlanItemResponse("b1", BlockTreatment.READ_AS_IS),
+        TreatmentPlanItemResponse("b2", BlockTreatment.GLOSSARY_ONLY),
+        TreatmentPlanItemResponse("b3", BlockTreatment.TRANSLATE),
+        TreatmentPlanItemResponse("b4", BlockTreatment.GLOSSARY_ONLY),
+        TreatmentPlanItemResponse("b5", BlockTreatment.TRANSLATE),
+    )
+    q_unified, q_changed = unify_homogeneous_list_treatments(q_items, quote_blocks, q_aliases)
+    assert q_changed is True
+    assert [i.treatment for i in q_unified] == [
+        BlockTreatment.TRANSLATE,
+        BlockTreatment.TRANSLATE,
+        BlockTreatment.TRANSLATE,
+        BlockTreatment.GLOSSARY_ONLY,
+        BlockTreatment.TRANSLATE,
+    ]
 
 

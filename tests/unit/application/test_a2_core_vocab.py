@@ -738,3 +738,47 @@ def test_ws4_a1_stoplist_son_sure_present_merry_and_vocab_budget() -> None:
     assert is_trivial_a1_hint("to present") is False
 
 
+def test_mr4_expanded_simple_a1_words_within_budget() -> None:
+    """MR 4: confirmed simple everyday A1 words are filtered without growing A2_CORE_VOCABULARY."""
+    from linguary.application.a2_core_vocab import A1_TRIVIAL_HINT_WORDS, is_trivial_a1_hint
+
+    assert 2_500 <= len(A2_CORE_VOCABULARY) <= 3_100
+    assert A1_TRIVIAL_HINT_WORDS <= A2_CORE_VOCABULARY
+    for simple in (
+        "aunt",
+        "cousin",
+        "grandma",
+        "grandpa",
+        "pocket",
+        "bottle",
+        "clock",
+        "south",
+        "nobody",
+        "someone",
+        "everyone",
+        "everything",
+        "upstairs",
+        "downstairs",
+        "alive",
+        "asleep",
+        "awake",
+        "wonderful",
+        "horrible",
+        "huge",
+        "polite",
+        "rude",
+        "to shout",
+        "to throw",
+        "threw",
+        "thrown",
+        "to pull",
+        "to lock",
+    ):
+        assert is_trivial_a1_hint(simple) is True, simple
+    for non_trivial in (
+        "cauldron", "goblet", "wand", "parchment", "lantern", "cloak",
+        "tiny", "silly", "awful", "boot camp",
+    ):
+        assert is_trivial_a1_hint(non_trivial) is False, non_trivial
+
+

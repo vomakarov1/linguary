@@ -5370,7 +5370,8 @@ _A2_PRESENT_PERFECT_ADVERBS = (
 )
 _A2_PRESENT_PERFECT_EXCLUDED_ED = (
     r"(?!hundred\b|naked\b|wicked\b|sacred\b|crooked\b|ragged\b|jagged\b|"
-    r"rugged\b|wretched\b|beloved\b|pointed\b|colored\b|coloured\b|"
+    r"rugged\b|wretched\b|beloved\b|speed\b|greed\b|indeed\b|"
+    r"pointed\b|colored\b|coloured\b|"
     r"fried\b|baked\b|boiled\b|roasted\b|sliced\b|dried\b|smoked\b|"
     r"salted\b|pickled\b|canned\b|bottled\b|chilled\b|scented\b|"
     r"padded\b|lined\b|faded\b|cracked\b|rusted\b|stained\b|tangled\b|"
@@ -5423,6 +5424,46 @@ _A2_PRESENT_PERFECT_RE = re.compile(
     rf"(?:{_A2_PRESENT_PERFECT_ADVERBS}\s+){{0,2}}"
     rf"(?:{_A2_ACTIVE_CONTRACTION_PARTICIPLES}|{_A2_SAFE_USED_AFTER_CONTRACTION})\b"
     rf")",
+    re.IGNORECASE,
+)
+_A2_MODAL_PERFECT_PARTICIPLE = (
+    rf"(?:{_A2_PRESENT_PERFECT_PARTICIPLE}|got|run|put|set|read|hit|hurt|let|cut|shut|cost|burst|spread|split|"
+    r"sold|shot|fought|lent|bent|cast|spilt|smelt|spoilt|leapt|leant|knelt|shone|bet|bound|sought|proven)"
+)
+_A2_MODAL_ADV = rf"(?:{_A2_PRESENT_PERFECT_ADVERBS}|easily|possibly|even|probably|well|surely)"
+_A2_MODAL_PERFECT_RE = re.compile(
+    rf"(?:\b(?:could|should|would|might|must|may)(?:n['’]t)?['’]ve\s+(?:{_A2_MODAL_ADV}\s+){{0,2}}{_A2_MODAL_PERFECT_PARTICIPLE}\b"
+    rf"|\b(?:could|should|would|might|must|may)(?:n['’]t)?(?:\s+{_A2_MODAL_ADV}){{0,2}}\s+have\s+(?:{_A2_MODAL_ADV}\s+){{0,2}}{_A2_MODAL_PERFECT_PARTICIPLE}\b"
+    rf"|\b(?:could|should|would|might|must|may)(?:n['’]t)?\s+"
+    rf"(?:i|you|we|they|he|she|it|anyone|anybody|someone|somebody|nobody|everyone|everybody|that|this|there|{_A2_INVERTED_PROPER_SUBJECT})\s+"
+    rf"(?:not\s+)?have\s+(?:{_A2_MODAL_ADV}\s+){{0,2}}{_A2_MODAL_PERFECT_PARTICIPLE}\b)",
+    re.IGNORECASE,
+)
+_A2_ELLIPTICAL_EVER_PARTICIPLE = rf"(?:{_A2_MODAL_PERFECT_PARTICIPLE}|used)"
+_A2_ELLIPTICAL_EVER_RE = re.compile(
+    r"(?:^\s*|[.!?…—–]\s*|[‘“\"']\s*)"
+    r"(?:(?:hey|say|wait|well|listen|look|(?:(?:Mr|Mrs|Ms|Miss|Dr|Prof|St|Uncle|Aunt|Professor|Sir|Madam)\.?\s+)?(?-i:[A-Z][a-z]+)(?:\s+(?-i:[A-Z][a-z]+))?)\s*,\s*)?"
+    r"(?:(?:you|anyone|anybody)\s+)?"
+    rf"ever\s+(?P<participle>{_A2_ELLIPTICAL_EVER_PARTICIPLE})\b(?!\s*,)(?:[^.!?‘“\"']|(?<=\w)['’](?=\w))*\?",
+    re.IGNORECASE,
+)
+_A2_REMEMBER_NON_GERUND_ING = frozenset(
+    "thing something anything nothing everything during morning evening spring string bring swing cling fling sling sting wring "
+    "king ring wing sing ceiling pudding lightning darling shilling sterling herring sibling wedding clothing handwriting bedding "
+    "earring stocking thanksgiving offspring duckling sapling seedling fledgling dumpling starling inkling upbringing scaffolding "
+    "boring interesting exciting amazing surprising frightening shocking confusing annoying willing charming terrifying disgusting "
+    "horrifying fascinating embarrassing disappointing tiring relaxing freezing boiling".split()
+)
+_A2_REMEMBER_VING_RE = re.compile(
+    r"\bremember(?:s|ed)?\s+(?:(?:not|never|ever|always|still|just|really|clearly|barely|hardly)\s+)?"
+    r"(?:(?:me|you|him|her|it|us|them)\s+(?:(?:not|never|always|still)\s+)?)?(?P<gerund>[a-z]{2,}ing)\b",
+    re.IGNORECASE,
+)
+_A2_POLITE_WOULD_LIKE_AFTER_RE = re.compile(
+    rf"^\s+you\s+like\b"
+    rf"(?!\s+(?:me|him|her|us|them|someone|anyone|somebody|anybody|(?-i:[A-Z][a-z]+))\s+to\b)"
+    rf"(?!\s+to\s+(?:have|be)\s+(?:{_A2_MODAL_ADV}\s+){{0,2}}{_A2_MODAL_PERFECT_PARTICIPLE}\b)"
+    rf"(?![^.!?]*\bif\b)",
     re.IGNORECASE,
 )
 _A2_WOULD_RE = re.compile(
@@ -5593,18 +5634,24 @@ _A2_B1_IDIOM_RE = re.compile(
 _A2_NONLEXICAL_BACKING_KINDS = frozenset({"grammar", "idiom", "speech_style"})
 
 
-def _has_a2_passive_voice(text: str) -> bool:
+def _a2_passive_voice_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
     for match in _A2_PASSIVE_VOICE_RE.finditer(text):
         participle = match.group("participle").casefold()
         if participle in _A2_NON_PARTICIPLE_ED:
             continue
         if participle in _A2_STATIVE_ED_ADJECTIVES and not match.group("after"):
             continue
-        return True
-    return False
+        spans.append(match.span())
+    return spans
 
 
-def _has_a2_past_perfect(text: str) -> bool:
+def _has_a2_passive_voice(text: str) -> bool:
+    return bool(_a2_passive_voice_spans(text))
+
+
+def _a2_past_perfect_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
     for match in _A2_PAST_PERFECT_RE.finditer(text):
         participle = match.group("participle").casefold()
         if participle in _A2_PAST_PERFECT_EXCLUDED_ED:
@@ -5614,8 +5661,12 @@ def _has_a2_past_perfect(text: str) -> bool:
             adverbs = match.group("adverbs").casefold().split()
             if "already" not in adverbs:
                 continue
-        return True
-    return False
+        spans.append(match.span())
+    return spans
+
+
+def _has_a2_past_perfect(text: str) -> bool:
+    return bool(_a2_past_perfect_spans(text))
 
 
 def _has_a2_telegraphic_headline(text: str) -> bool:
@@ -5639,29 +5690,51 @@ class _PromotedBlock:
     promoted_ranges: tuple[tuple[int, int], ...] | None = None
 
 
-def _has_a2_nonlexical_stoplist(text: str) -> bool:
-    if (
-        _A2_PRESENT_PERFECT_RE.search(text) is not None
-        or _A2_WOULD_RE.search(text) is not None
-        or _A2_WH_STRANDED_PREP_RE.search(text) is not None
-        or _A2_EMBEDDED_WHAT_RE.search(text) is not None
-        or _A2_SARCASM_RE.search(text) is not None
+def _a2_grammar_stoplist_spans(text: str) -> tuple[tuple[int, int], ...]:
+    spans: list[tuple[int, int]] = []
+    for pattern in (
+        _A2_PRESENT_PERFECT_RE,
+        _A2_MODAL_PERFECT_RE,
+        _A2_WH_STRANDED_PREP_RE,
+        _A2_EMBEDDED_WHAT_RE,
+        _A2_IT_IS_TIME_RE,
+        _A2_QUOTED_SUBJECT_INVERSION_RE,
+    ):
+        spans.extend(m.span() for m in pattern.finditer(text))
+    for m in _A2_WOULD_RE.finditer(text):
+        if not (m.group(0).casefold() == "would" and _A2_POLITE_WOULD_LIKE_AFTER_RE.match(text[m.end() :]) is not None):
+            spans.append(m.span())
+    for m in _A2_ELLIPTICAL_EVER_RE.finditer(text):
+        if m.group("participle").casefold() not in _A2_NON_PARTICIPLE_ED:
+            spans.append(m.span())
+    for m in _A2_REMEMBER_VING_RE.finditer(text):
+        if m.group("gerund").casefold() not in _A2_REMEMBER_NON_GERUND_ING:
+            spans.append(m.span())
+    spans.extend(_a2_passive_voice_spans(text))
+    spans.extend(_a2_past_perfect_spans(text))
+    if "?" not in text:
+        spans.extend(m.span() for m in _A2_INITIAL_WHAT_CLAUSE_RE.finditer(text))
+    return tuple(spans)
+
+
+def _has_a2_grammar_stoplist(text: str) -> bool:
+    return bool(_a2_grammar_stoplist_spans(text))
+
+
+def _has_a2_other_nonlexical_stoplist(text: str) -> bool:
+    return (
+        _A2_SARCASM_RE.search(text) is not None
         or _A2_NONSTANDARD_SPEECH_RE.search(text) is not None
         or _A2_STATE_CHANGE_IDIOM_RE.search(text) is not None
-        or _A2_IT_IS_TIME_RE.search(text) is not None
-        or _A2_QUOTED_SUBJECT_INVERSION_RE.search(text) is not None
         or _A2_B1_IDIOM_RE.search(text) is not None
-        or _has_a2_passive_voice(text)
-        or _has_a2_past_perfect(text)
         or _has_a2_telegraphic_headline(text)
-    ):
-        return True
-    if "?" not in text and _A2_INITIAL_WHAT_CLAUSE_RE.search(text) is not None:
-        return True
-    if _EDGE_APOSTROPHE_DIALECT_RE.search(text) is not None:
-        return True
-    words = expression_words(text)
-    return any(word in _DIALECT_WORDS for word in words)
+        or _EDGE_APOSTROPHE_DIALECT_RE.search(text) is not None
+        or any(word in _DIALECT_WORDS for word in expression_words(text))
+    )
+
+
+def _has_a2_nonlexical_stoplist(text: str) -> bool:
+    return _has_a2_grammar_stoplist(text) or _has_a2_other_nonlexical_stoplist(text)
 _TRIVIAL_A2_ANCHORS = frozenset({
     ("sounding", "relieved"),
     ("cupboard",),
@@ -5738,7 +5811,7 @@ _NON_LEXICAL_KIND_MARKER_RE = re.compile(
     r"\bwordplay\b|\bpun\b|\bparody\b)",
     re.IGNORECASE,
 )
-_HOMOGENEOUS_LIST_BLOCK_TYPES = frozenset({BlockType.LIST_ITEM, BlockType.PARAGRAPH})
+_HOMOGENEOUS_LIST_BLOCK_TYPES = frozenset({BlockType.LIST_ITEM, BlockType.PARAGRAPH, BlockType.QUOTE})
 _NUMBERED_LIST_ITEM_RE = re.compile(r"^\d+[.)]\s+\S")
 
 
@@ -7284,12 +7357,13 @@ def _has_nonlexical_backing_difficulty(
     span_end: int,
     *,
     whole_block: bool,
+    allowed_kinds: frozenset[str] = _A2_NONLEXICAL_BACKING_KINDS,
 ) -> bool:
     ranges = ((span_start, span_end),)
     for difficulty in difficulties:
         if difficulty.owner_block_id not in owners:
             continue
-        if difficulty.kind not in _A2_NONLEXICAL_BACKING_KINDS:
+        if difficulty.kind not in allowed_kinds:
             continue
         if whole_block or _difficulty_hits_ranges(difficulty, owners, block_text, ranges):
             return True
@@ -7455,9 +7529,19 @@ def _glossary_only_needs_stoplist_translation(
     *,
     whole_block: bool,
 ) -> bool:
-    if not _has_a2_nonlexical_stoplist(text):
-        return False
-    return not _has_nonlexical_backing_difficulty(
+    grammar_spans = _a2_grammar_stoplist_spans(text)
+    if grammar_spans:
+        has_grammar = _has_nonlexical_backing_difficulty(
+            difficulties, owners, block_text, span_start, span_end, whole_block=whole_block, allowed_kinds=frozenset({"grammar"})
+        )
+        if not has_grammar and not all(
+            _has_nonlexical_backing_difficulty(
+                difficulties, owners, block_text, span_start + gs, span_start + ge, whole_block=False, allowed_kinds=frozenset({"idiom"})
+            )
+            for gs, ge in grammar_spans
+        ):
+            return True
+    return _has_a2_other_nonlexical_stoplist(text) and not _has_nonlexical_backing_difficulty(
         difficulties, owners, block_text, span_start, span_end, whole_block=whole_block
     )
 

@@ -5793,8 +5793,489 @@ def test_ws4_speech_style_required_points_fallback_and_book_cap_two() -> None:
     assert "d-rp3" in dropped.get(s3.id, frozenset())
 
 
+def test_mr4_approved_proper_name_pure_gloss_filter_preserves_explanations_homonyms_and_reserve() -> None:
+    """MR 4: pure translation glosses of approved PERSON/PLACE/ORG names drop (hints & notes),
+    preserving explanations, common-noun homonyms, unapproved/term entries, and GLOSSARY_ONLY reserve despite IPA."""
+    from linguary.domain import LanguageNote
+    from linguary.domain.pronunciation import PronunciationAssistance, PronunciationEvidence
+
+    def _p(blk: DocumentBlock, word: str, ipa: str, pid: str) -> PronunciationAssistance:
+        start = blk.text.index(word)
+        return PronunciationAssistance(
+            SourceAnchor(blk.id, start, start + len(word), word),
+            word, ipa, "uk", pid,
+            PronunciationEvidence("synthetic", "v1", f"e-{pid}", "s-1", "word", word, ipa, "Synthetic"),
+        )
+
+    b_tr = _block("c1", 0, "Professor Dumbledore stood at Hogwarts near Diagon Alley beside a potter and a Muggle from Hogsmeade.")
+    b_gl_with_other = _block("c1", 1, "Hogwarts had a large cauldron near Dumbledore's office.")
+    b_gl_sole_ipa = _block("c1", 2, "Hogwarts loomed in the mist.")
+
+    concepts = (
+        TermConcept(
+            "c-hog", DOCUMENT_ID, ConceptType.PLACE, "Hogwarts", TermStatus.APPROVED,
+            (TermVariant("c-hog", "ru", "Хогвартс", TermStatus.APPROVED),),
+        ),
+        TermConcept(
+            "c-dum", DOCUMENT_ID, ConceptType.PERSON, "Albus Dumbledore", TermStatus.APPROVED,
+            (TermVariant("c-dum", "ru", "Альбус Дамблдор", TermStatus.APPROVED),),
+        ),
+        TermConcept(
+            "c-diag", DOCUMENT_ID, ConceptType.PLACE, "Diagon Alley", TermStatus.APPROVED,
+            (TermVariant("c-diag", "ru", "Косой переулок", TermStatus.APPROVED),),
+        ),
+        TermConcept(
+            "c-pot", DOCUMENT_ID, ConceptType.PERSON, "Harry Potter", TermStatus.APPROVED,
+            (TermVariant("c-pot", "ru", "Гарри Поттер", TermStatus.APPROVED),),
+        ),
+        TermConcept(
+            "c-sugg", DOCUMENT_ID, ConceptType.PLACE, "Hogsmeade", TermStatus.SUGGESTED,
+            (TermVariant("c-sugg", "ru", "Хогсмид", TermStatus.SUGGESTED),),
+        ),
+        TermConcept(
+            "c-term", DOCUMENT_ID, ConceptType.FICTIONAL_CONCEPT, "Muggle", TermStatus.APPROVED,
+            (TermVariant("c-term", "ru", "магл", TermStatus.APPROVED),),
+        ),
+    )
+
+    results = {
+        b_tr.id: BlockProcessingResult(
+            b_tr.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Профессор Дамблдор стоял в Хогвартсе рядом с Косым переулком, гончаром и маглом из Хогсмида.",
+            glossary_hints=(
+                GlossaryHint("Hogwarts", "Хогвартс"),
+                GlossaryHint("Professor Dumbledore", "профессор Дамблдор"),
+                GlossaryHint("Diagon Alley", "Косой переулок", "Игра слов: звучит как diagonally («по диагонали»)."),
+                GlossaryHint("potter", "гончар"),
+                GlossaryHint("Hogsmeade", "Хогсмид"),
+                GlossaryHint("Muggle", "магл"),
+            ),
+            language_notes=(
+                LanguageNote("ln-hog-pure", b_tr.id, "Hogwarts", "Hogwarts — Хогвартс."),
+                LanguageNote("ln-hog-cult", b_tr.id, "Hogwarts", "Хогвартс — старинная школа чародейства в Шотландии."),
+            ),
+        ),
+        b_gl_with_other.id: BlockProcessingResult(
+            b_gl_with_other.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(
+                GlossaryHint("Hogwarts", "Хогвартс"),
+                GlossaryHint("Dumbledore's", "Дамблдора"),
+                GlossaryHint("cauldron", "котёл"),
+            ),
+        ),
+        b_gl_sole_ipa.id: BlockProcessingResult(
+            b_gl_sole_ipa.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("Hogwarts", "Хогвартс"),),
+            pronunciation_assistances=(_p(b_gl_sole_ipa, "Hogwarts", "ˈhɒɡwɔːts", "p-hog"),),
+        ),
+    }
+
+    sec = _section("c1", 0, "Chapter 1", (b_tr, b_gl_with_other, b_gl_sole_ipa))
+    layout = build_book_layout(_inputs(_document((sec,)), results=results, concepts=concepts, reader_level="a2"))
+
+    # Pure approved-name glosses (`Hogwarts`, `Professor Dumbledore`, pure `ln-hog-pure`) dropped;
+    # wordplay explanation (`Diagon Alley`), homonym (`potter`), suggested (`Hogsmeade`), term (`Muggle`),
+    # and cultural explanation (`ln-hog-cult`) all stay!
+    tr_notes = _notes(layout, b_tr.id)
+    tr_terms = [n.term for n in tr_notes if n.origin == "glossary_hint"]
+    assert tr_terms == ["Diagon Alley", "potter", "Muggle", "Hogsmeade"]
+    tr_ln_bodies = [n.body for n in tr_notes if n.origin == "language_note"]
+    assert tr_ln_bodies == [("Хогвартс — старинная школа чародейства в Шотландии.",)]
+
+    # GLOSSARY_ONLY with another real hint drops approved-name pure glosses (`Hogwarts`, `Dumbledore's`) and keeps `cauldron`.
+    assert [n.term for n in _notes(layout, b_gl_with_other.id)] == ["cauldron"]
+
+    # Sole GLOSSARY_ONLY hint is preserved as fallback reserve even when IPA is present (standalone IPA is NOT help!).
+    sole_notes = _notes(layout, b_gl_sole_ipa.id)
+    assert [(n.origin, n.term, n.body) for n in sole_notes] == [
+        ("glossary_hint", "Hogwarts", ("Хогвартс",)),
+    ]
 
 
+def test_mr4_pure_gloss_two_chapter_window_sense_preservation_cross_channel_and_ipa_reserve() -> None:
+    """MR 4: pure translation glosses suppress repeats in current + 2 previous chapters across hints,
+    LanguageNotes, and FragmentAssistance, while preserving distinct senses, explanations, Ch+3 return,
+    and GLOSSARY_ONLY fallback reserve (never counting standalone IPA as help)."""
+    from linguary.domain import LanguageNote
+    from linguary.domain.content_plan import ContentEvidence, HelpEvidence, artifact_key
+    from linguary.domain.learning import FragmentAssistance
+    from linguary.domain.pronunciation import PronunciationAssistance, PronunciationEvidence
+
+    def _p(blk: DocumentBlock, word: str, ipa: str, pid: str) -> PronunciationAssistance:
+        start = blk.text.index(word)
+        return PronunciationAssistance(
+            SourceAnchor(blk.id, start, start + len(word), word),
+            word, ipa, "uk", pid,
+            PronunciationEvidence("synthetic", "v1", f"e-{pid}", "s-1", "word", word, ipa, "Synthetic"),
+        )
+
+    c1_b0 = _block("c1", 0, "He packed a cauldron, a trunk, and a quill.")
+    c1_b1 = _block("c1", 1, "She held a brass satchel on the step.")
+    c1_fillers = [_block("c1", 2 + i, f"Ch1 filler {i}.") for i in range(22)]
+
+    c2_b0 = _block("c2", 0, "A cauldron sat beside a goblet, and a tree trunk stood outside.")
+    c2_b1 = _block("c2", 1, "A leather satchel rested near a lantern.")
+    c2_b2 = _block("c2", 2, "The cauldron bubbled quietly.")
+    c2_b3 = _block("c2", 3, "He dropped the cauldron, snapped a quill, and examined the goblet.")
+    c2_fillers = [_block("c2", 4 + i, f"Ch2 filler {i}.") for i in range(22)]
+
+    c3_b0 = _block("c3", 0, "Another cauldron gleamed beside the tree trunk and a broom.")
+    c3_fillers = [_block("c3", 1 + i, f"Ch3 filler {i}.") for i in range(22)]
+
+    c4_b0 = _block("c4", 0, "A new quill lay next to a silver cloak.")
+
+    d_c2_vocab = _difficulty(c2_b3, "quill", "vocabulary", "d-c2-quill")
+    d_c2_cult = _difficulty(c2_b3, "cauldron", "cultural_reference", "d-c2-cult")
+    d_c2_fa = _difficulty(c2_b3, "goblet", "vocabulary", "d-c2-gob")
+    c2_plan = _plan(d_c2_vocab, d_c2_cult, d_c2_fa)
+    ln_c2_pure = LanguageNote("ln-c2-pure", c2_b3.id, "quill", "«quill» — перо.")
+    ln_c2_cult = LanguageNote("ln-c2-cult", c2_b3.id, "cauldron", "Оловянный котёл — обязательный предмет первокурсника.")
+    ln_c2_pure_key = artifact_key(
+        "language_note.note",
+        c2_b3.id,
+        {"original_excerpt": ln_c2_pure.original_excerpt, "note": ln_c2_pure.note, "translated_excerpt": None},
+    )
+    ln_c2_cult_key = artifact_key(
+        "language_note.note",
+        c2_b3.id,
+        {"original_excerpt": ln_c2_cult.original_excerpt, "note": ln_c2_cult.note, "translated_excerpt": None},
+    )
+
+    results: dict[str, BlockProcessingResult] = {
+        c1_b0.id: BlockProcessingResult(
+            c1_b0.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(
+                GlossaryHint("cauldron", "котёл"),
+                GlossaryHint("trunk", "сундук"),
+                GlossaryHint("quill", "перо"),
+            ),
+        ),
+        c1_b1.id: BlockProcessingResult(
+            c1_b1.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Она держала сумку на ступеньке.",
+            language_notes=(LanguageNote("ln-satchel", c1_b1.id, "satchel", "«satchel» — ранец, школьная сумка."),),
+        ),
+        c2_b0.id: BlockProcessingResult(
+            c2_b0.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(
+                GlossaryHint("cauldron", "котёл"),       # ch2 - ch1 = 1 <= 2 pure repeat -> suppressed!
+                GlossaryHint("goblet", "кубок"),         # first needed hint -> kept!
+                GlossaryHint("trunk", "ствол дерева"),   # different sense -> preserved!
+            ),
+        ),
+        c2_b1.id: BlockProcessingResult(
+            c2_b1.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(
+                GlossaryHint("satchel", "ранец"),        # ch2 - ch1 = 1 <= 2 cross-channel from LanguageNote -> suppressed!
+                GlossaryHint("lantern", "фонарь"),       # first needed hint -> kept!
+            ),
+        ),
+        c2_b2.id: BlockProcessingResult(
+            c2_b2.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("cauldron", "котёл"),),  # sole hint + standalone IPA -> MUST keep reserve!
+            pronunciation_assistances=(_p(c2_b2, "cauldron", "ˈkɔːldrən", "p-c2-caul"),),
+        ),
+        c2_b3.id: BlockProcessingResult(
+            c2_b3.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Он уронил котёл, сломал перо и осмотрел кубок.",
+            # Cross-chapter pure vocabulary-linked LanguageNote repeating Ch1 hint `quill` -> suppressed!
+            # Linked cultural LanguageNote on `cauldron` -> preserved!
+            # Same-block GlossaryHint + FragmentAssistance on `goblet` -> duplicate hint eliminated!
+            glossary_hints=(GlossaryHint("goblet", "кубок"),),
+            language_notes=(ln_c2_pure, ln_c2_cult),
+            fragment_assistances=(
+                FragmentAssistance(d_c2_fa.id, (d_c2_fa.required_points[0].id,), "russian_explanation", "Кубок — большая чаша.", d_c2_fa.anchors),
+            ),
+            content_evidence=ContentEvidence(
+                c2_plan.sha256,
+                (
+                    HelpEvidence(d_c2_vocab.id, d_c2_vocab.required_points[0].id, "language_note.note", c2_b3.id, ln_c2_pure_key, ln_c2_pure.note),
+                    HelpEvidence(d_c2_cult.id, d_c2_cult.required_points[0].id, "language_note.note", c2_b3.id, ln_c2_cult_key, ln_c2_cult.note),
+                ),
+            ),
+        ),
+        c3_b0.id: BlockProcessingResult(
+            c3_b0.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(
+                GlossaryHint("cauldron", "котёл"),       # ch3 - ch2 = 1 <= 2 pure repeat -> suppressed!
+                GlossaryHint("trunk", "ствол дерева"),   # ch3 - ch2 = 1 <= 2 pure repeat of new sense -> suppressed!
+                GlossaryHint("broom", "метла"),          # first needed hint -> kept!
+            ),
+        ),
+        c4_b0.id: BlockProcessingResult(
+            c4_b0.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(
+                GlossaryHint("quill", "перо"),           # ch4 - ch1 = 3 > 2 -> allowed again on GLOSSARY_ONLY!
+                GlossaryHint("cloak", "плащ"),
+            ),
+        ),
+    }
+    for blk in (*c1_fillers, *c2_fillers, *c3_fillers):
+        results[blk.id] = BlockProcessingResult(blk.id, BlockTreatment.READ_AS_IS)
+
+    sections = (
+        _section("c1", 0, "Chapter 1", (c1_b0, c1_b1, *c1_fillers)),
+        _section("c2", 1, "Chapter 2", (c2_b0, c2_b1, c2_b2, c2_b3, *c2_fillers)),
+        _section("c3", 2, "Chapter 3", (c3_b0, *c3_fillers)),
+        _section("c4", 3, "Chapter 4", (c4_b0,)),
+    )
+    layout = build_book_layout(
+        _inputs(_document(sections), results=results, analyses=(_analysis("a-c2", "c2", plan=c2_plan),), reader_level="a2")
+    )
+
+    assert [n.term for n in _notes(layout, c1_b0.id)] == ["cauldron", "trunk", "quill"]
+    assert [(n.term, n.body) for n in _notes(layout, c2_b0.id)] == [
+        ("goblet", ("кубок",)),
+        ("trunk", ("ствол дерева",)),
+    ]
+    assert [n.term for n in _notes(layout, c2_b1.id)] == ["lantern"]
+    # Sole GLOSSARY_ONLY hint preserved as reserve even though IPA attached/present.
+    assert [(n.origin, n.term, n.body) for n in _notes(layout, c2_b2.id)] == [
+        ("glossary_hint", "cauldron", ("котёл",)),
+    ]
+    # Pure cross-channel LanguageNote `ln-c2-pure` and duplicate `goblet` hint eliminated; cultural note + assistance kept!
+    c2_b3_notes = _notes(layout, c2_b3.id)
+    assert [(n.origin, n.body) for n in c2_b3_notes] == [
+        ("language_note", ("Оловянный котёл — обязательный предмет первокурсника.",)),
+        ("assistance", ("Кубок — большая чаша.",)),
+    ]
+    assert [n.term for n in _notes(layout, c3_b0.id)] == ["broom"]
+    assert [n.term for n in _notes(layout, c4_b0.id)] == ["quill", "cloak"]
+
+
+def test_mr4_review_hardening_pure_gloss_proper_homonyms_polysemous_a1_stemmer_and_mixed_note_reserve() -> None:
+    """MR 4 review hardening: <headword>—<explanation> preservation, quoted pure gloss detection,
+    proper-name capitalization/titled-person/trailing-apostrophe guards, polysemous A1 guards,
+    Russian inflectional stemmer without 4-char collisions, and mixed GLOSSARY_ONLY sole-note reserve."""
+    from dataclasses import replace
+
+    from linguary.application.layout.book import _sense_clauses_match
+    from linguary.application.layout.notes import is_pure_translation_gloss_hint
+    from linguary.domain import BlockSegment, LanguageNote
+    from linguary.domain.pronunciation import PronunciationAssistance, PronunciationEvidence
+
+    def _p(blk: DocumentBlock, word: str, ipa: str, pid: str) -> PronunciationAssistance:
+        start = blk.text.index(word)
+        return PronunciationAssistance(
+            SourceAnchor(blk.id, start, start + len(word), word),
+            word, ipa, "uk", pid,
+            PronunciationEvidence("synthetic", "v1", f"e-{pid}", "s-1", "word", word, ipa, "Synthetic"),
+        )
+
+    # 1. Pure gloss vs real <headword> — <explanation> hints.
+    assert is_pure_translation_gloss_hint(
+        GlossaryHint("Diagon Alley", "Косой переулок", "Diagon Alley — игра слов с английским diagonally («по диагонали»)."),
+        "b1", (), {}, frozenset(),
+    ) is False
+    assert is_pure_translation_gloss_hint(
+        GlossaryHint("Hogwarts", "Хогвартс", "Hogwarts — старинная школа чародейства в Шотландии."),
+        "b1", (), {}, frozenset(),
+    ) is False
+    assert is_pure_translation_gloss_hint(
+        GlossaryHint("cauldron", "котёл", "cauldron — большой чугунный котёл для зелий, а не обычная кастрюля."),
+        "b1", (), {}, frozenset(),
+    ) is False
+    for pure_hint in (
+        GlossaryHint("cauldron", "котёл", "cauldron — котёл."),
+        GlossaryHint("Hogwarts", "Хогвартс", "«Hogwarts» — Хогвартс."),
+        GlossaryHint("cauldron", "котёл", "Здесь «cauldron» — котёл."),
+    ):
+        assert is_pure_translation_gloss_hint(pure_hint, "b1", (), {}, frozenset()) is True, pure_hint
+
+    # 2. Russian inflectional stemmer & shorter-clause subset sense matching.
+    for a, b in (
+        ("котёл", "котла"),
+        ("замок", "замка"),
+        ("сова", "совы"),
+        ("перо", "пера"),
+        ("лес", "леса"),
+        ("огонь", "огня"),
+        ("палец", "пальца"),
+        ("сундук", "большой сундук"),
+    ):
+        assert _sense_clauses_match(a, b) is True, (a, b)
+    for a, b in (
+        ("перерыв", "перелом"),
+        ("порог", "порок"),
+        ("ствол", "створка"),
+        ("рука", "рукав"),
+        ("двор", "дворец"),
+        ("большой сундук", "большой ствол"),
+        ("волшебное заклинание", "волшебный талисман"),
+    ):
+        assert _sense_clauses_match(a, b) is False, (a, b)
+
+    # 3. Approved proper-name homonyms, titled single-name PERSONs, trailing apostrophe, 3-letter genitive,
+    #    polysemous A1 secondary senses, contrasting note stems, and mixed GLOSSARY_ONLY sole-note reserve.
+    concepts = (
+        TermConcept("c-hog", DOCUMENT_ID, ConceptType.PLACE, "Hogwarts", TermStatus.APPROVED, (TermVariant("c-hog", "ru", "Хогвартс", TermStatus.APPROVED),)),
+        TermConcept("c-diag", DOCUMENT_ID, ConceptType.PLACE, "Diagon Alley", TermStatus.APPROVED, (TermVariant("c-diag", "ru", "Косой переулок", TermStatus.APPROVED),)),
+        TermConcept("c-lily", DOCUMENT_ID, ConceptType.PERSON, "Lily Potter", TermStatus.APPROVED, (TermVariant("c-lily", "ru", "Лили Поттер", TermStatus.APPROVED),)),
+        TermConcept("c-lav", DOCUMENT_ID, ConceptType.PERSON, "Lavender Brown", TermStatus.APPROVED, (TermVariant("c-lav", "ru", "Лаванда Браун", TermStatus.APPROVED),)),
+        TermConcept("c-mark", DOCUMENT_ID, ConceptType.PERSON, "Mark Evans", TermStatus.APPROVED, (TermVariant("c-mark", "ru", "Марк Эванс", TermStatus.APPROVED),)),
+        TermConcept("c-ruby", DOCUMENT_ID, ConceptType.PERSON, "Ruby Smith", TermStatus.APPROVED, (TermVariant("c-ruby", "ru", "Руби Смит", TermStatus.APPROVED),)),
+        TermConcept("c-ron", DOCUMENT_ID, ConceptType.PERSON, "Ron Weasley", TermStatus.APPROVED, (TermVariant("c-ron", "ru", "Рон Уизли", TermStatus.APPROVED),)),
+        TermConcept("c-james", DOCUMENT_ID, ConceptType.PERSON, "James Potter", TermStatus.APPROVED, (TermVariant("c-james", "ru", "Джеймс Поттер", TermStatus.APPROVED),)),
+        TermConcept("c-vern", DOCUMENT_ID, ConceptType.PERSON, "Uncle Vernon", TermStatus.APPROVED, (TermVariant("c-vern", "ru", "дядя Вернон", TermStatus.APPROVED),)),
+        TermConcept("c-quir", DOCUMENT_ID, ConceptType.PERSON, "Professor Quirrell", TermStatus.APPROVED, (TermVariant("c-quir", "ru", "профессор Квиррелл", TermStatus.APPROVED),)),
+        TermConcept("c-hooch", DOCUMENT_ID, ConceptType.PERSON, "Madam Hooch", TermStatus.APPROVED, (TermVariant("c-hooch", "ru", "мадам Трюк", TermStatus.APPROVED),)),
+        TermConcept("c-sir", DOCUMENT_ID, ConceptType.PERSON, "Sirius Black", TermStatus.APPROVED, (TermVariant("c-sir", "ru", "Сириус Блэк (крёстный)", TermStatus.APPROVED),)),
+    )
+    b_names = _block(
+        "c1", 0,
+        "Vernon met Quirrell, Hooch, Sirius, Ron's owl, James' cloak, Hogwarts' gate, Diagon Alley, "
+        "a lily, lavender, a mark, and a ruby.",
+    )
+    b_poly = _block(
+        "c1", 1,
+        "He put a boot in the car boot at boot camp, weighed a stone near the bridge, cut a lock, "
+        "met a count in the wood, drew a plane, had a gift, nursed a bird, skirted a wall, wore a throw, "
+        "used pull, lost bottle, played bowl, found a pocket, clocked a clock, and corrected a pocket.",
+    )
+    b_trunk_note = _block("c1", 2, "He carried a heavy trunk, a goblet, and a cauldron.")
+    s1_mix = "He stepped down the corridor. "
+    s2_mix_hog = "Hogwarts stood ahead."
+    b_mix_hog_note = replace(
+        _block("c1", 3, s1_mix + s2_mix_hog),
+        segments=(BlockSegment(0, len(s1_mix), 0), BlockSegment(len(s1_mix), len(s1_mix) + len(s2_mix_hog), 1)),
+    )
+    c1_fillers = [_block("c1", 4 + i, f"Ch1 filler {i}.") for i in range(22)]
+
+    s2_mix_caul = "The cauldron bubbled."
+    b_c2_mix_caul = replace(
+        _block("c2", 0, s1_mix + s2_mix_caul),
+        segments=(BlockSegment(0, len(s1_mix), 0), BlockSegment(len(s1_mix), len(s1_mix) + len(s2_mix_caul), 1)),
+    )
+    b_c2_trunk = _block("c2", 1, "A thick tree trunk stood near a goblet.")
+
+    results = {
+        b_names.id: BlockProcessingResult(
+            b_names.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Вернон встретил Квиррелла, Трюк, Сириуса, сову Рона, плащ Джеймса, ворота Хогвартса, Косой переулок, лилию, лаванду, марку и рубин.",
+            glossary_hints=(
+                GlossaryHint("Vernon", "Вернон"),
+                GlossaryHint("Quirrell", "Квиррелл"),
+                GlossaryHint("Hooch", "Трюк"),
+                GlossaryHint("Sirius", "Сириус"),
+                GlossaryHint("Ron's", "Рона"),
+                GlossaryHint("James'", "Джеймса"),
+                GlossaryHint("Hogwarts'", "Хогвартса"),
+                GlossaryHint("Diagon Alley", "Косой переулок", "Diagon Alley — игра слов с английским diagonally («по диагонали»)."),
+                GlossaryHint("lily", "лилия"),
+                GlossaryHint("lavender", "лаванда"),
+                GlossaryHint("mark", "марка"),
+                GlossaryHint("ruby", "рубин"),
+            ),
+        ),
+        b_poly.id: BlockProcessingResult(
+            b_poly.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Перевод абзаца с многозначными словами.",
+            glossary_hints=(
+                GlossaryHint("boot", "багажник"),
+                GlossaryHint("boot camp", "учебный лагерь"),
+                GlossaryHint("stone", "стоун"),
+                GlossaryHint("bridge", "переносица"),
+                GlossaryHint("lock", "прядь волос"),
+                GlossaryHint("count", "граф"),
+                GlossaryHint("wood", "роща"),
+                GlossaryHint("plane", "плоскость"),
+                GlossaryHint("gift", "дар"),
+                GlossaryHint("nurse", "выхаживать"),
+                GlossaryHint("skirt", "огибать"),
+                GlossaryHint("throw", "накидка"),
+                GlossaryHint("pull", "влияние"),
+                GlossaryHint("bottle", "смелость"),
+                GlossaryHint("bowl", "боулз"),
+                GlossaryHint("pocket", "очаг"),
+                GlossaryHint("clock", "заметить"),
+                GlossaryHint("correct", "исправить"),
+                # Primary A1 senses MUST still drop:
+                GlossaryHint("boot", "ботинок"),
+                GlossaryHint("pocket", "карман"),
+                GlossaryHint("clock", "часы"),
+            ),
+        ),
+        b_trunk_note.id: BlockProcessingResult(
+            b_trunk_note.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("cauldron", "котёл"), GlossaryHint("goblet", "кубок")),
+            language_notes=(
+                LanguageNote("ln-trunk", b_trunk_note.id, "trunk", "«trunk» — дорожный сундук (не путать со стволом дерева)."),
+            ),
+        ),
+        b_mix_hog_note.id: BlockProcessingResult(
+            b_mix_hog_note.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Он прошёл по коридору.",
+            segment_treatments=(BlockTreatment.TRANSLATE, BlockTreatment.GLOSSARY_ONLY),
+            segment_translations=("Он прошёл по коридору.", None),
+            glossary_hints=(GlossaryHint("corridor", "коридор"),),
+            language_notes=(LanguageNote("ln-hog-sole", b_mix_hog_note.id, "Hogwarts", "«Hogwarts» — Хогвартс."),),
+            pronunciation_assistances=(_p(b_mix_hog_note, "Hogwarts", "ˈhɒɡwɔːts", "p-hog-mix"),),
+        ),
+        b_c2_mix_caul.id: BlockProcessingResult(
+            b_c2_mix_caul.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Он прошёл по коридору.",
+            segment_treatments=(BlockTreatment.TRANSLATE, BlockTreatment.GLOSSARY_ONLY),
+            segment_translations=("Он прошёл по коридору.", None),
+            glossary_hints=(GlossaryHint("corridor", "коридор"),),
+            language_notes=(LanguageNote("ln-caul-sole", b_c2_mix_caul.id, "cauldron", "«cauldron» — котёл."),),
+            pronunciation_assistances=(_p(b_c2_mix_caul, "cauldron", "ˈkɔːldrən", "p-caul-mix"),),
+        ),
+        b_c2_trunk.id: BlockProcessingResult(
+            b_c2_trunk.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(
+                GlossaryHint("trunk", "ствол дерева"),  # NOT poisoned by Ch1 contrast note `(не путать со стволом дерева)`!
+                GlossaryHint("goblet", "кубок", "goblet — большой металлический кубок для пиров, а не обычный стакан."),
+            ),
+        ),
+    }
+    for blk in c1_fillers:
+        results[blk.id] = BlockProcessingResult(blk.id, BlockTreatment.READ_AS_IS)
+
+    sections = (
+        _section("c1", 0, "Chapter 1", (b_names, b_poly, b_trunk_note, b_mix_hog_note, *c1_fillers)),
+        _section("c2", 1, "Chapter 2", (b_c2_mix_caul, b_c2_trunk)),
+    )
+    layout = build_book_layout(_inputs(_document(sections), results=results, concepts=concepts, reader_level="a2"))
+
+    # Proper-name pure glosses (`Vernon`, `Quirrell`, `Hooch`, `Sirius`, `Ron's`, `James'`, `Hogwarts'`) dropped;
+    # `<headword> — <explanation>` (`Diagon Alley`) and lowercase homonyms (`lily`, `lavender`, `mark`, `ruby`) preserved!
+    assert [n.term for n in _notes(layout, b_names.id)] == ["Diagon Alley", "lily", "lavender", "mark", "ruby"]
+
+    # Polysemous A1 secondary senses preserved; primary A1 senses (`ботинок`, `карман`, `часы`) dropped!
+    poly_pairs = [(n.term, n.body) for n in _notes(layout, b_poly.id)]
+    assert ("boot", ("багажник",)) in poly_pairs
+    assert ("boot camp", ("учебный лагерь",)) in poly_pairs
+    assert ("stone", ("стоун",)) in poly_pairs
+    assert ("bridge", ("переносица",)) in poly_pairs
+    assert ("lock", ("прядь волос",)) in poly_pairs
+    assert ("clock", ("заметить",)) in poly_pairs
+    assert ("pocket", ("очаг",)) in poly_pairs
+    assert not any(body in {("ботинок",), ("карман",), ("часы",)} for _, body in poly_pairs)
+
+    # Mixed GLOSSARY_ONLY segment preserves its sole LanguageNote despite approved-name / pure-repeat + standalone IPA!
+    assert [n.body for n in _notes(layout, b_mix_hog_note.id) if n.origin == "language_note"] == [("«Hogwarts» — Хогвартс.",)]
+    assert [n.body for n in _notes(layout, b_c2_mix_caul.id) if n.origin == "language_note"] == [("«cauldron» — котёл.",)]
+
+    # Contrasting Ch1 note on `trunk` did NOT suppress Ch2 `trunk -> ствол дерева`,
+    # and `<headword> — <explanation>` on `goblet` was NOT misclassified as a pure gloss!
+    assert [n.term for n in _notes(layout, b_c2_trunk.id)] == ["trunk", "goblet"]
 
 
 

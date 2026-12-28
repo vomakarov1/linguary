@@ -3067,7 +3067,137 @@ def test_result_groups_renders_grouped_ipa_key_without_us_noise_for_uk_book(
     assert ".lg-example-ref-ipa" not in css
 
 
+async def test_mr4_persisted_a2_layout_rules_match_across_web_and_epub_export(
+    client: TestClient, application: Application
+) -> None:
+    """MR 4: Web result and EPUB export apply identical pure-gloss dedup, approved-name filter,
+    sense preservation, explanation preservation, and GLOSSARY_ONLY reserve on persisted results."""
+    from zipfile import ZipFile
 
+    from linguary.domain import ConceptType, GlossaryHint, TermConcept, TermStatus, TermVariant
+    from linguary.domain.content_plan import ContentEvidence, ContentPlan, SourceAnchor
+    from linguary.domain.pronunciation import PronunciationAssistance, PronunciationEvidence
 
+    c1_t0 = "Hogwarts had a cauldron, a pocket, and a heavy trunk near Diagon Alley."
+    c2_t0 = "A cauldron stood near a goblet beside a tree trunk."
+    c2_t1 = "The cauldron bubbled loudly."
+    scenario = store_book(
+        application,
+        status=BookStatus.READY_TO_EXPORT,
+        chapters=((c1_t0,), (c2_t0, c2_t1)),
+        treatments={
+            0: (BlockTreatment.GLOSSARY_ONLY,),
+            1: (BlockTreatment.GLOSSARY_ONLY, BlockTreatment.GLOSSARY_ONLY),
+        },
+    )
+    plan = ContentPlan(version=3, profile="content-plan-v3")
+    with application.unit_of_work.transaction() as uow:
+        book = uow.books.get(scenario.book_id)
+        assert book is not None
+        application.book_conditions.create(
+            uow, book, application.runtime_settings.revision, reader_level="a2"
+        )
+        for analysis in uow.analyses.list_for_book(scenario.book_id):
+            uow.analyses.save(scenario.book_id, replace(analysis, content_plan=plan))
+        for concept in (
+            TermConcept(
+                "c-hog-int", scenario.book_id, ConceptType.PLACE, "Hogwarts", TermStatus.APPROVED,
+                (TermVariant("c-hog-int", "ru", "Хогвартс", TermStatus.APPROVED),),
+            ),
+            TermConcept(
+                "c-diag-int", scenario.book_id, ConceptType.PLACE, "Diagon Alley", TermStatus.APPROVED,
+                (TermVariant("c-diag-int", "ru", "Косой переулок", TermStatus.APPROVED),),
+            ),
+        ):
+            uow.glossary.save(concept)
+    b1_0, = scenario.block_ids(0)
+    b2_0, b2_1 = scenario.block_ids(1)
+    caul_start = c2_t1.index("cauldron")
+    ev = ContentEvidence(plan.sha256, (), version=plan.version)
+    start_run(
+        application,
+        scenario,
+        results=(
+            BlockProcessingResult(
+                b1_0,
+                BlockTreatment.GLOSSARY_ONLY,
+                glossary_hints=(
+                    GlossaryHint("Hogwarts", "Хогвартс"),          # approved proper name pure gloss -> dropped
+                    GlossaryHint("pocket", "карман"),              # expanded A1 simple word -> dropped
+                    GlossaryHint("Diagon Alley", "Косой переулок", "Игра слов: звучит как diagonally."),
+                    GlossaryHint("cauldron", "котёл"),
+                    GlossaryHint("trunk", "сундук"),
+                ),
+                content_evidence=ev,
+            ),
+            BlockProcessingResult(
+                b2_0,
+                BlockTreatment.GLOSSARY_ONLY,
+                glossary_hints=(
+                    GlossaryHint("cauldron", "котёл"),       # repeated pure gloss in Ch2 -> suppressed
+                    GlossaryHint("goblet", "кубок"),         # first needed hint -> kept
+                    GlossaryHint("trunk", "ствол дерева"),   # different sense -> preserved
+                ),
+                language_notes=(
+                    LanguageNote("ln-c2-dup", b2_0, "cauldron", "«cauldron» — котёл."),
+                ),
+                content_evidence=ev,
+            ),
+            BlockProcessingResult(
+                b2_1,
+                BlockTreatment.GLOSSARY_ONLY,
+                glossary_hints=(GlossaryHint("cauldron", "котёл"),),  # sole hint + IPA -> kept as reserve
+                pronunciation_assistances=(
+                    PronunciationAssistance(
+                        SourceAnchor(b2_1, caul_start, caul_start + len("cauldron"), "cauldron"),
+                        "cauldron", "ˈkɔːldrən", "uk", "ph-c2-caul",
+                        PronunciationEvidence("synthetic", "v1", "e-caul", "s-1", "noun", "cauldron", "ˈkɔːldrən", "Synthetic"),
+                    ),
+                ),
+                content_evidence=ev,
+            ),
+        ),
+    )
+
+    pin_conditions(application, scenario.book_id)
+    web_body = client.get(f"/books/{scenario.book_id}/result").json()
+    web_blocks = {b["block_id"]: b for ch in web_body["chapters"] for b in ch["blocks"]}
+    assert [n["term"] for n in web_blocks[b1_0]["units"][0]["notes"]] == ["cauldron", "trunk", "Diagon Alley"]
+    assert [(n["term"], n["body"]) for n in web_blocks[b2_0]["units"][0]["notes"]] == [
+        ("goblet", ["кубок"]),
+        ("trunk", ["ствол дерева"]),
+    ]
+    assert [(n["term"], n["body"]) for n in web_blocks[b2_1]["units"][0]["notes"]] == [
+        ("cauldron", ["котёл"]),
+    ]
+
+    export_resp = client.post(f"/books/{scenario.book_id}/export")
+    assert export_resp.status_code == 202, export_resp.text
+    assert all(t.status is TaskStatus.SUCCEEDED for t in await drain_tasks(application))
+    dl = client.get(f"/books/{scenario.book_id}/download")
+    assert dl.status_code == 200
+
+    from io import BytesIO
+    with ZipFile(BytesIO(dl.content)) as zf:
+        ch_docs = [
+            html.fromstring(zf.read(next(n for n in zf.namelist() if n.endswith(sec.source_resource_path))))
+            for sec in scenario.document.ordered_sections
+        ]
+    ch1_tree, ch2_tree = ch_docs
+    ch1_note_texts = [li.text_content() for li in ch1_tree.xpath('.//ol[@class="lg-notes"]/li')]
+    ch2_note_texts = [li.text_content() for li in ch2_tree.xpath('.//ol[@class="lg-notes"]/li')]
+
+    assert any("Diagon Alley" in t and "diagonally" in t for t in ch1_note_texts)
+    assert any("cauldron" in t and "котёл" in t for t in ch1_note_texts)
+    assert any("trunk" in t and "сундук" in t for t in ch1_note_texts)
+    assert not any("Хогвартс" in t for t in ch1_note_texts)
+    assert not any("карман" in t for t in ch1_note_texts)
+
+    # Ch2 EPUB matches Web: `goblet`, `trunk` (ствол дерева), and sole-reserve `cauldron` (котёл),
+    # with ZERO duplicate `«cauldron» — котёл.` LanguageNote!
+    assert len(ch2_note_texts) == 3
+    assert any("goblet" in t and "кубок" in t for t in ch2_note_texts)
+    assert any("trunk" in t and "ствол дерева" in t for t in ch2_note_texts)
+    assert sum(1 for t in ch2_note_texts if "cauldron" in t and "котёл" in t) == 1
 
 
