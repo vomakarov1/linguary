@@ -4924,6 +4924,516 @@ def test_glossary_approved_ipa_overrides_earlier_unselected_lexicon_candidate_of
     assert _notes(layout, b3.id) == ()
 
 
+def test_cross_channel_language_note_suppresses_later_glossary_hint_with_rescue_and_same_block_safety() -> None:
+    """MR 4: earlier short lexical LanguageNote in the same chapter suppresses later GlossaryHint,
+    while preserving `glossary_only_rescue_by_bucket`, same-block complementary notes, and next-chapter hints."""
+    from linguary.domain import LanguageNote
+
+    # Chapter 1:
+    # - b0: short lexical LanguageNote on `whispered` & `muttered` (puts term:whisper, term:mutter in grammar_history)
+    # - b1: TRANSLATE with GlossaryHint `to whisper` -> suppressed
+    # - b2: GLOSSARY_ONLY with `to whisper` + `cauldron` -> `to whisper` suppressed, `cauldron` kept
+    # - b3: GLOSSARY_ONLY with sole `to whisper` (no other help) -> rescued compact (note stripped)
+    # - b4: GLOSSARY_ONLY with sole `to whisper` + visible LanguageNote on `lantern` -> NOT rescued
+    # - b5: same block has BOTH GlossaryHint `gleam` and complementary unlinked LanguageNote `gleam` -> BOTH kept
+    # Chapter 2:
+    # - c2_b0: GLOSSARY_ONLY with `to mutter` (explained by LanguageNote only in ch1) -> kept FULL
+    c1_b0 = _block("c1", 0, "He whispered and muttered softly.")
+    c1_b1 = _block("c1", 1, "She began to whisper in the hall.")
+    c1_b2 = _block("c1", 2, "They whispered near the cauldron.")
+    c1_b3 = _block("c1", 3, "He whispered again.")
+    c1_b4 = _block("c1", 4, "She whispered beside the brass lantern.")
+    c1_b5 = _block("c1", 5, "A faint gleam crossed the floor.")
+    c2_b0 = _block("c2", 0, "He began to mutter to himself.")
+
+    whisper_h = GlossaryHint("to whisper", "шептаться", "Говорить очень тихо.")
+    cauldron_h = GlossaryHint("cauldron", "котёл", "Большой котёл.")
+    mutter_h = GlossaryHint("to mutter", "бормотать", "Говорить невнятно себе под нос.")
+
+    results = {
+        c1_b0.id: BlockProcessingResult(
+            c1_b0.id,
+            BlockTreatment.READ_AS_IS,
+            language_notes=(
+                LanguageNote("ln-wh", c1_b0.id, "whispered", "Глагол to whisper — шептаться."),
+                LanguageNote("ln-mut", c1_b0.id, "muttered", "Глагол to mutter — бормотать."),
+            ),
+        ),
+        c1_b1.id: BlockProcessingResult(
+            c1_b1.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Она начала шептаться в зале.",
+            glossary_hints=(whisper_h,),
+        ),
+        c1_b2.id: BlockProcessingResult(
+            c1_b2.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(whisper_h, cauldron_h),
+        ),
+        c1_b3.id: BlockProcessingResult(
+            c1_b3.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(whisper_h,),
+        ),
+        c1_b4.id: BlockProcessingResult(
+            c1_b4.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(whisper_h,),
+            language_notes=(
+                LanguageNote("ln-lan", c1_b4.id, "brass lantern", "Латунный фонарь в коридоре."),
+            ),
+        ),
+        c1_b5.id: BlockProcessingResult(
+            c1_b5.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Слабый отблеск скользнул по полу.",
+            glossary_hints=(GlossaryHint("gleam", "отблеск"),),
+            language_notes=(
+                LanguageNote("ln-gleam", c1_b5.id, "gleam", "Поэтический оттенок мягкого света."),
+            ),
+        ),
+        c2_b0.id: BlockProcessingResult(
+            c2_b0.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(mutter_h,),
+        ),
+    }
+    sections = (
+        _section("c1", 0, "Chapter 1", (c1_b0, c1_b1, c1_b2, c1_b3, c1_b4, c1_b5)),
+        _section("c2", 1, "Chapter 2", (c2_b0,)),
+    )
+    layout = build_book_layout(_inputs(_document(sections), results=results, reader_level="a2"))
+
+    assert _notes(layout, c1_b1.id) == ()
+    assert [(n.term, n.body) for n in _notes(layout, c1_b2.id)] == [
+        ("cauldron", ("котёл", "Большой котёл.")),
+    ]
+    assert [(n.origin, n.term, n.body) for n in _notes(layout, c1_b3.id)] == [
+        ("glossary_hint", "to whisper", ("шептаться",)),
+    ]
+    assert [n.origin for n in _notes(layout, c1_b4.id)] == ["language_note"]
+    assert [n.origin for n in _notes(layout, c1_b5.id)] == ["glossary_hint", "language_note"]
+    assert [(n.term, n.body) for n in _notes(layout, c2_b0.id)] == [
+        ("to mutter", ("бормотать", "Говорить невнятно себе под нос.")),
+    ]
+
+
+def test_chapter_ipa_transfers_to_first_visible_glossary_hint_across_suppressed_rescued_and_unmatched_later_blocks() -> None:
+    """MR 4: later verified IPA in the same chapter moves onto the first visible `glossary_hint`,
+    clears rescued repeat IPA, suppresses duplicate standalone IPA, and respects prior-chapter/earlier-note IPA."""
+    from linguary.domain import LanguageNote
+
+    def _p(blk: DocumentBlock, word: str, ipa: str, pid: str) -> PronunciationAssistance:
+        start = blk.text.index(word)
+        return PronunciationAssistance(
+            SourceAnchor(blk.id, start, start + len(word), word),
+            word,
+            ipa,
+            "uk",
+            pid,
+            PronunciationEvidence(
+                "synthetic", "v1", f"e-{pid}", "s-1", "word", word, ipa, "Synthetic"
+            ),
+        )
+
+    # Chapter 1:
+    # Variant 1 (suppressed repeat, matching block surface form): b0 has `whispered` with `to whisper` (no IPA);
+    #           b1 has suppressed `whispered` + IPA `whispered`.
+    # Variant 2 (rescued repeat, matching exact base form): b2 has `to shiver` (no IPA);
+    #           b3 has rescued sole `to shiver` + IPA on `shiver`.
+    # Variant 3 (ordinary later block): b4 shows `cauldron` (no IPA); b5 is READ_AS_IS with standalone IPA `cauldron`.
+    # Earlier-note guard: b6 has single-word LanguageNote `lantern` WITH IPA; b7 has rescued hint `lantern`; b8 has IPA.
+    # Prior-chapter guard seed: b9 shows `goblet` with IPA in Chapter 1.
+    b0 = _block("c1", 0, "He whispered quietly in the hall.")
+    b1 = _block("c1", 1, "She whispered near the parchment.")
+    b2 = _block("c1", 2, "He began to shiver in the draft.")
+    b3 = _block("c1", 3, "She tried not to shiver once more.")
+    b4 = _block("c1", 4, "A heavy cauldron stood in the corner.")
+    b5 = _block("c1", 5, "The cauldron bubbled slowly.")
+    b6 = _block("c1", 6, "A lantern hung from the beam.")
+    b7 = _block("c1", 7, "The lantern flickered.")
+    b8 = _block("c1", 8, "Another lantern glowed nearby.")
+    b9 = _block("c1", 9, "He raised the silver goblet.")
+
+    # Chapter 2:
+    # - c2_b0: `whisper` standalone IPA must NOT reappear (already in seen_ipa_lemmas via Variant 1 transfer!)
+    # - c2_b1 & c2_b2: `goblet` hint without IPA + later `goblet` IPA must NOT re-attach (already shown in Chapter 1!)
+    c2_b0 = _block("c2", 0, "A soft whisper echoed down the stairs.")
+    c2_b1 = _block("c2", 1, "She lifted a golden goblet.")
+    c2_b2 = _block("c2", 2, "The goblet shone brightly.")
+
+    whisper_h = GlossaryHint("to whisper", "шептаться", "Говорить очень тихо.")
+    parchment_h = GlossaryHint("parchment", "пергамент")
+    shiver_h = GlossaryHint("to shiver", "дрожать", "Трястись от холода.")
+    cauldron_h = GlossaryHint("cauldron", "котёл")
+    lantern_h = GlossaryHint("lantern", "фонарь")
+    goblet_h = GlossaryHint("goblet", "кубок")
+
+    results = {
+        b0.id: BlockProcessingResult(
+            b0.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(whisper_h,),
+        ),
+        b1.id: BlockProcessingResult(
+            b1.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("whispered", "шептал"), parchment_h),
+            pronunciation_assistances=(_p(b1, "whispered", "wˈɪspəd", "p-wh"),),
+        ),
+        b2.id: BlockProcessingResult(
+            b2.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(shiver_h,),
+        ),
+        b3.id: BlockProcessingResult(
+            b3.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(shiver_h,),
+            pronunciation_assistances=(_p(b3, "shiver", "ʃˈɪvə", "p-sh"),),
+        ),
+        b4.id: BlockProcessingResult(
+            b4.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(cauldron_h,),
+        ),
+        b5.id: BlockProcessingResult(
+            b5.id,
+            BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(_p(b5, "cauldron", "kˈɔːldɹən", "p-caul"),),
+        ),
+        b6.id: BlockProcessingResult(
+            b6.id,
+            BlockTreatment.READ_AS_IS,
+            language_notes=(LanguageNote("ln-lan", b6.id, "lantern", "Переносной фонарь."),),
+            pronunciation_assistances=(_p(b6, "lantern", "lˈæntən", "p-lan6"),),
+        ),
+        b7.id: BlockProcessingResult(
+            b7.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(lantern_h,),
+        ),
+        b8.id: BlockProcessingResult(
+            b8.id,
+            BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(_p(b8, "lantern", "lˈæntən", "p-lan8"),),
+        ),
+        b9.id: BlockProcessingResult(
+            b9.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(goblet_h,),
+            pronunciation_assistances=(_p(b9, "goblet", "ɡˈɒblət", "p-gob1"),),
+        ),
+        c2_b0.id: BlockProcessingResult(
+            c2_b0.id,
+            BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(_p(c2_b0, "whisper", "wˈɪspə", "p-wh-c2"),),
+        ),
+        c2_b1.id: BlockProcessingResult(
+            c2_b1.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(goblet_h,),
+        ),
+        c2_b2.id: BlockProcessingResult(
+            c2_b2.id,
+            BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(_p(c2_b2, "goblet", "ɡˈɒblət", "p-gob2"),),
+        ),
+    }
+
+    sections = (
+        _section("c1", 0, "Chapter 1", (b0, b1, b2, b3, b4, b5, b6, b7, b8, b9)),
+        _section("c2", 1, "Chapter 2", (c2_b0, c2_b1, c2_b2)),
+    )
+    layout = build_book_layout(_inputs(_document(sections), results=results, reader_level="a2"))
+
+    # Variant 1: suppressed repeat's matching surface form IPA transferred to b0 (`to whisper`), b1 keeps only `parchment`.
+    b0_notes = _notes(layout, b0.id)
+    assert len(b0_notes) == 1
+    assert (b0_notes[0].term, b0_notes[0].ipa, b0_notes[0].variant, b0_notes[0].ipa_form) == (
+        "to whisper",
+        "/ˈwɪspəd/",
+        "uk",
+        "whispered",
+    )
+    assert [(n.term, n.ipa) for n in _notes(layout, b1.id)] == [("parchment", None)]
+
+    # Variant 2: rescued repeat's matching base form IPA transferred to b2 (`to shiver`), b3 stays compact without IPA.
+    b2_notes = _notes(layout, b2.id)
+    assert len(b2_notes) == 1
+    assert (b2_notes[0].term, b2_notes[0].ipa, b2_notes[0].variant, b2_notes[0].ipa_form) == (
+        "to shiver",
+        "/ˈʃɪvə/",
+        "uk",
+        None,
+    )
+    b3_notes = _notes(layout, b3.id)
+    assert len(b3_notes) == 1
+    assert (b3_notes[0].term, b3_notes[0].body, b3_notes[0].ipa, b3_notes[0].variant, b3_notes[0].ipa_form) == (
+        "to shiver",
+        ("дрожать",),
+        None,
+        None,
+        None,
+    )
+
+    # Variant 3: later READ_AS_IS standalone IPA moved to b4 (`cauldron`), b5 has no standalone IPA.
+    b4_notes = _notes(layout, b4.id)
+    assert len(b4_notes) == 1
+    assert (b4_notes[0].term, b4_notes[0].ipa, b4_notes[0].ipa_form) == (
+        "cauldron",
+        "/ˈkɔːldrən/",
+        None,
+    )
+    assert _notes(layout, b5.id) == ()
+
+    # Earlier LanguageNote guard: b6 keeps IPA, b7 rescued hint and b8 stay without IPA.
+    assert [n.ipa for n in _notes(layout, b6.id)] == ["/ˈlæntən/"]
+    assert [(n.term, n.ipa) for n in _notes(layout, b7.id)] == [("lantern", None)]
+    assert _notes(layout, b8.id) == ()
+
+    # Chapter 2 guards: `whisper` is in seen_ipa_lemmas, and prior-chapter `goblet` never re-attaches.
+    assert _notes(layout, c2_b0.id) == ()
+    assert [(n.term, n.ipa) for n in _notes(layout, c2_b1.id)] == [("goblet", None)]
+    assert _notes(layout, c2_b2.id) == ()
+    assert layout.features.has_ipa is True
+    assert layout.features.has_standalone_ipa is False
+
+
+def test_chapter_ipa_transfer_rejects_alien_inflections_non_hint_notes_irregular_poison_and_proper_case() -> None:
+    """MR 4 hardening: strict wordform matching, no double parens, no stealing from LanguageNote/Assistance,
+    no erasing `unlucky` or `/krept/`, and no stealing `glossary_approved` proper-name IPA onto common nouns."""
+    from linguary.domain import LanguageNote
+    from linguary.domain.content_plan import ContentEvidence, HelpEvidence, artifact_key
+    from linguary.domain.pronunciation import (
+        GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+        GLOSSARY_PRONUNCIATION_SOURCE_ID,
+        GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+    )
+
+    def _p(blk: DocumentBlock, word: str, ipa: str, pid: str) -> PronunciationAssistance:
+        start = blk.text.index(word)
+        return PronunciationAssistance(
+            SourceAnchor(blk.id, start, start + len(word), word),
+            word,
+            ipa,
+            "uk",
+            pid,
+            PronunciationEvidence(
+                "synthetic", "v1", f"e-{pid}", "s-1", "word", word, ipa, "Synthetic"
+            ),
+        )
+
+    # 1. Blocker 1: alien inflections (`whispered` vs `whispering`, `a mutter` vs `muttered`,
+    #    `a whisper` vs `whispered`) & `to creep (crept)` double-parens guard.
+    b_wh_ed = _block("s1", 0, "He whispered softly in the dark.")
+    b_wh_ing = _block("s1", 1, "She kept whispering behind the curtain.")
+    b_noun_wh = _block("s1", 2, "Only a mutter reached the doorway.")
+    b_verb_wh = _block("s1", 3, "Someone muttered again.")
+    b_crept_only = _block("s1", 4, "He crept silently down the hall.")
+    b_creep_later = _block("s1", 5, "A cat tried to creep past the door.")
+
+    layout_b1 = build_book_layout(
+        _inputs(
+            _document((_section("s1", 0, "Chapter 1", (b_wh_ed, b_wh_ing, b_noun_wh, b_verb_wh, b_crept_only, b_creep_later)),)),
+            results={
+                b_wh_ed.id: BlockProcessingResult(
+                    b_wh_ed.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("to whisper", "шептаться"),)
+                ),
+                b_wh_ing.id: BlockProcessingResult(
+                    b_wh_ing.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(_p(b_wh_ing, "whispering", "wˈɪspəɹɪŋ", "p-ing"),)
+                ),
+                b_noun_wh.id: BlockProcessingResult(
+                    b_noun_wh.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("a mutter", "бормотание"),)
+                ),
+                b_verb_wh.id: BlockProcessingResult(
+                    b_verb_wh.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(_p(b_verb_wh, "muttered", "mˈʌtəd", "p-ed"),)
+                ),
+                b_crept_only.id: BlockProcessingResult(
+                    b_crept_only.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("to creep", "красться"),)
+                ),
+                b_creep_later.id: BlockProcessingResult(
+                    b_creep_later.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(_p(b_creep_later, "creep", "kɹˈiːp", "p-creep"),)
+                ),
+            },
+            reader_level="a2",
+        )
+    )
+    assert [(n.term, n.ipa, n.ipa_form) for n in _notes(layout_b1, b_wh_ed.id)] == [("to whisper", None, None)]
+    assert [(n.term, n.ipa, n.ipa_form) for n in _notes(layout_b1, b_noun_wh.id)] == [("a mutter", None, None)]
+    assert [(n.term, n.ipa, n.ipa_form) for n in _notes(layout_b1, b_crept_only.id)] == [("to creep (crept)", None, None)]
+
+    # Matching irregular form `crept` DOES transfer onto `to creep (crept)` cleanly without double parentheses.
+    b_crept_1 = _block("s1b", 0, "He crept quietly across the room.")
+    b_crept_2 = _block("s1b", 1, "She crept after him.")
+    layout_crept_ok = build_book_layout(
+        _inputs(
+            _document((_section("s1b", 0, "Chapter 1", (b_crept_1, b_crept_2)),)),
+            results={
+                b_crept_1.id: BlockProcessingResult(
+                    b_crept_1.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("to creep", "красться"),)
+                ),
+                b_crept_2.id: BlockProcessingResult(
+                    b_crept_2.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(_p(b_crept_2, "crept", "kɹˈɛpt", "p-crept-ok"),)
+                ),
+            },
+            reader_level="a2",
+        )
+    )
+    assert [(n.term, n.ipa, n.ipa_form) for n in _notes(layout_crept_ok, b_crept_1.id)] == [("to creep (crept)", "/krɛpt/", None)]
+    assert _notes(layout_crept_ok, b_crept_2.id) == ()
+
+    # 2. Blocker 2 & 3: `lucky` never clears `unlucky`, never steals from LanguageNote/Assistance,
+    #    and transferring `creep` never clears `/krept/` or poisons `seen_ipa_lemmas`.
+    b_lucky_0 = _block("s2", 0, "He felt lucky to escape.")
+    b_unlucky_1 = _block("s2", 1, "She seemed unlucky that day.")
+    b_lucky_2 = _block("s2", 2, "What a lucky break indeed.")
+    b_nimble_0 = _block("s2", 3, "It was a nimble leap.")
+    b_nimble_ln = _block("s2", 4, "Her nimble hands moved fast.")
+    b_sturdy_0 = _block("s2", 5, "A sturdy oak stood there.")
+    b_sturdy_fa = _block("s2", 6, "The sturdy door held.")
+    b_creep_0 = _block("s2", 7, "He began to creep along the wall.")
+    b_crept_1b = _block("s2", 8, "She crept down the steps.")
+    b_creep_2 = _block("s2", 9, "A mouse tried to creep past.")
+    b_potter_common = _block("s2", 10, "The potter shaped a clay bowl.")
+    b_potter_proper = _block("s2", 11, "Potter walked into the great hall.")
+    b_ch2_crept = _block("s3", 0, "Later he crept across the yard.")
+
+    d_nimble = _difficulty(b_nimble_ln, "nimble", "vocabulary", "d-nimble")
+    d_sturdy = _difficulty(b_sturdy_fa, "sturdy", "vocabulary", "d-sturdy")
+    s2_plan = _plan(d_nimble, d_sturdy)
+    ln_nimble = LanguageNote("ln-nim", b_nimble_ln.id, "nimble", "Быстрый и проворный.")
+    ln_nimble_key = artifact_key(
+        "language_note.note",
+        ln_nimble.block_id,
+        {
+            "original_excerpt": ln_nimble.original_excerpt,
+            "note": ln_nimble.note,
+            "translated_excerpt": ln_nimble.translated_excerpt,
+        },
+    )
+    gl_potter = PronunciationAssistance(
+        SourceAnchor(b_potter_proper.id, 0, len("Potter"), "Potter"),
+        "Potter",
+        "ˈpəʊtə",
+        "uk",
+        "ph-gl-potter",
+        PronunciationEvidence(
+            source_id=GLOSSARY_PRONUNCIATION_SOURCE_ID,
+            source_version=GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+            entry_id="glossary:Potter:uk",
+            sense_id=None,
+            part_of_speech=None,
+            dictionary_form="Potter",
+            dictionary_ipa="ˈpəʊtə",
+            attribution=GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+            kind="glossary_approved",
+        ),
+    )
+
+    layout_b234 = build_book_layout(
+        _inputs(
+            _document((
+                _section("s2", 0, "Chapter 1", (
+                    b_lucky_0, b_unlucky_1, b_lucky_2,
+                    b_nimble_0, b_nimble_ln,
+                    b_sturdy_0, b_sturdy_fa,
+                    b_creep_0, b_crept_1b, b_creep_2,
+                    b_potter_common, b_potter_proper,
+                )),
+                _section("s3", 1, "Chapter 2", (b_ch2_crept,)),
+            )),
+            results={
+                b_lucky_0.id: BlockProcessingResult(
+                    b_lucky_0.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("lucky", "удачливый"),)
+                ),
+                b_unlucky_1.id: BlockProcessingResult(
+                    b_unlucky_1.id,
+                    BlockTreatment.GLOSSARY_ONLY,
+                    glossary_hints=(GlossaryHint("unlucky", "неудачливый"),),
+                    pronunciation_assistances=(_p(b_unlucky_1, "unlucky", "ʌnlˈʌki", "p-unlucky"),),
+                ),
+                b_lucky_2.id: BlockProcessingResult(
+                    b_lucky_2.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(_p(b_lucky_2, "lucky", "lˈʌki", "p-lucky"),)
+                ),
+                b_nimble_0.id: BlockProcessingResult(
+                    b_nimble_0.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("nimble", "ловкий"),)
+                ),
+                b_nimble_ln.id: BlockProcessingResult(
+                    b_nimble_ln.id,
+                    BlockTreatment.READ_AS_IS,
+                    language_notes=(ln_nimble,),
+                    content_evidence=ContentEvidence(
+                        s2_plan.sha256,
+                        (
+                            HelpEvidence(
+                                d_nimble.id,
+                                d_nimble.required_points[0].id,
+                                "language_note.note",
+                                b_nimble_ln.id,
+                                ln_nimble_key,
+                                ln_nimble.note,
+                            ),
+                        ),
+                    ),
+                    pronunciation_assistances=(_p(b_nimble_ln, "nimble", "nˈɪmbəl", "p-nimble"),),
+                ),
+                b_sturdy_0.id: BlockProcessingResult(
+                    b_sturdy_0.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("sturdy", "крепкий"),)
+                ),
+                b_sturdy_fa.id: BlockProcessingResult(
+                    b_sturdy_fa.id,
+                    BlockTreatment.READ_AS_IS,
+                    fragment_assistances=(_assistance(d_sturdy, "strong and solid", "lexical_hint"),),
+                    pronunciation_assistances=(_p(b_sturdy_fa, "sturdy", "stˈɜːdi", "p-sturdy"),),
+                ),
+                b_creep_0.id: BlockProcessingResult(
+                    b_creep_0.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("to creep", "красться"),)
+                ),
+                b_crept_1b.id: BlockProcessingResult(
+                    b_crept_1b.id,
+                    BlockTreatment.GLOSSARY_ONLY,
+                    glossary_hints=(GlossaryHint("to creep", "красться"),),
+                    pronunciation_assistances=(_p(b_crept_1b, "crept", "kɹˈɛpt", "p-crept"),),
+                ),
+                b_creep_2.id: BlockProcessingResult(
+                    b_creep_2.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(_p(b_creep_2, "creep", "kɹˈiːp", "p-creep2"),)
+                ),
+                b_potter_common.id: BlockProcessingResult(
+                    b_potter_common.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("potter", "гончар"),)
+                ),
+                b_potter_proper.id: BlockProcessingResult(
+                    b_potter_proper.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(gl_potter,)
+                ),
+                b_ch2_crept.id: BlockProcessingResult(
+                    b_ch2_crept.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(_p(b_ch2_crept, "crept", "kɹˈɛpt", "p-crept-c2"),)
+                ),
+            },
+            analyses=(_analysis("a-s2", "s2", plan=s2_plan),),
+            reader_level="a2",
+        )
+    )
+
+    # Blocker 2: `lucky` gets `/ˈlʌki/` while `unlucky` keeps `/ʌnˈlʌki/`; LanguageNote & FragmentAssistance keep their IPA.
+    assert [(n.term, n.ipa) for n in _notes(layout_b234, b_lucky_0.id)] == [("lucky", "/ˈlʌki/")]
+    assert [(n.term, n.ipa) for n in _notes(layout_b234, b_unlucky_1.id)] == [("unlucky", "/ʌnˈlʌki/")]
+    assert _notes(layout_b234, b_lucky_2.id) == ()
+    assert [(n.term, n.ipa) for n in _notes(layout_b234, b_nimble_0.id)] == [("nimble", None)]
+    assert [(n.origin, n.ipa) for n in _notes(layout_b234, b_nimble_ln.id)] == [("language_note", "/ˈnɪmbəl/")]
+    assert [(n.term, n.ipa) for n in _notes(layout_b234, b_sturdy_0.id)] == [("sturdy", None)]
+    assert [(n.origin, n.ipa) for n in _notes(layout_b234, b_sturdy_fa.id)] == [("assistance", "/ˈstɜːdi/")]
+
+    # Blocker 3: transferring `creep` to b_creep_0 does NOT erase `/krept/` on b_crept_1b, and ch2 skips already-shown `crept`.
+    assert [(n.term, n.ipa, n.ipa_form) for n in _notes(layout_b234, b_creep_0.id)] == [("to creep", "/kriːp/", None)]
+    assert [(n.term, n.ipa, n.ipa_form) for n in _notes(layout_b234, b_crept_1b.id)] == [("to creep (crept)", "/krɛpt/", None)]
+    assert _notes(layout_b234, b_creep_2.id) == ()
+    assert _notes(layout_b234, b_ch2_crept.id) == ()
+
+    # Blocker 4: `glossary_approved` `"Potter"` is NOT stolen onto common noun `"potter"`.
+    assert [(n.term, n.ipa) for n in _notes(layout_b234, b_potter_common.id)] == [("potter", None)]
+    assert [(n.is_standalone_ipa, n.ipa) for n in _notes(layout_b234, b_potter_proper.id)] == [(True, "/ˈpəʊtə/")]
+
+
 
 
 
