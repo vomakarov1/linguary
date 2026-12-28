@@ -237,7 +237,7 @@ class IllustrationPolicy:
     max_repair_turns: int = 2
     identity_candidate_page_size: int = 16
     max_candidates_per_scene: int = 2
-    selection_fan_in: int = 8
+    selection_fan_in: int = 16
     temperature: float | None = None
     policy_version: str = ILLUSTRATION_POLICY_VERSION
 

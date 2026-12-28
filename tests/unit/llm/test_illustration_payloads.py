@@ -806,3 +806,115 @@ def test_v2_rejects_bad_nested_evidence_and_unattributed_parts() -> None:
         raw = {**design, "contract_version": 2, "parts": [invalid]}
         with pytest.raises(LLMResponseFormatError):
             parse_payload(design_kind, json.dumps(raw), contract_version=2)
+
+
+def test_v2_schema_hints_for_length_pattern_and_static_value_errors() -> None:
+    """MR 1: _schema_hints surfaces safe hints for string_too_long, too_long, \\S pattern, and all 4 v2 ValueErrors."""
+    assert IllustrationPolicy().selection_fan_in == 16
+    assert IllustrationPolicy.from_payload({}).selection_fan_in == 8
+    assert IllustrationPolicy.from_payload(None).selection_fan_in == 8
+    assert IllustrationPolicy.from_payload({"selection_fan_in": 16}).selection_fan_in == 16
+
+    def _expect_hint(kind: LLMResponseKind, raw: dict[str, Any], *expected_parts: str, forbidden: str = "") -> None:
+        with pytest.raises(LLMResponseFormatError) as caught:
+            parse_payload(kind, json.dumps(raw), contract_version=2)
+        msg = str(caught.value)
+        assert "подсказки схемы:" in msg, msg
+        suffix = msg.split("подсказки схемы:", 1)[1]
+        assert "(" not in suffix and ")" not in suffix
+        for part in expected_parts:
+            assert part in suffix, f"Expected {part!r} in {suffix!r}"
+        if forbidden:
+            assert forbidden not in msg
+
+    prompt_kind, prompt_body, _ = _V2_REPLIES[4]
+    # 1. string_too_long on PROMPT field (>600 chars)
+    _expect_hint(
+        prompt_kind,
+        {"contract_version": 2, **prompt_body, "action_en": "SECRET_TEXT " + "a" * 600},
+        "action_en:",
+        "600",
+        forbidden="SECRET_TEXT",
+    )
+    # 2. string_pattern_mismatch for r"\S" (whitespace-only)
+    _expect_hint(
+        prompt_kind,
+        {"contract_version": 2, **prompt_body, "staging_en": "   "},
+        "staging_en: строка не может быть пустой",
+    )
+
+    design_kind, design_body, _ = _V2_REPLIES[1]
+    base_part = design_body["parts"][0]
+    # 3. string_too_long on DESIGN description_en (>120 chars)
+    _expect_hint(
+        design_kind,
+        {"contract_version": 2, **design_body, "parts": [{**base_part, "description_en": "SECRET_DESC " + "x" * 120}]},
+        "parts[0].description_en:",
+        "120",
+        forbidden="SECRET_DESC",
+    )
+    # 4. too_long / list_too_long on DESIGN parts (>12 items)
+    _expect_hint(
+        design_kind,
+        {"contract_version": 2, **design_body, "parts": [base_part] * 13},
+        "parts:",
+        "12",
+    )
+    # 5. Static ValueError: source_fact without fact_ids / with assumption_ru
+    _expect_hint(
+        design_kind,
+        {
+            "contract_version": 2,
+            **design_body,
+            "parts": [{**base_part, "origin": "source_fact", "fact_ids": [], "assumption_ru": None}],
+        },
+        "подтверждённый признак должен ссылаться на факты",
+        "fact_ids",
+    )
+    # 6. Static ValueError: design_assumption with fact_ids / without assumption_ru
+    _expect_hint(
+        design_kind,
+        {
+            "contract_version": 2,
+            **design_body,
+            "parts": [{**base_part, "origin": "design_assumption", "fact_ids": ["f1"], "assumption_ru": "Пояснение"}],
+        },
+        "для допущения требуется пояснение без ссылок на факты",
+        "assumption_ru",
+    )
+
+    extract_kind, extract_body, _ = _V2_REPLIES[0]
+    base_fact = extract_body["facts"][0]
+    # 7. Static ValueError: 2 non-outfit slots -> hint mentions upper & lower
+    _expect_hint(
+        extract_kind,
+        {
+            "contract_version": 2,
+            **extract_body,
+            "facts": [{**base_fact, "slots": ["hair", "face"], "operation": "set"}],
+        },
+        "upper",
+        "lower",
+    )
+    # 8. Static ValueError: operation="clear" with empty slots
+    _expect_hint(
+        extract_kind,
+        {
+            "contract_version": 2,
+            **extract_body,
+            "facts": [{**base_fact, "slots": [], "operation": "clear"}],
+        },
+        "отсутствие признака должно указывать слот",
+        "slots",
+    )
+    # 9. too_long on EXTRACT slots (>2 items)
+    _expect_hint(
+        extract_kind,
+        {
+            "contract_version": 2,
+            **extract_body,
+            "facts": [{**base_fact, "slots": ["hair", "face", "upper"], "operation": "set"}],
+        },
+        "facts[0].slots:",
+        "2",
+    )

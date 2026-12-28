@@ -3574,7 +3574,7 @@ async def test_v2_chapter_grounds_participants_and_renders_their_resolved_parts(
     ]
     policy = IllustrationPolicy(
         policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
-        max_request_bytes=4850 if case == "budget" else IllustrationPolicy().max_request_bytes,
+        max_request_bytes=5400 if case == "budget" else IllustrationPolicy().max_request_bytes,
     )
     harness = _seed_book_with_registry(
         tmp_path, sections_spec=[
@@ -4028,3 +4028,230 @@ async def test_monochrome_preserves_design_rewritten_color_only_fact_and_clear_o
     # `operation="clear"` on `upper` must NOT be dropped even when color stripping empties its text,
     # so the default `Heavy travelling cloak` design assumption is suppressed!
     assert "Heavy travelling cloak" not in moment["prompt_en"]
+
+
+def test_v2_stage_instructions_hardening_rules_and_book_neutrality() -> None:
+    """MR 1: _V2_STAGE_INSTRUCTIONS enforces slot/length/participant/lighting/staging rules and stays book-neutral."""
+    from linguary.application.prompts.illustrations import _V2_STAGE_INSTRUCTIONS
+
+    extract_instr = _V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.EXTRACT]
+    design_instr = _V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.DESIGN]
+    cand_instr = _V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.CANDIDATES]
+    prompt_instr = _V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.PROMPT]
+
+    assert "0–1 слот" in extract_instr
+    assert '["upper", "lower"]' in extract_instr
+    assert "description_en" in design_instr and "120" in design_instr
+    assert "местоимения" in cand_instr and "known_characters" in cand_instr
+    assert "action.quote" in cand_instr and "action.evidence_text" in cand_instr
+    assert "не позже конца action" in cand_instr
+    assert "600" in prompt_instr
+    assert "local_context_blocks" in prompt_instr
+    assert "scene_summary" in prompt_instr
+    assert "передний и дальний план" in prompt_instr
+    assert "lighting_en" in prompt_instr and "темноту" in prompt_instr
+
+    combined = "\n".join(_V2_STAGE_INSTRUCTIONS.values())
+    for forbidden in ("Dursley", "Petunia", "Potter", "Privet Drive", "McGonagall", "Гарри", "Хогвартс", "Дурсль"):
+        assert forbidden not in combined
+
+
+async def test_v2_prompt_local_context_blocks_and_wire_budget_degradation(
+    tmp_path: Path,
+) -> None:
+    """MR 1: PROMPT v2 passes spoiler-free local_context_blocks and compresses/drops them before ATOMIC_INPUT_TOO_LARGE."""
+    # 1. Normal multi-block scene: receives [prev_block, action_block_prefix] without leaking text after action end.
+    b0_text = "Every street lamp along the quiet lane went out, leaving the road pitch black."
+    b1_text = "Mara sat quietly on the stone wall near the dark hedge. Later, Ivo arrived with a bright torch."
+    sections = [("sec-0", "Chapter 1", 0, [("b-0", b0_text), ("b-1", b1_text)])]
+    prompt_wire_inputs: list[dict[str, Any]] = []
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            b1 = next(b for b in data["blocks"] if b["block_id"] == "b-1")
+            return _chapter_candidates_v2(
+                req,
+                _chapter_event_v2(
+                    b1,
+                    event_id="ev-wall",
+                    action="Mara sat quietly on the stone wall",
+                    participants=("Mara",),
+                ),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=(cid,),
+                selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Ключевой кадр"),),
+            )
+        assert req.kind is LLMResponseKind.ILLUSTRATION_PROMPT
+        prompt_wire_inputs.append(data)
+        return _chapter_prompt_v2(req, "Subject 1 sits quietly on the stone wall in darkness.")
+
+    harness = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=sections,
+        registry_items_spec=[*_anchored_character_items(_entity_item("ent-mara", "Mara"), sections)],
+        handler=_handler,
+        book_id="book-local-ctx",
+    )
+    await _drain_chapter_tasks(harness)
+
+    assert len(prompt_wire_inputs) == 1
+    wire = prompt_wire_inputs[0]
+    assert wire["action_evidence"] == ["Mara sat quietly on the stone wall"]
+    assert wire["local_context_blocks"] == [
+        b0_text,
+        "Mara sat quietly on the stone wall",
+    ]
+    assert "Ivo" not in json.dumps(wire)
+
+    # 2. Long 4,000-char preceding block + tight max_request_bytes where prompt fits without full context
+    #    MUST compress/drop local_context_blocks instead of failing with ATOMIC_INPUT_TOO_LARGE!
+    huge_prev = ("The dark lane stretched silently under starless clouds. " * 75).strip()
+    assert len(huge_prev) > 3500
+    sections_tight = [("sec-0", "Chapter 1", 0, [("b-0", huge_prev), ("b-1", b1_text)])]
+    tight_wire_inputs: list[dict[str, Any]] = []
+
+    def _tight_handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            b1 = next((b for b in data["blocks"] if b["block_id"] == "b-1"), None)
+            if b1 is None:
+                return IllustrationCandidatesV2Response(
+                    scene_id=data["scene_id"],
+                    events=(),
+                    zero_reason_ru="Описание улицы.",
+                    covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]),
+                    complete=True,
+                )
+            return _chapter_candidates_v2(
+                req,
+                _chapter_event_v2(
+                    b1,
+                    event_id="ev-wall-tight",
+                    action="Mara sat quietly on the stone wall",
+                    participants=("Mara",),
+                ),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=(cid,),
+                selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Ключевой кадр"),),
+            )
+        assert req.kind is LLMResponseKind.ILLUSTRATION_PROMPT
+        tight_wire_inputs.append(data)
+        return _chapter_prompt_v2(req, "Subject 1 sits quietly on the stone wall in darkness.")
+
+    # Measure exact no-context vs full-context PROMPT size to pick a tight ceiling right between them.
+    from linguary.application.illustration_context import IllustrationContext
+
+    probe_policy = IllustrationPolicy()
+    base_probe = IllustrationContext.build_for_kind(
+        kind=LLMResponseKind.ILLUSTRATION_PROMPT,
+        stage=IllustrationScopeStage.PROMPT,
+        input_payload={
+            "anchor_quotes": ["Mara sat quietly on the stone wall"],
+            "characters": [{"name_en": "Mara", "description_en": "Broad silhouette."}],
+            "style": "monochrome_ink",
+            "event_ru": "Событие в сцене.",
+            "scene_location_ru": "Зал",
+            "scene_summary": "Сцена в Chapter 1.",
+        },
+        book_id="probe",
+        conditions_id=None,
+        policy=probe_policy,
+    )
+    assert "local_context_blocks" not in json.loads(base_probe.input_text)
+    full_ctx_probe = IllustrationContext.build_for_kind(
+        kind=LLMResponseKind.ILLUSTRATION_PROMPT,
+        stage=IllustrationScopeStage.PROMPT,
+        input_payload={
+            "anchor_quotes": ["Mara sat quietly on the stone wall"],
+            "characters": [{"name_en": "Mara", "description_en": "Broad silhouette."}],
+            "style": "monochrome_ink",
+            "event_ru": "Событие в сцене.",
+            "scene_location_ru": "Зал",
+            "scene_summary": "Сцена в Chapter 1.",
+            "local_context_blocks": ["..." + huge_prev[-697:], "Mara sat quietly on the stone wall"],
+        },
+        book_id="probe",
+        conditions_id=None,
+        policy=probe_policy,
+    )
+    assert len(json.loads(full_ctx_probe.input_text)["local_context_blocks"]) == 2
+    with harness.uow.read_transaction() as tx:
+        gen0 = tx.illustrations.get_generation(harness.book_id, harness.generation_id)
+        assert gen0 is not None
+        rev0 = tx.illustrations.get_settings(harness.book_id, gen0.settings_id)
+        assert rev0 is not None
+        probe_sizer = harness.runtime.sizer_for(rev0, LLMCallStage.ILLUSTRATION_CHAPTER)
+    no_ctx_bytes = probe_sizer.measure(base_probe).size_bytes
+    full_ctx_bytes = probe_sizer.measure(full_ctx_probe).size_bytes
+    assert full_ctx_bytes > no_ctx_bytes + 400
+    padded_desc = "Finely crosshatched ink outline with subtle tonal shading. " * 20
+    mara_ent, mara_card = _anchored_character_items(_entity_item("ent-mara", "Mara"), sections_tight)
+    padded_card_payload = {
+        **mara_card.raw_payload(),
+        "visual_anchor_en": padded_desc.strip(),
+        "parts": [
+            {
+                "slots": ["silhouette"],
+                "description_en": padded_desc.strip(),
+                "origin": "design_assumption",
+                "fact_ids": [],
+                "assumption_ru": "Допущение",
+            }
+        ],
+    }
+    padded_card = replace(
+        mara_card,
+        payload=padded_card_payload,
+        payload_sha256=canonical_sha(padded_card_payload),
+    )
+    padded_no_ctx = probe_sizer.measure(
+        IllustrationContext.build_for_kind(
+            kind=LLMResponseKind.ILLUSTRATION_PROMPT,
+            stage=IllustrationScopeStage.PROMPT,
+            input_payload={
+                "anchor_quotes": ["Mara sat quietly on the stone wall"],
+                "characters": [{"name_en": "Mara", "description_en": padded_desc.strip()}],
+                "style": "monochrome_ink",
+                "event_ru": "Событие в сцене.",
+                "scene_location_ru": "Зал",
+                "scene_summary": "Сцена в Chapter 1.",
+            },
+            book_id="probe",
+            conditions_id=None,
+            policy=probe_policy,
+        )
+    ).size_bytes
+    # Budget fits without local_context_blocks, but NOT even with the smallest local_context_blocks tier -> omits context cleanly!
+    tight_policy = IllustrationPolicy(max_request_bytes=padded_no_ctx + 1200 + 20)
+
+    harness_tight = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=sections_tight,
+        registry_items_spec=[mara_ent, padded_card],
+        handler=_tight_handler,
+        policy=tight_policy,
+        book_id="book-local-ctx-tight",
+    )
+    await _drain_chapter_tasks(harness_tight)
+
+    with harness_tight.uow.read_transaction() as tx:
+        gen_tight = tx.illustrations.get_generation(harness_tight.book_id, harness_tight.generation_id)
+        assert gen_tight is not None
+        assert gen_tight.state is IllustrationGenerationState.READY, gen_tight.reason_code
+        rev_tight = tx.illustrations.get_settings(harness_tight.book_id, gen_tight.settings_id)
+        assert rev_tight is not None
+        tight_sizer = harness_tight.runtime.sizer_for(rev_tight, LLMCallStage.ILLUSTRATION_CHAPTER)
+
+    prompt_reqs = [r for r in harness_tight.client.requests if r.kind is LLMResponseKind.ILLUSTRATION_PROMPT]
+    assert len(prompt_reqs) == 1
+    assert tight_sizer.measure(prompt_reqs[0]).size_bytes <= tight_policy.initial_target_bytes
+    # Full/compressed local_context_blocks did not fit -> omitted cleanly without ATOMIC_INPUT_TOO_LARGE!
+    assert len(tight_wire_inputs) == 1
+    assert "local_context_blocks" not in tight_wire_inputs[0]
