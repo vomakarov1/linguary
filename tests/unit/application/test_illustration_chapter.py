@@ -581,6 +581,7 @@ def _fact_test_handler(
         assert req.contract_version == 2
         return IllustrationPromptV2Response(
             "Subject 1 pauses", "Centered in the frame", "Indoors", "Medium shot", "Soft shadows",
+            caption_en="Alice pauses inside the quiet room",
         )
 
     return reply
@@ -1194,10 +1195,15 @@ def _chapter_candidates_v2(
     )
 
 
-def _chapter_prompt_v2(request: LLMRequest[Any], action: str) -> IllustrationPromptV2Response:
+def _chapter_prompt_v2(
+    request: LLMRequest[Any],
+    action: str,
+    caption_en: str = "A quiet moment in the chapter",
+) -> IllustrationPromptV2Response:
     assert request.contract_version == 2
     return IllustrationPromptV2Response(
         action, "Foreground", "Stone surroundings", "Wide view", "Soft shadows",
+        caption_en=caption_en,
     )
 
 
@@ -2147,14 +2153,18 @@ async def test_depicted_entity_ids_filters_prompt_and_moment_and_validates_owner
     # v2 Subject label validation: unknown Subject 3 rejected; empty characters still-life accepted.
     assert chapter._validate_render_response(
         scope,
-        IllustrationPromptV2Response("Subject 3 enters", "Centered", "Indoors", "Wide view", "Soft shadows"),
+        IllustrationPromptV2Response(
+            "Subject 3 enters", "Centered", "Indoors", "Wide view", "Soft shadows",
+            caption_en="A figure enters the room",
+        ),
         rev_v2,
     ).ok is False
     empty_v2_scope = replace(scope, summary={"moment_id": "m1", "characters": []})
     empty_v2_ok = chapter._validate_render_response(
         empty_v2_scope,
         IllustrationPromptV2Response(
-            "Framed photographs sit on a shelf", "Centered", "Stone hearth", "Medium shot", "Soft shadows"
+            "Framed photographs sit on a shelf", "Centered", "Stone hearth", "Medium shot", "Soft shadows",
+            caption_en="Framed photographs sit on a shelf",
         ),
         rev_v2,
     )
@@ -3369,7 +3379,10 @@ async def test_prompt_speech_bubble_rejected_and_repaired(tmp_path: Path) -> Non
 
     assert prompt_calls == 2
     assert len(seen_repairs) == 2
-    assert any("без описания внешности и надписей" in msg for _, msg in seen_repairs[1])
+    assert any(
+        "action_en" in msg and "speech balloon" in msg and "облачка" in msg
+        for _, msg in seen_repairs[1]
+    )
 
 
 def test_build_illustration_registry_view_hides_alias_decision_and_keeps_raw_query_all_kinds(
@@ -3557,10 +3570,19 @@ async def test_v2_chapter_grounds_participants_and_renders_their_resolved_parts(
             )
         assert req.kind is LLMResponseKind.ILLUSTRATION_PROMPT
         if case == "repair_exhausted":
-            return IllustrationPromptV2Response("Subject 3 enters", "Centered", "Indoors", "Wide view", "Soft shadows")
+            return IllustrationPromptV2Response(
+                "Subject 3 enters", "Centered", "Indoors", "Wide view", "Soft shadows",
+                caption_en="A figure enters the room",
+            )
         if not req.repair_turns:
-            return IllustrationPromptV2Response("Subject 1 has long hair", "Centered", "Indoors", "Wide view", "Soft shadows")
-        return IllustrationPromptV2Response("Subject 1 moves", "Centered", "Indoors", "Wide view", "Soft shadows")
+            return IllustrationPromptV2Response(
+                "Subject 1 has long hair", "Centered", "Indoors", "Wide view", "Soft shadows",
+                caption_en="Mara moves through the hall",
+            )
+        return IllustrationPromptV2Response(
+            "Subject 1 moves", "Centered", "Indoors", "Wide view", "Soft shadows",
+            caption_en="Mara moves through the hall",
+        )
 
     def handler(req: LLMRequest[Any], _n: int) -> Any:
         return parse_payload(req.kind, json.dumps(asdict(reply(req))), contract_version=req.contract_version)
@@ -3732,6 +3754,7 @@ async def test_v2_candidates_resolves_registered_person_by_name_when_block_lacks
             json.dumps(asdict(IllustrationPromptV2Response(
                 "Subject 1 crosses while Subject 2 lights a lantern",
                 "Balanced medium shot", "Quiet room", "Eye-level", "Warm lantern glow",
+                caption_en="Mara crosses while Ivo lights a lantern",
             ))),
             contract_version=req.contract_version,
         )
@@ -4041,7 +4064,10 @@ def test_v2_stage_instructions_hardening_rules_and_book_neutrality() -> None:
 
     assert "0–1 слот" in extract_instr
     assert '["upper", "lower"]' in extract_instr
+    assert "temporal_scope" in extract_instr and "permanent" in extract_instr
+    assert "episodic" in extract_instr and "state_change" in extract_instr
     assert "description_en" in design_instr and "120" in design_instr
+    assert "ragged" in design_instr and "patched" in design_instr and "design_assumption" in design_instr
     assert "местоимения" in cand_instr and "known_characters" in cand_instr
     assert "action.quote" in cand_instr and "action.evidence_text" in cand_instr
     assert "не позже конца action" in cand_instr
@@ -4049,6 +4075,9 @@ def test_v2_stage_instructions_hardening_rules_and_book_neutrality() -> None:
     assert "local_context_blocks" in prompt_instr
     assert "scene_summary" in prompt_instr
     assert "передний и дальний план" in prompt_instr
+    assert "масштаб" in prompt_instr and "реквизит" in prompt_instr
+    assert "caption_en" in prompt_instr and "A2" in prompt_instr
+    assert "не описывай и не меняй внешность, вид, возраст или одежду участников" in prompt_instr
     assert "lighting_en" in prompt_instr and "темноту" in prompt_instr
 
     combined = "\n".join(_V2_STAGE_INSTRUCTIONS.values())
@@ -4255,3 +4284,182 @@ async def test_v2_prompt_local_context_blocks_and_wire_budget_degradation(
     # Full/compressed local_context_blocks did not fit -> omitted cleanly without ATOMIC_INPUT_TOO_LARGE!
     assert len(tight_wire_inputs) == 1
     assert "local_context_blocks" not in tight_wire_inputs[0]
+
+
+def test_mr1a_speech_bubble_negation_dynamic_eyes_and_per_field_prompt_diagnostics() -> None:
+    """MR 1A.2: speech bubble negation window, dynamic eye expressions, and per-field PROMPT v2 diagnostics."""
+    from linguary.application.illustration_chapter import find_disallowed_appearance_in_composition
+    from linguary.application.illustration_validation import find_speech_bubble_term
+    from linguary.domain.illustrations import (
+        ILLUSTRATION_STYLE_INK_WATERCOLOR,
+        IllustrationScope,
+        IllustrationSettingsRevision,
+    )
+
+    # 1. Negated speech-bubble mentions within 6 words in same clause are allowed.
+    for allowed in (
+        "Clean ink scene, no speech bubbles.",
+        "Pure illustration without any speech bubbles or text boxes.",
+        "Detailed stone hall, free of comic captions.",
+        "Never add thought bubbles or text-boxes.",
+        "Avoid speech balloons.",
+        "Zero text boxes in the corner.",
+        "Neither speech bubbles nor thought bubbles appear.",
+    ):
+        assert find_speech_bubble_term(allowed) is None, allowed
+
+    # Clause boundary or >6-word distance resets negation.
+    assert find_speech_bubble_term("No dialogue. A speech bubble floats above.") == "speech bubble"
+    assert find_speech_bubble_term("No labels; thought bubble hovers.") == "thought bubble"
+    assert find_speech_bubble_term("No signs:\nA comic caption sits below.") == "comic caption"
+    assert (
+        find_speech_bubble_term(
+            "No dialogue, tall dark stone arches frame a floating bright speech bubble."
+        )
+        == "speech bubble"
+    )
+
+    # 2. Verb "eyed", "wide-eyed", and dynamic eye expressions are allowed; color/anatomical composites rejected.
+    for allowed_comp in (
+        "Subject 1 eyed the envelope warily.",
+        "Subject 1 stares wide-eyed at the doorway.",
+        "Subject 1 recoils with wide eyes.",
+        "Subject 1 peers forward with squinted eyes.",
+        "Subject 1 flinches with squeezed-shut eyes.",
+        "Subject 1 looks back with frightened eyes.",
+        "Subject 1 pauses with tearful eyes and shut eyes.",
+        "Subject 1 glares with narrowed eyes.",
+    ):
+        assert find_disallowed_appearance_in_composition(allowed_comp) is None, allowed_comp
+
+    assert find_disallowed_appearance_in_composition("A green-eyed figure steps in.") == "green-eyed"
+    assert find_disallowed_appearance_in_composition("A beetle-eyed figure glares.") == "beetle-eyed"
+    assert find_disallowed_appearance_in_composition("A golden-eyed watcher waits.") == "golden-eyed"
+    assert find_disallowed_appearance_in_composition("Subject 1 looks with bright green eyes.") == "with bright green eyes"
+    assert find_disallowed_appearance_in_composition("Subject 1 is wearing a coat.") == "wearing"
+
+    # 3. Per-field diagnostics in _validate_render_response v2 PROMPT + caption_en checks.
+    chapter = IllustrationChapter.__new__(IllustrationChapter)
+    now = datetime(2026, 12, 28, tzinfo=UTC)
+    scope = IllustrationScope(
+        id="sc-p-diag",
+        generation_id="gen-diag",
+        parent_scope_id=None,
+        stage=IllustrationScopeStage.PROMPT,
+        scope_key="prompt:sec-0:c1",
+        section_id="sec-0",
+        section_order=0,
+        section_title="Ch 1",
+        input_sha256="a" * 64,
+        state=IllustrationScopeState.RUNNING,
+        task_id=None,
+        reason_code=None,
+        attempt_id=None,
+        output_sha256=None,
+        payload=None,
+        summary={"moment_id": "m1", "characters": []},
+        created_at=now,
+        updated_at=now,
+    )
+    rev_mono = IllustrationSettingsRevision(
+        id="rev-mono",
+        book_id="book-diag",
+        revision=1,
+        settings_sha256="b" * 64,
+        settings=IllustrationSettings(enabled=True, model_reference="m", model_prompts="m"),
+        created_at=now,
+    )
+    rev_wc = replace(
+        rev_mono,
+        id="rev-wc",
+        settings=replace(rev_mono.settings, style=ILLUSTRATION_STYLE_INK_WATERCOLOR),
+    )
+
+    def _make(**overrides: str) -> IllustrationPromptV2Response:
+        base = {
+            "action_en": "A figure eyed the doorway with wide eyes",
+            "staging_en": "Centered in the foreground without any speech bubbles",
+            "setting_en": "Stone corridor with arched ceiling",
+            "camera_en": "Medium eye-level shot",
+            "lighting_en": "Dim lantern glow",
+            "caption_en": "A figure looks at the stone doorway",
+        }
+        base.update(overrides)
+        return IllustrationPromptV2Response(**base)
+
+    # Valid composition using "eyed", "with wide eyes", and negated "without any speech bubbles".
+    ok = chapter._validate_render_response(scope, _make(), rev_mono)
+    assert ok.ok and ok.payload is not None
+    assert ok.payload["caption_en"] == "A figure looks at the stone doorway"
+
+    # Each of the 5 checks reports the exact field name and matched token/rule.
+    r_empty = chapter._validate_render_response(scope, _make(camera_en="   "), rev_mono)
+    assert not r_empty.ok and "camera_en" in r_empty.repair_reason
+    r_cyr = chapter._validate_render_response(scope, _make(setting_en="Каменный зал"), rev_mono)
+    assert not r_cyr.ok and "setting_en" in r_cyr.repair_reason and "кириллица" in r_cyr.repair_reason
+    r_bub = chapter._validate_render_response(scope, _make(staging_en="A thought bubble floats"), rev_mono)
+    assert not r_bub.ok and "staging_en" in r_bub.repair_reason and "thought bubble" in r_bub.repair_reason
+    r_col = chapter._validate_render_response(scope, _make(lighting_en="Warm amber glow"), rev_mono)
+    assert not r_col.ok and "lighting_en" in r_col.repair_reason and "amber" in r_col.repair_reason
+    assert chapter._validate_render_response(scope, _make(lighting_en="Warm amber glow"), rev_wc).ok
+    r_app = chapter._validate_render_response(scope, _make(action_en="A figure wearing a heavy coat"), rev_mono)
+    assert not r_app.ok and "action_en" in r_app.repair_reason and "wearing" in r_app.repair_reason
+
+    # caption_en validation rules: non-empty, no Cyrillic, <= 90, no trailing period.
+    for bad_cap, expected_tok in (
+        ("   ", "caption_en"),
+        ("Фигура у двери", "кириллица"),
+        ("a" * 91, "90"),
+        ("A figure waits at the doorway.", "точкой"),
+    ):
+        r_cap = chapter._validate_render_response(scope, _make(caption_en=bad_cap), rev_mono)
+        assert not r_cap.ok and "caption_en" in r_cap.repair_reason and expected_tok in r_cap.repair_reason
+
+
+async def test_mr1a_caption_en_persisted_end_to_end_and_backward_compatible(tmp_path: Path) -> None:
+    """MR 1A.4: caption_en survives validate_moment -> CHAPTER scope -> IllustrationView, while legacy moments decode as ''."""
+    from linguary.application.illustration_view import build_illustration_view
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            return _chapter_candidates_v2(req, _chapter_event_v2(data["blocks"][0], action="Alice opened the door"))
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=(cid,),
+                selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Яркий кадр"),),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
+            return _chapter_prompt_v2(
+                req,
+                "A figure opens the heavy door with wide eyes",
+                caption_en="Alice opens the heavy oak door",
+            )
+        raise AssertionError(req.kind)
+
+    harness = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=[("sec-0", "Ch 1", 0, [("b-0", "Alice opened the door into the dark hall.")])],
+        registry_items_spec=[],
+        handler=_handler,
+        book_id="book-caption-e2e",
+    )
+    await _drain_chapter_tasks(harness)
+
+    moment = _fact_test_moment(harness, "sec-0")
+    assert moment["caption_en"] == "Alice opens the heavy oak door"
+
+    # ValidatedMoment round-trip preserves caption_en and accepts legacy dicts without caption_en.
+    vm = ValidatedMoment.from_dict(moment)
+    assert vm.caption_en == "Alice opens the heavy oak door"
+    assert vm.to_dict()["caption_en"] == "Alice opens the heavy oak door"
+    legacy_dict = {k: v for k, v in moment.items() if k != "caption_en"}
+    vm_legacy = ValidatedMoment.from_dict(legacy_dict)
+    assert vm_legacy.caption_en == ""
+    assert "caption_en" not in vm_legacy.to_dict()
+
+    # IllustrationView decodes caption_en from accepted CHAPTER scope.
+    view = build_illustration_view(harness.uow, harness.book_id, section_id="sec-0")
+    assert view.selected_chapter is not None
+    assert view.selected_chapter.moments[0].caption_en == "Alice opens the heavy oak door"

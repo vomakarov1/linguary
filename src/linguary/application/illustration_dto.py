@@ -239,6 +239,7 @@ class IllustrationPromptV2Response:
     setting_en: str
     camera_en: str
     lighting_en: str
+    caption_en: str = ""
     contract_version: Literal[2] = 2
 
 

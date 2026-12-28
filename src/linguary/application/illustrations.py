@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
 from typing import Any
 from uuid import uuid4
@@ -228,6 +228,24 @@ def skip_scopes_and_supersede_tasks(
     for task in tx.tasks.list_for_book(book_id):
         if task.status is TaskStatus.PENDING and (
             task.id in task_ids or task.scope_id in scope_ids
+        ):
+            tx.tasks.save(task.supersede())
+
+
+def supersede_tasks_for_scopes(
+    tx: UnitOfWork,
+    book_id: str,
+    scope_ids: Iterable[str],
+) -> None:
+    """Supersede `PENDING`/`FAILED` tasks for the given scopes without modifying scope state."""
+    target_ids = {sid for sid in scope_ids if sid}
+    if not target_ids:
+        return
+    for task in tx.tasks.list_for_book(book_id):
+        if (
+            task.task_type in ILLUSTRATION_TASK_TYPES
+            and task.status in {TaskStatus.PENDING, TaskStatus.FAILED}
+            and task.scope_id in target_ids
         ):
             tx.tasks.save(task.supersede())
 

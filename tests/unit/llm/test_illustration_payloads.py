@@ -723,6 +723,7 @@ _V2_REPLIES = (
     (LLMResponseKind.ILLUSTRATION_PROMPT, {
         "action_en": "Waits", "staging_en": "At the centre", "setting_en": "A quiet hall",
         "camera_en": "Low angle", "lighting_en": "Soft light",
+        "caption_en": "A cat waits in a quiet hall",
     }, {"used_design_keys": []}),
 )
 
@@ -918,3 +919,63 @@ def test_v2_schema_hints_for_length_pattern_and_static_value_errors() -> None:
         "facts[0].slots:",
         "2",
     )
+
+
+def test_mr1a_raised_alias_extract_caps_and_prompt_caption_en_schema() -> None:
+    # 1. IllustrationPolicy defaults to 40, while legacy payloads without the key keep 16.
+    assert IllustrationPolicy().identity_candidate_page_size == 40
+    assert IllustrationPolicy.from_payload({}).identity_candidate_page_size == 16
+    assert IllustrationPolicy.from_payload({"identity_candidate_page_size": 40}).identity_candidate_page_size == 40
+
+    # 2. ALIAS schema accepts up to 64 pairs and rejects 65.
+    alias_64 = {
+        "contract_version": 1,
+        "decisions": [
+            {"pair_id": f"p-{i}", "verdict": "same_entity", "evidence_fact_ids": []}
+            for i in range(64)
+        ],
+    }
+    assert len(parse_payload(LLMResponseKind.ILLUSTRATION_ALIAS, json.dumps(alias_64)).decisions) == 64
+    alias_65 = {**alias_64, "decisions": [*alias_64["decisions"], {"pair_id": "p-64", "verdict": "unknown", "evidence_fact_ids": []}]}
+    with pytest.raises(LLMResponseFormatError):
+        parse_payload(LLMResponseKind.ILLUSTRATION_ALIAS, json.dumps(alias_65))
+
+    # 3. EXTRACT v2 schema accepts up to 96 mentions & facts and rejects 97.
+    extract_kind, extract_body, _ = _V2_REPLIES[0]
+    m0 = extract_body["mentions"][0]
+    f0 = extract_body["facts"][0]
+    ext_96 = {
+        "contract_version": 2,
+        **extract_body,
+        "mentions": [{**m0, "mention_id": f"m-{i}"} for i in range(96)],
+        "facts": [{**f0, "fact_id": f"f-{i}", "subject_mention_id": "m-0"} for i in range(96)],
+    }
+    parsed_ext = parse_payload(extract_kind, json.dumps(ext_96), contract_version=2)
+    assert len(parsed_ext.mentions) == 96 and len(parsed_ext.facts) == 96
+    with pytest.raises(LLMResponseFormatError):
+        parse_payload(
+            extract_kind,
+            json.dumps({**ext_96, "mentions": [*ext_96["mentions"], {**m0, "mention_id": "m-96"}]}),
+            contract_version=2,
+        )
+    with pytest.raises(LLMResponseFormatError):
+        parse_payload(
+            extract_kind,
+            json.dumps({**ext_96, "facts": [*ext_96["facts"], {**f0, "fact_id": "f-96", "subject_mention_id": "m-0"}]}),
+            contract_version=2,
+        )
+
+    # 4. PROMPT v2 schema requires non-empty caption_en <= 90 chars.
+    prompt_kind, prompt_body, _ = _V2_REPLIES[4]
+    ok_prompt = parse_payload(prompt_kind, json.dumps({"contract_version": 2, **prompt_body}), contract_version=2)
+    assert ok_prompt.caption_en == "A cat waits in a quiet hall"
+    for bad_caption in ("", "   ", "a" * 91):
+        with pytest.raises(LLMResponseFormatError):
+            parse_payload(
+                prompt_kind,
+                json.dumps({"contract_version": 2, **prompt_body, "caption_en": bad_caption}),
+                contract_version=2,
+            )
+    missing_caption = {k: v for k, v in prompt_body.items() if k != "caption_en"}
+    with pytest.raises(LLMResponseFormatError):
+        parse_payload(prompt_kind, json.dumps({"contract_version": 2, **missing_caption}), contract_version=2)

@@ -187,6 +187,29 @@ def _pack_candidate_scene_batches(
     return tuple(batches)
 
 
+def _load_registry_entity_ids(
+    tx: UnitOfWork,
+    generation_id: str,
+    kind: IllustrationRegistryKind,
+) -> set[str]:
+    entity_ids: set[str] = set()
+    offset = 0
+    while True:
+        page, total = tx.illustrations.query_registry_items(
+            generation_id,
+            kind=kind,
+            offset=offset,
+            limit=200,
+        )
+        for item in page:
+            if item.entity_id:
+                entity_ids.add(item.entity_id)
+        offset += len(page)
+        if offset >= total or not page:
+            break
+    return entity_ids
+
+
 def _load_entity_payloads(tx: UnitOfWork, generation_id: str) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     offset = 0
@@ -202,7 +225,46 @@ def _load_entity_payloads(tx: UnitOfWork, generation_id: str) -> list[dict[str, 
         offset += len(page)
         if offset >= total or not page:
             break
+    if not items:
+        return items
+    entity_ids_with_facts = _load_registry_entity_ids(
+        tx, generation_id, IllustrationRegistryKind.FACT
+    )
+    entity_ids_with_design = _load_registry_entity_ids(
+        tx, generation_id, IllustrationRegistryKind.DESIGN
+    )
+    for ent in items:
+        eid = str(ent.get("entity_id") or "")
+        ent["has_facts"] = eid in entity_ids_with_facts
+        ent["has_design_card"] = eid in entity_ids_with_design
     return items
+
+
+def _entity_has_facts(ent: Mapping[str, Any]) -> bool:
+    if bool(ent.get("has_facts")):
+        return True
+    raw_fc = ent.get("fact_count")
+    return type(raw_fc) is int and raw_fc > 0
+
+
+def _entity_mention_count(ent: Mapping[str, Any]) -> int:
+    raw = ent.get("mention_count")
+    if type(raw) is int:
+        return raw
+    occs = ent.get("occurrences")
+    return len(occs) if isinstance(occs, (list, tuple)) else 0
+
+
+def _entity_is_rich(ent: Mapping[str, Any]) -> bool:
+    if _entity_has_facts(ent) or bool(ent.get("has_design_card")):
+        return True
+    return bool(ent.get("forms")) and _entity_mention_count(ent) >= 2
+
+
+def _entity_is_zero_fact_singleton(ent: Mapping[str, Any]) -> bool:
+    if _entity_has_facts(ent) or bool(ent.get("has_design_card")):
+        return False
+    return _entity_mention_count(ent) <= 1
 
 
 _MAX_KNOWN_ENTITY_ALIASES = 3
@@ -2103,6 +2165,13 @@ class IllustrationSelection:
                         ]
                         if len(eligible) == 1:
                             matches = [eligible[0]["occurrences"][0]]
+                        elif len(eligible) > 1:
+                            rich = [ent for ent in eligible if _entity_is_rich(ent)]
+                            others = [ent for ent in eligible if not _entity_is_rich(ent)]
+                            if len(rich) == 1 and all(
+                                _entity_is_zero_fact_singleton(ent) for ent in others
+                            ):
+                                matches = [rich[0]["occurrences"][0]]
                     if len(matches) != 1:
                         return None, (
                             IllustrationReasonCode.PARTICIPANT_UNRESOLVED.value,

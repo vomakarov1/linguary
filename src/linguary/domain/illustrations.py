@@ -235,7 +235,7 @@ class IllustrationPolicy:
     max_scopes_per_generation: int = 8192
     max_calls_per_scope_activation: int = 3
     max_repair_turns: int = 2
-    identity_candidate_page_size: int = 16
+    identity_candidate_page_size: int = 40
     max_candidates_per_scene: int = 2
     selection_fan_in: int = 16
     temperature: float | None = None

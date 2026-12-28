@@ -2439,4 +2439,217 @@ async def test_v2_candidates_per_event_isolation_drops_bad_event_and_keeps_stric
     assert len(scopes_d) == 1 and scopes_d[0].state is IllustrationScopeState.ACCEPTED
 
 
+async def test_mr1a_candidates_fallback_prefers_unique_rich_entity_over_zero_fact_singleton(
+    tmp_path: Path,
+) -> None:
+    """MR 1A.1: fallback binds to the sole rich entity (via registry FACT/DESIGN or forms+mentions) over 0-fact singletons."""
+    from dataclasses import replace
+
+    from linguary.domain.illustrations import (
+        TIMELESS_POSITION_KEY,
+        IllustrationRegistryKind,
+        RegistryItem,
+    )
+
+    def _person_ent(
+        eid: str,
+        name: str,
+        *,
+        block_id: str,
+        start: int,
+        mention_count: int,
+        forms: list[dict[str, Any]] | None = None,
+        fact_count: int | None = None,
+    ) -> RegistryItem:
+        pos = format_position_key(0, 0, start)
+        pay: dict[str, Any] = {
+            "schema_version": 2,
+            "entity_id": eid,
+            "entity_kind": "person",
+            "canonical_name": name,
+            "aliases": [],
+            "alias_first_positions": {name: pos},
+            "section_orders": [0],
+            "mention_count": mention_count,
+            "first_position_key": pos,
+            "forms": forms or [],
+            "occurrences": [
+                {
+                    "occurrence_key": f"occ-{eid}",
+                    "block_id": block_id,
+                    "char_start": start,
+                    "char_end": start + len(name),
+                    "quote": name,
+                }
+            ],
+        }
+        if fact_count is not None:
+            pay["fact_count"] = fact_count
+        return RegistryItem(
+            generation_id="gen-placeholder",
+            kind=IllustrationRegistryKind.ENTITY,
+            item_key=eid,
+            entity_id=eid,
+            position_key=TIMELESS_POSITION_KEY,
+            is_back_applicable=False,
+            payload_sha256=canonical_sha(pay),
+            payload=pay,
+        )
+
+    async def _run_case(
+        book_id: str,
+        name: str,
+        items: list[RegistryItem],
+    ) -> tuple[IllustrationScopeState, dict[str, Any] | None]:
+        block_text = f"{name} opened the wooden door."
+
+        def _handler(req: LLMRequest[Any], _n: int) -> Any:
+            data = json.loads(req.input_text)
+            if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+                blk = next(b for b in data["blocks"] if b["block_id"] == "b-scene")
+                return IllustrationCandidatesV2Response(
+                    scene_id=data["scene_id"],
+                    events=(
+                        IllustrationCandidateEventV2DTO(
+                            event_id="ev-1",
+                            title_ru="Дверь",
+                            event_ru="Персонаж открыл дверь",
+                            significance_ru="Начало",
+                            event_kind="action",
+                            action=TextEvidenceDTO(blk["block_id"], block_text, f"{name} opened", 1),
+                            participants=(TextEvidenceDTO(blk["block_id"], block_text, name, 1),),
+                            location_names=(),
+                            insert_after_block_id=blk["block_id"],
+                        ),
+                    ),
+                    zero_reason_ru=None,
+                    covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]),
+                    complete=True,
+                )
+            raise AssertionError(req.kind)
+
+        h = _setup_chapter(
+            tmp_path,
+            scenes_spec=[("Сцена 1", [("b-other", "An empty hallway."), ("b-scene", block_text)])],
+            handler=_handler,
+            max_per_chapter=1,
+            book_id=book_id,
+        )
+        with h.uow.transaction() as tx:
+            gen = tx.illustrations.get_generation(h.book_id, h.generation_id)
+            assert gen is not None
+            snap = h.source.snapshot(tx, h.book_id)
+            head = tx.illustrations.get_head(h.book_id)
+            assert head.settings_id is not None and snap.manifest is not None and snap.manifest_sha256 is not None
+            tx.illustrations.revoke_generation(h.book_id, gen.id, reason_code="settings_changed")
+            gen2, _ = tx.illustrations.create_or_get_generation(
+                h.book_id,
+                settings_id=head.settings_id,
+                request_key=f"req-{book_id}-2",
+                source_sha256=gen.source_sha256,
+                source_authority=gen.source_authority,
+                requested_sections=(h.section_id,),
+            )
+            gen2 = tx.illustrations.seal_manifest(
+                h.book_id, gen2.id, manifest=snap.manifest, manifest_sha256=snap.manifest_sha256
+            )
+            tx.illustrations.upsert_registry_items(
+                gen2.id,
+                [replace(item, generation_id=gen2.id) for item in items],
+            )
+            tx.illustrations.seal_registry(h.book_id, gen2.id, registry_sha256="a" * 64)
+            tx.illustrations.update_generation_state(
+                h.book_id, gen2.id, state=IllustrationGenerationState.QUEUED
+            )
+            new_gen_id = gen2.id
+        h.selection.plan_scopes(new_gen_id, h.section_id)
+        await _drain_selection_tasks(h)
+        with h.uow.read_transaction() as tx:
+            scope, = tx.illustrations.list_scopes(new_gen_id, stage=IllustrationScopeStage.CANDIDATES)
+            return scope.state, scope.payload
+
+    # Case 1 (legacy DB without fact_count on ENTITY, WITH real FACT item in registry): resolves to dominant Harry!
+    fact_item = RegistryItem(
+        generation_id="gen-placeholder",
+        kind=IllustrationRegistryKind.FACT,
+        item_key="f-harry-1",
+        entity_id="ent-harry-main",
+        position_key=format_position_key(0, 0, 0),
+        is_back_applicable=False,
+        payload_sha256="b" * 64,
+        payload={"fact_id": "f-harry-1", "entity_id": "ent-harry-main"},
+    )
+    st1, pay1 = await _run_case(
+        "book-rich-fact",
+        "Harry",
+        [
+            _person_ent("ent-harry-main", "Harry", block_id="b-other", start=0, mention_count=1),
+            _person_ent("ent-harry-dup", "Harry", block_id="b-other", start=10, mention_count=1),
+            fact_item,
+        ],
+    )
+    assert st1 is IllustrationScopeState.ACCEPTED and pay1 is not None
+    assert list(pay1["cards"][0]["participant_occurrence_keys"]) == ["occ-ent-harry-main"]
+
+    # Case 2 (legacy DB with DESIGN card only, no fact_count): resolves to dominant Alice!
+    design_item = RegistryItem(
+        generation_id="gen-placeholder",
+        kind=IllustrationRegistryKind.DESIGN,
+        item_key="card-alice",
+        entity_id="ent-alice-main",
+        position_key=format_position_key(0, 0, 0),
+        is_back_applicable=False,
+        payload_sha256="c" * 64,
+        payload={"entity_id": "ent-alice-main"},
+    )
+    st2, pay2 = await _run_case(
+        "book-rich-design",
+        "Alice",
+        [
+            _person_ent("ent-alice-main", "Alice", block_id="b-other", start=0, mention_count=1),
+            _person_ent("ent-alice-dup", "Alice", block_id="b-other", start=10, mention_count=1),
+            design_item,
+        ],
+    )
+    assert st2 is IllustrationScopeState.ACCEPTED and pay2 is not None
+    assert list(pay2["cards"][0]["participant_occurrence_keys"]) == ["occ-ent-alice-main"]
+
+    # Case 2b (legacy DB fallback without FACT/DESIGN/fact_count: forms + mention_count >= 2 wins over 0-fact singleton):
+    st2b, pay2b = await _run_case(
+        "book-rich-forms",
+        "Ron",
+        [
+            _person_ent(
+                "ent-ron-main", "Ron", block_id="b-other", start=0, mention_count=3,
+                forms=[{"form_key": "f-ron", "family": "human", "age_band": "child"}],
+            ),
+            _person_ent("ent-ron-dup", "Ron", block_id="b-other", start=10, mention_count=1),
+        ],
+    )
+    assert st2b is IllustrationScopeState.ACCEPTED and pay2b is not None
+    assert list(pay2b["cards"][0]["participant_occurrence_keys"]) == ["occ-ent-ron-main"]
+
+    # Case 3 (negative: two rich entities named John -> stays unresolved -> FAILED!)
+    st3, _ = await _run_case(
+        "book-two-rich",
+        "John",
+        [
+            _person_ent("ent-john-1", "John", block_id="b-other", start=0, mention_count=3, fact_count=2),
+            _person_ent("ent-john-2", "John", block_id="b-other", start=10, mention_count=2, fact_count=1),
+        ],
+    )
+    assert st3 is IllustrationScopeState.FAILED
+
+    # Case 4 (negative: 1 rich entity + 1 0-fact entity with mention_count=2 -> stays unresolved!)
+    st4, _ = await _run_case(
+        "book-non-singleton-other",
+        "Sam",
+        [
+            _person_ent("ent-sam-1", "Sam", block_id="b-other", start=0, mention_count=4, fact_count=2),
+            _person_ent("ent-sam-2", "Sam", block_id="b-other", start=10, mention_count=2, fact_count=0),
+        ],
+    )
+    assert st4 is IllustrationScopeState.FAILED
+
+
 

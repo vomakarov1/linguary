@@ -213,9 +213,9 @@ _MAX_EXTRACT_TARGET_BYTES = 12_288
 _MAX_EXTRACT_BLOCKS_PER_PAGE = 16
 _MAX_EXTRACT_SCENE_UNITS_PER_PAGE = 2
 _MAX_EXTRACT_BLOCK_UNITS_PER_PAGE = 16
-_MAX_V2_EXTRACT_BLOCKS_PER_PAGE = 32
-_MAX_V2_EXTRACT_SCENE_UNITS_PER_PAGE = 6
-_MAX_V2_EXTRACT_BLOCK_UNITS_PER_PAGE = 32
+_MAX_V2_EXTRACT_BLOCKS_PER_PAGE = 64
+_MAX_V2_EXTRACT_SCENE_UNITS_PER_PAGE = 12
+_MAX_V2_EXTRACT_BLOCK_UNITS_PER_PAGE = 64
 
 
 def _pack_extract_section_units(
@@ -632,6 +632,121 @@ def resolve_verdict_graph_clusters(
         comps = _components(active_same)
 
     return tuple(sorted(tuple(comp) for comp in comps))
+
+
+def _merge_zero_fact_orphan_clusters(
+    clusters: Sequence[tuple[str, ...]],
+    mentions_by_id: Mapping[str, Mapping[str, Any]],
+    fact_counts: Mapping[str, int],
+    diff_edges: Sequence[tuple[str, str]],
+) -> tuple[tuple[str, ...], ...]:
+    """Fold 0-fact person singletons into the unique matching dominant cluster unless guarded."""
+    diff_set: set[tuple[str, str]] = set()
+    for u, v in diff_edges:
+        if u != v:
+            diff_set.add((u, v) if u < v else (v, u))
+
+    # Build an immutable snapshot of dominant person clusters (fact_count >= 1).
+    dominant_snapshot: dict[int, tuple[tuple[str, ...], frozenset[str]]] = {}
+    dominant_by_name: dict[str, list[int]] = defaultdict(list)
+    for idx, cluster in enumerate(clusters):
+        if not cluster:
+            continue
+        if not all(
+            str((mentions_by_id.get(k) or {}).get("entity_kind", "")) == "person"
+            for k in cluster
+        ):
+            continue
+        if sum(int(fact_counts.get(k, 0)) for k in cluster) < 1:
+            continue
+        names = frozenset(
+            norm
+            for k in cluster
+            if (
+                norm := normalize_name_token(
+                    str((mentions_by_id.get(k) or {}).get("name", ""))
+                )
+            )
+        )
+        if not names:
+            continue
+        dominant_snapshot[idx] = (tuple(cluster), names)
+        for name in names:
+            dominant_by_name[name].append(idx)
+
+    if not dominant_snapshot:
+        return tuple(sorted(tuple(c) for c in clusters))
+
+    pending_by_target: dict[int, list[tuple[int, str]]] = defaultdict(list)
+    for idx, cluster in enumerate(clusters):
+        if len(cluster) != 1 or idx in dominant_snapshot:
+            continue
+        m_id = cluster[0]
+        mention = mentions_by_id.get(m_id)
+        if mention is None or str(mention.get("entity_kind", "")) != "person":
+            continue
+        if int(fact_counts.get(m_id, 0)) != 0:
+            continue
+        raw_name = str(mention.get("name", "")).strip()
+        if not raw_name or _is_anonymous_person_descriptor(raw_name):
+            continue
+        m_norm = normalize_name_token(raw_name)
+        if not m_norm:
+            continue
+        raw_hint = mention.get("alias_of_hint")
+        hint_norm = (
+            normalize_name_token(raw_hint)
+            if isinstance(raw_hint, str) and raw_hint.strip()
+            else ""
+        )
+        candidates: list[int] = []
+        for target_idx in dominant_by_name.get(m_norm, ()):
+            target_members, target_names = dominant_snapshot[target_idx]
+            if hint_norm and hint_norm not in target_names:
+                continue
+            if any(
+                ((m_id, t_k) if m_id < t_k else (t_k, m_id)) in diff_set
+                for t_k in target_members
+            ):
+                continue
+            candidates.append(target_idx)
+        if len(candidates) == 1:
+            pending_by_target[candidates[0]].append((idx, m_id))
+
+    if not pending_by_target:
+        return tuple(sorted(tuple(c) for c in clusters))
+
+    merged_orphan_indices: set[int] = set()
+    accepted_by_target: dict[int, list[str]] = {}
+    for target_idx, orphan_entries in pending_by_target.items():
+        conflicting: set[str] = set()
+        for i in range(len(orphan_entries)):
+            a = orphan_entries[i][1]
+            for j in range(i + 1, len(orphan_entries)):
+                b = orphan_entries[j][1]
+                edge = (a, b) if a < b else (b, a)
+                if edge in diff_set:
+                    conflicting.add(a)
+                    conflicting.add(b)
+        kept = [
+            (orphan_idx, m_id)
+            for orphan_idx, m_id in orphan_entries
+            if m_id not in conflicting
+        ]
+        if kept:
+            accepted_by_target[target_idx] = [m_id for _, m_id in kept]
+            merged_orphan_indices.update(orphan_idx for orphan_idx, _ in kept)
+
+    result: list[tuple[str, ...]] = []
+    for idx, cluster in enumerate(clusters):
+        if idx in merged_orphan_indices:
+            continue
+        extra = accepted_by_target.get(idx)
+        if extra:
+            result.append(tuple(sorted((*cluster, *extra))))
+        else:
+            result.append(tuple(sorted(cluster)))
+    return tuple(sorted(result))
 
 
 def _section_extract_units(
@@ -2752,6 +2867,23 @@ class IllustrationReference:
                 ru_status = str(getattr(raw_ru_status, "value", raw_ru_status) or "")
                 if concept_status in {"approved", "locked"} or ru_status in {"approved", "locked"}:
                     approved_glossary_keys.add(ckey)
+        for tok, cids in person_token_concepts.items():
+            if len(tok) < 3 or tok in _HONORIFICS or tok in _BLOCKING_STOPWORDS:
+                continue
+            tok_gkey = glossary_key(tok)
+            if not tok_gkey:
+                continue
+            if len(cids) == 1:
+                (only_cid,) = tuple(cids)
+                existing_cid = person_glossary_links.get(tok_gkey)
+                if existing_cid is not None and existing_cid != only_cid:
+                    ambiguous_person_glossary_keys.add(tok_gkey)
+                    person_glossary_links.pop(tok_gkey, None)
+                elif tok_gkey not in ambiguous_person_glossary_keys:
+                    person_glossary_links[tok_gkey] = only_cid
+            else:
+                ambiguous_person_glossary_keys.add(tok_gkey)
+                person_glossary_links.pop(tok_gkey, None)
         glossary_source_keys_frozen = frozenset(glossary_source_keys)
         approved_glossary_keys_frozen = frozenset(approved_glossary_keys)
         glossary_ru_by_key: dict[str, str] = {
@@ -2849,7 +2981,7 @@ class IllustrationReference:
                     policy=policy,
                 )
 
-            # Respect both identity_candidate_page_size (<=16) and exact wire byte cap!
+            # Respect both identity_candidate_page_size and exact wire byte cap!
             chunked: list[tuple[dict[str, Any], ...]] = []
             page_size = policy.identity_candidate_page_size
             for start in range(0, len(pair_entries), page_size):
@@ -2967,6 +3099,12 @@ class IllustrationReference:
             same_edges=same_edges,
             diff_edges=diff_edges,
         )
+        clusters = _merge_zero_fact_orphan_clusters(
+            clusters,
+            mention_by_key,
+            fact_counts,
+            diff_edges,
+        )
 
         mention_to_entity: dict[str, str] = {}
         entities: list[dict[str, Any]] = []
@@ -3016,6 +3154,7 @@ class IllustrationReference:
                 "alias_first_positions": alias_first_positions,
                 "section_orders": section_orders,
                 "mention_count": len(members),
+                "fact_count": sum(fact_counts.get(k, 0) for k in cluster),
                 "first_position_key": str(first["position_key"]),
             }
             if anchored:

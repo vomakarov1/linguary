@@ -120,3 +120,33 @@ def test_untagged_facts_do_not_cross_form_change_boundaries() -> None:
         (human_2,), (), [("01", None, human_untagged_glasses)], event_position="03"
     )
     assert single_form.parts == (human_untagged_glasses,)
+
+
+def test_local_garment_source_fact_suppresses_upper_and_lower_design_assumptions_preserving_accessory_and_anatomy() -> None:
+    human = FormEvidence("human", "human", "child", "01", form_class_en="boy")
+    hair = VisualPart(("hair",), "Untidy black hair", "source_fact", ("f-hair",))
+    glasses = VisualPart(("accessory",), "Round taped glasses", "design_assumption", (), "Очки")
+    face = VisualPart(("face",), "Thin face", "design_assumption", (), "Лицо")
+    default_upper = VisualPart(("upper",), "Plain dark shirt", "design_assumption", (), "Верх")
+    default_lower = VisualPart(("lower",), "Plain dark trousers", "design_assumption", (), "Низ")
+    card = CharacterCard(human, (hair, face, default_upper, default_lower, glasses))
+
+    # No local clothing fact -> card's default upper & lower assumptions stay active.
+    base = resolve_character_appearance(
+        (human,), (card,), [("01", "human", hair)], event_position="02"
+    )
+    assert base.parts == (hair, face, default_upper, default_lower, glasses)
+
+    # Local upper fact -> suppresses BOTH upper and lower design assumptions, keeps hair/face/glasses.
+    school_robe = VisualPart(("upper",), "Black school cloak", "source_fact", ("f-robe",))
+    with_upper = resolve_character_appearance(
+        (human,), (card,), [("01", "human", hair), ("02", "human", school_robe)], event_position="02"
+    )
+    assert with_upper.parts == (hair, face, school_robe, glasses)
+
+    # Local lower fact -> also suppresses BOTH upper and lower design assumptions, keeps hair/face/glasses.
+    wool_trousers = VisualPart(("lower",), "Heavy wool trousers", "source_fact", ("f-trousers",))
+    with_lower = resolve_character_appearance(
+        (human,), (card,), [("01", "human", hair), ("02", "human", wool_trousers)], event_position="02"
+    )
+    assert with_lower.parts == (hair, face, wool_trousers, glasses)
