@@ -1601,3 +1601,177 @@ def test_illustrations_caption_en_rendered_conditionally_in_html_and_json(tmp_pa
             assert moments_by_id["m-legacy-no-caption"]["caption_en"] == ""
     finally:
         asyncio.run(app.aclose())
+
+
+def test_illustrations_stage_models_details_form_preserve_clear_conflict_and_json_api(
+    tmp_path: Path,
+) -> None:
+    app = _make_v3_app(tmp_path)
+    try:
+        _seed_v3_book(app, tmp_path, "book-stage-ui", chapter_count=1)
+        web = create_app(application=app, run_background_worker=False)
+        stage_names = (
+            "model_extract",
+            "model_alias",
+            "model_design",
+            "model_candidates",
+            "model_selection",
+            "model_prompt",
+        )
+
+        def _extract_settings_form(html_text: str) -> tuple[Any, dict[str, str]]:
+            tree = html.fromstring(html_text)
+            form = tree.xpath('//form[contains(@action, "/illustrations/settings")]')[0]
+            payload: dict[str, str] = {}
+            for inp in form.xpath(".//input"):
+                name = inp.get("name")
+                if not name:
+                    continue
+                if inp.get("type") == "checkbox":
+                    if inp.get("checked") is not None:
+                        payload[name] = inp.get("value", "true")
+                else:
+                    payload[name] = inp.get("value", "")
+            for sel in form.xpath(".//select"):
+                name = sel.get("name")
+                if not name:
+                    continue
+                selected = sel.xpath(".//option[@selected]")
+                payload[name] = selected[0].get("value", "") if selected else ""
+            return form, payload
+
+        with TestClient(web, base_url="http://127.0.0.1:8000") as client:
+            # 1. Initially collapsed <details> inside settings <form>, containing all 6 inputs.
+            r0 = client.get("/books/book-stage-ui/illustrations", headers=HTML_HEADERS)
+            assert r0.status_code == 200
+            form0, data0 = _extract_settings_form(r0.text)
+            details0 = form0.xpath('.//details[summary[contains(., "Раздельные модели по стадиям (опционально)")]]')
+            assert len(details0) == 1
+            assert details0[0].get("open") is None
+            for fname in stage_names:
+                assert fname in data0 and data0[fname] == ""
+
+            # 2. Save model_extract & model_candidates via HTML form -> auto-opens <details> on reload.
+            data0["enabled"] = "true"
+            data0["model_reference"] = "gpt-5-mini"
+            data0["model_prompts"] = "gpt-5-mini"
+            data0["model_extract"] = "m-extract"
+            data0["model_candidates"] = "m-candidates"
+            r_save1 = client.post(
+                "/books/book-stage-ui/illustrations/settings",
+                data=data0,
+                headers=HTML_HEADERS,
+                follow_redirects=False,
+            )
+            assert r_save1.status_code == 303
+
+            r1 = client.get("/books/book-stage-ui/illustrations", headers=HTML_HEADERS)
+            assert r1.status_code == 200
+            form1, data1 = _extract_settings_form(r1.text)
+            details1 = form1.xpath('.//details[summary[contains(., "Раздельные модели по стадиям (опционально)")]]')
+            assert len(details1) == 1
+            assert details1[0].get("open") is not None
+            assert data1["model_extract"] == "m-extract"
+            assert data1["model_candidates"] == "m-candidates"
+
+            # 3. Changing style & max_per_chapter preserves previously saved per-stage models!
+            data1["style"] = "ink_watercolor"
+            data1["max_per_chapter"] = "2"
+            r_save2 = client.post(
+                "/books/book-stage-ui/illustrations/settings",
+                data=data1,
+                headers=HTML_HEADERS,
+                follow_redirects=False,
+            )
+            assert r_save2.status_code == 303
+            j2 = client.get("/books/book-stage-ui/illustrations").json()
+            assert j2["settings_revision"] == 2
+            assert j2["settings"]["style"] == "ink_watercolor"
+            assert j2["settings"]["max_per_chapter"] == 2
+            assert j2["settings"]["model_extract"] == "m-extract"
+            assert j2["settings"]["model_candidates"] == "m-candidates"
+
+            # 4. Clearing model_extract resets it while preserving model_candidates; clearing all closes <details>.
+            r2 = client.get("/books/book-stage-ui/illustrations", headers=HTML_HEADERS)
+            _form2, data2 = _extract_settings_form(r2.text)
+            stale_form_snapshot = dict(data2)
+            data2["model_extract"] = ""
+            r_save3 = client.post(
+                "/books/book-stage-ui/illustrations/settings",
+                data=data2,
+                headers=HTML_HEADERS,
+                follow_redirects=False,
+            )
+            assert r_save3.status_code == 303
+            j3 = client.get("/books/book-stage-ui/illustrations").json()
+            assert j3["settings_revision"] == 3
+            assert j3["settings"]["model_extract"] is None
+            assert j3["settings"]["model_candidates"] == "m-candidates"
+
+            # 5. External update conflict (expected_revision=2 when current is 3) -> 409 without overwriting!
+            stale_form_snapshot["model_prompt"] = "stale-overwrite"
+            r_conflict = client.post(
+                "/books/book-stage-ui/illustrations/settings",
+                data=stale_form_snapshot,
+                headers=HTML_HEADERS,
+            )
+            assert r_conflict.status_code == 409
+            assert ILLUSTRATION_REASON_LABELS["revision_conflict"] in r_conflict.text
+            j_after_conflict = client.get("/books/book-stage-ui/illustrations").json()
+            assert j_after_conflict["settings_revision"] == 3
+            assert j_after_conflict["settings"]["model_prompt"] is None
+
+            # 6. JSON API accepts per-stage models, clears back to None, and rejects invalid stage model.
+            r_json_ok = client.post(
+                "/books/book-stage-ui/illustrations/settings",
+                json={
+                    "expected_revision": 3,
+                    "enabled": True,
+                    "max_per_chapter": 2,
+                    "style": "ink_watercolor",
+                    "model_reference": "gpt-5-mini",
+                    "model_prompts": "gpt-5-mini",
+                    "model_alias": "m-alias-json",
+                    "model_selection": "m-selection-json",
+                },
+            )
+            assert r_json_ok.status_code == 200
+            body_ok = r_json_ok.json()
+            assert body_ok["settings_revision"] == 4
+            assert body_ok["settings"]["model_alias"] == "m-alias-json"
+            assert body_ok["settings"]["model_selection"] == "m-selection-json"
+            assert body_ok["settings"]["model_candidates"] is None
+
+            r_json_clear = client.post(
+                "/books/book-stage-ui/illustrations/settings",
+                json={
+                    "expected_revision": 4,
+                    "enabled": True,
+                    "max_per_chapter": 2,
+                    "style": "ink_watercolor",
+                    "model_reference": "gpt-5-mini",
+                    "model_prompts": "gpt-5-mini",
+                },
+            )
+            assert r_json_clear.status_code == 200
+            r_closed = client.get("/books/book-stage-ui/illustrations", headers=HTML_HEADERS)
+            form_closed, _ = _extract_settings_form(r_closed.text)
+            details_closed = form_closed.xpath('.//details[summary[contains(., "Раздельные модели по стадиям (опционально)")]]')
+            assert len(details_closed) == 1
+            assert details_closed[0].get("open") is None
+
+            r_json_bad = client.post(
+                "/books/book-stage-ui/illustrations/settings",
+                json={
+                    "expected_revision": 5,
+                    "enabled": True,
+                    "model_reference": "gpt-5-mini",
+                    "model_prompts": "gpt-5-mini",
+                    "model_prompt": "bad\x00model",
+                },
+            )
+            assert r_json_bad.status_code == 422
+            assert r_json_bad.json() == {"detail": {"reason_code": "invalid_request"}}
+    finally:
+        asyncio.run(app.aclose())
+

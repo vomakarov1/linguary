@@ -89,6 +89,12 @@ class IllustrationSettingsView:
     style: str
     model_reference: str | None
     model_prompts: str | None
+    model_extract: str | None = None
+    model_alias: str | None = None
+    model_design: str | None = None
+    model_candidates: str | None = None
+    model_selection: str | None = None
+    model_prompt: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1294,6 +1300,12 @@ def build_illustration_view(
                 style=displayed_settings.style,
                 model_reference=displayed_settings.model_reference,
                 model_prompts=displayed_settings.model_prompts,
+                model_extract=displayed_settings.model_extract,
+                model_alias=displayed_settings.model_alias,
+                model_design=displayed_settings.model_design,
+                model_candidates=displayed_settings.model_candidates,
+                model_selection=displayed_settings.model_selection,
+                model_prompt=displayed_settings.model_prompt,
             ),
             defaults_hint=IllustrationDefaultsHintView(
                 provider_ready=provider_ready,

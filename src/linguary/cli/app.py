@@ -65,6 +65,7 @@ from linguary.domain import (
 )
 from linguary.domain.book_conditions import WorkStateError
 from linguary.domain.illustrations import (
+    ILLUSTRATION_STAGE_MODEL_FIELDS,
     ILLUSTRATION_STYLE_INK_WATERCOLOR,
     ILLUSTRATION_STYLE_MONOCHROME_INK,
     IllustrationError,
@@ -480,6 +481,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     ill_settings.add_argument("--model-reference", default=None)
     ill_settings.add_argument("--model-prompts", default=None)
+    for field_name in ILLUSTRATION_STAGE_MODEL_FIELDS:
+        ill_settings.add_argument(f"--{field_name.replace('_', '-')}", default=None)
     ill_settings.add_argument("--json", dest="json_output", action="store_true")
     ill_settings.set_defaults(handler=_illustrations_settings)
 
@@ -1744,16 +1747,20 @@ def _illustrations_settings(args: argparse.Namespace) -> int:
                 if args.max_per_chapter is None
                 else args.max_per_chapter
             )
-            model_ref = (
-                current.settings.model_reference
-                if args.model_reference is None
-                else (None if args.model_reference == "" else normalize_model_name(args.model_reference))
-            )
-            model_prompts = (
-                current.settings.model_prompts
-                if args.model_prompts is None
-                else (None if args.model_prompts == "" else normalize_model_name(args.model_prompts))
-            )
+            def _resolve_model_arg(current_value: str | None, raw_arg: str | None) -> str | None:
+                if raw_arg is None:
+                    return current_value
+                return None if raw_arg == "" else normalize_model_name(raw_arg)
+
+            model_ref = _resolve_model_arg(current.settings.model_reference, args.model_reference)
+            model_prompts = _resolve_model_arg(current.settings.model_prompts, args.model_prompts)
+            stage_models = {
+                field_name: _resolve_model_arg(
+                    getattr(current.settings, field_name),
+                    getattr(args, field_name),
+                )
+                for field_name in ILLUSTRATION_STAGE_MODEL_FIELDS
+            }
             style = current.settings.style if args.style is None else args.style
             new_settings = IllustrationSettings(
                 enabled=enabled,
@@ -1762,6 +1769,7 @@ def _illustrations_settings(args: argparse.Namespace) -> int:
                 model_reference=model_ref,
                 model_prompts=model_prompts,
                 policy=existing_policy,
+                **stage_models,
             )
             application.illustrations.save_settings(
                 args.book_id,

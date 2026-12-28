@@ -215,6 +215,31 @@
       >
     </div>
 
+    {% set has_stage_models = data.settings.model_extract or data.settings.model_alias or data.settings.model_design or data.settings.model_candidates or data.settings.model_selection or data.settings.model_prompt %}
+    <details class="settings-field" {% if has_stage_models %}open{% endif %}>
+      <summary>Раздельные модели по стадиям (опционально)</summary>
+      <p class="muted">Пустое поле использует основную модель этапа (справочника или промтов).</p>
+      {% for field_name, input_id, label_text, field_val, fallback_model in (
+        ("model_extract", "ill-model-extract", "Извлечение упоминаний и фактов (extract)", data.settings.model_extract, data.settings.model_reference),
+        ("model_alias", "ill-model-alias", "Объединение имён и псевдонимов (alias)", data.settings.model_alias, data.settings.model_reference),
+        ("model_design", "ill-model-design", "Карточки внешности (design)", data.settings.model_design, data.settings.model_reference),
+        ("model_candidates", "ill-model-candidates", "Поиск сцен-кандидатов (candidates)", data.settings.model_candidates, data.settings.model_prompts),
+        ("model_selection", "ill-model-selection", "Отбор сцен (selection)", data.settings.model_selection, data.settings.model_prompts),
+        ("model_prompt", "ill-model-prompt", "Составление промта (prompt)", data.settings.model_prompt, data.settings.model_prompts),
+      ) %}
+      <div class="settings-field">
+        <label for="{{ input_id }}">{{ label_text }}</label>
+        <input
+          type="text"
+          id="{{ input_id }}"
+          name="{{ field_name }}"
+          value="{{ field_val or '' }}"
+          placeholder="{{ fallback_model or data.defaults_hint.default_model or 'по умолчанию' }}"
+        >
+      </div>
+      {% endfor %}
+    </details>
+
     <div class="actions">
       <button type="submit">Сохранить параметры</button>
     </div>

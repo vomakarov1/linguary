@@ -851,7 +851,7 @@ def _build_extract_scope_spec(
             **({"contract_version": 2}
                if revision.settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY else {}),
             "request_input": request_input,
-            "model_reference": revision.settings.model_reference,
+            "model_reference": revision.settings.model_for_stage(IllustrationScopeStage.EXTRACT),
             "route_id": route_id,
             "policy": revision.settings.policy.to_payload(),
         }
@@ -912,7 +912,7 @@ def _build_alias_scope_spec(
         {
             "stage": IllustrationScopeStage.ALIAS.value,
             "request_input": request_input,
-            "model_reference": revision.settings.model_reference,
+            "model_reference": revision.settings.model_for_stage(IllustrationScopeStage.ALIAS),
             "route_id": route_id,
             "policy": revision.settings.policy.to_payload(),
         }
@@ -1222,7 +1222,7 @@ def _build_design_scope_spec(
             "stage": IllustrationScopeStage.DESIGN.value,
             **({"card_key": scope_key, "fact_aliases": fact_aliases, "cutoff": design_cutoff} if form_key else {}),
             "request_input": thaw(request_input),
-            "model_reference": revision.settings.model_reference,
+            "model_reference": revision.settings.model_for_stage(IllustrationScopeStage.DESIGN),
             "route_id": route_id,
             "style": revision.settings.style,
             "policy": revision.settings.policy.to_payload(),
@@ -1343,7 +1343,11 @@ class IllustrationReference:
                 )
             return False
 
-        sizer = self._runtime.sizer_for(revision, LLMCallStage.ILLUSTRATION_REFERENCE)
+        sizer = self._runtime.sizer_for(
+            revision,
+            LLMCallStage.ILLUSTRATION_REFERENCE,
+            scope_stage=IllustrationScopeStage.EXTRACT,
+        )
         policy = revision.settings.policy
         route_id = self._runtime.route_id()
 
@@ -1586,13 +1590,15 @@ class IllustrationReference:
 
                 block_lookup = self._load_block_lookup(tx, book_id, snapshot)
                 gen_number = gen.generation_number
-                assigned_model = revision.settings.model_reference
+                assigned_model = revision.settings.model_for_stage(scope.stage)
 
             first_call = False
             activation_calls_used += 1
 
             # ── Outside TX: build request, measure exact wire bytes, validate route ──
-            sizer = self._runtime.sizer_for(revision, LLMCallStage.ILLUSTRATION_REFERENCE)
+            sizer = self._runtime.sizer_for(
+                revision, LLMCallStage.ILLUSTRATION_REFERENCE, scope_stage=scope.stage
+            )
             request = IllustrationContext.build(
                 scope,
                 snapshot,
@@ -1631,7 +1637,9 @@ class IllustrationReference:
                 break
 
             try:
-                client = self._runtime.client_for(revision, LLMCallStage.ILLUSTRATION_REFERENCE)
+                client = self._runtime.client_for(
+                    revision, LLMCallStage.ILLUSTRATION_REFERENCE, scope_stage=scope.stage
+                )
             except IllustrationError as route_err:
                 with self._uow.transaction() as tx:
                     tx.illustrations.release_reserved_call(
@@ -2968,7 +2976,11 @@ class IllustrationReference:
                 )
 
             policy = revision.settings.policy
-            sizer = self._runtime.sizer_for(revision, LLMCallStage.ILLUSTRATION_REFERENCE)
+            sizer = self._runtime.sizer_for(
+                revision,
+                LLMCallStage.ILLUSTRATION_REFERENCE,
+                scope_stage=IllustrationScopeStage.ALIAS,
+            )
             route_id = self._runtime.route_id()
 
             def _build_alias_req(batch: Sequence[dict[str, Any]]) -> LLMRequest[Any]:
@@ -3249,7 +3261,11 @@ class IllustrationReference:
             ]
         if design_entities and not design_scopes:
             policy = revision.settings.policy
-            sizer = self._runtime.sizer_for(revision, LLMCallStage.ILLUSTRATION_REFERENCE)
+            sizer = self._runtime.sizer_for(
+                revision,
+                LLMCallStage.ILLUSTRATION_REFERENCE,
+                scope_stage=IllustrationScopeStage.DESIGN,
+            )
             route_id = self._runtime.route_id()
             design_specs: list[IllustrationScopeSpec] = []
             for ent in sorted(design_entities, key=lambda e: str(e["entity_id"])):

@@ -1695,6 +1695,58 @@ def test_compute_chapter_fingerprint_uses_v2_kind() -> None:
     )
     assert fp == expected_v2
 
+    # Explicit None or empty stage_models preserves exact legacy SHA.
+    assert (
+        compute_chapter_fingerprint(
+            entry,
+            registry_sha256="d" * 64,
+            policy_payload={"policy_version": 1},
+            model_prompts="gpt-5-mini",
+            route_id="route-1",
+            style="monochrome_ink",
+            max_per_chapter=3,
+            stage_models=None,
+        )
+        == expected_v2
+    )
+    assert (
+        compute_chapter_fingerprint(
+            entry,
+            registry_sha256="d" * 64,
+            policy_payload={"policy_version": 1},
+            model_prompts="gpt-5-mini",
+            route_id="route-1",
+            style="monochrome_ink",
+            max_per_chapter=3,
+            stage_models={},
+        )
+        == expected_v2
+    )
+
+    # Non-empty stage_models invalidates legacy fingerprint deterministically across dict orders.
+    fp_overridden_a = compute_chapter_fingerprint(
+        entry,
+        registry_sha256="d" * 64,
+        policy_payload={"policy_version": 1},
+        model_prompts="gpt-5-mini",
+        route_id="route-1",
+        style="monochrome_ink",
+        max_per_chapter=3,
+        stage_models={"candidates": "m-cand", "prompt": "m-prompt"},
+    )
+    fp_overridden_b = compute_chapter_fingerprint(
+        entry,
+        registry_sha256="d" * 64,
+        policy_payload={"policy_version": 1},
+        model_prompts="gpt-5-mini",
+        route_id="route-1",
+        style="monochrome_ink",
+        max_per_chapter=3,
+        stage_models={"prompt": "m-prompt", "candidates": "m-cand"},
+    )
+    assert fp_overridden_a == fp_overridden_b
+    assert fp_overridden_a != expected_v2
+
 
 def test_resolve_entity_name_prefers_canonical_over_alias_and_preserves_ambiguous() -> None:
     from linguary.application.illustration_chapter import _resolve_entity_name

@@ -28,12 +28,19 @@ from linguary.composition.runtime_settings import RuntimeSettings
 from linguary.domain.illustrations import (
     IllustrationConflictError,
     IllustrationReasonCode,
+    IllustrationScopeStage,
     IllustrationSettingsRevision,
 )
 from linguary.domain.llm_log import LLMCallStage, TokenPricing
 
 
-def _selected_model_for(revision: IllustrationSettingsRevision, stage: LLMCallStage) -> str | None:
+def _selected_model_for(
+    revision: IllustrationSettingsRevision,
+    stage: LLMCallStage,
+    scope_stage: IllustrationScopeStage | None = None,
+) -> str | None:
+    if scope_stage is not None:
+        return revision.settings.model_for_stage(scope_stage)
     if stage is LLMCallStage.ILLUSTRATION_REFERENCE:
         return revision.settings.model_reference
     if stage is LLMCallStage.ILLUSTRATION_CHAPTER:
@@ -188,9 +195,10 @@ class IllustrationRuntime(IllustrationRuntimePort):
         self,
         revision: IllustrationSettingsRevision,
         stage: LLMCallStage,
+        scope_stage: IllustrationScopeStage | None = None,
     ) -> RequestWireSizer:
         llm = self._current_llm()
-        model = _selected_model_for(revision, stage) or llm.model or "unconfigured-model"
+        model = _selected_model_for(revision, stage, scope_stage) or llm.model or "unconfigured-model"
         clean = _clean_llm_settings(llm, model=model, revision=revision)
         return IllustrationWireSizer(
             settings=clean,
@@ -202,9 +210,10 @@ class IllustrationRuntime(IllustrationRuntimePort):
         self,
         revision: IllustrationSettingsRevision,
         stage: LLMCallStage,
+        scope_stage: IllustrationScopeStage | None = None,
     ) -> LLMClient:
         llm = self._current_llm()
-        model = _selected_model_for(revision, stage)
+        model = _selected_model_for(revision, stage, scope_stage)
         if not model:
             raise IllustrationConflictError(
                 IllustrationReasonCode.ROUTE_UNAVAILABLE,

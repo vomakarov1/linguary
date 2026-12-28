@@ -136,6 +136,12 @@ class IllustrationSettingsResponse(BaseModel):
     style: str
     model_reference: str | None
     model_prompts: str | None
+    model_extract: str | None = None
+    model_alias: str | None = None
+    model_design: str | None = None
+    model_candidates: str | None = None
+    model_selection: str | None = None
+    model_prompt: str | None = None
 
 
 class IllustrationDefaultsHintResponse(BaseModel):
@@ -392,6 +398,12 @@ class IllustrationViewResponse(BaseModel):
                 style=view.settings.style,
                 model_reference=view.settings.model_reference,
                 model_prompts=view.settings.model_prompts,
+                model_extract=view.settings.model_extract,
+                model_alias=view.settings.model_alias,
+                model_design=view.settings.model_design,
+                model_candidates=view.settings.model_candidates,
+                model_selection=view.settings.model_selection,
+                model_prompt=view.settings.model_prompt,
             ),
             defaults_hint=IllustrationDefaultsHintResponse(
                 provider_ready=view.defaults_hint.provider_ready,
