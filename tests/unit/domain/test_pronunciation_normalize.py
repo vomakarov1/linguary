@@ -407,6 +407,11 @@ def test_pronunciation_lemma_key_irregular_verbs_and_safe_est_superlatives() -> 
         ("slight", "slightest"),
         ("bright", "brightest"),
         ("strong", "strongest"),
+        ("long", "longest"),
+        ("hot", "hottest"),
+        ("stiff", "stiffest"),
+        ("slow", "slowest"),
+        ("fair", "fairest"),
         ("big", "biggest"),
         ("thin", "thinnest"),
         ("brave", "bravest"),
@@ -416,13 +421,20 @@ def test_pronunciation_lemma_key_irregular_verbs_and_safe_est_superlatives() -> 
     ):
         assert len({pronunciation_lemma_key(form) for form in group}) == 1, group
 
-    # Non-superlative -est words and -er words must NOT be over-stripped.
+    # Non-superlative -est words, *priest compounds, and -er words must NOT be over-stripped.
     for intact in (
         "interest", "harvest", "earnest", "suggest", "request", "protest", "contest",
         "tempest", "manifest", "forest", "modest", "honest", "arrest",
-        "priest", "dishonest", "whisper", "brother", "flower", "daughter", "corner", "master",
+        "priest", "archpriest", "highpriest", "depriest",
+        "dishonest", "immodest", "deforest", "rearrest", "reinvest", "disinvest",
+        "congest", "armrest", "backrest", "headrest", "footrest", "houseguest",
+        "wildebeest", "palimpsest", "pretest", "closest", "severest",
+        "anapest", "anapaest", "arbalest", "almagest",
+        "whisper", "brother", "flower", "daughter", "corner", "master",
     ):
         assert pronunciation_lemma_key(intact) == intact
+    for proper_intact in ("Everest", "Budapest", "Bucharest", "Forrest"):
+        assert pronunciation_lemma_key(proper_intact) == proper_intact.casefold()
     assert pronunciation_lemma_key("honestly") == "honest"
     assert pronunciation_lemma_key("earnestly") == "earnest"
 

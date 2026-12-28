@@ -251,12 +251,19 @@ _EN_DERIVATIVE_MAP: Mapping[str, str] = {
     "thicken": "thick",
     "quicken": "quick",
 }
+_EST_NON_SUPERLATIVE_SUFFIXES: tuple[str, ...] = (
+    "forest", "modest", "honest", "arrest", "invest", "digest", "congest",
+    "interest", "harvest", "request", "protest", "contest", "conquest",
+    "bequest", "inquest", "priest", "armrest", "backrest", "headrest",
+    "footrest", "houseguest", "wildebeest", "hartebeest", "palimpsest",
+)
 _EST_STOPLIST: frozenset[str] = frozenset(
     {
-        "interest", "disinterest", "harvest", "earnest", "suggest", "request",
-        "protest", "contest", "conquest", "bequest", "inquest", "tempest",
-        "manifest", "forest", "rainforest", "modest", "honest", "dishonest",
-        "arrest", "northwest", "southwest", "midwest", "farthest", "furthest",
+        "earnest", "suggest", "tempest", "manifest",
+        "northwest", "southwest", "midwest", "farthest", "furthest",
+        "everest", "closest", "severest", "pretest", "anapest",
+        "anapaest", "arbalest", "budapest", "bucharest", "forrest",
+        "almagest",
     }
 )
 _IRREGULAR_LEMMA_MAP: Mapping[str, str] = {
@@ -704,9 +711,14 @@ def pronunciation_lemma_key(form: str) -> str:
         if len(stem) >= 2 and _has_ascii_vowel(stem):
             simplified = _simplify_doubled_tail(stem)
             word = simplified if simplified != stem else _restore_silent_e(stem)
-    elif word.endswith("iest") and len(word) > 6 and not word.endswith("priest"):
-        word = word[:-4] + "y"
-    elif word.endswith("est") and word not in _EST_STOPLIST:
+    elif word.endswith("iest"):
+        if len(word) > 6 and not word.endswith("priest"):
+            word = word[:-4] + "y"
+    elif (
+        word.endswith("est")
+        and word not in _EST_STOPLIST
+        and not word.endswith(_EST_NON_SUPERLATIVE_SUFFIXES)
+    ):
         stem = word[:-3]
         if len(stem) >= 4 and _has_ascii_vowel(stem):
             simplified = _simplify_doubled_tail(stem)
