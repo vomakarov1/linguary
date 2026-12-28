@@ -216,8 +216,8 @@ def validate_for_live(protocol: ComparisonProtocol, approval: ProtocolApproval |
     if protocol.scale_max is None or any(v is None or v < 0 or v > protocol.scale_max for v in protocol.rubric.values()):
         raise ProtocolError('Минимумы качества вне принятой шкалы')
     # Different paths or chapter designations do not create independent observations.
-    from linguary.adapters.epub import EbookLibEpubReader
     from linguary.application.ports.epub import EpubReadRequest
+    from linguary.composition.comparison_facade import EbookLibEpubReader
     physical = set()
     try:
         for chapter in protocol.chapters:

@@ -12,7 +12,14 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from uuid import uuid4
 
-from linguary.adapters.config import AppSettings, CheckSettings, LLMSettings, StorageSettings, WorkerPoolSettings
+from linguary.composition.comparison_facade import (
+    AppSettings,
+    CheckSettings,
+    LLMSettings,
+    StorageSettings,
+    WorkerPoolSettings,
+    build_application,
+)
 from linguary.comparison.protocol import ComparisonProtocol, file_hash, settings_projection, stable_hash, validate_input_bindings
 
 
@@ -38,7 +45,6 @@ class ComparisonWorkspace:
 
     def build_application(self, **kwargs):
         """Creates application only from explicit settings and verifies their projection."""
-        from linguary.composition import build_application
         _verify_owned(self)
         if self._frozen or not self._closed:
             raise WorkspaceError('Каталог уже используется или заморожен')

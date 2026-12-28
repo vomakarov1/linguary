@@ -2133,5 +2133,172 @@ def test_render_verse_stanza_renumbers_regular_notes_and_keeps_ipa_unmarked() ->
     assert refs[1].get("href") == f"#{items[1].get('id')}"
 
 
+def test_render_unit_emits_data_block_id_including_continuations_and_headings() -> None:
+    """Regular units, headings, `lg-cont` continuations, and 1-line verse all carry `data-block-id`."""
+    from linguary.adapters.epub.layout_render import render_verse_stanza
+    from linguary.adapters.epub.writer import _SectionState
+
+    heading = _block(
+        "Chapter One",
+        block_id="blk-heading",
+        block_type=BlockType.HEADING,
+        order=0,
+        attributes={"tag": "h1"},
+    )
+    split_text = "First part of a long paragraph. Second part of the same paragraph."
+    split_block = _block(split_text, block_id="blk-split", order=1)
+    cut = split_text.index(" Second")
+    plain_block = _block("Short standalone paragraph.", block_id="blk-plain", order=2)
+    section = DocumentSection(
+        id="sec-1",
+        document_id="book-1",
+        title="Chapter One",
+        order=0,
+        source_resource_path="chapter.xhtml",
+        blocks=(heading, split_block, plain_block),
+    )
+    root = _chapter(
+        heading,
+        split_block,
+        plain_block,
+        layout=_layout(
+            section,
+            {
+                heading.id: (_unit(heading, translation="Глава первая"),),
+                split_block.id: (
+                    _unit(split_block, end=cut, translation="Первая часть.", ends_paragraph=False),
+                    _unit(
+                        split_block,
+                        start=cut,
+                        translation="Вторая часть.",
+                        continues=True,
+                        ends_paragraph=True,
+                    ),
+                ),
+                plain_block.id: (_unit(plain_block, translation="Короткий абзац."),),
+            },
+        ),
+    )
+
+    units = _units(root)
+    assert [u.get("data-block-id") for u in units] == [
+        "blk-heading",
+        "blk-split",
+        "blk-split",
+        "blk-plain",
+    ]
+    assert "lg-cont" in _classes(units[2])
+    assert all(u.get("data-block-ids") is None for u in units)
+
+    single_verse = _block("A single verse line.", block_id="blk-verse-1", block_type=BlockType.POEM, order=0)
+    host = etree.Element(f"{{{_XHTML}}}div")
+    render_verse_stanza(
+        host,
+        [(single_verse, _unit(single_verse, translation="Одна строка стиха.", lines=True))],
+        state=_SectionState(section=section, href="chapter.xhtml", number=1),
+        source_language="en",
+        target_language="ru",
+    )
+    verse_units = _units(host)
+    assert len(verse_units) == 1
+    assert verse_units[0].get("data-block-id") == "blk-verse-1"
+    assert verse_units[0].get("data-block-ids") is None
+
+
+def test_render_verse_stanza_emits_per_chunk_data_block_ids_and_single_chunk_id() -> None:
+    """Multi-chunk verse stanzas emit only each chunk's block IDs; 1-block chunks use `data-block-id`."""
+    from linguary.adapters.epub.layout_render import render_verse_stanza
+    from linguary.adapters.epub.writer import _SectionState
+
+    lines = [
+        _block(
+            f"Verse line number {idx}, ending cleanly." if idx % 4 == 0 else f"Verse line number {idx},",
+            block_id=f"verse-{idx}",
+            block_type=BlockType.POEM,
+            order=idx - 1,
+            section_id="sec-verse",
+        )
+        for idx in range(1, 13)
+    ]
+    section = DocumentSection(
+        id="sec-verse",
+        document_id="book-1",
+        title="Song",
+        order=0,
+        source_resource_path="song.xhtml",
+        blocks=tuple(lines),
+    )
+    stanza = [(line, _unit(line, translation=f"Строка {idx}.", lines=True)) for idx, line in enumerate(lines, 1)]
+    host = etree.Element(f"{{{_XHTML}}}div")
+    render_verse_stanza(
+        host,
+        stanza,
+        state=_SectionState(section=section, href="song.xhtml", number=1),
+        source_language="en",
+        target_language="ru",
+    )
+    chunks = _units(host)
+    assert len(chunks) >= 2
+    assert "lg-cont" not in _classes(chunks[0])
+    assert all("lg-cont" in _classes(chunk) for chunk in chunks[1:])
+
+    all_ids = [line.id for line in lines]
+    emitted_by_chunk: list[list[str]] = []
+    for chunk in chunks:
+        assert chunk.get("data-block-id") is None
+        raw_ids = chunk.get("data-block-ids")
+        assert raw_ids is not None
+        ids = raw_ids.split()
+        assert len(ids) > 1
+        assert ids != all_ids, "chunk must carry only its own block IDs, not the whole stanza"
+        emitted_by_chunk.append(ids)
+
+    flattened = [bid for ids in emitted_by_chunk for bid in ids]
+    assert flattened == all_ids
+    assert len(set(flattened)) == len(all_ids)
+
+    # Single-block chunk inside multi-entry stanza loop uses `data-block-id`, not `data-block-ids`.
+    repeated_block = _block("First half\nSecond half", block_id="verse-single-chunk", block_type=BlockType.POEM, order=0)
+    single_host = etree.Element(f"{{{_XHTML}}}div")
+    render_verse_stanza(
+        single_host,
+        [
+            (repeated_block, _unit(repeated_block, start=0, end=10, lines=True)),
+            (repeated_block, _unit(repeated_block, start=11, end=len(repeated_block.text), lines=True)),
+        ],
+        state=_SectionState(section=section, href="song.xhtml", number=1),
+        source_language="en",
+        target_language="ru",
+    )
+    single_chunks = _units(single_host)
+    assert len(single_chunks) == 1
+    assert single_chunks[0].get("data-block-id") == "verse-single-chunk"
+    assert single_chunks[0].get("data-block-ids") is None
+
+
+def test_legend_synthetic_examples_omit_data_block_id() -> None:
+    """Synthetic legend mini-examples in `book_pages.py` must not carry `data-block-id` attributes."""
+    from linguary.adapters.epub.book_pages import legend_document
+
+    for english_help, has_translation in ((False, True), (True, False)):
+        root = legend_document(
+            ("Инструкция для читателя.",),
+            language="ru",
+            stylesheet="style.css",
+            source_language="en",
+            include_example=True,
+            english_help=english_help,
+            has_translation=has_translation,
+            has_standalone_ipa=True,
+            has_speakers=True,
+        )
+        legend_units = _units(root)
+        assert legend_units
+        for unit in legend_units:
+            assert unit.get("data-block-id") is None
+            assert unit.get("data-block-ids") is None
+
+
+
 
 

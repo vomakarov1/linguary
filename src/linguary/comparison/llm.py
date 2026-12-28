@@ -14,9 +14,12 @@ from uuid import uuid4
 
 import httpx
 
-from linguary.adapters.config import LLMSettings
-from linguary.adapters.config.settings import proxy_secrets
-from linguary.adapters.llm.openai_compatible import OpenAICompatibleLLMClient, safe_detail
+from linguary.composition.comparison_facade import (
+    LLMSettings,
+    OpenAICompatibleLLMClient,
+    proxy_secrets,
+    safe_detail,
+)
 from linguary.application.ports.llm import LLMClient, LLMConfigurationError, LLMResponse, LLMResponseFormatError, LLMResponseKind
 from linguary.domain import TokenUsage
 from linguary.domain.llm_log import TokenPricing
