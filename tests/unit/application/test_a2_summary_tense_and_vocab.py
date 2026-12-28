@@ -419,3 +419,236 @@ async def test_staged_a2_cumulative_summary_grounds_vocab_from_earlier_fragment(
         assert "parchment" in result.analysis.chapter_summary
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "Harry has learnt the rule and has burnt the old paper.",
+        "She has dreamt of home and has spelt her name clearly.",
+        "He has smelt smoke and has leant against the door.",
+        "The cat has leapt up, has spilt milk, and has spoilt dinner.",
+        "He spelt the name, smelt smoke, leant back, spilt tea, and spoilt it.",
+    ],
+)
+def test_ws4_a2_summary_accepts_uk_v3_and_irregular_past_forms(summary: str) -> None:
+    validate_a2_summary(
+        summary,
+        source_texts=(summary,),
+        source_language="en",
+        language_detector=LANGUAGE_DETECTOR,
+        known_names=("Harry",),
+        source_dialect="uk",
+    )
+
+
+@pytest.mark.parametrize("us_verb", ["learned", "dreamed", "burned", "spelled"])
+def test_ws4_a2_summary_uk_rejects_us_past_outside_quotes_and_source(us_verb: str) -> None:
+    summary = f"Harry {us_verb} something strange in the dark hall."
+    with pytest.raises(ReaderTextError) as exc_info:
+        validate_a2_summary(
+            summary,
+            source_texts=("Harry saw something strange in the dark hall.",),
+            source_language="en",
+            language_detector=LANGUAGE_DETECTOR,
+            known_names=("Harry",),
+            source_dialect="uk",
+        )
+    assert exc_info.value.reason_code == "a2_summary_us_spelling_in_uk_book"
+
+    # Neutral or US dialect allows it.
+    validate_a2_summary(
+        summary,
+        source_texts=("Harry saw something strange in the dark hall.",),
+        source_language="en",
+        language_detector=LANGUAGE_DETECTOR,
+        known_names=("Harry",),
+        source_dialect=None,
+    )
+    # Direct quote or exact presence in source_texts is allowed under uk.
+    validate_a2_summary(
+        summary,
+        source_texts=(f"Harry {us_verb} it yesterday in the dark hall.",),
+        source_language="en",
+        language_detector=LANGUAGE_DETECTOR,
+        known_names=("Harry",),
+        source_dialect="uk",
+    )
+    validate_a2_summary(
+        f'Harry said "I {us_verb} it yesterday" in the dark hall.',
+        source_texts=("Harry spoke in the dark hall.",),
+        source_language="en",
+        language_detector=LANGUAGE_DETECTOR,
+        known_names=("Harry",),
+        source_dialect="uk",
+    )
+
+
+def test_ws4_a2_summary_uk_allows_prenominal_adjective_learned() -> None:
+    for summary in (
+        "Harry met a learned man in the small quiet room.",
+        "The very learned wizard opened the heavy door.",
+        "She spoke with a learned, kind teacher at school.",
+    ):
+        validate_a2_summary(
+            summary,
+            source_texts=("Harry met a quiet man in the small room.",),
+            source_language="en",
+            language_detector=LANGUAGE_DETECTOR,
+            known_names=("Harry",),
+            source_dialect="uk",
+        )
+
+
+async def test_ws4_container_wires_pronunciation_variant_uk_into_analysis_summary_validation(
+    tmp_path,
+) -> None:
+    """WS-4: container.py forwards pronunciation_variant='uk' into _analysis_sequence -> ContextBuilder -> validate_a2_summary."""
+    import zipfile
+
+    from linguary.adapters.config.settings import (
+        AppSettings,
+        CheckSettings,
+        LLMSettings,
+        ReadingSettings,
+        StorageSettings,
+    )
+    from linguary.application.use_cases.register_book import RegisterBookCommand
+    from linguary.composition import build_application, drain_tasks
+    from linguary.domain import LLMCallStage, TaskStatus
+
+    epub_path = tmp_path / "uk_story.epub"
+    with zipfile.ZipFile(epub_path, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip")
+        zf.writestr(
+            "META-INF/container.xml",
+            '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+        )
+        zf.writestr(
+            "OEBPS/content.opf",
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+            '<dc:identifier id="id">uk-book-1</dc:identifier>'
+            '<dc:title>UK Story</dc:title><dc:language>en-GB</dc:language></metadata>'
+            '<manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+            '<spine><itemref idref="ch1"/></spine></package>',
+        )
+        zf.writestr(
+            "OEBPS/ch1.xhtml",
+            '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter 1</title></head>'
+            '<body><h1>Chapter 1</h1><p>Arthur opened the old door and found a quiet secret in the dark room.</p></body></html>',
+        )
+
+    class _UKAnalysisClient:
+        supports_staged_analysis = True
+
+        def __init__(self) -> None:
+            self.requests: list = []
+            self.ped_calls = 0
+
+        async def generate(self, request):
+            self.requests.append(request)
+            if request.stage is LLMCallStage.CHAPTER_ANALYSIS_NARRATIVE:
+                reply = FakeReply.of_payload(
+                    dict(
+                        translation_instructions="- Держи ясный тон.",
+                        chapter_summary="Arthur opened the old door and found a quiet secret.",
+                        glossary_candidates=[],
+                        context_facts=[],
+                        scenes=[
+                            dict(
+                                start_block_id="b1",
+                                end_block_id="b2",
+                                summary="Артур открыл дверь.",
+                                location="Room",
+                                participants=["Arthur"],
+                                visual_facts=[],
+                                visual_assumptions=[],
+                            )
+                        ],
+                    )
+                )
+            else:
+                self.ped_calls += 1
+                summary = (
+                    "Arthur opened the old door and learned a quiet secret."
+                    if self.ped_calls == 1
+                    else "Arthur opened the old door and learnt a quiet secret."
+                )
+                reply = FakeReply.of_payload(
+                    dict(
+                        reader_chapter_summary=summary,
+                        treatment_plan=[
+                            dict(source_block_id="b1", treatment="READ_AS_IS"),
+                            dict(source_block_id="b2", treatment="TRANSLATE"),
+                        ],
+                        before_you_read=[],
+                        difficulties=[],
+                        before_you_read_evidence=[],
+                    )
+                )
+            return await FakeLLMClient([reply]).generate(request)
+
+    fake_client = _UKAnalysisClient()
+    app = build_application(
+        settings=AppSettings(
+            storage=StorageSettings(data_root=str(tmp_path / "data")),
+            llm=LLMSettings(
+                provider="fake",
+                model="fake-m",
+                api_key="k",
+                staged_analysis=True,
+                max_attempts=2,
+            ),
+            reading=ReadingSettings(reader_level="a2"),
+            checks=CheckSettings(extract_scene_visual_facts=False),
+        ),
+        llm_client=fake_client,
+    )
+    try:
+        app.register_book(
+            RegisterBookCommand(
+                book_id="uk-book-1",
+                source_epub_path=str(epub_path),
+                title="UK Story",
+                source_language="en",
+                target_language="ru",
+            )
+        )
+        await app.start_import("uk-book-1")
+        assert all(t.status is TaskStatus.SUCCEEDED for t in await drain_tasks(app))
+
+        conditions = app.book_conditions.ensure_initial_for_analysis(
+            "uk-book-1",
+            reader_level="a2",
+            pronunciation_help_enabled=True,
+            pronunciation_variant="uk",
+            validate_conditions=app.book_runtime.settings_for,
+        )
+        async with app.book_runtime.lease(conditions.id, "analysis") as generation:
+            assert generation.analysis._analyze_chapter._context_builder._pronunciation_variant == "uk"
+
+        await app.analysis.start("uk-book-1")
+        tasks = await drain_tasks(app)
+        assert all(t.status is TaskStatus.SUCCEEDED for t in tasks), [t.last_error for t in tasks]
+
+        ped_requests = [
+            req for req in fake_client.requests if req.stage is LLMCallStage.CHAPTER_ANALYSIS_PEDAGOGICAL
+        ]
+        # Attempt 1 (`learned`) was rejected by validate_a2_summary(..., source_dialect='uk') and retried!
+        assert len(ped_requests) == 2
+        assert "en-GB" in ped_requests[0].input_text
+        assert "learnt" in ped_requests[0].input_text
+        assert "mentioned" in ped_requests[0].input_text
+        assert any("learnt" in repair for repair in ped_requests[1].repair_instructions)
+
+        with app.unit_of_work.read_transaction() as tx:
+            analyses = tx.analyses.list_for_book("uk-book-1")
+        assert len(analyses) == 1
+        assert "learnt" in analyses[0].chapter_summary
+        assert "learned" not in analyses[0].chapter_summary
+    finally:
+        await app.aclose()
+

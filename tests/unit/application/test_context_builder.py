@@ -669,7 +669,8 @@ def test_analysis_requires_natural_character_speech() -> None:
     for instructions in (build_context().request.instructions,
                          chapter_fragment_instructions(source_language=SOURCE_LANGUAGE, target_language=TARGET_LANGUAGE)):
         assert "речевые особенности персонажей" in instructions
-        assert "без искусственной имитации" in instructions
+        assert "без искусственной имитации" not in instructions
+        assert "живой регистр без лубка" in instructions
 
 
 def test_candidate_profile_and_fragment_byr_budgets():

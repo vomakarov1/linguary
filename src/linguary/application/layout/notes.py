@@ -843,6 +843,17 @@ _TAUTOLOGY_FILLER_STEMS = (
     "действ",
     "состоян",
     "явлен",
+    "процесс",
+    "буквал",
+    "означ",
+    "значен",
+    "слов",
+    "выражен",
+    "глагол",
+    "форм",
+)
+_TAUTOLOGY_FILLER_EXACT = frozenset(
+    {"это", "здесь", "тут", "то", "есть", "просто", "значит", "значат"}
 )
 
 
@@ -2050,13 +2061,8 @@ def _words_match_tautology(left: str, right: str) -> bool:
     return len(left) >= 4 and len(right) >= 4 and left[:4] == right[:4]
 
 
-def _is_tautological_gloss(translation: str, note: str) -> bool:
-    """Whether a short 1-3 word note only restates `translation` plus empty filler stems."""
-    tr_words = _TAUTOLOGY_WORD_RE.findall(translation.casefold().replace("ё", "е"))
-    note_words = _TAUTOLOGY_WORD_RE.findall(note.casefold().replace("ё", "е"))
-    if not tr_words or not (1 <= len(note_words) <= 3):
-        return False
-    significant_tr = [word for word in tr_words if len(word) >= 2] or tr_words
+def _clause_matches_tautology(clause_words: Sequence[str], note_words: Sequence[str]) -> bool:
+    significant_tr = [word for word in clause_words if len(word) >= 2] or list(clause_words)
     matched_indices: set[int] = set()
     for tr_word in significant_tr:
         found = next(
@@ -2073,7 +2079,29 @@ def _is_tautological_gloss(translation: str, note: str) -> bool:
     remaining = [
         note_word for idx, note_word in enumerate(note_words) if idx not in matched_indices
     ]
-    return all(note_word.startswith(_TAUTOLOGY_FILLER_STEMS) for note_word in remaining)
+    return all(
+        note_word in _TAUTOLOGY_FILLER_EXACT or note_word.startswith(_TAUTOLOGY_FILLER_STEMS)
+        for note_word in remaining
+    )
+
+
+def _is_tautological_gloss(translation: str, note: str) -> bool:
+    """Whether a short 1-4 word note only restates `translation` (or one synonym) plus empty filler."""
+    norm_tr = translation.casefold().replace("ё", "е")
+    tr_words = _TAUTOLOGY_WORD_RE.findall(norm_tr)
+    note_words = _TAUTOLOGY_WORD_RE.findall(note.casefold().replace("ё", "е"))
+    if not tr_words or not (1 <= len(note_words) <= 4):
+        return False
+    if _clause_matches_tautology(tr_words, note_words):
+        return True
+    clauses = [
+        words
+        for part in re.split(r"[,;/]", norm_tr)
+        if (words := _TAUTOLOGY_WORD_RE.findall(part))
+    ]
+    return len(clauses) > 1 and any(
+        _clause_matches_tautology(clause, note_words) for clause in clauses
+    )
 
 
 def _hint_draft_with_span(
@@ -3441,6 +3469,26 @@ def _strip_duplicate_kind_prefixes(
     return tuple(cleaned_pieces)
 
 
+def _normalize_secondary_body_casing(body: tuple[str, ...]) -> tuple[str, ...]:
+    """Capitalize Cyrillic secondary sentences ending in `.!?`; keep Latin headwords and short appositives untouched."""
+    if len(body) < 2:
+        return body
+    normalized = [body[0]]
+    changed = False
+    for piece in body[1:]:
+        stripped = piece.strip()
+        if (
+            stripped
+            and ("а" <= stripped[0] <= "я" or stripped[0] == "ё")
+            and stripped.rstrip("»\"')").endswith((".", "!", "?"))
+        ):
+            normalized.append(stripped[0].upper() + stripped[1:])
+            changed = True
+        else:
+            normalized.append(piece)
+    return tuple(normalized) if changed else body
+
+
 def _note_from(
     drafts: Sequence[_Draft],
     plan: ContentPlan | None,
@@ -3479,7 +3527,9 @@ def _note_from(
         all_labels,
         suppress_promoted_labels=suppress_promoted,
     )
-    cleaned_body = _strip_duplicate_kind_prefixes(promoted_body, promoted_labels)
+    cleaned_body = _normalize_secondary_body_casing(
+        _strip_duplicate_kind_prefixes(promoted_body, promoted_labels)
+    )
     ipa_owner = next((draft for draft in drafts if draft.ipa is not None), None)
     return LayoutNote(
         labels=promoted_labels,

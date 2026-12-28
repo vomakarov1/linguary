@@ -5943,6 +5943,24 @@ def unify_verse_stanza_treatments(
     return tuple(updated), changed
 
 
+def _is_title_case_tokens(tokens: Sequence[str]) -> bool:
+    """Whether `tokens` form Title Case (first word capitalized; minor words allowed after index 0)."""
+    has_upper_alpha = False
+    for idx, token in enumerate(tokens):
+        core = token.strip(".,:;!?()[]\"'“”‘’«»—–-")
+        if not core:
+            continue
+        if any(ch.isdigit() for ch in core) and not any(ch.isalpha() for ch in core):
+            continue
+        if core[0].isupper():
+            has_upper_alpha = True
+            continue
+        if idx > 0 and core.casefold() in _TITLE_CASE_MINOR_WORDS:
+            continue
+        return False
+    return has_upper_alpha
+
+
 def _is_title_by_author_item(text: str) -> bool:
     """Whether `text` matches a `<Title> by <Author>` booklist item rather than narrative prose."""
     if "\n" in text or len(text) > 200:
@@ -5960,20 +5978,7 @@ def _is_title_by_author_item(text: str) -> bool:
     title_tokens = title_part.strip().split()
     if not (1 <= len(title_tokens) <= 16):
         return False
-    has_upper_alpha = False
-    for idx, token in enumerate(title_tokens):
-        core = token.strip(".,:;!?()[]\"'“”‘’«»—–-")
-        if not core:
-            continue
-        if any(ch.isdigit() for ch in core) and not any(ch.isalpha() for ch in core):
-            continue
-        if core[0].isupper():
-            has_upper_alpha = True
-            continue
-        if idx > 0 and core.casefold() in _TITLE_CASE_MINOR_WORDS:
-            continue
-        return False
-    return has_upper_alpha
+    return _is_title_case_tokens(title_tokens)
 
 
 def _homogeneous_list_kind(block: DocumentBlock) -> str | None:
@@ -5990,6 +5995,40 @@ def _homogeneous_list_kind(block: DocumentBlock) -> str | None:
     return None
 
 
+def _is_leading_list_header(block: DocumentBlock) -> bool:
+    """Whether `block` is a tight adjacent list header (<=5 words, no `.!?:`, Title Case or ALL CAPS)."""
+    if block.type not in (_HOMOGENEOUS_LIST_BLOCK_TYPES | {BlockType.HEADING}):
+        return False
+    if block.type is BlockType.HEADING and not _is_meaningful_chapter_title(block.text):
+        return False
+    if _homogeneous_list_kind(block) is not None:
+        return False
+    stripped = block.text.strip()
+    if not stripped or "\n" in stripped:
+        return False
+    if stripped.startswith(("'", '"', "‘", "“", "«", "—", "–", "-")):
+        return False
+    if stripped.endswith((".", "!", "?", ":", "'", '"', "’", "”", "»")):
+        return False
+    words = stripped.split()
+    if not (1 <= len(words) <= 5) or not any(ch.isalpha() for ch in stripped):
+        return False
+    return stripped == stripped.upper() or _is_title_case_tokens(words)
+
+
+def _item_has_translate(item: TreatmentPlanItemResponse) -> bool:
+    return item.treatment is BlockTreatment.TRANSLATE or any(
+        seg.treatment is BlockTreatment.TRANSLATE for seg in item.segments
+    )
+
+
+def _item_is_all_translate(item: TreatmentPlanItemResponse) -> bool:
+    return item.treatment is BlockTreatment.TRANSLATE and (
+        not item.segments
+        or all(seg.treatment is BlockTreatment.TRANSLATE for seg in item.segments)
+    )
+
+
 def unify_homogeneous_list_treatments(
     items: Sequence[TreatmentPlanItemResponse],
     blocks: Sequence[DocumentBlock],
@@ -5997,9 +6036,9 @@ def unify_homogeneous_list_treatments(
     *,
     english_help: bool = False,
 ) -> tuple[tuple[TreatmentPlanItemResponse, ...], bool]:
-    """Lift a single stray `READ_AS_IS` inside a numbered or `<Title> by <Author>` list.
+    """Lift a stray `READ_AS_IS`, a leading list header, or the first numbered item into `TRANSLATE`.
 
-    Leaves `GLOSSARY_ONLY`, quantitative items (`1 telescope`), and prose untouched.
+    Leaves middle `GLOSSARY_ONLY` items, quantitative items (`1 telescope`), and prose untouched.
     """
     if english_help or not items or not blocks:
         return tuple(items), False
@@ -6029,18 +6068,14 @@ def unify_homogeneous_list_treatments(
             and _homogeneous_list_kind(ordered_blocks[end]) == kind
         ):
             end += 1
-        if end - index >= 3:
-            run_indices = [
-                item_index_by_block_id[b.id]
-                for b in ordered_blocks[index:end]
-                if b.id in item_index_by_block_id
-            ]
-            translate_count = sum(
-                1
-                for i in run_indices
-                if updated[i].treatment is BlockTreatment.TRANSLATE
-                or any(seg.treatment is BlockTreatment.TRANSLATE for seg in updated[i].segments)
-            )
+        run_len = end - index
+        run_indices = [
+            item_index_by_block_id[b.id]
+            for b in ordered_blocks[index:end]
+            if b.id in item_index_by_block_id
+        ]
+        if run_len >= 3:
+            translate_count = sum(1 for i in run_indices if _item_has_translate(updated[i]))
             read_as_is_indices = [
                 i
                 for i in run_indices
@@ -6053,6 +6088,31 @@ def unify_homogeneous_list_treatments(
                 if forced is not updated[target_idx]:
                     updated[target_idx] = forced
                     changed = True
+            if kind == "numbered" and run_indices:
+                first_idx = run_indices[0]
+                following_translate = sum(
+                    1 for i in run_indices[1:] if _item_has_translate(updated[i])
+                )
+                if following_translate >= 2 and not _item_is_all_translate(updated[first_idx]):
+                    forced = _force_block_treatment(updated[first_idx], BlockTreatment.TRANSLATE)
+                    if forced is not updated[first_idx]:
+                        updated[first_idx] = forced
+                        changed = True
+        if run_len >= 2 and index > 0:
+            run_translate_count = sum(1 for i in run_indices if _item_has_translate(updated[i]))
+            header_block = ordered_blocks[index - 1]
+            if (
+                run_translate_count >= 2
+                and header_block.order == ordered_blocks[index].order - 1
+                and _is_leading_list_header(header_block)
+                and header_block.id in item_index_by_block_id
+            ):
+                header_idx = item_index_by_block_id[header_block.id]
+                if not _item_is_all_translate(updated[header_idx]):
+                    forced = _force_block_treatment(updated[header_idx], BlockTreatment.TRANSLATE)
+                    if forced is not updated[header_idx]:
+                        updated[header_idx] = forced
+                        changed = True
         index = end
 
     return tuple(updated), changed
@@ -6291,38 +6351,57 @@ def _materialize_a2_glossary_difficulties(
         for s_start, s_end in stoplist_spans_by_block.get(block.id, ()):
             if any(g_start <= s_start and s_end <= g_end for g_start, g_end, _ in glossary_slices):
                 candidate_spans.append((s_start, s_end))
+        slice_budgets: list[tuple[int, int, int]] = []
         for g_start, g_end, whole_block in glossary_slices:
-            if any(g_start <= s and e <= g_end for s, e in candidate_spans):
-                continue
-            if not _has_difficulty_in_range(
-                difficulties, owners, block.text, g_start, g_end, whole_block=whole_block
+            existing_in_slice = sum(
+                1
+                for d in difficulties
+                if d.owner_block_id in owners
+                and (
+                    whole_block
+                    or _difficulty_hits_ranges(d, owners, block.text, ((g_start, g_end),))
+                )
+            )
+            slice_budgets.append(
+                (g_start, g_end, max(0, _NARRATIVE_GLOSSARY_NON_CORE_WORD_LIMIT - existing_in_slice))
+            )
+            for span in _uncovered_spans_in_slice(
+                block.text[g_start:g_end],
+                block.text,
+                g_start,
+                g_end,
+                difficulties,
+                owners,
+                whole_block=whole_block,
+                known_names=known_names,
             ):
-                for span in _uncovered_spans_in_slice(
-                    block.text[g_start:g_end],
-                    block.text,
-                    g_start,
-                    g_end,
-                    difficulties,
-                    owners,
-                    whole_block=whole_block,
-                    known_names=known_names,
-                ):
-                    if span not in candidate_spans:
-                        candidate_spans.append(span)
+                if span not in candidate_spans:
+                    candidate_spans.append(span)
         if not candidate_spans:
             continue
 
         visible_text, origins = _analysis_visible_origins(block)
         origin_set = set(origins)
         occupied = _resolved_anchor_spans_for_block(difficulties, owners, block.text)
-        # Deduplicate and cap at 3 new synthesized hints per block.
+        slice_added = [0] * len(slice_budgets)
+        # Deduplicate and cap at 3 new synthesized hints per block (and within per-slice budget).
         added_for_block = 0
         for s_start, s_end in candidate_spans:
             if added_for_block >= 3:
                 break
             if not (0 <= s_start < s_end <= len(block.text)):
                 continue
-            if (s_start, s_end) in occupied:
+            if any(s_start < oe and os < s_end for os, oe in occupied):
+                continue
+            slice_idx = next(
+                (
+                    i
+                    for i, (g_start, g_end, _budget) in enumerate(slice_budgets)
+                    if g_start <= s_start and s_end <= g_end
+                ),
+                None,
+            )
+            if slice_idx is not None and slice_added[slice_idx] >= slice_budgets[slice_idx][2]:
                 continue
             if any(pos not in origin_set for pos in range(s_start, s_end)):
                 continue
@@ -6386,6 +6465,8 @@ def _materialize_a2_glossary_difficulties(
             existing_ids.add(diff_id)
             occupied.add((s_start, s_end))
             added_for_block += 1
+            if slice_idx is not None:
+                slice_added[slice_idx] += 1
     if not appended:
         return tuple(difficulties)
     return (*difficulties, *appended)

@@ -173,3 +173,58 @@ def test_context_builder_fragment_dynamic_note_matches_compact_context_facts() -
     assert "равномерно с первого до последнего диалогового блока" in text
     assert "не пропуская начало нового фрагмента" in text
     assert "неатрибутированных" in text or "неоднозначных" in text
+
+
+def test_ws4_prompt_rules_dynamic_verse_and_synchronized_correction_checklists() -> None:
+    """WS-4: no 'искусственной имитации', tightened speech_style, dynamic verse rules, synced correction prompts."""
+    from linguary.application.context_builder import (
+        _POEM_TRANSLATION_RULE,
+        _VERSE_PARAGRAPH_TRANSLATION_RULE,
+        _chapter_digest,
+    )
+    from linguary.domain import BlockTreatment, ChapterAnalysis, GlossarySnapshot, TreatmentPlan
+
+    sound = NameTranslationPolicy(version=1, strategy=NameTranslationStrategy.SOUND)
+    narr = narrative_prompt("en", "ru", sound)
+    ped_a2 = pedagogical_prompt("en", "ru", "a2")
+    mono_a2_frag = monolithic_v5_prompt("en", "ru", "a2", scope="fragment", name_policy=sound)
+
+    assert "без искусственной имитации" not in narr
+    assert "без искусственной имитации" not in mono_a2_frag
+    assert "не обычная ирония" in ped_a2
+    assert "не обычная ирония" in mono_a2_frag
+
+    section = make_analysis_section(section_id="sec-d", title="Ch 1", order=0, texts=("Hello.",))
+    an = ChapterAnalysis.create(
+        id="an-d",
+        section_id=section.id,
+        treatment_plan=TreatmentPlan.of_treatments(section.id, ((section.blocks[0].id, BlockTreatment.TRANSLATE),)),
+        translation_instructions="- Держи живой тон.",
+        chapter_summary="Summary.",
+        expected_block_ids=(section.blocks[0].id,),
+    )
+    digest = _chapter_digest(an, GlossarySnapshot(), ())
+    assert "искусственной имитации" not in digest
+    assert "сохранённые указания главы подчинены этому принципу" in digest
+
+    for verse_rule in (_VERSE_PARAGRAPH_TRANSLATION_RULE, _POEM_TRANSLATION_RULE):
+        assert "стихотворного размера" in verse_rule
+        assert "естественных рифм" in verse_rule
+        assert "громоздкий термин глоссария" in verse_rule
+        assert "лишних многоточий" in verse_rule
+
+    for prompt in (CORRECTION_PROMPT_V2, CORRECTION_REVIEW_PROMPT):
+        assert "\\n" not in prompt
+        assert "условиям книги" not in prompt
+        assert "условия книги" not in prompt
+        assert "After all" in prompt
+        assert "locked out of" in prompt
+        assert "каламбуров" in prompt
+        assert "говорящих кличек" in prompt
+        assert "названия книг" in prompt
+        assert "открывающее тире" in prompt
+        assert "диалект" in prompt
+        assert "стихотворн" in prompt and "размер" in prompt
+        assert "лишни" in prompt and "многоточ" in prompt
+        assert "громоздкого термина глоссария" in prompt
+

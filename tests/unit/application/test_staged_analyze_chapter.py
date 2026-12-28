@@ -3268,7 +3268,7 @@ def test_a2_trivial_anchors_keep_turn_back_dreadlocks_and_have_got_to():
         ),
     )
     normalized = normalize_a2_dialogue_response(
-        payload, blocks, aliases, reader_level='a2', english_help=False,
+        payload, blocks, aliases, reader_level='a2', english_help=False, known_names=('Harry',),
     )
     model_ids = {d.id for d in normalized.difficulties if not d.id.startswith('auto-vocab-')}
     auto_ids = {d.id for d in normalized.difficulties if d.id.startswith('auto-vocab-')}
@@ -4278,7 +4278,7 @@ def test_prior_chapter_topics_bounds_window_and_cap_and_handles_parallel_seed_mo
     )
     from linguary.domain import BeforeYouReadEntry, ChapterAnalysis, TreatmentPlan
 
-    assert DEFAULT_PRIOR_CHAPTER_TOPICS_WINDOW == 5
+    assert DEFAULT_PRIOR_CHAPTER_TOPICS_WINDOW == 0
     assert DEFAULT_MAX_PRIOR_CHAPTER_TOPICS == 60
 
     titlepage = make_analysis_section(
@@ -4335,15 +4335,15 @@ def test_prior_chapter_topics_bounds_window_and_cap_and_handles_parallel_seed_mo
 
     target = chapters[8]  # ch-9
 
-    # (a) Sequential mode: sliding window of 5 most recent prior content chapters (ch-4..ch-8)
-    # AND cap of 60 topics preferring most recent chapters (ch-5..ch-8 = 61 raw -> 60 kept, ch-4 dropped when capped).
+    # (a) Sequential mode: no 5-chapter cutoff (unbounded chapter window), capped strictly at
+    # DEFAULT_MAX_PRIOR_CHAPTER_TOPICS = 60 preferring most recent chapters (ch-5..ch-8 fill 60).
     seq_topics = _prior_chapter_topics(
         document, target, analyses, parallel_batch=False, seed_active=False,
     )
     assert len(seq_topics) == DEFAULT_MAX_PRIOR_CHAPTER_TOPICS
     assert 'front-matter-topic' not in seq_topics
     assert 'notes-only-topic' not in seq_topics
-    # Older chapters beyond the 5-chapter window (ch-1..ch-3) are excluded.
+    # Older chapters beyond the 60-topic cap (ch-1..ch-3) are evicted by recency cap.
     for old_idx in (1, 2, 3):
         assert not any(t.startswith(f'ch{old_idx}-') for t in seq_topics)
     # Most recent chapter (ch-8) topics are all preserved, including deduplicated shared topic.
@@ -4356,16 +4356,16 @@ def test_prior_chapter_topics_bounds_window_and_cap_and_handles_parallel_seed_mo
         document, target, analyses, parallel_batch=False, seed_active=False,
     )
 
-    # Verify sliding window specifically when under max_topics cap (1 topic per chapter across 8 prior chapters).
+    # Without 5-chapter cutoff, all 8 prior content chapters are retained when under max_topics cap.
     small_analyses = [
         _analysis_for(titlepage, ('front-matter-topic',)),
         _analysis_for(notes_only, ('notes-only-topic',)),
         *(_analysis_for(chapters[idx - 1], (f'small-ch{idx}',)) for idx in range(1, 9)),
     ]
-    windowed = _prior_chapter_topics(
+    all_prior = _prior_chapter_topics(
         document, target, small_analyses, parallel_batch=False, seed_active=False,
     )
-    assert windowed == ('small-ch4', 'small-ch5', 'small-ch6', 'small-ch7', 'small-ch8')
+    assert all_prior == tuple(f'small-ch{idx}' for idx in range(1, 9))
 
     # (b) Parallel batch mode: seed_active=True uses ONLY first content chapter (ch-1); seed_active=False returns ().
     assert _prior_chapter_topics(
@@ -4377,6 +4377,52 @@ def test_prior_chapter_topics_bounds_window_and_cap_and_handles_parallel_seed_mo
     assert _prior_chapter_topics(
         document, target, small_analyses, parallel_batch=True, seed_active=False,
     ) == ()
+
+
+def test_ws4_prior_glossed_lemmas_sync_across_analysis_and_block_processing() -> None:
+    """WS-4: both analyze_chapter and block_processing collect vocab, false_friend, idiom, speech_style, cultural_reference."""
+    from linguary.application.block_processing import prior_glossed_lemmas_from_analyses
+    from linguary.application.use_cases.analyze_chapter import _prior_glossed_lemmas
+    from linguary.domain import ChapterAnalysis, TreatmentPlan
+    from linguary.domain.content_plan import ContentPlan, Difficulty, RequiredPoint, SourceAnchor
+
+    ch1 = make_analysis_section(
+        section_id='ch-1',
+        title='Chapter 1',
+        order=0,
+        texts=('He actually sized up the bloke on Bonfire Night and muttered loudly.',),
+    )
+    ch2 = make_analysis_section(
+        section_id='ch-2',
+        title='Chapter 2',
+        order=1,
+        texts=('Next chapter text.',),
+    )
+    doc = make_analysis_document((ch1, ch2))
+    blk = ch1.blocks[0]
+    pt = (RequiredPoint('p1', 'Пояснить.'),)
+    diffs = (
+        Difficulty('d-voc', (SourceAnchor(blk.id, 55, 63, 'muttered'),), blk.id, 'vocabulary', 'useful', 'lexical_hint', pt),
+        Difficulty('d-ff', (SourceAnchor(blk.id, 3, 11, 'actually'),), blk.id, 'false_friend', 'useful', 'explanation', pt),
+        Difficulty('d-id', (SourceAnchor(blk.id, 12, 20, 'sized up'),), blk.id, 'idiom', 'useful', 'explanation', pt),
+        Difficulty('d-sp', (SourceAnchor(blk.id, 25, 30, 'bloke'),), blk.id, 'speech_style', 'useful', 'explanation', pt),
+        Difficulty('d-cu', (SourceAnchor(blk.id, 34, 47, 'Bonfire Night'),), blk.id, 'cultural_reference', 'useful', 'explanation', pt),
+        Difficulty('d-gr', (SourceAnchor(blk.id, 0, 2, 'He'),), blk.id, 'grammar', 'useful', 'explanation', pt),
+    )
+    an1 = ChapterAnalysis.create(
+        id='an-1',
+        section_id=ch1.id,
+        treatment_plan=TreatmentPlan.of_treatments(ch1.id, ((blk.id, BlockTreatment.TRANSLATE),)),
+        translation_instructions='Keep tone.',
+        chapter_summary='Summary.',
+        expected_block_ids=(blk.id,),
+        content_plan=ContentPlan(version=3, profile='content-plan-v3', difficulties=diffs),
+    )
+    expected = {'mutter', 'actually', 'size up', 'bloke', 'bonfire night'}
+    from_analysis = set(_prior_glossed_lemmas(doc, ch2, (an1,), parallel_batch=False, seed_active=False))
+    from_processing = set(prior_glossed_lemmas_from_analyses(doc, ch2, (an1,)))
+    assert from_analysis == expected
+    assert from_processing == expected
 
 
 async def test_narrative_and_pedagogical_use_separate_fragment_budgets(stored_book, monkeypatch):

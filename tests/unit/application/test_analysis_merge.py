@@ -6313,5 +6313,133 @@ def test_unify_verse_stanza_treatments_covers_quote_runs_and_multiline_verse_blo
     ]
 
 
+def test_ws4_materialize_uncovered_b2_in_partially_covered_glossary_slice_without_overlap() -> None:
+    """WS-4: partially covered GLOSSARY_ONLY slices still materialize uncovered B2 words without overlapping spans."""
+    from linguary.application.analysis_merge import normalize_pedagogical_response
+    from linguary.application.llm_dto import (
+        PedagogicalAnalysisResponse,
+        QuotedDifficultyResponse,
+        QuotedSourceAnchorResponse,
+    )
+    from linguary.domain.content_plan import RequiredPoint
+
+    # b1 already has 1 LLM difficulty (`tapping`), plus uncovered B2 word `rasping` -> both covered!
+    b1 = make_analysis_block(
+        section_id=SECTION_ID,
+        order=0,
+        text="A rasping cough followed his gentle tapping on the table.",
+    )
+    # b2 already has a 2-word anchor `rasping voice` -> overlapping `rasping` must NOT duplicate!
+    b2 = make_analysis_block(
+        section_id=SECTION_ID,
+        order=1,
+        text="Her rasping voice echoed in the dark room.",
+    )
+    blocks = (b1, b2)
+    aliases = {"b1": b1.id, "b2": b2.id}
+    payload = PedagogicalAnalysisResponse(
+        treatment_plan=(
+            TreatmentPlanItemResponse("b1", BlockTreatment.GLOSSARY_ONLY),
+            TreatmentPlanItemResponse("b2", BlockTreatment.GLOSSARY_ONLY),
+        ),
+        difficulties=(
+            QuotedDifficultyResponse(
+                "d-tap",
+                (QuotedSourceAnchorResponse("b1", "tapping"),),
+                "b1",
+                "vocabulary",
+                "useful",
+                "lexical_hint",
+                (RequiredPoint("p1", "постукивание"),),
+            ),
+            QuotedDifficultyResponse(
+                "d-rasp-voice",
+                (QuotedSourceAnchorResponse("b2", "rasping voice"),),
+                "b2",
+                "vocabulary",
+                "useful",
+                "lexical_hint",
+                (RequiredPoint("p1", "хриплый голос"),),
+            ),
+        ),
+    )
+
+    normalized = normalize_pedagogical_response(
+        payload, blocks, aliases, reader_level="a2", english_help=False
+    )
+    b1_quotes = {
+        anchor.quote
+        for diff in normalized.difficulties
+        if diff.owner_block_id == "b1"
+        for anchor in diff.anchors
+    }
+    assert "tapping" in b1_quotes
+    assert "rasping" in b1_quotes
+
+    b2_diffs = [diff for diff in normalized.difficulties if diff.owner_block_id == "b2"]
+    b2_quotes = {anchor.quote for diff in b2_diffs for anchor in diff.anchors}
+    assert "rasping voice" in b2_quotes
+    assert "rasping" not in b2_quotes
+    assert "echoed" in b2_quotes
+
+
+def test_ws4_homogeneous_list_promotes_tight_leading_header_and_first_numbered_item_only() -> None:
+    """WS-4: lifts adjacent Title Case/ALL CAPS header (<=5 words, no .!?:) & first numbered item, preserving middle GLOSSARY_ONLY."""
+    from linguary.application.analysis_merge import unify_homogeneous_list_treatments
+
+    blocks = (
+        make_analysis_block(section_id=SECTION_ID, order=0, text="OTHER EQUIPMENT"),
+        replace(make_analysis_block(section_id=SECTION_ID, order=1, text="1. One plain silver wand"), type=BlockType.LIST_ITEM),
+        replace(make_analysis_block(section_id=SECTION_ID, order=2, text="2. One heavy pewter cauldron"), type=BlockType.LIST_ITEM),
+        replace(make_analysis_block(section_id=SECTION_ID, order=3, text="3. One pair of warm gloves"), type=BlockType.LIST_ITEM),
+        replace(make_analysis_block(section_id=SECTION_ID, order=4, text="4. One set of brass scales"), type=BlockType.LIST_ITEM),
+    )
+    aliases = {f"b{i + 1}": b.id for i, b in enumerate(blocks)}
+    items = (
+        TreatmentPlanItemResponse("b1", BlockTreatment.READ_AS_IS),
+        TreatmentPlanItemResponse("b2", BlockTreatment.GLOSSARY_ONLY),
+        TreatmentPlanItemResponse("b3", BlockTreatment.TRANSLATE),
+        TreatmentPlanItemResponse("b4", BlockTreatment.GLOSSARY_ONLY),  # middle GLOSSARY_ONLY stays!
+        TreatmentPlanItemResponse("b5", BlockTreatment.TRANSLATE),
+    )
+
+    unified, changed = unify_homogeneous_list_treatments(items, blocks, aliases)
+    assert changed is True
+    assert [i.treatment for i in unified] == [
+        BlockTreatment.TRANSLATE,      # tight adjacent ALL CAPS header promoted
+        BlockTreatment.TRANSLATE,      # first numbered item promoted before >=2 TRANSLATE
+        BlockTreatment.TRANSLATE,
+        BlockTreatment.GLOSSARY_ONLY,  # middle GLOSSARY_ONLY untouched
+        BlockTreatment.TRANSLATE,
+    ]
+
+    # Reject non-adjacent, colon-ending, >5-word, lowercase prose headers, or generic chapter headings (`Chapter 1`).
+    for bad_header, header_order, header_type in (
+        ("Other Equipment:", 0, BlockType.PARAGRAPH),
+        ("Here is the list.", 0, BlockType.PARAGRAPH),
+        ("Course Books for All First Year Students", 0, BlockType.PARAGRAPH),
+        ("Course Books", 0, BlockType.PARAGRAPH),  # gap: list starts at order 2
+        ("Chapter 1", 0, BlockType.HEADING),
+    ):
+        start_order = 2 if bad_header == "Course Books" else 1
+        guard_blocks = (
+            replace(make_analysis_block(section_id=SECTION_ID, order=header_order, text=bad_header), type=header_type),
+            make_analysis_block(section_id=SECTION_ID, order=start_order, text="1. First list item"),
+            make_analysis_block(section_id=SECTION_ID, order=start_order + 1, text="2. Second list item"),
+            make_analysis_block(section_id=SECTION_ID, order=start_order + 2, text="3. Third list item"),
+        )
+        guard_aliases = {f"b{i + 1}": b.id for i, b in enumerate(guard_blocks)}
+        guard_items = (
+            TreatmentPlanItemResponse("b1", BlockTreatment.READ_AS_IS),
+            TreatmentPlanItemResponse("b2", BlockTreatment.TRANSLATE),
+            TreatmentPlanItemResponse("b3", BlockTreatment.TRANSLATE),
+            TreatmentPlanItemResponse("b4", BlockTreatment.TRANSLATE),
+        )
+        out, out_changed = unify_homogeneous_list_treatments(guard_items, guard_blocks, guard_aliases)
+        assert out_changed is False, bad_header
+        assert out[0].treatment is BlockTreatment.READ_AS_IS, bad_header
+
+
+
 
 

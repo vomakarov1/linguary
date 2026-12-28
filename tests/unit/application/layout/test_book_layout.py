@@ -629,15 +629,17 @@ def test_repeated_speech_style_id_scoped_to_its_chapter() -> None:
 
 
 def test_speech_style_without_speaker_not_dropped() -> None:
-    """Speech styles that overlap no speaker fact both stay, in either order."""
+    """Speakerless speech styles deduplicate identical lexemes while keeping distinct lexemes."""
     rough = _block("one", 0, "The sailor spoke roughly today.")
     again = _block("one", 1, "The sailor spoke roughly again.")
-    named = _block("one", 2, "“Yes,” she nodded once.")
+    other = _block("one", 2, "The sailor growled gruffly later.")
+    named = _block("one", 3, "“Yes,” she nodded once.")
     first = _difficulty(rough, "roughly", "speech_style", "z-rough")
     second = _difficulty(again, "roughly", "speech_style", "a-rough")
+    distinct = _difficulty(other, "gruffly", "speech_style", "b-gruff")
     fact = _fact("f-alice", named, "“Yes,”", "Alice", "inferred")
-    plan = _plan(first, second, facts=(fact,))
-    section = _section("one", 0, "Chapter 1", (rough, again, named))
+    plan = _plan(first, second, distinct, facts=(fact,))
+    section = _section("one", 0, "Chapter 1", (rough, again, other, named))
     results = {
         rough.id: BlockProcessingResult(
             rough.id,
@@ -648,6 +650,11 @@ def test_speech_style_without_speaker_not_dropped() -> None:
             again.id,
             BlockTreatment.READ_AS_IS,
             fragment_assistances=(_assistance(second, "снова грубо", "russian_explanation"),),
+        ),
+        other.id: BlockProcessingResult(
+            other.id,
+            BlockTreatment.READ_AS_IS,
+            fragment_assistances=(_assistance(distinct, "хрипло", "russian_explanation"),),
         ),
         named.id: BlockProcessingResult(named.id, BlockTreatment.READ_AS_IS),
     }
@@ -663,7 +670,8 @@ def test_speech_style_without_speaker_not_dropped() -> None:
     ))
 
     assert _labels(layout, rough.id) == ("Речь персонажа.",)
-    assert _labels(layout, again.id) == ("Речь персонажа.",)
+    assert _notes(layout, again.id) == ()
+    assert _labels(layout, other.id) == ("Речь персонажа.",)
     assert layout.chapters[section.id].units[named.id][0].speaker == "Алиса"
     assert layout.chapters[section.id].units[rough.id][0].speaker is None
     assert plan.difficulties[0].id == "a-rough"
@@ -2141,18 +2149,16 @@ def test_book_layout_keeps_first_two_speech_style_and_unique_idioms() -> None:
         )
     )
 
-    # First 2 in Hagrid's first scene stay (even though both use `yeh`).
+    # First 1 in Hagrid's first scene stays (`_SPEECH_STYLE_FIRST_SCENE_KEEP = 1`).
     assert _labels(layout, b1.id) == ("Речь персонажа.",)
-    assert _labels(layout, b2.id) == ("Речь персонажа.",)
-    # 3rd in first scene repeats `yeh` -> dropped!
+    # 2nd and 3rd in first scene repeat `yeh` -> dropped!
+    assert _notes(layout, b2.id) == ()
     assert _notes(layout, b3.id) == ()
-    # 4th in first scene has unique dialect idiom (`Gallopin' Gorgons`) -> kept!
+    # 4th in first scene has unique dialect idiom (`Gallopin' Gorgons`) -> kept (#2, hits `_SPEECH_STYLE_BOOK_CAP = 2`).
     assert _labels(layout, b4.id) == ("Речь персонажа.",)
-    # Chapter 2: `Yeh` repeats already-shown `yeh` -> dropped!
+    # Chapter 2 & 3: both repeated `Yeh` and later `Codswallop` are dropped after `_SPEECH_STYLE_BOOK_CAP = 2`.
     assert _notes(layout, b5.id) == ()
-    # Chapter 2: `Codswallop` is a new unique dialect lexeme -> kept!
-    assert _labels(layout, b6.id) == ("Речь персонажа.",)
-    # Chapter 3: `Codswallop` repeats already-shown `codswallop` -> dropped!
+    assert _notes(layout, b6.id) == ()
     assert _notes(layout, b7.id) == ()
 
 
@@ -3443,69 +3449,59 @@ def test_speech_style_subject_anchor_block_fallback_in_pattern_and_book_cap() ->
 
     # 2. Binding via `subject_anchor` (even when `fact.anchors` points at reporting clause),
     #    block-level single-speaker fallback (when anchor is outside both fact spans),
-    #    `-in'` deduplication (`flyin'` vs `payin'`), and `_SPEECH_STYLE_BOOK_CAP = 4`.
-    b1 = _block("c1", 0, "‘Yeh’re a wizard,’ Hagrid said softly.")
-    b2 = _block("c1", 1, "‘Flyin’ over Bristol,’ Hagrid added.")
-    b3 = _block("c1", 2, "‘Payin’ for it meself.’ He grinned. ‘Blimey!’")
-    b4 = _block("c2", 0, "‘Codswallop!’ Hagrid barked.")
-    b5 = _block("c2", 1, "‘Crikey, look at that!’ Hagrid laughed.")
-    b6 = _block("c3", 0, "‘Gorgons alive!’ Hagrid roared.")
+    #    `-in'` deduplication (`flyin'` vs `payin'`), and `_SPEECH_STYLE_BOOK_CAP = 2`.
+    b1 = _block("c1", 0, "‘Flyin’ over Bristol,’ Hagrid said softly.")
+    b2 = _block("c1", 1, "‘Payin’ for it meself.’ He grinned. ‘Blimey!’")
+    b3 = _block("c2", 0, "‘Codswallop!’ Hagrid barked.")
+    b4 = _block("c2", 1, "‘Crikey, look at that!’ Hagrid laughed.")
+    b5 = _block("c3", 0, "‘Gorgons alive!’ Hagrid roared.")
 
-    d1 = _difficulty(b1, "Yeh’re", "speech_style", "d1")
-    d2 = _difficulty(b2, "Flyin’", "speech_style", "d2")
-    # `Payin'` is in b3, repeats `-in'` from d2; fact only anchors `‘Blimey!’` in b3 (block fallback!).
-    d3_in = _difficulty(b3, "Payin’", "speech_style", "d3-in")
-    # `Blimey` is unique (#3 kept).
-    d3_unique = _difficulty(b3, "Blimey", "speech_style", "d3-unique")
-    # `Codswallop` is unique (#4 kept — hits `_SPEECH_STYLE_BOOK_CAP = 4`).
-    d4 = _difficulty(b4, "Codswallop", "speech_style", "d4")
-    # `Crikey` and `Gorgons` are 5th & 6th unique lexemes -> dropped by `_SPEECH_STYLE_BOOK_CAP = 4`!
-    d5 = _difficulty(b5, "Crikey", "speech_style", "d5")
-    d6 = _difficulty(b6, "Gorgons", "speech_style", "d6")
+    # `Flyin'` is #1 kept (`_SPEECH_STYLE_FIRST_SCENE_KEEP = 1`, lexeme `-in'`).
+    d1 = _difficulty(b1, "Flyin’", "speech_style", "d1")
+    # `Payin'` is in b2, repeats `-in'` from d1; fact only anchors `‘Blimey!’` in b2 (block fallback!) -> dropped by `-in'` overlap even while speaker_kept == 1 < 2.
+    d2_in = _difficulty(b2, "Payin’", "speech_style", "d2-in")
+    # `Blimey` is unique (#2 kept — hits `_SPEECH_STYLE_BOOK_CAP = 2`).
+    d2_unique = _difficulty(b2, "Blimey", "speech_style", "d2-unique")
+    # `Codswallop`, `Crikey`, `Gorgons` are 3rd..5th unique lexemes -> dropped by `_SPEECH_STYLE_BOOK_CAP = 2`!
+    d3 = _difficulty(b3, "Codswallop", "speech_style", "d3")
+    d4 = _difficulty(b4, "Crikey", "speech_style", "d4")
+    d5 = _difficulty(b5, "Gorgons", "speech_style", "d5")
 
     # Non-overlapping `fact.anchors` (reporting clause) vs `fact.subject_anchor` (the quote itself).
     f1 = ContextFact(
         "f1",
         "speaker",
         (_anchor(b1, "Hagrid said softly."),),
-        _anchor(b1, "‘Yeh’re a wizard,’"),
-        "Hagrid",
-        "explicit",
-    )
-    f2 = ContextFact(
-        "f2",
-        "speaker",
-        (_anchor(b2, "Hagrid added."),),
-        _anchor(b2, "‘Flyin’ over Bristol,’"),
+        _anchor(b1, "‘Flyin’ over Bristol,’"),
         "Hagrid",
         "explicit",
     )
     # Block-level fallback: `subject_anchor` is only `‘Blimey!’`, so `Payin’` does not overlap it.
-    f3 = ContextFact(
-        "f3",
+    f2 = ContextFact(
+        "f2",
         "speaker",
-        (_anchor(b3, "He grinned."),),
-        _anchor(b3, "‘Blimey!’"),
+        (_anchor(b2, "He grinned."),),
+        _anchor(b2, "‘Blimey!’"),
         "Hagrid",
         "inferred",
     )
+    f3 = _fact("f3", b3, b3.text, "Hagrid", "explicit")
     f4 = _fact("f4", b4, b4.text, "Hagrid", "explicit")
     f5 = _fact("f5", b5, b5.text, "Hagrid", "explicit")
-    f6 = _fact("f6", b6, b6.text, "Hagrid", "explicit")
 
     p1 = ContentPlan(
         version=3,
         profile="content-plan-v3",
-        difficulties=(d1, d2, d3_in, d3_unique),
-        context_facts=(f1, f2, f3),
-        scenes=(Scene("sc-1", 0, b1.id, b3.id, "Scene 1"),),
+        difficulties=(d1, d2_in, d2_unique),
+        context_facts=(f1, f2),
+        scenes=(Scene("sc-1", 0, b1.id, b2.id, "Scene 1"),),
     )
-    p2 = _plan(d4, d5, facts=(f4, f5))
-    p3 = _plan(d6, facts=(f6,))
+    p2 = _plan(d3, d4, facts=(f3, f4))
+    p3 = _plan(d5, facts=(f5,))
 
-    s1 = _section("c1", 0, "Chapter 1", (b1, b2, b3))
-    s2 = _section("c2", 1, "Chapter 2", (b4, b5))
-    s3 = _section("c3", 2, "Chapter 3", (b6,))
+    s1 = _section("c1", 0, "Chapter 1", (b1, b2))
+    s2 = _section("c2", 1, "Chapter 2", (b3, b4))
+    s3 = _section("c3", 2, "Chapter 3", (b5,))
 
     results = {
         b1.id: BlockProcessingResult(
@@ -3516,15 +3512,15 @@ def test_speech_style_subject_anchor_block_fallback_in_pattern_and_book_cap() ->
         b2.id: BlockProcessingResult(
             b2.id,
             BlockTreatment.READ_AS_IS,
-            fragment_assistances=(_assistance(d2, "пояснение d2", "russian_explanation"),),
+            fragment_assistances=(
+                _assistance(d2_in, "пояснение d2-in", "russian_explanation"),
+                _assistance(d2_unique, "пояснение d2-unique", "russian_explanation"),
+            ),
         ),
         b3.id: BlockProcessingResult(
             b3.id,
             BlockTreatment.READ_AS_IS,
-            fragment_assistances=(
-                _assistance(d3_in, "пояснение d3-in", "russian_explanation"),
-                _assistance(d3_unique, "пояснение d3-unique", "russian_explanation"),
-            ),
+            fragment_assistances=(_assistance(d3, "пояснение d3", "russian_explanation"),),
         ),
         b4.id: BlockProcessingResult(
             b4.id,
@@ -3535,11 +3531,6 @@ def test_speech_style_subject_anchor_block_fallback_in_pattern_and_book_cap() ->
             b5.id,
             BlockTreatment.READ_AS_IS,
             fragment_assistances=(_assistance(d5, "пояснение d5", "russian_explanation"),),
-        ),
-        b6.id: BlockProcessingResult(
-            b6.id,
-            BlockTreatment.READ_AS_IS,
-            fragment_assistances=(_assistance(d6, "пояснение d6", "russian_explanation"),),
         ),
     }
     layout = build_book_layout(
@@ -3555,12 +3546,11 @@ def test_speech_style_subject_anchor_block_fallback_in_pattern_and_book_cap() ->
     )
 
     assert _labels(layout, b1.id) == ("Речь персонажа.",)
-    assert _labels(layout, b2.id) == ("Речь персонажа.",)
-    b3_bodies = [n.body for n in _notes(layout, b3.id) if n.origin != "speaker"]
-    assert b3_bodies == [("пояснение d3-unique",)]
-    assert _labels(layout, b4.id) == ("Речь персонажа.",)
+    b2_bodies = [n.body for n in _notes(layout, b2.id) if n.origin != "speaker"]
+    assert b2_bodies == [("пояснение d2-unique",)]
+    assert [n for n in _notes(layout, b3.id) if n.origin != "speaker"] == []
+    assert [n for n in _notes(layout, b4.id) if n.origin != "speaker"] == []
     assert [n for n in _notes(layout, b5.id) if n.origin != "speaker"] == []
-    assert [n for n in _notes(layout, b6.id) if n.origin != "speaker"] == []
 
 
 def test_speech_style_fallback_does_not_ignore_multispeaker_owner_block() -> None:
@@ -5598,6 +5588,210 @@ def test_ws3_standalone_ipa_min_score_stoplist_and_glossary_proper_name_priority
         )
     )
     assert [(n.term, n.ipa) for n in _notes(yvonne_only, b_yvonne_only.id)] == [("Yvonne", "/ɪˈvɒn/")]
+
+
+def test_ws4_present_primary_gift_suppressed_while_secondary_senses_preserved() -> None:
+    """WS-4: `present — подарок` is suppressed as trivial A1 while secondary senses stay visible."""
+    b_gift = _block("c1", 0, "He wrapped a present and some presents for his son.")
+    b_sec1 = _block("c1", 1, "She was present at the meeting.")
+    b_sec2 = _block("c2", 0, "He was ready to present the award.")
+    s1 = _section("c1", 0, "Chapter 1", (b_gift, b_sec1))
+    s2 = _section("c2", 1, "Chapter 2", (b_sec2,))
+    results = {
+        b_gift.id: BlockProcessingResult(
+            b_gift.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Он завернул подарок для сына.",
+            glossary_hints=(
+                GlossaryHint("present", "подарок"),
+                GlossaryHint("presents", "подарки"),
+                GlossaryHint("son", "сын"),
+            ),
+        ),
+        b_sec1.id: BlockProcessingResult(
+            b_sec1.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Она присутствовала на собрании.",
+            glossary_hints=(GlossaryHint("present", "присутствующий"),),
+        ),
+        b_sec2.id: BlockProcessingResult(
+            b_sec2.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("to present", "представлять, вручать"),),
+        ),
+    }
+    layout = build_book_layout(_inputs(_document((s1, s2)), results, reader_level="a2"))
+    assert _notes(layout, b_gift.id) == ()
+    assert [n.term for n in _notes(layout, b_sec1.id)] == ["present"]
+    assert [n.term for n in _notes(layout, b_sec2.id)] == ["to present"]
+
+
+def test_ws4_grammar_note_dedup_folds_uk_us_ise_ize_and_short_wrappers() -> None:
+    """WS-4: `_deduplicate_grammar_notes` folds `-ise`/`-ize` & false-friend wrappers without colliding general idioms."""
+    from linguary.domain import LanguageNote
+
+    b1 = _block(
+        "c1",
+        0,
+        "He didn't realise what actually happened; she realises the matter, doesn't matter, I'm afraid, not really, not likely.",
+    )
+    b1_hint = _block("c1", 1, "Dark matter filled the hall, though it doesn't matter now.")
+    b2 = _block(
+        "c2",
+        0,
+        "Later she realizes it. Actually, I saw the matter, felt afraid, really, likely.",
+    )
+    n1_realise = LanguageNote("n1", b1.id, "didn't realise", "Ложный друг: «понять, осознать».")
+    n1_actually = LanguageNote("n2", b1.id, "actually", "Ложный друг: «на самом деле».")
+    n1_realises = LanguageNote("n3", b1.id, "recognises", "«Узнаёт».")
+    n1_dm = LanguageNote("n4", b1.id, "doesn't matter", "«Не имеет значения».")
+    n1_afraid = LanguageNote("n5", b1.id, "I'm afraid", "Вежливое «боюсь, что…».")
+    n1_nr = LanguageNote("n6", b1.id, "not really", "«Не совсем».")
+    n1_nl = LanguageNote("n7", b1.id, "not likely", "«Как бы не так!»")
+
+    # Same chapter: GlossaryHint("matter", "вещество") MUST NOT suppress LanguageNote("doesn't matter")!
+    b1_b2 = _block("c1", 2, "It doesn't matter at all.")
+    n_dm_after_hint = LanguageNote("n-dm-h", b1_b2.id, "doesn't matter", "«Не важно».")
+
+    n2_realizes = LanguageNote("n8", b2.id, "realizes", "Повтор: «осознаёт».")
+    n2_actually = LanguageNote("n9", b2.id, "Actually, I...", "Повтор: «на самом деле».")
+    n2_recognizes = LanguageNote("n10", b2.id, "recognizes", "Повтор: «узнаёт».")
+    n2_matter = LanguageNote("n11", b2.id, "the matter", "«В чём дело».")
+    n2_afraid = LanguageNote("n12", b2.id, "afraid", "«Испуганный».")
+    n2_really = LanguageNote("n13", b2.id, "really", "«Действительно».")
+    n2_likely = LanguageNote("n14", b2.id, "likely", "«Вероятно».")
+
+    s1 = _section("c1", 0, "Chapter 1", (b1, b1_hint, b1_b2))
+    s2 = _section("c2", 1, "Chapter 2", (b2,))
+    results = {
+        b1.id: BlockProcessingResult(
+            b1.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Он не осознал, что на самом деле случилось.",
+            language_notes=(n1_realise, n1_actually, n1_realises, n1_dm, n1_afraid, n1_nr, n1_nl),
+        ),
+        b1_hint.id: BlockProcessingResult(
+            b1_hint.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("matter", "вещество"),),
+        ),
+        b1_b2.id: BlockProcessingResult(
+            b1_b2.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Это совсем не важно.",
+            language_notes=(n_dm_after_hint,),
+        ),
+        b2.id: BlockProcessingResult(
+            b2.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Позже она осознала это.",
+            language_notes=(n2_realizes, n2_actually, n2_recognizes, n2_matter, n2_afraid, n2_really, n2_likely),
+        ),
+    }
+    layout = build_book_layout(_inputs(_document((s1, s2)), results, reader_level="a2"))
+    # `realizes`, `Actually, I...`, and `recognizes` deduplicate against Ch1;
+    # `the matter`, `afraid`, `really`, `likely` MUST all stay visible!
+    c2_bodies = [n.body for n in _notes(layout, b2.id)]
+    assert c2_bodies == [
+        ("«В чём дело».",),
+        ("«Испуганный».",),
+        ("«Действительно».",),
+        ("«Вероятно».",),
+    ]
+
+    # Verify separately that GlossaryHint("matter") in the same chapter does NOT drop LanguageNote("doesn't matter").
+    bh0 = _block("h1", 0, "Dark matter filled the hall.")
+    bh1 = _block("h1", 1, "It doesn't matter at all.")
+    sh = _section("h1", 0, "Chapter 1", (bh0, bh1))
+    h_layout = build_book_layout(
+        _inputs(
+            _document((sh,)),
+            {
+                bh0.id: BlockProcessingResult(
+                    bh0.id,
+                    BlockTreatment.GLOSSARY_ONLY,
+                    glossary_hints=(GlossaryHint("matter", "вещество"),),
+                ),
+                bh1.id: BlockProcessingResult(
+                    bh1.id,
+                    BlockTreatment.TRANSLATE,
+                    translated_text="Это совсем не важно.",
+                    language_notes=(LanguageNote("nh1", bh1.id, "doesn't matter", "«Не имеет значения»."),),
+                ),
+            },
+            reader_level="a2",
+        )
+    )
+    assert [n.body for n in _notes(h_layout, bh1.id)] == [("«Не имеет значения».",)]
+
+    # Verify `realises` and `realizes` (and `realise`/`realized`) fold to the exact same key.
+    from linguary.application.layout.book import _fold_uk_us_vocab_key
+
+    assert {
+        _fold_uk_us_vocab_key(form)
+        for form in ("realise", "realises", "realised", "realising", "realize", "realizes", "realized", "realizing")
+    } == {"realize"}
+
+
+def test_ws4_speech_style_required_points_fallback_and_book_cap_two() -> None:
+    """WS-4: speakerless speech_style recovers speaker from `required_points` (EN or RU) and caps at 2."""
+    from linguary.application.layout.book import _repeated_speech_style_ids
+    from linguary.domain import ConceptType, TermConcept
+
+    b1 = _block("c1", 0, "‘Yeh’re late!’")
+    b2 = _block("c2", 0, "‘Blimey, look!’")
+    b3 = _block("c3", 0, "‘Codswallop!’")
+    d1 = Difficulty(
+        "d-rp1",
+        (_anchor(b1, "Yeh’re"),),
+        b1.id,
+        "speech_style",
+        "useful",
+        "explanation",
+        (RequiredPoint("p1", "Пояснить просторечную речь Хагрида: yeh're = you're."),),
+    )
+    d2 = Difficulty(
+        "d-rp2",
+        (_anchor(b2, "Blimey"),),
+        b2.id,
+        "speech_style",
+        "useful",
+        "explanation",
+        (RequiredPoint("p2", "Explain Hagrid's colloquial exclamation."),),
+    )
+    d3 = Difficulty(
+        "d-rp3",
+        (_anchor(b3, "Codswallop"),),
+        b3.id,
+        "speech_style",
+        "useful",
+        "explanation",
+        (RequiredPoint("p3", "Снова речь Хагрида: codswallop."),),
+    )
+    s1 = _section("c1", 0, "Ch 1", (b1,))
+    s2 = _section("c2", 1, "Ch 2", (b2,))
+    s3 = _section("c3", 2, "Ch 3", (b3,))
+    concept = TermConcept(
+        id="c-hag",
+        book_id="book-1",
+        type=ConceptType.PERSON,
+        canonical_source_text="Rubeus Hagrid",
+        variants=(),
+    )
+    a1 = _analysis("a1", s1.id, candidates=(_candidate("a1", "cand-hag", "Rubeus Hagrid", "Рубеус Хагрид"),), plan=_plan(d1))
+    a2 = _analysis("a2", s2.id, plan=_plan(d2))
+    a3 = _analysis("a3", s3.id, plan=_plan(d3))
+
+    dropped = _repeated_speech_style_ids(
+        _document((s1, s2, s3)),
+        (a1, a2, a3),
+        (),
+        concepts=(concept,),
+    )
+    assert "d-rp1" not in dropped.get(s1.id, frozenset())
+    assert "d-rp2" not in dropped.get(s2.id, frozenset())
+    assert "d-rp3" in dropped.get(s3.id, frozenset())
+
 
 
 

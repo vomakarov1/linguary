@@ -228,6 +228,7 @@ _A1_PRIMARY_TRANSLATION_ROOTS: Mapping[str, frozenset[str]] = {
     "catch": frozenset({"лов", "пойм", "поим"}),
     "strike": frozenset({"удар"}),
     "call": frozenset({"зва", "зов", "звон", "позва", "позвон", "назв"}),
+    "present": frozenset({"подар", "презент"}),
 }
 _A1_PRIMARY_EXACT_WORDS: Mapping[str, frozenset[str]] = {
     "mind": frozenset({"ум", "ума", "уму", "умом", "уме"}),
@@ -431,8 +432,8 @@ _NOTE_RU_PAREN_EN_RE = re.compile(
 _NOTE_EN_DASH_RU_RE = re.compile(
     r"[«\"']?\b([A-Z][a-z]+(?:[-'][A-Za-z]+)?)\b[»\"']?\s*[—–-]\s*(?:сокр(?:ащ(?:[её]нно)?)?\.?\s+)?[«\"']?([А-ЯЁ][а-яё-]+(?:\s+[А-ЯЁ][а-яё-]+)?)[»\"']?"
 )
-_SPEECH_STYLE_FIRST_SCENE_KEEP = 2
-_SPEECH_STYLE_BOOK_CAP = 4
+_SPEECH_STYLE_FIRST_SCENE_KEEP = 1
+_SPEECH_STYLE_BOOK_CAP = 2
 _SPEECH_STYLE_APOSTROPHES = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "`": "'"})
 _SPEECH_STYLE_TOKEN = re.compile(r"[a-z]+(?:'[a-z]*)*|'[a-z]+", re.IGNORECASE)
 _CONTRACTION_SUFFIXES = frozenset({"ll", "re", "ve", "d", "m", "s"})
@@ -3658,6 +3659,131 @@ def _note_is_critical(
     )
 
 
+_FALSE_FRIEND_WRAPPER_CORES = frozenset(
+    {
+        "actual",
+        "actually",
+        "accurate",
+        "brilliant",
+        "eventually",
+        "fabric",
+        "familiar",
+        "intelligent",
+        "magazine",
+        "nervous",
+        "pretend",
+        "realize",
+        "sensible",
+        "spectacles",
+        "sympathetic",
+    }
+)
+_NOTE_TERM_LEADING_WRAPPERS = frozenset(
+    {
+        "i", "you", "he", "she", "it", "we", "they",
+        "i'm", "i've", "i'd", "i'll", "you're", "you've", "you'd", "you'll",
+        "he's", "he'd", "he'll", "she's", "she'd", "she'll", "it's", "it'd", "it'll",
+        "we're", "we've", "we'd", "we'll", "they're", "they've", "they'd", "they'll",
+        "that's", "there's",
+        "do", "does", "did", "don't", "doesn't", "didn't",
+        "am", "is", "are", "was", "were", "isn't", "aren't", "wasn't", "weren't",
+        "have", "has", "had", "haven't", "hasn't", "hadn't",
+        "not", "really", "quite", "very", "so", "just",
+        "a", "an", "the",
+    }
+)
+_NOTE_TERM_TRAILING_WRAPPERS = frozenset(
+    {
+        "i", "he", "she", "we", "they",
+        "i'm", "i've", "i'd", "i'll", "he's", "she's", "we're", "they're",
+        "do", "does", "did", "don't", "doesn't", "didn't",
+        "am", "is", "are", "was", "were", "isn't", "aren't", "wasn't", "weren't",
+        "have", "has", "had", "haven't", "hasn't", "hadn't",
+    }
+)
+_NOTE_TERM_FF_EXTRA_TRAILING_WRAPPERS = frozenset(
+    {"you", "it", "that", "this", "him", "her", "them", "me", "us"}
+)
+
+
+def _normalize_uk_us_term_word(word: str) -> str:
+    """Fold UK `-ise`/`-yse`/`-isation` spellings (and inflections) onto `-ize`/`-yze`/`-ization`."""
+    if len(word) < 5 or word.startswith("pris"):
+        return word
+    if word.endswith("iz") and not word.endswith(("quiz", "whiz", "biz")):
+        return f"{word}e"
+    if word.endswith("yz"):
+        return f"{word}e"
+    if len(word) < 6:
+        return word
+    for uk_suffix, us_suffix in (
+        ("isations", "izations"),
+        ("isation", "ization"),
+        ("ising", "izing"),
+        ("ised", "ized"),
+        ("ises", "izes"),
+        ("ise", "ize"),
+        ("ysing", "yzing"),
+        ("ysed", "yzed"),
+        ("yses", "yzes"),
+        ("yse", "yze"),
+    ):
+        if word.endswith(uk_suffix):
+            return f"{word[:-len(uk_suffix)]}{us_suffix}"
+    return word
+
+
+def _fold_uk_us_vocab_key(text: str) -> str:
+    """Compute `vocabulary_dedup_key` with UK/US `-ise`/`-ize` spelling normalization."""
+    words = expression_words(text)
+    if not words:
+        return ""
+    pre_folded = " ".join(_normalize_uk_us_term_word(word) for word in words)
+    base_key = vocabulary_dedup_key(pre_folded)
+    if not base_key:
+        return ""
+    return " ".join(_normalize_uk_us_term_word(token) for token in base_key.split())
+
+
+def _grammar_note_term_key(
+    excerpt: str,
+    *,
+    allow_false_friend_wrappers: bool,
+    is_false_friend: bool,
+) -> tuple[str, str, str]:
+    """Return `(dedup_key, exact_uk_us_key, raw_vocab_key)`.
+
+    UK/US spelling folding applies to all notes; short-wrapper stripping (`didn't realise`,
+    `Actually, I...`) applies only to `false_friend` notes or known false-friend cores so
+    general polarity/idiom phrases (`doesn't matter`, `I'm afraid`, `not really`, `not likely`)
+    never collapse onto bare words.
+    """
+    raw_key = vocabulary_dedup_key(excerpt)
+    exact_key = _fold_uk_us_vocab_key(excerpt)
+    dedup_key = exact_key
+    words = expression_words(excerpt)
+    if (is_false_friend or allow_false_friend_wrappers) and len(words) >= 2:
+        start = 0
+        while start < len(words) - 1 and words[start] in _NOTE_TERM_LEADING_WRAPPERS:
+            start += 1
+        trailing_set = (
+            _NOTE_TERM_TRAILING_WRAPPERS | _NOTE_TERM_FF_EXTRA_TRAILING_WRAPPERS
+            if is_false_friend
+            else _NOTE_TERM_TRAILING_WRAPPERS
+        )
+        end = len(words)
+        while end > start + 1 and words[end - 1] in trailing_set:
+            end -= 1
+        core = words[start:end]
+        if len(core) == 1:
+            core_folded = _fold_uk_us_vocab_key(core[0])
+            if is_false_friend and len(core_folded) >= 4:
+                dedup_key = core_folded
+            elif allow_false_friend_wrappers and core_folded in _FALSE_FRIEND_WRAPPER_CORES:
+                dedup_key = core_folded
+    return dedup_key, exact_key, raw_key
+
+
 def _deduplicate_grammar_notes(
     result: BlockProcessingResult,
     *,
@@ -3699,11 +3825,15 @@ def _deduplicate_grammar_notes(
             if not is_cultural and not is_false_friend:
                 if (linked_kinds and not is_lexical_linked) or not (0 < len(words) <= 4):
                     continue
-            term_key = vocabulary_dedup_key(note.original_excerpt)
+            term_key, exact_term_key, raw_term_key = _grammar_note_term_key(
+                note.original_excerpt,
+                allow_false_friend_wrappers=(not is_cultural and "idiom" not in linked_kinds),
+                is_false_friend=is_false_friend,
+            )
             if not term_key:
                 continue
             if not linked_kinds and chapter_num > 0 and hint_history is not None:
-                hint_state = hint_history.get(term_key)
+                hint_state = hint_history.get(raw_term_key) or hint_history.get(exact_term_key)
                 if (
                     hint_state is not None
                     and hint_state.last_shown_chapter == chapter_num
@@ -3846,6 +3976,51 @@ def _narrative_person_keys(text: str, speaker_index: _SpeakerIndex | None) -> se
     return matches
 
 
+def _required_points_person_keys(
+    difficulty: Difficulty,
+    speaker_index: _SpeakerIndex | None,
+) -> set[str]:
+    """Canonical PERSON keys explicitly named inside `difficulty.required_points`."""
+    if speaker_index is None or not difficulty.required_points:
+        return set()
+    points_text = " ".join(
+        pt.description.strip()
+        for pt in difficulty.required_points
+        if pt.description and pt.description.strip()
+    )
+    if not points_text:
+        return set()
+    cleaned_points = _POSSESSIVE_AFTER_NAME_RE.sub("", points_text)
+    matches = _narrative_person_keys(cleaned_points, speaker_index)
+    if matches:
+        return matches
+    en_owners: dict[str, set[str]] = {}
+    ru_stem_owners: dict[str, set[str]] = {}
+    for key, canon_key in speaker_index.canonical_person_by_key.items():
+        if _CYRILLIC.search(key):
+            for token in _RU_WORD_RE.findall(key.casefold().replace("ё", "е")):
+                if len(token) < 4 or token in _RUSSIAN_TITLES:
+                    continue
+                stem = token[:-1] if len(token) >= 5 and token[-1] in "аяьй" else token
+                ru_stem_owners.setdefault(stem, set()).add(canon_key)
+        else:
+            for token in _WORD_TOKEN_RE.findall(key.casefold()):
+                if len(token) < 4 or token in _SHORT_NAME_STOPWORDS:
+                    continue
+                en_owners.setdefault(token, set()).add(canon_key)
+    for token in _WORD_TOKEN_RE.findall(cleaned_points.casefold()):
+        owners = en_owners.get(token)
+        if owners is not None and len(owners) == 1:
+            matches.update(owners)
+    for ru_word in _RU_WORD_RE.findall(points_text.casefold().replace("ё", "е")):
+        if len(ru_word) < 4:
+            continue
+        for stem, owners in ru_stem_owners.items():
+            if len(owners) == 1 and ru_word.startswith(stem) and len(ru_word) - len(stem) <= 3:
+                matches.update(owners)
+    return matches
+
+
 def _repeated_speech_style_ids(
     document: CanonicalDocument,
     analyses: Sequence[ChapterAnalysis],
@@ -3857,11 +4032,11 @@ def _repeated_speech_style_ids(
     """Repeated speech-style difficulties of one speaker, by owning section.
 
     The same canonical person is one speaker across chapters, whether the fact is
-    explicit, inferred, or recovered from block narrative. The earliest anchor wins,
-    not the difficulty id. The speaker's first 2 speech-style difficulties in their
-    first scene/chapter are always kept, and any later difficulty whose dialect
-    anchors/lexemes do not overlap already-shown ones is also kept up to
-    `_SPEECH_STYLE_BOOK_CAP`.
+    explicit, inferred, or recovered from block narrative or `required_points`.
+    The earliest anchor wins, not the difficulty id. Each speaker keeps at most
+    `_SPEECH_STYLE_FIRST_SCENE_KEEP` difficulties in their first scene and at most
+    `_SPEECH_STYLE_BOOK_CAP` across the book; remaining speakerless non-multispeaker
+    difficulties are deduplicated by `_speech_style_lexemes`.
     """
     if speaker_index is None and concepts:
         speaker_index = _speaker_index(concepts, analyses, document.target_language, document)
@@ -3904,12 +4079,12 @@ def _repeated_speech_style_ids(
                 for key, anchors in anchors_by_speaker.items()
                 if _overlaps(difficulty.anchors, anchors)
             ]
+            fallback_keys: set[str] = set()
             if not matched_keys:
                 candidate_blocks = {
                     difficulty.owner_block_id,
                     *(anchor.block_id for anchor in difficulty.anchors),
                 }
-                fallback_keys: set[str] = set()
                 for block_id in candidate_blocks:
                     speakers_in_block = block_speakers.get(block_id)
                     if speakers_in_block:
@@ -3941,6 +4116,14 @@ def _repeated_speech_style_ids(
                                         )
                                         if len(prev_keys) == 1:
                                             matched_keys = list(prev_keys)
+                    if not matched_keys:
+                        point_keys = _required_points_person_keys(difficulty, speaker_index)
+                        if len(point_keys) == 1:
+                            matched_keys = list(point_keys)
+                if not matched_keys and len(fallback_keys) <= 1:
+                    lexemes = _speech_style_lexemes(difficulty)
+                    if lexemes:
+                        matched_keys = [f"lexeme:{lex}" for lex in sorted(lexemes)]
             for key in matched_keys:
                 grouped.setdefault(key, []).append(
                     (position, analysis.section_id, difficulty, scene_key)

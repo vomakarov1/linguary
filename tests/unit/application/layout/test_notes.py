@@ -1244,7 +1244,7 @@ def test_hint_note_strips_unquoted_leading_translation_duplicate() -> None:
         "map",
         GlossaryHint("map", "Лондонское метро", "Лондонское метро — схема линий."),
     )
-    assert dashed[0].body == ("Лондонское метро", "схема линий.")
+    assert dashed[0].body == ("Лондонское метро", "Схема линий.")
     for mark in (".", "!", "?", "—", "–", "-", ":", ";"):
         marked = _hint_notes(
             "stop",
@@ -1252,7 +1252,7 @@ def test_hint_note_strips_unquoted_leading_translation_duplicate() -> None:
         )
         assert marked[0].body == ("Лондонское метро", "дальше")
     prefix = _hint_notes("station", GlossaryHint("station", "метро", "метрополитен в Лондоне."))
-    assert prefix[0].body == ("метро", "метрополитен в Лондоне.")
+    assert prefix[0].body == ("метро", "Метрополитен в Лондоне.")
 
 
 def test_body_strips_unconfirmed_wordplay_disclaimer_and_fixes_are_there_ellipsis() -> None:
@@ -2535,6 +2535,39 @@ def test_pass2_only_merges_span_overlap_for_compact_notes_or_exact_marker_end() 
     assert base_single[0].ipa == "/ˈmɛdəʊ/"
     assert base_single[0].ipa_form == "meadow"
     assert unmatched_single == ()
+
+
+def test_ws4_tautological_gloss_and_selective_body1_casing() -> None:
+    """WS-4: tightened tautology check and selective Cyrillic-only capitalization of sentence `body[1]`."""
+    from linguary.application.layout.notes import _is_tautological_gloss
+
+    assert _is_tautological_gloss("взрослые", "это взрослые люди.") is True
+    assert _is_tautological_gloss("взрослые", "просто взрослые люди.") is True
+    assert _is_tautological_gloss("исчезнуть", "означает исчезнуть.") is True
+    assert _is_tautological_gloss("исчезнуть", "значит исчезнуть.") is True
+    assert _is_tautological_gloss("нахмуриться, насупиться", "нахмуриться.") is True
+    assert _is_tautological_gloss("устать", "сильно устать") is False
+    assert _is_tautological_gloss("вещь", "странная вещь") is False
+    # Adjectives `простой`/`значительный`/`значимый` must NOT be misclassified as filler stems.
+    assert _is_tautological_gloss("камень", "простой камень.") is False
+    assert _is_tautological_gloss("история", "простая история.") is False
+    assert _is_tautological_gloss("роль", "значительная роль.") is False
+    assert _is_tautological_gloss("успех", "значимый успех.") is False
+
+    # Full Cyrillic sentence ending in .!? -> capitalized; Latin headwords, quoted headwords & short appositives -> untouched.
+    sent = _hint_notes("actually", GlossaryHint("actually", "на самом деле", "указывает на контраст."))
+    assert sent[0].body == ("на самом деле", "Указывает на контраст.")
+    yo_sent = _hint_notes("shiver", GlossaryHint("shiver", "дрожать", "ёжится от холода."))
+    assert yo_sent[0].body == ("дрожать", "Ёжится от холода.")
+    latin_head = _hint_notes("still", GlossaryHint("still", "неподвижный", "still означает также «всё ещё»."))
+    assert latin_head[0].body == ("неподвижный", "still означает также «всё ещё».")
+    latin_inf = _hint_notes("present", GlossaryHint("present", "вручить", "to present — представлять, вручать."))
+    assert latin_inf[0].body == ("вручить", "to present — представлять, вручать.")
+    quoted = _hint_notes("actually", GlossaryHint("actually", "на самом деле", "«actually» — не «актуально»."))
+    assert quoted[0].body == ("на самом деле", "«actually» — не «актуально».")
+    appositive = _hint_notes("tale", GlossaryHint("tale", "сказка", "история"))
+    assert appositive[0].body == ("сказка", "история")
+
 
 
 
