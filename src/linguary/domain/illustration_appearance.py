@@ -16,6 +16,7 @@ VISUAL_SLOT_ORDER = (
     "silhouette", "hair", "face", "upper", "lower", "footwear",
     "headwear", "accessory", "mark", "surface",
 )
+_GARMENT_SLOTS: frozenset[VisualSlot] = frozenset({"upper", "lower"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +137,7 @@ def resolve_character_appearance(
 
     occupied: set[VisualSlot] = set()
     resolved: list[VisualPart] = []
+    has_local_garment_fact = False
     for position, form_key, part in sorted(facts, key=lambda fact: (fact[0], fact[2].fact_ids), reverse=True):
         if position > event_position or occupied.intersection(part.slots):
             continue
@@ -160,12 +162,18 @@ def resolve_character_appearance(
                     or previous is None or not previous.compatible_with(current)):
                 continue
         occupied.update(part.slots)
+        if _GARMENT_SLOTS.intersection(part.slots) and part.fact_ids not in card_facts:
+            has_local_garment_fact = True
         resolved.append(card_facts.get(part.fact_ids, part))
 
     if card is not None:
+        suppressed_design_slots = set(occupied)
+        if has_local_garment_fact:
+            suppressed_design_slots.update(_GARMENT_SLOTS)
         resolved.extend(
             part for part in card.parts
-            if part.origin == "design_assumption" and not occupied.intersection(part.slots)
+            if part.origin == "design_assumption"
+            and not suppressed_design_slots.intersection(part.slots)
         )
     resolved.sort(key=lambda part: min(VISUAL_SLOT_ORDER.index(slot) for slot in part.slots))
     chosen_form = (

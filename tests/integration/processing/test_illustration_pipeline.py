@@ -920,6 +920,7 @@ def test_v2_character_anchors_end_to_end_forms_override_unresolved_participant_b
                         setting_en="Quiet cobblestone street with stone archway behind",
                         camera_en="Medium-wide eye-level frame",
                         lighting_en="Crisp lantern light casting clean ink shadows",
+                        caption_en="A figure stands beside the stone wall",
                     ),
                     provider="fake",
                     model="gpt-5-mini",
@@ -1536,6 +1537,7 @@ def test_style_switch_monochrome_and_ink_watercolor_reuses_extract_preserves_col
                         "Candlelit Great Hall with tall stone arches and warm amber banners",
                         "Medium-wide eye-level view",
                         "Warm golden lantern light with cool slate watercolor shadows",
+                        caption_en="Alice walks through the candlelit Great Hall",
                     ),
                     provider="fake", model="gpt-5-mini", usage=usage,
                 )
@@ -1546,6 +1548,7 @@ def test_style_switch_monochrome_and_ink_watercolor_reuses_extract_preserves_col
                     "Vaulted stone Great Hall with tall arches and shadowed oak tables",
                     "Medium-wide eye-level view",
                     "Crisp lantern highlights and deep ink crosshatching",
+                    caption_en="Alice walks through the stone Great Hall",
                 ),
                 provider="fake", model="gpt-5-mini", usage=usage,
             )

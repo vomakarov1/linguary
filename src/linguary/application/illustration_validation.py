@@ -51,6 +51,11 @@ _SPEECH_BUBBLE_RE = re.compile(
     r"\b(?:speech|thought|text|comic)[\s-]+(?:balloon|bubble|box|caption)s?\b",
     re.IGNORECASE,
 )
+_SPEECH_BUBBLE_NEGATION_RE = re.compile(
+    r"\b(?:no|without|free\s+of|never|avoid|zero|neither|nor)\b",
+    re.IGNORECASE,
+)
+_WORD_TOKEN_RE = re.compile(r"\w+(?:['-]\w+)*")
 _MONOCHROME_COLOR_EN_RE = re.compile(
     r"\b(red|crimson|scarlet|green|emerald|blue|azure|cobalt|yellow|amber|gold|golden|"
     r"orange|purple|violet|pink|magenta|teal|turquoise|beige|brown|chestnut|auburn|"
@@ -136,8 +141,15 @@ def find_speech_bubble_term(text: str) -> str | None:
     """Return the first disallowed comic speech/thought bubble term in `text`, or None."""
     if not text or not text.strip():
         return None
-    match = _SPEECH_BUBBLE_RE.search(text)
-    return match.group(0) if match is not None else None
+    for match in _SPEECH_BUBBLE_RE.finditer(text):
+        prefix = text[: match.start()]
+        last_sep = max((prefix.rfind(sep) for sep in ".;!?:\n"), default=-1)
+        clause_left = prefix[last_sep + 1 :]
+        window = " ".join(_WORD_TOKEN_RE.findall(clause_left)[-6:])
+        if _SPEECH_BUBBLE_NEGATION_RE.search(window):
+            continue
+        return match.group(0)
+    return None
 
 
 def dedupe_texts(items: Iterable[str]) -> tuple[str, ...]:
@@ -471,9 +483,10 @@ class ValidatedMoment:
     character_descriptions: tuple[IllustrationAppearance, ...] = ()
     location_descriptions: tuple[IllustrationAppearance, ...] = ()
     assumptions_ru: tuple[str, ...] = ()
+    caption_en: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "id": self.id,
             "scene_id": self.scene_id,
             "title_ru": self.title_ru,
@@ -494,6 +507,9 @@ class ValidatedMoment:
             "location_descriptions": [loc.to_dict() for loc in self.location_descriptions],
             "assumptions_ru": list(self.assumptions_ru),
         }
+        if self.caption_en:
+            payload["caption_en"] = self.caption_en
+        return payload
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> ValidatedMoment:
@@ -521,6 +537,7 @@ class ValidatedMoment:
                 IllustrationAppearance.from_dict(loc) for loc in raw.get("location_descriptions", ())
             ),
             assumptions_ru=tuple(str(a) for a in raw.get("assumptions_ru", ())),
+            caption_en=str(raw.get("caption_en") or ""),
         )
 
 
@@ -848,6 +865,7 @@ def validate_moment(
         character_descriptions=parsed.character_descriptions,
         location_descriptions=parsed.location_descriptions,
         assumptions_ru=parsed.assumptions_ru,
+        caption_en=parsed.caption_en,
     )
 
 

@@ -47,10 +47,11 @@ _MAX_STR = 4000
 _MAX_COMPACT_DESC = 600
 _MAX_QUOTE = 2000
 _MAX_LIST = 32
+_MAX_V2_EXTRACT_ITEMS = 96
 _MAX_COVERED_IDS = 256
 _MAX_PROMPT_USED_FACT_IDS = 128
 _MAX_ANCHORS = 16
-_MAX_ALIAS_PAIRS = 16
+_MAX_ALIAS_PAIRS = 64
 
 
 class _IllustrationStrictBase(BaseModel):
@@ -495,8 +496,8 @@ class _FactV2Schema(_SlottedSchema):
 
 
 class IllustrationExtractV2Schema(_IllustrationV2Base):
-    mentions: list[_MentionV2Schema] = Field(max_length=_MAX_LIST)
-    facts: list[_FactV2Schema] = Field(max_length=_MAX_LIST)
+    mentions: list[_MentionV2Schema] = Field(max_length=_MAX_V2_EXTRACT_ITEMS)
+    facts: list[_FactV2Schema] = Field(max_length=_MAX_V2_EXTRACT_ITEMS)
     covered_source_unit_ids: list[_ID] = Field(max_length=_MAX_COVERED_IDS)
     complete: bool
 
@@ -589,10 +590,16 @@ class IllustrationPromptV2Schema(_IllustrationV2Base):
     setting_en: _COMPOSITION
     camera_en: _COMPOSITION
     lighting_en: _COMPOSITION
+    caption_en: str = Field(min_length=1, max_length=90, pattern=r"\S")
 
     def to_dto(self) -> IllustrationPromptV2Response:
         return IllustrationPromptV2Response(
-            self.action_en, self.staging_en, self.setting_en, self.camera_en, self.lighting_en,
+            self.action_en,
+            self.staging_en,
+            self.setting_en,
+            self.camera_en,
+            self.lighting_en,
+            caption_en=self.caption_en,
         )
 
 

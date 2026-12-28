@@ -400,6 +400,9 @@
       <h3>{{ moment.title_ru }}</h3>
       <p><strong>Событие:</strong> {{ moment.event_ru }}</p>
       <p><strong>Почему выбран момент:</strong> {{ moment.reason_ru }}</p>
+      {% if moment.caption_en %}
+      <p><strong>Подпись (EN):</strong> {{ moment.caption_en }}</p>
+      {% endif %}
       <p class="muted"><strong>Место вставки (после блока):</strong> {{ moment.insert_after_block_id }}</p>
 
       {% if moment.anchors %}

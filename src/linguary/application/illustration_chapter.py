@@ -72,6 +72,7 @@ from linguary.application.illustrations import (
     revoke_active_in_transaction,
     skip_scopes_and_supersede_tasks,
     stop_unsupported_generation_in_tx,
+    supersede_tasks_for_scopes,
 )
 from linguary.application.llm_rejections import finalize_response, record_rejection
 from linguary.application.ports.illustrations import IllustrationRuntimePort
@@ -127,11 +128,30 @@ from linguary.domain.llm_log import LLMCallStage
 _OUTFIT_SLOTS = frozenset({"upper", "lower", "footwear", "headwear", "accessory"})
 _TRANSIENT_STATE_CHANGE_SLOTS = _OUTFIT_SLOTS | frozenset({"face", "surface"})
 _APPEARANCE_IN_COMPOSITION_RE = re.compile(
-    r"\b(?:wears?|wearing|dressed in|haired|eyed|fur[- ]covered"
+    r"\b(?:wears?|wearing|dressed in|haired"
+    r"|(?:blue|green|brown|hazel|grey|gray|dark|pale|almond|beetle|black|red|amber|emerald|silver|gold(?:en)?)-eyed"
+    r"|fur[- ]covered"
     r"|(?:has|with) (?:[\w-]+ ){1,3}(?:hair|eyes|fur|skin|beard|scar|freckles)"
     r"|(?:is|appears as) (?:an? )?(?:child|adult|infant|teenager|man|woman|boy|girl|cat|dog))\b",
     re.IGNORECASE,
 )
+_DYNAMIC_EYE_EXPRESSION_RE = re.compile(
+    r"\bwith\s+(?:wide|widened|squinted|squinting|squeezed-shut|startled|horrified|"
+    r"shocked|tearful|frightened|bright|shining|gleaming|narrowed|closed|shut)\s+eyes\b",
+    re.IGNORECASE,
+)
+
+
+def find_disallowed_appearance_in_composition(text: str) -> str | None:
+    """Return the first disallowed appearance phrase in a PROMPT composition field, or None."""
+    if not text or not text.strip():
+        return None
+    for match in _APPEARANCE_IN_COMPOSITION_RE.finditer(text):
+        matched = match.group(0)
+        if _DYNAMIC_EYE_EXPRESSION_RE.fullmatch(matched):
+            continue
+        return matched
+    return None
 _MAX_APPLICABLE_FACTS = 32
 _MAX_FAST_PATH_PERMANENT_FACTS = 4
 _MAX_FAST_PATH_DESC_EN = 400
@@ -2473,6 +2493,7 @@ class IllustrationChapter:
             self._build_validated_moment(
                 card=card,
                 prompt_en=str((existing_p.payload or {})["prompt_en"]),
+                caption_en=str((existing_p.payload or {}).get("caption_en") or ""),
                 final_chars=tuple(
                     IllustrationAppearance.from_dict(c) for c in existing_p.summary.get("characters", ())
                 ),
@@ -2508,6 +2529,7 @@ class IllustrationChapter:
         insert_after: str | None = None,
         style_profile: str = ILLUSTRATION_STYLE_MONOCHROME_INK,
         allowed_names: Sequence[str] = (),
+        caption_en: str = "",
     ) -> ValidatedMoment:
         resolved_anchors = (
             anchors
@@ -2545,6 +2567,7 @@ class IllustrationChapter:
                 character_descriptions=final_chars,
                 location_descriptions=final_locs,
                 assumptions_ru=assumptions,
+                caption_en=caption_en,
             ),
             snapshot=snapshot,
             section=section,
@@ -2595,13 +2618,19 @@ class IllustrationChapter:
             summary={"moment_count": len(plan.moments)},
             pass_mirror=pass_mirror,
         )
-        pending_children = [
+        section_children = [
             s
             for s in tx.illustrations.list_scopes(generation.id, section_id=plan.section_id)
             if s.stage is not IllustrationScopeStage.CHAPTER
-            and s.state is IllustrationScopeState.PENDING
+        ]
+        pending_children = [
+            s for s in section_children if s.state is IllustrationScopeState.PENDING
         ]
         skip_scopes_and_supersede_tasks(tx, generation.book_id, pending_children)
+        failed_child_ids = [
+            s.id for s in section_children if s.state is IllustrationScopeState.FAILED
+        ]
+        supersede_tasks_for_scopes(tx, generation.book_id, failed_child_ids)
         self._maybe_mark_generation_ready(tx, generation)
         finalize_generation_state_in_tx(tx, generation.book_id, generation.id)
 
@@ -3168,35 +3197,100 @@ class IllustrationChapter:
             if revision.settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY:
                 if not isinstance(payload, IllustrationPromptV2Response):
                     return _ValidationOutcome(ok=False, repair_reason="ожидалась композиция v2")
-                fields = (payload.action_en, payload.staging_en, payload.setting_en, payload.camera_en, payload.lighting_en)
-                composition = " ".join(field.strip().rstrip(".") + "." for field in fields)
+                named_fields = (
+                    ("action_en", payload.action_en),
+                    ("staging_en", payload.staging_en),
+                    ("setting_en", payload.setting_en),
+                    ("camera_en", payload.camera_en),
+                    ("lighting_en", payload.lighting_en),
+                )
+                for field_name, value in named_fields:
+                    if not value.strip():
+                        return _ValidationOutcome(
+                            ok=False,
+                            repair_reason=f"поле {field_name} не должно быть пустым",
+                        )
+                composition = " ".join(value.strip().rstrip(".") + "." for _, value in named_fields)
                 characters = scope.summary["characters"]
                 expected = {str(index) for index in range(1, len(characters) + 1)}
                 referenced = set(re.findall(r"\bsubjects?\s+(\d+)\b", composition, re.IGNORECASE))
                 if not referenced <= expected:
                     return _ValidationOutcome(ok=False, repair_reason="используй только переданные метки участников")
+                for field_name, value in named_fields:
+                    if has_cyrillic(value):
+                        return _ValidationOutcome(
+                            ok=False,
+                            repair_reason=(
+                                f"в поле {field_name} обнаружена кириллица; "
+                                "пиши композицию строго на английском языке"
+                            ),
+                        )
+                for field_name, value in named_fields:
+                    bubble_term = find_speech_bubble_term(value)
+                    if bubble_term is not None:
+                        return _ValidationOutcome(
+                            ok=False,
+                            repair_reason=(
+                                f"в поле {field_name} запрещены комиксные облачка и надписи ({bubble_term}); "
+                                "опиши сцену визуально без речевых облачков и текста"
+                            ),
+                        )
                 is_monochrome = revision.settings.style == ILLUSTRATION_STYLE_MONOCHROME_INK
-                has_disallowed_color = is_monochrome and bool(
-                    find_monochrome_color_word(composition, allowed_names=(), strict_palette=False)
-                )
-                if (
-                    any(not field.strip() for field in fields)
-                    or has_cyrillic(composition) or find_speech_bubble_term(composition)
-                    or has_disallowed_color
-                    or _APPEARANCE_IN_COMPOSITION_RE.search(composition)
-                ):
+                if is_monochrome:
+                    for field_name, value in named_fields:
+                        color_word = find_monochrome_color_word(
+                            value, allowed_names=(), strict_palette=False
+                        )
+                        if color_word is not None:
+                            return _ValidationOutcome(
+                                ok=False,
+                                repair_reason=(
+                                    f"в поле {field_name} для стиля monochrome_ink запрещён хроматический цвет ({color_word}); "
+                                    "используй только светотень, контраст и фактуру туши"
+                                ),
+                            )
+                for field_name, value in named_fields:
+                    appearance_term = find_disallowed_appearance_in_composition(value)
+                    if appearance_term is not None:
+                        return _ValidationOutcome(
+                            ok=False,
+                            repair_reason=(
+                                f"в поле {field_name} запрещено описывать внешность, возраст или одежду участников ({appearance_term}); "
+                                "передай только действие, позу, эмоции, реквизит и окружение"
+                            ),
+                        )
+                caption_en = " ".join(payload.caption_en.split()).strip()
+                if not caption_en:
                     return _ValidationOutcome(
                         ok=False,
                         repair_reason=(
-                            "нужна монохромная композиция на английском без описания внешности и надписей"
-                            if is_monochrome
-                            else "нужна композиция на английском без описания внешности и надписей"
+                            "поле caption_en не должно быть пустым "
+                            "(нужна короткая подпись из 5–8 простых английских слов без точки в конце)"
                         ),
+                    )
+                if has_cyrillic(caption_en):
+                    return _ValidationOutcome(
+                        ok=False,
+                        repair_reason="в поле caption_en обнаружена кириллица; пиши подпись строго на английском языке",
+                    )
+                if len(caption_en) > 90:
+                    return _ValidationOutcome(
+                        ok=False,
+                        repair_reason=(
+                            f"поле caption_en превышает 90 символов ({len(caption_en)}); "
+                            "сократи до 5–8 простых слов"
+                        ),
+                    )
+                if caption_en.endswith("."):
+                    return _ValidationOutcome(
+                        ok=False,
+                        repair_reason="поле caption_en не должно заканчиваться точкой",
                     )
                 return _ValidationOutcome(ok=True, payload={
                     "schema_version": 2,
                     "moment_id": scope.summary["moment_id"],
                     "scene_composition_en": composition,
+                    "caption_en": caption_en,
                     "prompt_en": compose_monochrome_prompt(
                         composition, characters, revision.settings.style, verbatim_appearances=True,
                     ),

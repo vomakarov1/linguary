@@ -333,6 +333,7 @@ class SyntheticEvalLLMClient:
                     setting_en="Lighthouse above choppy coastal water.",
                     camera_en="Wide view.",
                     lighting_en="Stark contrast and heavy crosshatching.",
+                    caption_en="Figures brace against the coastal wind",
                 ),
                 provider="synthetic_fake",
                 model="fake-eval",

@@ -821,11 +821,16 @@ def test_compose_monochrome_prompt_uses_name_en_and_avoids_cyrillic() -> None:
 
 
 @pytest.mark.parametrize(
-    "action",
-    ["A person named Гарри waits at the door", "Orange light fills the porch"],
+    ("action", "expected_fragment"),
+    [
+        ("A person named Гарри waits at the door", "кириллица"),
+        ("Orange light fills the porch", "Orange"),
+    ],
     ids=["cyrillic", "color"],
 )
-def test_validate_render_response_rejects_cyrillic_and_color_in_prompt(action: str) -> None:
+def test_validate_render_response_rejects_cyrillic_and_color_in_prompt(
+    action: str, expected_fragment: str
+) -> None:
     chapter = IllustrationChapter.__new__(IllustrationChapter)
     prompt_scope = _dummy_scope(
         stage=IllustrationScopeStage.PROMPT,
@@ -843,16 +848,24 @@ def test_validate_render_response_rejects_cyrillic_and_color_in_prompt(action: s
         settings=IllustrationSettings(enabled=True, model_reference="m", model_prompts="m"),
         created_at=datetime(2026, 11, 25, tzinfo=UTC),
     )
-    bad = IllustrationPromptV2Response(action, "At the door", "On a porch", "Wide view", "Soft shadows")
+    bad = IllustrationPromptV2Response(
+        action, "At the door", "On a porch", "Wide view", "Soft shadows",
+        caption_en="A figure waits on the porch",
+    )
     res = chapter._validate_render_response(prompt_scope, bad, rev)
     assert res.ok is False
-    assert "монохромная композиция на английском" in res.repair_reason
+    assert "action_en" in res.repair_reason
+    assert expected_fragment in res.repair_reason
 
-    good = IllustrationPromptV2Response("The door opens", "Near the steps", "On a porch", "Wide view", "Soft shadows")
+    good = IllustrationPromptV2Response(
+        "The door opens", "Near the steps", "On a porch", "Wide view", "Soft shadows",
+        caption_en="The front door opens onto the porch",
+    )
     accepted = chapter._validate_render_response(prompt_scope, good, rev)
     assert accepted.ok and accepted.payload is not None
     assert accepted.payload["schema_version"] == 2
     assert accepted.payload["scene_composition_en"] == "The door opens. Near the steps. On a porch. Wide view. Soft shadows."
+    assert accepted.payload["caption_en"] == "The front door opens onto the porch"
 
 
 def test_dedupe_texts_and_semicolon_parts() -> None:

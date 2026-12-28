@@ -1500,3 +1500,104 @@ def test_illustrations_style_select_roundtrip_conflict_revocation_and_history_ui
             assert hist_json["settings"]["style"] == "ink_watercolor"
     finally:
         asyncio.run(app.aclose())
+
+
+def test_illustrations_caption_en_rendered_conditionally_in_html_and_json(tmp_path: Path) -> None:
+    """MR 1A.4: caption_en displays in HTML (XSS-safe) and JSON when present; omitted cleanly on legacy moments."""
+    app = _make_v3_app(tmp_path)
+    try:
+        sec_ids, cond_id = _seed_v3_book(app, tmp_path, "book-caption-ui", chapter_count=1)
+        sec0 = sec_ids[0]
+        with app.unit_of_work.transaction() as tx:
+            rev = tx.illustrations.save_settings(
+                "book-caption-ui",
+                expected_revision=0,
+                settings=IllustrationSettings(
+                    enabled=True, max_per_chapter=2, model_reference="gpt-5-mini", model_prompts="gpt-5-mini",
+                ),
+            )
+            gen, _ = tx.illustrations.create_or_get_generation(
+                "book-caption-ui",
+                settings_id=rev.id,
+                request_key="req-caption-ui",
+                source_sha256="a" * 64,
+                source_authority={"conditions_id": cond_id},
+                requested_sections=(sec0,),
+            )
+            payload = {
+                "schema_version": 1,
+                "section_id": sec0,
+                "generation_id": gen.id,
+                "zero_reason_ru": None,
+                "moments": [
+                    {
+                        "id": "m-with-caption",
+                        "scene_id": "sc-0",
+                        "title_ru": "Момент с подписью",
+                        "reason_ru": "Ключевой кадр",
+                        "event_ru": "Алиса открывает дверь",
+                        "prompt_en": "Alice opens the door. Style: monochrome ink.",
+                        "caption_en": "Alice opens the <door> beneath a lantern",
+                        "insert_after_block_id": "book-caption-ui:b0",
+                        "anchors": [{"block_id": "book-caption-ui:b0", "start": 0, "end": 5, "quote": "Alice"}],
+                        "character_descriptions": [],
+                        "location_descriptions": [],
+                        "assumptions_ru": [],
+                    },
+                    {
+                        "id": "m-legacy-no-caption",
+                        "scene_id": "sc-0",
+                        "title_ru": "Старый момент без подписи",
+                        "reason_ru": "Ключевой кадр",
+                        "event_ru": "Алиса ждёт",
+                        "prompt_en": "Alice waits quietly. Style: monochrome ink.",
+                        "insert_after_block_id": "book-caption-ui:b0",
+                        "anchors": [{"block_id": "book-caption-ui:b0", "start": 0, "end": 5, "quote": "Alice"}],
+                        "character_descriptions": [],
+                        "location_descriptions": [],
+                        "assumptions_ru": [],
+                    },
+                ],
+            }
+            tx.illustrations.upsert_scopes(
+                gen.id,
+                [
+                    IllustrationScopeSpec(
+                        stage=IllustrationScopeStage.CHAPTER,
+                        scope_key=f"chapter:{sec0}",
+                        input_sha256=canonical_sha({"sec": sec0}),
+                        section_id=sec0,
+                        section_order=0,
+                        section_title="Chapter 1",
+                        state=IllustrationScopeState.ACCEPTED,
+                        output_sha256=canonical_sha(payload),
+                        payload=payload,
+                        summary={"moment_count": 2},
+                    )
+                ],
+            )
+            tx.illustrations.update_generation_state(
+                "book-caption-ui", gen.id, state=IllustrationGenerationState.READY
+            )
+
+        web = create_app(application=app, run_background_worker=False)
+        with TestClient(web, base_url="http://127.0.0.1:8000") as client:
+            html_resp = client.get(
+                f"/books/book-caption-ui/illustrations?section_id={sec0}",
+                headers=HTML_HEADERS,
+            )
+            assert html_resp.status_code == 200
+            assert "Alice opens the &lt;door&gt; beneath a lantern" in html_resp.text
+            tree = html.fromstring(html_resp.text)
+            with_cap_article = tree.xpath('//article[@id="moment-m-with-caption"]')[0]
+            legacy_article = tree.xpath('//article[@id="moment-m-legacy-no-caption"]')[0]
+            assert "Подпись (EN):" in with_cap_article.text_content()
+            assert "Alice opens the <door> beneath a lantern" in with_cap_article.text_content()
+            assert "Подпись (EN):" not in legacy_article.text_content()
+
+            json_resp = client.get(f"/books/book-caption-ui/illustrations?section_id={sec0}").json()
+            moments_by_id = {m["id"]: m for m in json_resp["selected_chapter"]["moments"]}
+            assert moments_by_id["m-with-caption"]["caption_en"] == "Alice opens the <door> beneath a lantern"
+            assert moments_by_id["m-legacy-no-caption"]["caption_en"] == ""
+    finally:
+        asyncio.run(app.aclose())

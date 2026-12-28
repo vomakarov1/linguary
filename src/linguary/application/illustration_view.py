@@ -172,6 +172,7 @@ class IllustrationMomentView:
     character_descriptions: tuple[IllustrationAppearanceView, ...]
     location_descriptions: tuple[IllustrationAppearanceView, ...]
     assumptions_ru: tuple[str, ...]
+    caption_en: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -680,6 +681,7 @@ def _decode_moments(
                 character_descriptions=chars,
                 location_descriptions=locs,
                 assumptions_ru=tuple(str(x) for x in (item.get("assumptions_ru") or ())),
+                caption_en=str(item.get("caption_en") or ""),
             )
         )
     return zero_reason_ru, tuple(moments)

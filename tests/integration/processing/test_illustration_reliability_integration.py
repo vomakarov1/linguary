@@ -72,6 +72,7 @@ from linguary.domain import (
     LLMCallStage,
     SourceReference,
     SupportStatus,
+    TaskStatus,
     TaskType,
     TokenUsage,
 )
@@ -1221,6 +1222,7 @@ async def test_wp4_end_to_end_state_change_locations_anchored_participants_and_p
                 setting_en="A quiet stretch of Privet Drive",
                 camera_en="Street-level view",
                 lighting_en="Soft evening shadows",
+                caption_en="A figure stands on a quiet street",
             )
         raise AssertionError(f"unexpected {req.kind}")
 
@@ -1756,6 +1758,7 @@ async def test_wp2_end_to_end_anonymous_blocking_canonical_priority_aliases_and_
                 ),
                 camera_en="Medium shot.",
                 lighting_en="Crisp ink linework and soft shadows.",
+                caption_en="Nick steps forward in the quiet clearing",
             )
         raise AssertionError(f"unexpected {req.kind}")
 
@@ -2153,6 +2156,7 @@ async def test_mr3a_six_chapter_v2_call_reduction_ge_2x_and_glossary_compliance(
                 setting_en="Dim arched hall with rain-streaked windows.",
                 camera_en="Medium eye-level shot.",
                 lighting_en="Crisp ink crosshatching and lantern glow.",
+                caption_en="Two figures meet under tall stone arches",
             )
         raise AssertionError(req.kind)
 
@@ -2233,7 +2237,7 @@ async def test_mr3a_six_chapter_v2_call_reduction_ge_2x_and_glossary_compliance(
         f"(new breakdown={dict(calls_by_kind)}, old_extract={old_extract_calls}, old_alias={old_alias_calls})"
     )
     assert calls_by_kind[LLMResponseKind.ILLUSTRATION_CANDIDATES] == 6  # 1 batched call per chapter (was 42!)
-    assert calls_by_kind[LLMResponseKind.ILLUSTRATION_EXTRACT] == 12   # 2 pages/ch (was 24!)
+    assert calls_by_kind[LLMResponseKind.ILLUSTRATION_EXTRACT] == 6     # 1 page/ch (12-scene / 64-block v2 cap; was 24!)
 
     # 2. ALIAS skipped all locations and exact-name glossary person pairs, kept title conflicts & anonymous!
     assert all(kind == "person" for kind, _, _ in alias_pairs_seen)
@@ -2539,6 +2543,7 @@ async def test_mr3a_soft_degradation_candidates_prompt_shortlist_generation_read
                 return IllustrationPromptV2Response("Subject 9 bad", "C", "S", "Cam", "Light")
             return IllustrationPromptV2Response(
                 "Subject 1 moves with a lantern", "Centered figure", "Quiet stone yard", "Medium shot", "Crisp shadows",
+                caption_en="A figure crosses the quiet stone yard",
             )
         raise AssertionError(req.kind)
 
@@ -2591,9 +2596,14 @@ async def test_mr3a_soft_degradation_candidates_prompt_shortlist_generation_read
         assert len(pending_scopes) == 1
         assert pending_scopes[0].section_id == "sec-2"
         assert pending_scopes[0].stage is IllustrationScopeStage.PROMPT
-        # sec-0's degraded FAILED scopes remain persisted untouched as FAILED!
+        # sec-0's degraded FAILED scopes remain persisted untouched as FAILED (with reason_code),
+        # while their tasks in processing_tasks were superseded cleanly by _accept_chapter_plan!
         sec0_failed = tx.illustrations.list_scopes(gen_id, state=IllustrationScopeState.FAILED, section_id="sec-0")
         assert {s.stage for s in sec0_failed} == {IllustrationScopeStage.CANDIDATES, IllustrationScopeStage.PROMPT}
+        assert all(s.reason_code for s in sec0_failed)
+        sec0_failed_ids = {s.id for s in sec0_failed}
+        sec0_failed_tasks = [t for t in tx.tasks.list_for_book(book_id) if t.scope_id in sec0_failed_ids]
+        assert sec0_failed_tasks and all(t.status is TaskStatus.SUPERSEDED for t in sec0_failed_tasks)
 
     await _drain(uow, book_id, ref_svc, ch_svc)
 
@@ -2784,7 +2794,10 @@ async def test_mr3a_retry_reselects_recovered_candidates_after_empty_selection_a
                 selection_reasons_ru=(IllustrationSelectionReasonDTO(preferred[0]["candidate_id"], "Ключевой кадр"),),
             )
         if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
-            return IllustrationPromptV2Response("Subject 1 acts", "Centered", "Stone hall", "Medium shot", "Crisp ink")
+            return IllustrationPromptV2Response(
+                "Subject 1 acts", "Centered", "Stone hall", "Medium shot", "Crisp ink",
+                caption_en="Alice stands inside the stone hall",
+            )
         raise AssertionError(req.kind)
 
     source = IllustrationSource(language_detector=Py3LangidDetector(), source_digest_fn=lambda _p: source_sha)
@@ -2899,7 +2912,10 @@ async def test_mr3a_retry_after_all_prompts_and_shortlist_fail_skips_orphan_shor
             if phase["pass"] == 1:
                 raise LLMProviderError("provider 502 on pass 1", status_code=502)
             prompt_quotes_after_retry.append(quote)
-            return IllustrationPromptV2Response("Subject 1 crosses", "Centered", "Courtyard", "Medium shot", "Crisp ink")
+            return IllustrationPromptV2Response(
+                "Subject 1 crosses", "Centered", "Courtyard", "Medium shot", "Crisp ink",
+                caption_en="A figure crosses the stone courtyard",
+            )
         raise AssertionError(req.kind)
 
     _engine, uow, _src, _rt, ref, ch, _coord, svc, book_id, rev = _setup_two_chapter_app(

@@ -256,6 +256,7 @@ class IllustrationMomentResponse(BaseModel):
     character_descriptions: list[IllustrationAppearanceResponse]
     location_descriptions: list[IllustrationAppearanceResponse]
     assumptions_ru: list[str]
+    caption_en: str = ""
 
 
 class IllustrationSelectedChapterResponse(BaseModel):
@@ -373,6 +374,7 @@ class IllustrationViewResponse(BaseModel):
                             for loc in m.location_descriptions
                         ],
                         assumptions_ru=list(m.assumptions_ru),
+                        caption_en=m.caption_en,
                     )
                     for m in view.selected_chapter.moments
                 ],
