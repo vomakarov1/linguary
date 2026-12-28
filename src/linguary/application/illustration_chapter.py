@@ -803,7 +803,7 @@ def _build_fact_scope_spec(
         {
             "stage": IllustrationScopeStage.FACT_SCOPE.value,
             "request_input": request_input,
-            "model_prompts": revision.settings.model_prompts,
+            "model_prompts": revision.settings.model_for_stage(IllustrationScopeStage.FACT_SCOPE),
             "route_id": route_id,
             "policy": policy.to_payload(),
         }
@@ -934,7 +934,7 @@ def _build_prompt_scope_spec(
         {
             "stage": IllustrationScopeStage.PROMPT.value,
             "request_input": request_input,
-            "model_prompts": revision.settings.model_prompts,
+            "model_prompts": revision.settings.model_for_stage(IllustrationScopeStage.PROMPT),
             "route_id": route_id,
             "style": revision.settings.style,
             "policy": policy.to_payload(),
@@ -1124,6 +1124,15 @@ class IllustrationChapter:
                 route_id=route_id,
                 style=revision.settings.style,
                 max_per_chapter=revision.settings.max_per_chapter,
+                stage_models=revision.settings.stage_model_overrides(
+                    frozenset(
+                        {
+                            IllustrationScopeStage.CANDIDATES,
+                            IllustrationScopeStage.SELECTION,
+                            IllustrationScopeStage.PROMPT,
+                        }
+                    )
+                ),
             )
             anchored = (
                 revision.settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
@@ -1319,7 +1328,16 @@ class IllustrationChapter:
             return False
 
         # Step 1: Resolve appearances before requesting the composition.
-        sizer = self._runtime.sizer_for(revision, LLMCallStage.ILLUSTRATION_CHAPTER)
+        sizer = self._runtime.sizer_for(
+            revision,
+            LLMCallStage.ILLUSTRATION_CHAPTER,
+            scope_stage=IllustrationScopeStage.FACT_SCOPE,
+        )
+        prompt_sizer = self._runtime.sizer_for(
+            revision,
+            LLMCallStage.ILLUSTRATION_CHAPTER,
+            scope_stage=IllustrationScopeStage.PROMPT,
+        )
         route_id = self._runtime.route_id()
         moment_priority_keys: set[str] = set()
         for _card, _chars, _locs in bound_moments:
@@ -2090,7 +2108,7 @@ class IllustrationChapter:
                 for q in raw_anchor_quotes:
                     cand_quotes = [*bounded_anchor_quotes, q]
                     if (
-                        sizer.measure(_build_prompt_probe_payload(cand_quotes, {})).size_bytes
+                        prompt_sizer.measure(_build_prompt_probe_payload(cand_quotes, {})).size_bytes
                         <= policy.initial_target_bytes
                     ):
                         bounded_anchor_quotes = cand_quotes
@@ -2104,7 +2122,7 @@ class IllustrationChapter:
                         build_request=lambda g, _q=bounded_anchor_quotes: _build_prompt_probe_payload(
                             _q, g
                         ),
-                        sizer=sizer,
+                        sizer=prompt_sizer,
                         target_bytes=policy.initial_target_bytes,
                     )
                 draft = _build_prompt_scope_spec(
@@ -2296,7 +2314,11 @@ class IllustrationChapter:
             return False
 
         policy = revision.settings.policy
-        sizer = self._runtime.sizer_for(revision, LLMCallStage.ILLUSTRATION_CHAPTER)
+        sizer = self._runtime.sizer_for(
+            revision,
+            LLMCallStage.ILLUSTRATION_CHAPTER,
+            scope_stage=IllustrationScopeStage.PROMPT,
+        )
         route_id = self._runtime.route_id()
         by_occurrence: dict[str, list[Mapping[str, Any]]] = {}
         for entity in entities:
@@ -2790,12 +2812,14 @@ class IllustrationChapter:
                         book_id, gen.id, state=IllustrationGenerationState.RUNNING, reason_code=None
                     )
                 gen_number = gen.generation_number
-                assigned_model = revision.settings.model_prompts
+                assigned_model = revision.settings.model_for_stage(scope.stage)
 
             first_call = False
             activation_calls_used += 1
 
-            sizer = self._runtime.sizer_for(revision, LLMCallStage.ILLUSTRATION_CHAPTER)
+            sizer = self._runtime.sizer_for(
+                revision, LLMCallStage.ILLUSTRATION_CHAPTER, scope_stage=scope.stage
+            )
             request = IllustrationContext.build(
                 scope,
                 snapshot,
@@ -2826,7 +2850,9 @@ class IllustrationChapter:
                 break
 
             try:
-                client = self._runtime.client_for(revision, LLMCallStage.ILLUSTRATION_CHAPTER)
+                client = self._runtime.client_for(
+                    revision, LLMCallStage.ILLUSTRATION_CHAPTER, scope_stage=scope.stage
+                )
             except IllustrationError as route_err:
                 with self._uow.transaction() as tx:
                     tx.illustrations.release_reserved_call(

@@ -308,11 +308,17 @@ class IllustrationRuntimePort(Protocol):
     """Runtime port supplying bounded LLM clients and wire sizers for illustration stages."""
 
     def client_for(
-        self, revision: IllustrationSettingsRevision, stage: LLMCallStage
+        self,
+        revision: IllustrationSettingsRevision,
+        stage: LLMCallStage,
+        scope_stage: IllustrationScopeStage | None = None,
     ) -> LLMClient: ...
 
     def sizer_for(
-        self, revision: IllustrationSettingsRevision, stage: LLMCallStage
+        self,
+        revision: IllustrationSettingsRevision,
+        stage: LLMCallStage,
+        scope_stage: IllustrationScopeStage | None = None,
     ) -> RequestWireSizer: ...
 
     def is_provider_ready(self) -> bool: ...

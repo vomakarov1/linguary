@@ -251,23 +251,27 @@ def compute_chapter_fingerprint(
     route_id: str,
     style: str,
     max_per_chapter: int,
+    stage_models: Mapping[str, str] | None = None,
 ) -> str:
     """Content-addressed fingerprint for one chapter's illustration prompts (`ALG-01`)."""
-    return canonical_sha(
-        {
-            "kind": "illustration_chapter_v2",
-            "registry_sha256": registry_sha256,
-            "section_id": entry.section_id,
-            "block_digests": dict(entry.block_digests),
-            "input_sha256": entry.input_sha256,
-            "response_sha256": entry.response_sha256,
-            "model_prompts": model_prompts,
-            "route_id": route_id,
-            "style": style,
-            "max_per_chapter": max_per_chapter,
-            "policy": dict(policy_payload),
-        }
-    )
+    payload: dict[str, Any] = {
+        "kind": "illustration_chapter_v2",
+        "registry_sha256": registry_sha256,
+        "section_id": entry.section_id,
+        "block_digests": dict(entry.block_digests),
+        "input_sha256": entry.input_sha256,
+        "response_sha256": entry.response_sha256,
+        "model_prompts": model_prompts,
+        "route_id": route_id,
+        "style": style,
+        "max_per_chapter": max_per_chapter,
+        "policy": dict(policy_payload),
+    }
+    if stage_models:
+        cleaned = {str(k): str(v) for k, v in stage_models.items() if v}
+        if cleaned:
+            payload["stage_models"] = cleaned
+    return canonical_sha(payload)
 
 
 class IllustrationSource:

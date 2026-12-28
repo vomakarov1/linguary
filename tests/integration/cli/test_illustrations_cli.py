@@ -935,3 +935,88 @@ def test_cli_illustrations_settings_style_flag_preserves_and_revokes(
         )
     assert exc_info.value.code == 2
     _ = capsys.readouterr()
+
+
+def test_cli_illustrations_settings_stage_model_flags_preserve_clear_and_validate(
+    tmp_path: Path, capsys: Any
+) -> None:
+    cfg, data_root = _write_config(tmp_path)
+    _seed_cli_book(tmp_path, data_root, "book-cli-stages")
+
+    # 1. Set all 6 per-stage model flags together.
+    rc = main(
+        [
+            "--config", str(cfg), "illustrations", "settings", "book-cli-stages",
+            "--expected-revision", "0", "--enable",
+            "--model-reference", "ref-base", "--model-prompts", "prompts-base",
+            "--model-extract", "m-extract",
+            "--model-alias", "m-alias",
+            "--model-design", "m-design",
+            "--model-candidates", "m-candidates",
+            "--model-selection", "m-selection",
+            "--model-prompt", "m-prompt",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    out1 = json.loads(capsys.readouterr().out)
+    assert out1["settings_revision"] == 1
+    assert out1["settings"]["model_extract"] == "m-extract"
+    assert out1["settings"]["model_alias"] == "m-alias"
+    assert out1["settings"]["model_design"] == "m-design"
+    assert out1["settings"]["model_candidates"] == "m-candidates"
+    assert out1["settings"]["model_selection"] == "m-selection"
+    assert out1["settings"]["model_prompt"] == "m-prompt"
+
+    # 2. Partial update without stage flags preserves all 6 overrides.
+    rc = main(
+        [
+            "--config", str(cfg), "illustrations", "settings", "book-cli-stages",
+            "--expected-revision", "1", "--max-per-chapter", "2", "--json",
+        ]
+    )
+    assert rc == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2["settings_revision"] == 2
+    assert out2["settings"]["max_per_chapter"] == 2
+    assert out2["settings"]["model_extract"] == "m-extract"
+    assert out2["settings"]["model_alias"] == "m-alias"
+    assert out2["settings"]["model_design"] == "m-design"
+    assert out2["settings"]["model_candidates"] == "m-candidates"
+    assert out2["settings"]["model_selection"] == "m-selection"
+    assert out2["settings"]["model_prompt"] == "m-prompt"
+
+    # 3. Clearing a subset via "" resets only those fields to None and preserves the rest.
+    rc = main(
+        [
+            "--config", str(cfg), "illustrations", "settings", "book-cli-stages",
+            "--expected-revision", "2",
+            "--model-extract", "",
+            "--model-prompt", "",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    out3 = json.loads(capsys.readouterr().out)
+    assert out3["settings_revision"] == 3
+    assert out3["settings"]["model_extract"] is None
+    assert out3["settings"]["model_prompt"] is None
+    assert out3["settings"]["model_alias"] == "m-alias"
+    assert out3["settings"]["model_design"] == "m-design"
+    assert out3["settings"]["model_candidates"] == "m-candidates"
+    assert out3["settings"]["model_selection"] == "m-selection"
+
+    # 4. Invalid control characters in a stage model flag return exit code 1 with safe JSON error.
+    rc = main(
+        [
+            "--config", str(cfg), "illustrations", "settings", "book-cli-stages",
+            "--expected-revision", "3",
+            "--model-candidates", "bad\nmodel",
+            "--json",
+        ]
+    )
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert json.loads(captured.err) == {"detail": {"reason_code": "invalid_request"}}
+

@@ -360,15 +360,41 @@ class _StubRuntime(IllustrationRuntimePort):
     def route_id(self) -> str:
         return "test-route"
 
-    def sizer_for(self, revision: IllustrationSettingsRevision, stage: LLMCallStage) -> RequestWireSizer:
-        del revision, stage
+    def sizer_for(
+        self,
+        revision: IllustrationSettingsRevision,
+        stage: LLMCallStage,
+        scope_stage: IllustrationScopeStage | None = None,
+    ) -> RequestWireSizer:
+        model = (
+            revision.settings.model_for_stage(scope_stage)
+            if scope_stage is not None
+            else (
+                revision.settings.model_reference
+                if stage is LLMCallStage.ILLUSTRATION_REFERENCE
+                else revision.settings.model_prompts
+            )
+        ) or "gpt-5-mini"
         return IllustrationWireSizer(
-            settings=LLMSettings(model="gpt-5-mini", api_key="k", temperature=None, max_output_tokens=16384),
+            settings=LLMSettings(model=model, api_key="k", temperature=None, max_output_tokens=16384),
             include_openrouter_provider=False,
         )
 
-    def client_for(self, revision: IllustrationSettingsRevision, stage: LLMCallStage) -> Any:
-        del revision, stage
+    def client_for(
+        self,
+        revision: IllustrationSettingsRevision,
+        stage: LLMCallStage,
+        scope_stage: IllustrationScopeStage | None = None,
+    ) -> Any:
+        model = (
+            revision.settings.model_for_stage(scope_stage)
+            if scope_stage is not None
+            else (
+                revision.settings.model_reference
+                if stage is LLMCallStage.ILLUSTRATION_REFERENCE
+                else revision.settings.model_prompts
+            )
+        ) or "gpt-5-mini"
         parent = self
 
         class _Client:
@@ -380,7 +406,7 @@ class _StubRuntime(IllustrationRuntimePort):
                 return LLMResponse(
                     payload=result,
                     provider="fake",
-                    model="gpt-5-mini",
+                    model=model,
                     call_context=request.call_context,
                 )
 

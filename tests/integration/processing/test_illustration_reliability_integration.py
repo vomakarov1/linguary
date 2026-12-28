@@ -116,11 +116,24 @@ class _LoggedStubRuntime(IllustrationRuntimePort):
     def route_id(self) -> str:
         return "test-route"
 
-    def sizer_for(self, revision: IllustrationSettingsRevision, stage: LLMCallStage) -> RequestWireSizer:
-        del revision, stage
+    def sizer_for(
+        self,
+        revision: IllustrationSettingsRevision,
+        stage: LLMCallStage,
+        scope_stage: IllustrationScopeStage | None = None,
+    ) -> RequestWireSizer:
+        model = (
+            revision.settings.model_for_stage(scope_stage)
+            if scope_stage is not None
+            else (
+                revision.settings.model_reference
+                if stage is LLMCallStage.ILLUSTRATION_REFERENCE
+                else revision.settings.model_prompts
+            )
+        ) or "gpt-5-mini"
         return IllustrationWireSizer(
             settings=LLMSettings(
-                model="gpt-5-mini",
+                model=model,
                 api_key="k",
                 temperature=None,
                 max_output_tokens=16384,
@@ -128,8 +141,21 @@ class _LoggedStubRuntime(IllustrationRuntimePort):
             include_openrouter_provider=False,
         )
 
-    def client_for(self, revision: IllustrationSettingsRevision, stage: LLMCallStage) -> Any:
-        del revision, stage
+    def client_for(
+        self,
+        revision: IllustrationSettingsRevision,
+        stage: LLMCallStage,
+        scope_stage: IllustrationScopeStage | None = None,
+    ) -> Any:
+        model = (
+            revision.settings.model_for_stage(scope_stage)
+            if scope_stage is not None
+            else (
+                revision.settings.model_reference
+                if stage is LLMCallStage.ILLUSTRATION_REFERENCE
+                else revision.settings.model_prompts
+            )
+        ) or "gpt-5-mini"
         parent = self
 
         class _Inner:
@@ -152,7 +178,7 @@ class _LoggedStubRuntime(IllustrationRuntimePort):
                 return LLMResponse(
                     payload=payload,
                     provider="fake",
-                    model="gpt-5-mini",
+                    model=model,
                     usage=TokenUsage(prompt_tokens=10, completion_tokens=10),
                     raw_content=raw_content,
                     call_context=request.call_context,
@@ -162,7 +188,7 @@ class _LoggedStubRuntime(IllustrationRuntimePort):
             inner=_Inner(),  # type: ignore[arg-type]
             unit_of_work=self._uow,
             provider="fake",
-            model="gpt-5-mini",
+            model=model,
             debug_payloads=self._debug_payloads,
         )
 
@@ -2964,6 +2990,179 @@ async def test_mr3a_retry_after_all_prompts_and_shortlist_fail_skips_orphan_shor
     # Even invoking S1's task manually after chapter acceptance exits before claim_scope with 0 extra LLM calls!
     await ch.run_task(s1_task_before)
     assert len(prompt_quotes_after_retry) == 2
+
+
+async def test_per_stage_model_routing_provenance_and_selective_scope_reuse(
+    tmp_path: Path,
+) -> None:
+    """MR 1B: all 6 stages route to per-stage models with synced provenance and selective cache invalidation."""
+    seen_calls: list[tuple[LLMResponseKind, str | None]] = []
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        assigned = req.call_context.assigned_model if req.call_context is not None else None
+        seen_calls.append((req.kind, assigned))
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            mentions = []
+            for u in data["units"]:
+                for blk in u["blocks"]:
+                    bid, text = str(blk["block_id"]), str(blk["text"])
+                    if bid == "sec0-b0":
+                        mentions.append(
+                            IllustrationMentionV2DTO(
+                                "m-alice-0", "Alice", "person", None,
+                                TextEvidenceDTO(bid, text, "Alice", 1),
+                                IllustrationFormEvidenceDTO("human", "woman", "adult", TextEvidenceDTO(bid, text, "Alice", 1)),
+                            )
+                        )
+                    elif bid == "sec0-b1":
+                        mentions.append(
+                            IllustrationMentionV2DTO(
+                                "m-alice-1", "young woman", "person", "Alice",
+                                TextEvidenceDTO(bid, text, "young woman", 1),
+                                IllustrationFormEvidenceDTO("human", "woman", "adult", TextEvidenceDTO(bid, text, "young woman", 1)),
+                            )
+                        )
+            return IllustrationExtractV2Response(
+                mentions=tuple(mentions), facts=(),
+                covered_source_unit_ids=tuple(u["source_unit_id"] for u in data["units"]), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return IllustrationAliasResponse(
+                decisions=tuple(IllustrationAliasDecisionDTO(p["pair_id"], "same_entity", ()) for p in data["pairs"])
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
+            return IllustrationDesignV2Response(
+                data["form_key"],
+                (IllustrationVisualPartDTO(("silhouette",), "Dark wool cloak", "design_assumption", (), "Плащ"),),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            events = []
+            for blk in data["blocks"]:
+                bid, text = blk["block_id"], blk["text"]
+                if bid in {"sec0-b0", "sec0-b1", "sec0-b2"}:
+                    events.append(
+                        IllustrationCandidateEventV2DTO(
+                            event_id=f"ev-{bid}", title_ru=f"Событие {bid}", event_ru=f"Алиса в {bid}.",
+                            significance_ru=f"Ключевой кадр {bid}", event_kind="action",
+                            action=TextEvidenceDTO(bid, text, text, 1),
+                            participants=(TextEvidenceDTO(bid, text, "Alice", 1),),
+                            location_names=(), insert_after_block_id=bid,
+                        )
+                    )
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"], events=tuple(events), zero_reason_ru=None,
+                covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            first = data["candidates"][0]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=(first["candidate_id"],),
+                selection_reasons_ru=(IllustrationSelectionReasonDTO(first["candidate_id"], "Главный кадр"),),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
+            return IllustrationPromptV2Response(
+                "Subject 1 walks", "Centered", "Stone courtyard", "Medium shot", "Crisp ink",
+                caption_en="Alice walks through the courtyard",
+            )
+        raise AssertionError(req.kind)
+
+    engine, uow, _src, _rt, ref, ch, _coord, svc, book_id, rev0 = _setup_two_chapter_app(
+        tmp_path, _handler, sec0_scenes=3
+    )
+    stage_expected = {
+        IllustrationScopeStage.EXTRACT.value: "m-extract",
+        IllustrationScopeStage.ALIAS.value: "m-alias",
+        IllustrationScopeStage.DESIGN.value: "m-design",
+        IllustrationScopeStage.CANDIDATES.value: "m-candidates",
+        IllustrationScopeStage.SELECTION.value: "m-selection",
+        IllustrationScopeStage.PROMPT.value: "m-prompt",
+    }
+    rev1 = svc.save_settings(
+        book_id,
+        expected_revision=rev0.revision,
+        settings=IllustrationSettings(
+            enabled=True,
+            max_per_chapter=1,
+            model_reference="m-ref-fallback",
+            model_prompts="m-prompts-fallback",
+            model_extract="m-extract",
+            model_alias="m-alias",
+            model_design="m-design",
+            model_candidates="m-candidates",
+            model_selection="m-selection",
+            model_prompt="m-prompt",
+        ),
+    )
+    view1 = await svc.prepare(book_id, expected_revision=rev1.revision, section_id="sec-0")
+    gen1_id = view1.active_generation_id
+    assert gen1_id is not None
+    await _drain(uow, book_id, ref, ch)
+    assert svc.get(book_id).state == "ready"
+
+    kind_to_expected = {
+        LLMResponseKind.ILLUSTRATION_EXTRACT: "m-extract",
+        LLMResponseKind.ILLUSTRATION_ALIAS: "m-alias",
+        LLMResponseKind.ILLUSTRATION_DESIGN: "m-design",
+        LLMResponseKind.ILLUSTRATION_CANDIDATES: "m-candidates",
+        LLMResponseKind.ILLUSTRATION_SELECTION: "m-selection",
+        LLMResponseKind.ILLUSTRATION_PROMPT: "m-prompt",
+    }
+    assert set(k for k, _ in seen_calls) == set(kind_to_expected.keys())
+    for kind, assigned in seen_calls:
+        assert assigned == kind_to_expected[kind]
+
+    # Verify illustration_attempts.request_meta["model"] and llm_calls.model match per-stage model 100%!
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT a.id, s.stage, a.request_meta_json "
+                "FROM illustration_attempts a "
+                "JOIN illustration_scopes s ON s.id = a.scope_id "
+                "WHERE s.generation_id = :gid"
+            ),
+            {"gid": gen1_id},
+        ).all()
+    assert len(rows) >= 6
+    attempt_stage_by_id: dict[str, str] = {}
+    for aid, st, meta_raw in rows:
+        meta = json.loads(meta_raw) if isinstance(meta_raw, str) else meta_raw
+        assert meta["model"] == stage_expected[st]
+        attempt_stage_by_id[aid] = st
+    assert set(attempt_stage_by_id.values()) == set(stage_expected.keys())
+
+    with uow.read_transaction() as tx:
+        logged_calls = tx.llm_calls.list_for_book(book_id)
+    assert len(logged_calls) == len(rows)
+    for call in logged_calls:
+        assert call.attempt_id in attempt_stage_by_id
+        assert call.model == stage_expected[attempt_stage_by_id[call.attempt_id]]
+
+    # Generation 2: change ONLY model_prompt -> EXTRACT/ALIAS/DESIGN/CANDIDATES/SELECTION reuse cache,
+    # while CHAPTER fingerprint + PROMPT invalidate and call the new model_prompt!
+    seen_calls.clear()
+    rev2 = svc.save_settings(
+        book_id,
+        expected_revision=rev1.revision,
+        settings=IllustrationSettings(
+            enabled=True,
+            max_per_chapter=1,
+            model_reference="m-ref-fallback",
+            model_prompts="m-prompts-fallback",
+            model_extract="m-extract",
+            model_alias="m-alias",
+            model_design="m-design",
+            model_candidates="m-candidates",
+            model_selection="m-selection",
+            model_prompt="m-prompt-v2",
+        ),
+    )
+    view2 = await svc.prepare(book_id, expected_revision=rev2.revision, section_id="sec-0")
+    assert view2.active_generation_id is not None and view2.active_generation_id != gen1_id
+    await _drain(uow, book_id, ref, ch)
+    assert svc.get(book_id).state == "ready"
+    assert seen_calls == [(LLMResponseKind.ILLUSTRATION_PROMPT, "m-prompt-v2")]
+
 
 
 

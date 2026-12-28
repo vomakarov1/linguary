@@ -326,6 +326,25 @@ class IllustrationPolicy:
 
 DEFAULT_ILLUSTRATION_POLICY = IllustrationPolicy()
 
+_STAGE_MODEL_FIELDS: Mapping[IllustrationScopeStage, str] = MappingProxyType(
+    {
+        IllustrationScopeStage.EXTRACT: "model_extract",
+        IllustrationScopeStage.ALIAS: "model_alias",
+        IllustrationScopeStage.DESIGN: "model_design",
+        IllustrationScopeStage.CANDIDATES: "model_candidates",
+        IllustrationScopeStage.SELECTION: "model_selection",
+        IllustrationScopeStage.PROMPT: "model_prompt",
+    }
+)
+_REFERENCE_SCOPE_STAGES: frozenset[IllustrationScopeStage] = frozenset(
+    {
+        IllustrationScopeStage.EXTRACT,
+        IllustrationScopeStage.ALIAS,
+        IllustrationScopeStage.DESIGN,
+    }
+)
+ILLUSTRATION_STAGE_MODEL_FIELDS: tuple[str, ...] = tuple(_STAGE_MODEL_FIELDS.values())
+
 
 @dataclass(frozen=True, slots=True)
 class IllustrationSettings:
@@ -337,6 +356,12 @@ class IllustrationSettings:
     model_reference: str | None = None
     model_prompts: str | None = None
     policy: IllustrationPolicy = DEFAULT_ILLUSTRATION_POLICY
+    model_extract: str | None = None
+    model_alias: str | None = None
+    model_design: str | None = None
+    model_candidates: str | None = None
+    model_selection: str | None = None
+    model_prompt: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool:
@@ -361,6 +386,8 @@ class IllustrationSettings:
         model_prompts = normalize_model_name(self.model_prompts)
         object.__setattr__(self, "model_reference", model_reference)
         object.__setattr__(self, "model_prompts", model_prompts)
+        for field_name in _STAGE_MODEL_FIELDS.values():
+            object.__setattr__(self, field_name, normalize_model_name(getattr(self, field_name)))
         if self.enabled and (model_reference is None or model_prompts is None):
             raise IllustrationValidationError(
                 IllustrationReasonCode.INVALID_REQUEST,
@@ -372,8 +399,30 @@ class IllustrationSettings:
                 "некорректная политика иллюстраций",
             )
 
-    def to_payload(self) -> dict[str, Any]:
+    def model_for_stage(self, stage: IllustrationScopeStage) -> str | None:
+        stage_enum = IllustrationScopeStage(stage)
+        field_name = _STAGE_MODEL_FIELDS.get(stage_enum)
+        if field_name is not None:
+            override = getattr(self, field_name)
+            if override is not None:
+                return override
+        if stage_enum in _REFERENCE_SCOPE_STAGES:
+            return self.model_reference
+        return self.model_prompts
+
+    def stage_model_overrides(
+        self,
+        stages: AbstractSet[IllustrationScopeStage] | None = None,
+    ) -> dict[str, str]:
         return {
+            stage.value: value
+            for stage, field_name in _STAGE_MODEL_FIELDS.items()
+            if (stages is None or stage in stages)
+            and (value := getattr(self, field_name)) is not None
+        }
+
+    def to_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "schema_version": 1,
             "enabled": self.enabled,
             "max_per_chapter": self.max_per_chapter,
@@ -383,6 +432,11 @@ class IllustrationSettings:
             "languages": {"descriptions": "ru", "prompts": "en"},
             "policy": self.policy.to_payload(),
         }
+        for field_name in _STAGE_MODEL_FIELDS.values():
+            value = getattr(self, field_name)
+            if value is not None:
+                payload[field_name] = value
+        return payload
 
     def sha256(self) -> str:
         return canonical_sha(self.to_payload())
@@ -391,6 +445,10 @@ class IllustrationSettings:
     def from_payload(cls, payload: Mapping[str, Any]) -> IllustrationSettings:
         policy_raw = payload.get("policy")
         policy = IllustrationPolicy.from_payload(policy_raw if isinstance(policy_raw, Mapping) else None)
+        stage_kwargs = {
+            field_name: payload.get(field_name)
+            for field_name in _STAGE_MODEL_FIELDS.values()
+        }
         return cls(
             enabled=payload.get("enabled", False),
             max_per_chapter=payload.get("max_per_chapter", ILLUSTRATION_MAX_PER_CHAPTER),
@@ -398,6 +456,7 @@ class IllustrationSettings:
             model_reference=payload.get("model_reference"),
             model_prompts=payload.get("model_prompts"),
             policy=policy,
+            **stage_kwargs,
         )
 
 
@@ -705,6 +764,7 @@ __all__ = [
     "ILLUSTRATION_MIN_PER_CHAPTER",
     "ILLUSTRATION_MODEL_MAX_LENGTH",
     "ILLUSTRATION_POLICY_VERSION",
+    "ILLUSTRATION_STAGE_MODEL_FIELDS",
     "ILLUSTRATION_STYLE_INK_WATERCOLOR",
     "ILLUSTRATION_STYLE_MONOCHROME_INK",
     "ILLUSTRATION_SUPPORTED_STYLES",

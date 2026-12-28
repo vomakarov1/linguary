@@ -479,3 +479,167 @@ async def test_stage_max_completion_tokens_and_reasoning_max_tokens_stage_cap(
     )
     assert sizer_tight.measure(tight_design_req).size_bytes > 0
     await runtime.aclose()
+
+
+def test_illustration_settings_stage_model_overrides_fallback_validation_and_legacy_sha() -> None:
+    from linguary.domain.content_plan import canonical_sha
+    from linguary.domain.illustrations import ILLUSTRATION_STAGE_MODEL_FIELDS, IllustrationScopeStage
+
+    legacy_payload = {
+        "schema_version": 1,
+        "enabled": True,
+        "max_per_chapter": 3,
+        "style": "monochrome_ink",
+        "model_reference": "ref-base",
+        "model_prompts": "prompts-base",
+        "languages": {"descriptions": "ru", "prompts": "en"},
+        "policy": IllustrationPolicy().to_payload(),
+    }
+    base = IllustrationSettings(
+        enabled=True,
+        max_per_chapter=3,
+        model_reference="ref-base",
+        model_prompts="prompts-base",
+    )
+    # Omitting None stage overrides preserves exact legacy payload and settings_sha256.
+    assert base.to_payload() == legacy_payload
+    assert base.sha256() == canonical_sha(legacy_payload)
+    assert base.stage_model_overrides() == {}
+    assert IllustrationSettings.from_payload(legacy_payload) == base
+
+    for stage in (
+        IllustrationScopeStage.EXTRACT,
+        IllustrationScopeStage.ALIAS,
+        IllustrationScopeStage.DESIGN,
+    ):
+        assert base.model_for_stage(stage) == "ref-base"
+    for stage in (
+        IllustrationScopeStage.CANDIDATES,
+        IllustrationScopeStage.SELECTION,
+        IllustrationScopeStage.PROMPT,
+        IllustrationScopeStage.FACT_SCOPE,
+        IllustrationScopeStage.CHAPTER,
+    ):
+        assert base.model_for_stage(stage) == "prompts-base"
+
+    # Explicit overrides normalize whitespace, empty string -> None, round-trip via payload, and alter SHA.
+    overridden = IllustrationSettings(
+        enabled=True,
+        max_per_chapter=3,
+        model_reference="ref-base",
+        model_prompts="prompts-base",
+        model_extract="  model-extract  ",
+        model_alias="   ",
+        model_design="model-design",
+        model_candidates="model-candidates",
+        model_selection=None,
+        model_prompt="model-prompt",
+    )
+    assert overridden.model_extract == "model-extract"
+    assert overridden.model_alias is None
+    assert overridden.model_for_stage(IllustrationScopeStage.EXTRACT) == "model-extract"
+    assert overridden.model_for_stage(IllustrationScopeStage.ALIAS) == "ref-base"
+    assert overridden.model_for_stage(IllustrationScopeStage.DESIGN) == "model-design"
+    assert overridden.model_for_stage(IllustrationScopeStage.CANDIDATES) == "model-candidates"
+    assert overridden.model_for_stage(IllustrationScopeStage.SELECTION) == "prompts-base"
+    assert overridden.model_for_stage(IllustrationScopeStage.PROMPT) == "model-prompt"
+    assert overridden.model_for_stage(IllustrationScopeStage.FACT_SCOPE) == "prompts-base"
+    assert overridden.model_for_stage(IllustrationScopeStage.CHAPTER) == "prompts-base"
+    assert overridden.stage_model_overrides() == {
+        "extract": "model-extract",
+        "design": "model-design",
+        "candidates": "model-candidates",
+        "prompt": "model-prompt",
+    }
+    assert overridden.stage_model_overrides(
+        frozenset({IllustrationScopeStage.CANDIDATES, IllustrationScopeStage.SELECTION, IllustrationScopeStage.PROMPT})
+    ) == {"candidates": "model-candidates", "prompt": "model-prompt"}
+
+    payload = overridden.to_payload()
+    assert "model_alias" not in payload
+    assert "model_selection" not in payload
+    assert payload["model_extract"] == "model-extract"
+    assert payload["model_prompt"] == "model-prompt"
+    assert IllustrationSettings.from_payload(payload) == overridden
+    assert overridden.sha256() != base.sha256()
+
+    # Clearing all stage overrides restores exact legacy SHA.
+    cleared = replace(overridden, **{f: None for f in ILLUSTRATION_STAGE_MODEL_FIELDS})
+    assert cleared.sha256() == base.sha256()
+
+    # Invalid control chars in any stage model field are rejected.
+    with pytest.raises(IllustrationValidationError):
+        IllustrationSettings(
+            enabled=True,
+            model_reference="ref-base",
+            model_prompts="prompts-base",
+            model_extract="bad\nmodel",
+        )
+
+
+async def test_illustration_runtime_routes_per_stage_models_and_falls_back_when_unset(
+    tmp_path: Path,
+) -> None:
+    from linguary.domain.illustrations import IllustrationScopeStage
+
+    db = tmp_path / "rt-stage.db"
+    apply_migrations(db)
+    uow = SqlAlchemyUnitOfWork.for_engine(create_database_engine(db))
+    limiter = LLMRateLimiter(None, max_concurrency=2)
+
+    llm = LLMSettings(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        model="m-extract",
+        api_key="sk-stage-test",
+        reasoning_effort="low",
+    )
+    runtime = IllustrationRuntime(
+        runtime_settings=_make_runtime_settings(llm),
+        rate_limiter=limiter,
+        unit_of_work=uow,
+    )
+    settings = IllustrationSettings(
+        enabled=True,
+        max_per_chapter=3,
+        model_reference="m-ref",
+        model_prompts="m-prompts",
+        model_extract="m-extract",
+        model_alias="m-alias",
+        model_candidates="m-candidates",
+        model_prompt="m-prompt",
+    )
+    rev = IllustrationSettingsRevision(
+        id=str(uuid4()),
+        book_id="book-stage",
+        revision=1,
+        settings_sha256=settings.sha256(),
+        settings=settings,
+        created_at=datetime(2026, 12, 28, tzinfo=UTC),
+    )
+
+    # Sizer + client route each scope_stage to its explicit override or stage-group fallback.
+    expectations = [
+        (LLMCallStage.ILLUSTRATION_REFERENCE, None, "m-ref", None),
+        (LLMCallStage.ILLUSTRATION_CHAPTER, None, "m-prompts", None),
+        (LLMCallStage.ILLUSTRATION_REFERENCE, IllustrationScopeStage.EXTRACT, "m-extract", "low"),
+        (LLMCallStage.ILLUSTRATION_REFERENCE, IllustrationScopeStage.ALIAS, "m-alias", None),
+        (LLMCallStage.ILLUSTRATION_REFERENCE, IllustrationScopeStage.DESIGN, "m-ref", None),
+        (LLMCallStage.ILLUSTRATION_CHAPTER, IllustrationScopeStage.CANDIDATES, "m-candidates", None),
+        (LLMCallStage.ILLUSTRATION_CHAPTER, IllustrationScopeStage.SELECTION, "m-prompts", None),
+        (LLMCallStage.ILLUSTRATION_CHAPTER, IllustrationScopeStage.PROMPT, "m-prompt", None),
+    ]
+    for call_stage, scope_stage, expected_model, expected_reasoning in expectations:
+        sizer = runtime.sizer_for(rev, call_stage, scope_stage=scope_stage)
+        assert sizer.settings.model == expected_model  # type: ignore[attr-defined]
+        assert sizer.settings.reasoning_effort == expected_reasoning  # type: ignore[attr-defined]
+
+        client = runtime.client_for(rev, call_stage, scope_stage=scope_stage)
+        logged = client._inner  # type: ignore[attr-defined]
+        assert logged.model == expected_model
+        assert logged.inner._settings.model == expected_model
+
+    # 6 distinct models used across the checks -> 6 pooled transport clients.
+    assert len(runtime._pool) == 6
+    await runtime.aclose()
+

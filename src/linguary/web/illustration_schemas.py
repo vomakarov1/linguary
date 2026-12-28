@@ -32,6 +32,8 @@ from linguary.composition.view_schemas import (
     block_anchor,
 )
 from linguary.domain.illustrations import (
+    DEFAULT_ILLUSTRATION_POLICY,
+    ILLUSTRATION_STAGE_MODEL_FIELDS,
     ILLUSTRATION_STYLE_MONOCHROME_INK,
     ILLUSTRATION_SUPPORTED_STYLES,
     IllustrationReasonCode,
@@ -203,6 +205,7 @@ _SETTINGS_JSON_KEYS = frozenset(
         "style",
         "model_reference",
         "model_prompts",
+        *ILLUSTRATION_STAGE_MODEL_FIELDS,
     }
 )
 _RETURN_FORM_KEYS = frozenset(
@@ -351,12 +354,18 @@ def parse_settings_json(raw: Any) -> ParsedSettingsInput:
     )
     model_reference = normalize_model_name(raw.get("model_reference"))
     model_prompts = normalize_model_name(raw.get("model_prompts"))
+    stage_models = {
+        field_name: normalize_model_name(raw.get(field_name))
+        for field_name in ILLUSTRATION_STAGE_MODEL_FIELDS
+    }
     settings = IllustrationSettings(
         enabled=enabled,
         max_per_chapter=max_per_chapter,
         style=style,
         model_reference=model_reference,
         model_prompts=model_prompts,
+        policy=DEFAULT_ILLUSTRATION_POLICY,
+        **stage_models,
     )
     return ParsedSettingsInput(
         expected_revision=expected_revision,
@@ -389,12 +398,18 @@ def parse_settings_form(multi_items: Sequence[tuple[str, Any]]) -> ParsedSetting
     style = _parse_style(raw.get("style"), allow_empty_default=True)
     model_reference = normalize_model_name(raw.get("model_reference"))
     model_prompts = normalize_model_name(raw.get("model_prompts"))
+    stage_models = {
+        field_name: normalize_model_name(raw.get(field_name))
+        for field_name in ILLUSTRATION_STAGE_MODEL_FIELDS
+    }
     settings = IllustrationSettings(
         enabled=enabled,
         max_per_chapter=max_per_chapter,
         style=style,
         model_reference=model_reference,
         model_prompts=model_prompts,
+        policy=DEFAULT_ILLUSTRATION_POLICY,
+        **stage_models,
     )
     return ParsedSettingsInput(
         expected_revision=expected_revision,

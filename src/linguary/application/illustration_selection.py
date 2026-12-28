@@ -808,7 +808,7 @@ def _build_candidate_scope_spec(
         {
             "stage": IllustrationScopeStage.CANDIDATES.value,
             "request_input": request_input,
-            "model_prompts": revision.settings.model_prompts,
+            "model_prompts": revision.settings.model_for_stage(IllustrationScopeStage.CANDIDATES),
             "route_id": route_id,
             "style": revision.settings.style,
             "policy": policy.to_payload(),
@@ -911,7 +911,7 @@ def _build_selection_scope_spec(
         {
             "stage": IllustrationScopeStage.SELECTION.value,
             "request_input": request_input,
-            "model_prompts": revision.settings.model_prompts,
+            "model_prompts": revision.settings.model_for_stage(IllustrationScopeStage.SELECTION),
             "route_id": route_id,
             "style": revision.settings.style,
             "max_per_chapter": revision.settings.max_per_chapter,
@@ -1086,7 +1086,11 @@ class IllustrationSelection:
         registry_sha256 = (
             generation.registry_sha256 if policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY else None
         )
-        sizer = self._runtime.sizer_for(revision, LLMCallStage.ILLUSTRATION_CHAPTER)
+        sizer = self._runtime.sizer_for(
+            revision,
+            LLMCallStage.ILLUSTRATION_CHAPTER,
+            scope_stage=IllustrationScopeStage.CANDIDATES,
+        )
         route_id = self._runtime.route_id()
         preloaded_entities = _load_entity_payloads(tx, generation.id)
         known_characters, known_locations, known_entity_aliases = (
@@ -1500,12 +1504,14 @@ class IllustrationSelection:
                         and policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY):
                     entities = _load_entity_payloads(tx, generation_id)
                 gen_number = gen.generation_number
-                assigned_model = revision.settings.model_prompts
+                assigned_model = revision.settings.model_for_stage(scope.stage)
 
             first_call = False
             activation_calls_used += 1
 
-            sizer = self._runtime.sizer_for(revision, LLMCallStage.ILLUSTRATION_CHAPTER)
+            sizer = self._runtime.sizer_for(
+                revision, LLMCallStage.ILLUSTRATION_CHAPTER, scope_stage=scope.stage
+            )
             request = IllustrationContext.build(
                 scope,
                 snapshot,
@@ -1540,7 +1546,9 @@ class IllustrationSelection:
                 break
 
             try:
-                client = self._runtime.client_for(revision, LLMCallStage.ILLUSTRATION_CHAPTER)
+                client = self._runtime.client_for(
+                    revision, LLMCallStage.ILLUSTRATION_CHAPTER, scope_stage=scope.stage
+                )
             except IllustrationError as route_err:
                 with self._uow.transaction() as tx:
                     tx.illustrations.release_reserved_call(attempt.id, reason_code=route_err.reason_code)
@@ -2682,7 +2690,11 @@ class IllustrationSelection:
             len(entry.block_digests),
             len(entry.scenes),
         )
-        sizer = self._runtime.sizer_for(revision, LLMCallStage.ILLUSTRATION_CHAPTER)
+        sizer = self._runtime.sizer_for(
+            revision,
+            LLMCallStage.ILLUSTRATION_CHAPTER,
+            scope_stage=IllustrationScopeStage.SELECTION,
+        )
         route_id = self._runtime.route_id()
         sel_priority_keys = frozenset(
             k
