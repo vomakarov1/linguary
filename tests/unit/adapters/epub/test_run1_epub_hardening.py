@@ -12,19 +12,16 @@ from linguary.adapters.epub.book_pages import (
     append_who,
     ipa_key_document,
     legend_document,
-    pronunciation_sources_document,
     who_is_who_document,
 )
 from linguary.adapters.epub.layout_render import render_unit, render_verse_stanza
 from linguary.adapters.epub.pronunciation_notices import (
-    format_epub_pronunciation_notices,
     load_pronunciation_source_notices,
 )
 from linguary.adapters.epub.writer import (
     _STYLESHEET,
     EpubExportWriter,
     _SectionState,
-    _ipa_key_link,
     _normalize_previously_apostrophes,
     verify_exported_epub,
 )
@@ -95,16 +92,13 @@ def _block(
     )
 
 
-def test_format_epub_pronunciation_notices_handles_real_wrapped_notice_md() -> None:
+def test_load_pronunciation_source_notices_keeps_verified_non_gpl_text() -> None:
     raw = load_pronunciation_source_notices()
-    formatted = format_epub_pronunciation_notices(raw)
-    assert "LICENSES.txt" not in formatted
-    assert "GPL" not in formatted
-    assert "поставляются в том же каталоге" not in formatted
-    assert "не исправлены и не дополнены" not in formatted
-    assert "IPA_REFERENCE" in formatted
-    assert "Для проверки" in formatted
-    assert format_epub_pronunciation_notices(formatted) == formatted
+    assert "GPL" not in raw
+    assert "CC-BY-SA-4.0" in raw
+    assert "MIT" in raw
+    assert "IPA_REFERENCE" in raw
+    assert "Для проверки" in raw
 
 
 def test_previously_apostrophes_handles_phrases_without_breaking_dialect_or_single_word() -> None:
@@ -165,19 +159,18 @@ def test_previously_apostrophes_handles_phrases_without_breaking_dialect_or_sing
     )
 
 
-def test_ipa_key_link_nested_chapter_and_none_and_clean_legend() -> None:
-    assert (
-        _ipa_key_link("Text/ch1.xhtml", "linguary/ipa-key.xhtml")
-        == "../linguary/ipa-key.xhtml#ipa-key"
-    )
-    assert _ipa_key_link("ch1.xhtml", None) is None
-
+def test_clean_legend_renders_key_phrase_as_plain_text_without_links() -> None:
     doc = legend_document(
-        ("Строка легенды.",),
+        (
+            "Строка легенды.",
+            "Ключ к знакам — на следующей странице.",
+        ),
         language="ru",
         stylesheet="linguary.css",
     )
     text = "".join(doc.itertext())
+    assert "Ключ к знакам — на следующей странице." in text
+    assert _elements(doc, "a") == []
     assert "↩" not in text
     assert "(ключ)" not in text
     _assert_all_lang_have_xml_lang(doc)
@@ -225,16 +218,6 @@ def test_all_book_pages_carry_matching_xml_lang_on_every_lang_attribute() -> Non
         stylesheet="../linguary.css",
     )
     _assert_all_lang_have_xml_lang(who_doc)
-
-    sources_doc = pronunciation_sources_document(
-        load_pronunciation_source_notices(),
-        title="Источники транскрипций и лицензии",
-        language="ru",
-        stylesheet="../linguary.css",
-        provenance_href="pronunciation-sources.json",
-        ipa_key_href="ipa-key.xhtml#ipa-key",
-    )
-    _assert_all_lang_have_xml_lang(sources_doc)
 
     chapter_front = etree.Element(f"{{{_XHTML}}}section")
     append_who(

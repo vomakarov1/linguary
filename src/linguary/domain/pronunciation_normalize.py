@@ -362,9 +362,31 @@ def _normalize_token(token: str, *, variant: str, form: str | None) -> str:
         elif folded.endswith("s"):
             text = _S_VOICELESS_RE.sub(r"\1s", text)
     text = _shift_stress_to_onset(text, form=form)
+    if "ˌ" in text and "ˈ" not in text:
+        text = _promote_secondary_stress(text)
     if "ˌ" not in text and _count_syllable_nuclei(text) <= 1:
         text = text.replace("ˈ", "")
     return text
+
+
+def _promote_secondary_stress(token: str) -> str:
+    """Promote secondary stress `ˌ` to primary `ˈ` when primary stress is absent.
+
+    Prefers the first `ˌ` whose promotion does not introduce a stressed schwa,
+    falling back to the first `ˌ` only when every `ˌ` precedes `ə`.
+    """
+    first_index = -1
+    for index, char in enumerate(token):
+        if char != "ˌ":
+            continue
+        if first_index < 0:
+            first_index = index
+        candidate = f"{token[:index]}ˈ{token[index + 1:]}"
+        if _STRESSED_SCHWA_RE.search(candidate) is None:
+            return candidate
+    if first_index < 0:
+        return token
+    return f"{token[:first_index]}ˈ{token[first_index + 1:]}"
 
 
 def _fix_ed_voicing(token: str, folded_form: str) -> str:
@@ -466,6 +488,8 @@ def ipa_sanity_issues(display_ipa: str, *, variant: str) -> tuple[str, ...]:
         _UK_NONFINAL_TENSE_I_RE.search(tok) is not None for tok in tokens
     ):
         issues.append("uk_nonfinal_tense_i")
+    if any("ˌ" in tok and "ˈ" not in tok for tok in tokens):
+        issues.append("secondary_without_primary_stress")
     return tuple(issues)
 
 

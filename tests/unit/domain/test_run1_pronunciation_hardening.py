@@ -34,6 +34,7 @@ async def test_uk_display_errata_and_sanity_issues_phototactics() -> None:
         ("photographs", "/ˈfəʊtəˌɡrɑːfs/"),
         ("heavily", "/ˈhɛvɪli/"),
         ("anxious", "/ˈæŋkʃəs/"),
+        ("moustache", "/məˈstɑːʃ/"),
     )
     for form, expected in uk_cases:
         found = await source.lookup(form, "uk")
@@ -41,6 +42,24 @@ async def test_uk_display_errata_and_sanity_issues_phototactics() -> None:
         normalized = normalize_display_ipa(found.entries[0].ipa, variant="uk", form=form)
         assert normalized == expected, form
         assert ipa_sanity_issues(normalized, variant="uk") == ()
+
+    for form, expected_forms in (
+        ("supplemented", ("/ˌsəpləˈmɛntɪd/",)),
+        ("unpaved", ("/ˌəˈpeɪvd/",)),
+        ("des", ("/dɛs/", "/dɪ/")),
+    ):
+        found = await source.lookup(form, "us")
+        assert found.status == "found", form
+        normalized_forms = tuple(
+            normalize_display_ipa(entry.ipa, variant="us", form=form)
+            for entry in found.entries
+        )
+        assert normalized_forms == expected_forms, form
+        for normalized in normalized_forms:
+            assert "secondary_without_primary_stress" not in ipa_sanity_issues(
+                normalized, variant="us"
+            )
+            assert "stressed_schwa" not in ipa_sanity_issues(normalized, variant="us")
 
     # US normalization remains intact.
     assert normalize_display_ipa("/ˈfoʊtəˌɡɹæf/", variant="us", form="photograph") == "/ˈfoʊtəˌɡræf/"
@@ -160,15 +179,20 @@ def test_homograph_stoplist_and_ipa_key_i_descriptions() -> None:
         assert word in _LEXICON_HOMOGRAPH_STOPLIST, word
 
     by_sym = {s.symbol: s for s in IPA_REFERENCE}
+    assert "UK" in by_sym["i"].description
     assert "US" in by_sym["i"].description
-    assert "перед гласным" in by_sym["i"].description
+    assert "перед гласным" not in by_sym["i"].description
+    assert "в конце слова" in by_sym["i"].description
     uk_ex, uk_desc = ipa_symbol_display(by_sym["i"], ipa_variants=frozenset({"uk"}))
     assert uk_ex == "happy /ˈhæpi/"
-    assert "перед гласным" in uk_desc
+    assert "перед гласным" not in uk_desc
+    assert "в конце слова" in uk_desc
     assert "US" not in uk_desc
     us_ex, us_desc = ipa_symbol_display(by_sym["i"], ipa_variants=frozenset({"us"}))
     assert us_ex == "happy /ˈhæpi/"
-    assert "перед гласным" in us_desc
+    assert "перед гласным" not in us_desc
+    assert "в конце слова" in us_desc
+    assert "долгое" in us_desc
     assert "UK" not in us_desc
 
 

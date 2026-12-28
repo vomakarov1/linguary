@@ -40,11 +40,6 @@ from lxml import etree  # ty: ignore[missing-module-member]
 
 from linguary.adapters.epub.inline import clean_dc_text, local_name
 from linguary.adapters.epub.resources import package_path
-from linguary.adapters.epub.pronunciation_notices import (
-    PronunciationNoticeBundle,
-    pronunciation_notice_bundle,
-    sources_ipa_key_href,
-)
 from linguary.application.analysis_merge import sanitize_before_you_read_explanation
 from linguary.application.layout.book import BookLayout
 from linguary.application.layout.legend import legend_lines
@@ -458,10 +453,6 @@ p {
   font-size: 0.92em;
 }
 
-.linguary-pronunciation-sources {
-  font-size: 0.9em;
-}
-
 .lg-newpage {
   page-break-before: always;
   break-before: page;
@@ -481,10 +472,6 @@ class EpubExportWriter(EpubWriter):
         """
         warnings = _ExportWarnings()
         exported_sections = _exported_sections(request)
-        try:
-            notices = pronunciation_notice_bundle(request, sections=exported_sections)
-        except (OSError, ValueError):
-            raise EpubExportFatalError('уведомления об источнике транскрипций недоступны') from None
         potential_resources = {
             _contained_name(resource.source_path)
             for resource in request.document.resources
@@ -497,22 +484,9 @@ class EpubExportWriter(EpubWriter):
         }
         used.update((_NAVIGATION_FILE, _STYLESHEET_FILE, _PACKAGE_FILE))
         pages = _book_page_hrefs(request.layout, used)
-        notices_href = None
-        provenance_href = None
-        if notices is not None:
-            notices_href = _unique_resource_name('linguary/pronunciation-sources.xhtml', used)
-            provenance_href = _unique_resource_name('linguary/pronunciation-sources.json', used)
         with _OpaqueSource(request.source_epub_path) as opaque:
             chapters = _render_chapters(request, opaque=opaque, warnings=warnings)
-        chapters = _insert_book_pages(chapters, request, pages, notices_href=notices_href)
-        if notices is not None and notices_href is not None and provenance_href is not None:
-            chapters += (_pronunciation_notices_chapter(
-                notices,
-                href=notices_href,
-                provenance_href=provenance_href,
-                language=request.document.target_language,
-                ipa_key_href=_ipa_key_link(notices_href, pages.ipa),
-            ),)
+        chapters = _insert_book_pages(chapters, request, pages)
         nav_root = _navigation(chapters, document=request.document)
         referenced_paths = (
             _collect_referenced_resource_paths(chapters, nav_root=nav_root, request=request)
@@ -525,10 +499,6 @@ class EpubExportWriter(EpubWriter):
             for href, media_type in _resource_media_types(request).items()
             if href in payloads
         }
-        metadata_records: dict[str, str] = {}
-        if notices is not None and provenance_href is not None:
-            payloads[provenance_href] = notices.provenance_json()
-            metadata_records[provenance_href] = "application/json"
         known_files = (
             set(payloads)
             | {chapter.href for chapter in chapters}
@@ -548,7 +518,6 @@ class EpubExportWriter(EpubWriter):
             media_types=media_types,
             nav_root=nav_root,
             source_dc=source_dc,
-            metadata_records=metadata_records,
         )
         target = Path(request.target_path)
         draft = target.with_name(f"{target.name}.part")
@@ -580,35 +549,6 @@ class _Chapter:
     language: str | None = None
 
 
-def _pronunciation_notices_chapter(
-    notices: PronunciationNoticeBundle,
-    *,
-    href: str,
-    provenance_href: str,
-    language: str,
-    ipa_key_href: str | None = None,
-) -> _Chapter:
-    from linguary.adapters.epub.book_pages import pronunciation_sources_document
-
-    title = "Источники транскрипций и лицензии"
-    root = pronunciation_sources_document(
-        notices.text,
-        title=title,
-        language=language,
-        stylesheet=_relative_href(href, _STYLESHEET_FILE),
-        provenance_href=_relative_href(href, provenance_href),
-        ipa_key_href=ipa_key_href,
-    )
-    return _Chapter(
-        "linguary-pronunciation-sources",
-        href,
-        title,
-        root,
-        linear=False,
-        language=language,
-    )
-
-
 @dataclass(frozen=True, slots=True)
 class _BookPageHrefs:
     """Generated apparatus paths. None means that tuple was empty."""
@@ -627,13 +567,6 @@ def _book_page_hrefs(layout: BookLayout | None, used: set[str]) -> _BookPageHref
         ipa=_unique_resource_name("linguary/ipa-key.xhtml", used) if layout.ipa_key else None,
         who=_unique_resource_name("linguary/who-is-who.xhtml", used) if layout.who_is_who else None,
     )
-
-
-def _ipa_key_link(base: str | None, ipa_href: str | None) -> str | None:
-    """Relative link to the IPA key, or none when that page was not reserved."""
-    if base is None or ipa_href is None:
-        return None
-    return sources_ipa_key_href(f"{_relative_href(base, ipa_href)}#ipa-key")
 
 
 _CHAPTER_SECTION_CLASSES: Mapping[str, str] = {
@@ -679,13 +612,8 @@ def _insert_book_pages(
     chapters: Sequence[_Chapter],
     request: EpubWriteRequest,
     pages: _BookPageHrefs,
-    *,
-    notices_href: str | None = None,
 ) -> tuple[_Chapter, ...]:
-    """Front matter, then legend and IPA key, then the book, then who-is-who.
-
-    The sources page is appended by the caller and stays last.
-    """
+    """Front matter, then legend and IPA key, then the book, then who-is-who."""
     layout = request.layout
     if layout is None or (pages.legend is None and pages.ipa is None and pages.who is None):
         return tuple(chapters)
@@ -713,7 +641,6 @@ def _insert_book_pages(
                     effective_legend,
                     language=target,
                     stylesheet=_relative_href(pages.legend, _STYLESHEET_FILE),
-                    ipa_key_href=_ipa_key_link(pages.legend, pages.ipa),
                     source_language=source,
                     include_example=bool(
                         (layout.features.has_translation or layout.features.has_notes)
@@ -728,11 +655,6 @@ def _insert_book_pages(
             )
         )
     if pages.ipa is not None:
-        sources_link = (
-            sources_ipa_key_href(f"{_relative_href(pages.ipa, notices_href)}#pronunciation-sources")
-            if notices_href is not None
-            else None
-        )
         front.append(
             _Chapter(
                 "linguary-ipa-key",
@@ -743,8 +665,6 @@ def _insert_book_pages(
                     language=target,
                     example_language=source,
                     stylesheet=_relative_href(pages.ipa, _STYLESHEET_FILE),
-                    sources_href=sources_link,
-                    has_standalone_ipa=layout.features.has_standalone_ipa,
                     ipa_variants=layout.features.ipa_variants,
                 ),
                 language=target,

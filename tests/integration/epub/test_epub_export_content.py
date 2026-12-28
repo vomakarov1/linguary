@@ -1140,43 +1140,22 @@ async def ipa_dict_export(tmp_path, *, chapter_path='chapter.xhtml'):
     return run_export(source_path, tmp_path=tmp_path / 'result', block_results=results), document, results
 
 
-async def test_ipa_dict_epub_contains_used_source_licenses_and_provenance(tmp_path, monkeypatch):
-    import json
+async def test_ipa_dict_epub_omits_pronunciation_sources_page_and_provenance(tmp_path, monkeypatch):
     import socket
-    from linguary.adapters.pronunciation.source import (
-        SOURCE_VERSION,
-        UK_SOURCE_VERSION,
-        US_SOURCE_VERSION,
-    )
+    from export_pipeline import package_of
 
     monkeypatch.setattr(socket, 'create_connection', lambda *args, **kwargs: pytest.fail('Network is forbidden'))
-    run, _, results = await ipa_dict_export(tmp_path)
-    pages = pronunciation_nodes(run.path, 'section', 'linguary-pronunciation-sources')
-    assert len(pages) == 1
-    assert not any(
-        (link.get('href') or '').endswith('.json')
-        for link in elements(pages[0][1], 'a')
-    )
-    text = ''.join(pages[0][1].itertext())
-    assert all(value in text for value in (SOURCE_VERSION, 'CC-BY-SA-4.0', 'MIT License'))
-    assert 'GNU GENERAL PUBLIC LICENSE' not in text
-    assert 'GPL-3.0' not in text
+    run, _, _ = await ipa_dict_export(tmp_path)
+    assert not pronunciation_nodes(run.path, 'section', 'linguary-pronunciation-sources')
     with zipfile.ZipFile(run.path) as archive:
-        attachment, = [name for name in archive.namelist() if name.endswith('pronunciation-sources.json')]
-        raw_bytes = archive.read(attachment)
-        provenance = json.loads(raw_bytes)
-    assert provenance['schema_version'] == 2
-    assert b'\n' not in raw_bytes  # compact separators=(",", ":")
-    expected = {item.evidence.entry_id for result in results.values() for item in result.pronunciation_assistances}
-    assert {record['entry_id'] for record in provenance['entries']} == expected
-    assert {record['form'] for record in provenance['entries']} == {'colonel', 'queue'}
-    assert {record['display_ipa'] for record in provenance['entries']} == {'/ˈkɜːnəl/', '/kju/'}
-    assert {record['ipa'] for record in provenance['entries']} == {'ˈkɜːnəl', 'ˈkju'}
-    sources = provenance['sources']
-    assert {source['license_id'] for source in sources} == {'MIT', 'CC-BY-SA-4.0'}
-    assert {source['source_version'] for source in sources} == {UK_SOURCE_VERSION, US_SOURCE_VERSION}
-    assert all(source['source_uri'].startswith('https://') for source in sources)
-    assert all(0 <= record['source_idx'] < len(sources) for record in provenance['entries'])
+        assert not any('pronunciation-sources' in name for name in archive.namelist())
+    opf = package_of(run.path)
+    record_links = [
+        el
+        for el in opf.iter()
+        if el.tag.rpartition('}')[2] == 'link' and el.get('rel') == 'record'
+    ]
+    assert record_links == []
 
 
 async def test_ipa_dict_epub_original_and_backlinks_unchanged(tmp_path):
@@ -1202,15 +1181,3 @@ def test_legacy_semantic_epub_needs_no_new_license_fields(tmp_path):
     assert not pronunciation_nodes(run.path, 'section', 'linguary-pronunciation-sources')
     with zipfile.ZipFile(run.path) as archive:
         assert not any(name.endswith('pronunciation-sources.json') for name in archive.namelist())
-
-
-async def test_ipa_dict_epub_corrupt_notices_keep_previous_export(tmp_path, monkeypatch):
-    from linguary.adapters.epub import EpubExportWriter, pronunciation_notices
-    from linguary.application.ports.epub import EpubExportFatalError, EpubWriteRequest
-
-    run, document, results = await ipa_dict_export(tmp_path)
-    original = run.path.read_bytes()
-    monkeypatch.setitem(pronunciation_notices._NOTICE_HASHES, 'LICENSES.txt', '0' * 64)
-    with pytest.raises(EpubExportFatalError, match='уведомления'):
-        EpubExportWriter().write(EpubWriteRequest(document=document, target_path=str(run.path), block_results=results))
-    assert run.path.read_bytes() == original

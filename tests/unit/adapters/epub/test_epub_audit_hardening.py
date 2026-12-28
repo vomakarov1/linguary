@@ -345,8 +345,8 @@ def test_layout_render_lg_quote_noteref_and_safe_backlinks_no_dangling_refs() ->
                 assert href[1:] in all_ids
 
 
-def test_bilingual_legend_example_shows_standalone_ipa_and_real_speaker_format() -> None:
-    """Bilingual legend example renders standalone IPA row and `<li class='lg-note-plain'><p>Говорит Анна</p></li>`."""
+def test_bilingual_legend_example_shows_standalone_ipa_and_separate_speaker_unit() -> None:
+    """Bilingual legend example renders standalone IPA row and moves `Говорит Анна` into a separate untranslated dialogue unit."""
     doc = legend_document(
         ("Оригинал и перевод.",),
         language="ru",
@@ -359,8 +359,15 @@ def test_bilingual_legend_example_shows_standalone_ipa_and_real_speaker_format()
         has_speakers=True,
     )
 
-    tr_nodes = [el for el in doc.iter() if _local(el) == "p" and "lg-tr" in _classes(el)]
+    units = [
+        el for el in doc.iter() if _local(el) == "div" and "lg-unit" in _classes(el)
+    ]
+    assert len(units) == 2
+    narrative_unit, speaker_unit = units
+
+    tr_nodes = [el for el in narrative_unit.iter() if _local(el) == "p" and "lg-tr" in _classes(el)]
     assert len(tr_nodes) == 1
+    assert "Говорит Анна" not in "".join(narrative_unit.itertext())
 
     ipa_ref = [
         el for el in doc.iter() if _local(el) == "span" and "lg-example-ref-ipa" in _classes(el)
@@ -368,14 +375,22 @@ def test_bilingual_legend_example_shows_standalone_ipa_and_real_speaker_format()
     assert ipa_ref == []
 
     ipa_group = [
-        el for el in doc.iter() if _local(el) == "li" and "lg-ipa-group" in _classes(el)
+        el for el in narrative_unit.iter() if _local(el) == "li" and "lg-ipa-group" in _classes(el)
     ]
     assert len(ipa_group) == 1
     assert "".join(ipa_group[0].itertext()) == "mysterious /mɪˈstɪərɪəs/"
 
+    # Separate untranslated dialogue unit for speaker attribution.
+    assert speaker_unit.get("class") == "lg-unit lg-end"
+    assert [el for el in speaker_unit.iter() if _local(el) == "p" and "lg-tr" in _classes(el)] == []
+    speaker_srcs = [el for el in speaker_unit.iter() if _local(el) == "p" and "lg-src" in _classes(el)]
+    assert len(speaker_srcs) == 1
+    assert speaker_srcs[0].text == "‘Are you ready?’"
+    assert speaker_srcs[0].get("lang") == "en"
+    assert speaker_srcs[0].get(_XML_LANG) == "en"
     plain_lis = [
         el
-        for el in doc.iter()
+        for el in speaker_unit.iter()
         if _local(el) == "li"
         and "lg-note-plain" in _classes(el)
         and "lg-ipa-group" not in _classes(el)
@@ -388,7 +403,7 @@ def test_bilingual_legend_example_shows_standalone_ipa_and_real_speaker_format()
     assert speaker_ps[0].text == "Говорит Анна"
     assert ":" not in "".join(speaker_li.itertext())
 
-    # Without optional flags, neither standalone IPA nor speaker line is included.
+    # Without optional flags, neither standalone IPA nor speaker mini-unit is included.
     minimal = legend_document(
         ("Оригинал и перевод.",),
         language="ru",
@@ -400,6 +415,7 @@ def test_bilingual_legend_example_shows_standalone_ipa_and_real_speaker_format()
         has_standalone_ipa=False,
         has_speakers=False,
     )
+    assert len([el for el in minimal.iter() if _local(el) == "div" and "lg-unit" in _classes(el)]) == 1
     assert [el for el in minimal.iter() if "lg-example-ref-ipa" in _classes(el)] == []
     assert [el for el in minimal.iter() if "lg-ipa-group" in _classes(el)] == []
     assert "Говорит Анна" not in "".join(minimal.itertext())
@@ -416,7 +432,7 @@ def test_writer_frontmatter_landmark_blockquote_css_reset_and_epubcheck_usage_ze
     assert "a.lg-backref" not in compact_css
     assert ".lg-ipa-key-link" not in compact_css
     assert "a.lg-ref-ipa" not in compact_css
-    assert ".linguary-pronunciation-sources { font-size: 0.9em; }" in compact_css
+    assert ".linguary-pronunciation-sources" not in compact_css
 
     doc_id = "11111111-2222-4333-8444-555555555555"
     cover = DocumentSection(

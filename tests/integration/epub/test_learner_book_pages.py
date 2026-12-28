@@ -66,36 +66,29 @@ def test_legend_and_ipa_key_in_spine_and_nav(tmp_path: Path) -> None:
     legend_root = _document(path, "legend.xhtml")
     paragraphs = ["".join(node.itertext()) for node in elements(legend_root, "p")]
     assert paragraphs == list(_LEGEND)
-    link = _one_link(legend_root, "Ключ к знакам")
-    assert link.get("href", "").endswith("ipa-key.xhtml#ipa-key")
-    assert _one_link(_document(path, "pronunciation-sources.xhtml"), "Ключ к знакам").get(
-        "href", ""
-    ).endswith("ipa-key.xhtml#ipa-key")
-    # Bidirectional link: ipa-key.xhtml -> pronunciation-sources.xhtml + linear="no" on sources spine itemref.
+    assert elements(legend_root, "a") == ()
+    assert not any(href.endswith("pronunciation-sources.xhtml") for href in hrefs)
+
     ipa_root = _document(path, "ipa-key.xhtml")
     ipa_text = "".join(ipa_root.itertext())
-    assert "Слова только с произношением (без перевода)" in ipa_text
+    assert "Слова только с произношением" not in ipa_text
+    assert "Источники транскрипций и лицензии" not in ipa_text
     assert "Произношение:" not in ipa_text
     assert "a, b, c" not in ipa_text
-    assert _one_link(ipa_root, "Источники транскрипций и лицензии").get(
-        "href", ""
-    ).endswith("pronunciation-sources.xhtml#pronunciation-sources")
+    assert elements(ipa_root, "a") == ()
+
     from export_pipeline import package_of
+    import zipfile
 
     opf = package_of(path)
-    manifest_by_id = {
-        el.get("id"): el.get("href")
-        for el in opf.iter()
-        if el.tag.rpartition("}")[2] == "item"
-    }
-    sources_itemrefs = [
+    record_links = [
         el
         for el in opf.iter()
-        if el.tag.rpartition("}")[2] == "itemref"
-        and (manifest_by_id.get(el.get("idref")) or "").endswith("pronunciation-sources.xhtml")
+        if el.tag.rpartition("}")[2] == "link" and el.get("rel") == "record"
     ]
-    assert len(sources_itemrefs) == 1
-    assert sources_itemrefs[0].get("linear") == "no"
+    assert record_links == []
+    with zipfile.ZipFile(path) as archive:
+        assert not any("pronunciation-sources" in name for name in archive.namelist())
 
     empty = _export(tmp_path, "no-legend", legend=())
     empty_hrefs = spine_hrefs(empty)
@@ -142,8 +135,7 @@ def test_ipa_key_omitted_when_no_ipa(tmp_path: Path) -> None:
     legend = "".join(_document(path, "legend.xhtml").itertext())
     assert "Ключ к знакам — на следующей странице." in legend
     assert _links_to_ipa(path) == []
-    sources = _document(path, "pronunciation-sources.xhtml")
-    assert "Ключ к знакам" not in "".join(sources.itertext())
+    assert not any("pronunciation-sources" in href for href in hrefs)
 
 
 def test_chapter_front_order(tmp_path: Path) -> None:
@@ -225,13 +217,14 @@ def test_chapter_front_order(tmp_path: Path) -> None:
 
 
 def test_book_who_is_who_at_end(tmp_path: Path) -> None:
-    """The book list follows the last chapter and stays ahead of the sources page."""
+    """The book list follows the last chapter as the final spine document."""
     path = _export(tmp_path, "who")
     hrefs = spine_hrefs(path)
     who = _index(hrefs, "who-is-who.xhtml")
-    assert _index(hrefs, "chapter3.xhtml") < who < _index(hrefs, "pronunciation-sources.xhtml")
-    assert who == len(hrefs) - 2
-    assert hrefs[-1].endswith("pronunciation-sources.xhtml")
+    assert _index(hrefs, "chapter3.xhtml") < who
+    assert who == len(hrefs) - 1
+    assert hrefs[-1].endswith("who-is-who.xhtml")
+    assert not any("pronunciation-sources" in href for href in hrefs)
     assert _toc(path) == list(hrefs)
     page = _document(path, "who-is-who.xhtml")
     text = "".join(page.itertext())
@@ -250,9 +243,9 @@ def test_book_who_is_who_at_end(tmp_path: Path) -> None:
     empty = _export(tmp_path, "no-who", who=())
     empty_hrefs = spine_hrefs(empty)
     assert not any("who-is-who" in href for href in empty_hrefs)
+    assert not any("pronunciation-sources" in href for href in empty_hrefs)
     assert "Кто есть кто" not in _toc_titles(empty)
-    assert empty_hrefs[-1].endswith("pronunciation-sources.xhtml")
-    assert _index(empty_hrefs, "chapter3.xhtml") == len(empty_hrefs) - 2
+    assert _index(empty_hrefs, "chapter3.xhtml") == len(empty_hrefs) - 1
 
 
 def test_export_passes_builtin_checks(tmp_path: Path) -> None:
@@ -305,20 +298,23 @@ def test_wp5_legend_includes_neutral_english_example_when_translation_or_notes_p
     assert verify_exported_epub(no_ipa_path, expected_spine=spine_hrefs(no_ipa_path)) == ()
 
 
-def test_ipa_key_omits_standalone_note_when_no_standalone_ipa(tmp_path: Path) -> None:
-    """A book with `has_ipa=True, has_standalone_ipa=False` omits `_IPA_STANDALONE_NOTE` from `ipa-key.xhtml`."""
-    path = _export(
-        tmp_path,
-        "ipa-no-standalone",
-        has_ipa=True,
-        has_standalone_ipa=False,
-    )
-    ipa_root = _document(path, "ipa-key.xhtml")
-    ipa_text = "".join(ipa_root.itertext())
-    assert "Здесь только знаки, которые встречаются в этой книге." in ipa_text
-    assert "Слова только с произношением" not in ipa_text
-    assert "Произношение:" not in ipa_text
-    assert verify_exported_epub(path, expected_spine=spine_hrefs(path)) == ()
+def test_ipa_key_omits_standalone_note_even_with_standalone_ipa(tmp_path: Path) -> None:
+    """`ipa-key.xhtml` omits the duplicated standalone IPA sentence and sources link regardless of `has_standalone_ipa`."""
+    for name, has_standalone in (("ipa-with-standalone", True), ("ipa-no-standalone", False)):
+        path = _export(
+            tmp_path,
+            name,
+            has_ipa=True,
+            has_standalone_ipa=has_standalone,
+        )
+        ipa_root = _document(path, "ipa-key.xhtml")
+        ipa_text = "".join(ipa_root.itertext())
+        assert "Здесь только знаки, которые встречаются в этой книге." in ipa_text
+        assert "Слова только с произношением" not in ipa_text
+        assert "Источники транскрипций и лицензии" not in ipa_text
+        assert "Произношение:" not in ipa_text
+        assert elements(ipa_root, "a") == ()
+        assert verify_exported_epub(path, expected_spine=spine_hrefs(path)) == ()
 
 
 def test_english_help_legend_and_uk_grouped_ipa_key_export_end_to_end(tmp_path: Path) -> None:
@@ -742,12 +738,6 @@ def _toc(path: Path) -> list[str]:
 
 def _toc_titles(path: Path) -> str:
     return "".join("".join(node.itertext()) for node in elements(_toc_nav(path), "a"))
-
-
-def _one_link(root, text: str):
-    found = [node for node in elements(root, "a") if node.text == text]
-    assert len(found) == 1
-    return found[0]
 
 
 def _links_to_ipa(path: Path) -> list[str]:

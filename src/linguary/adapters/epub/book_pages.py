@@ -1,4 +1,4 @@
-"""XHTML for the legend, the IPA key, who-is-who, and pronunciation sources.
+"""XHTML for the legend, the IPA key, and who-is-who.
 
 The writer places these documents. The lines, signs, and entries are already
 on the layout. An empty tuple is not a document.
@@ -7,15 +7,9 @@ on the layout. An empty tuple is not a document.
 from __future__ import annotations
 
 from collections.abc import Sequence
-import re
 
 from lxml import etree  # ty: ignore[missing-module-member]
 
-from linguary.adapters.epub.pronunciation_notices import (
-    IPA_KEY_LINK_LABEL,
-    format_epub_pronunciation_notices,
-    sources_ipa_key_href,
-)
 from linguary.adapters.epub.writer import _XHTML_NAMESPACE, _sub, _xhtml_document
 from linguary.application.layout.ipa_reference import (
     IPA_GROUP_LABELS,
@@ -46,28 +40,7 @@ _IPA_UK_NON_RHOTIC_NOTE = (
     "В британском произношении буква r на конце слова и перед согласными обычно не произносится "
     "(car /kɑː/, bird /bɜːd/)."
 )
-_IPA_STANDALONE_NOTE = (
-    "Слова только с произношением (без перевода) идут отдельной строкой под абзацем."
-)
 _IPA_FALLBACK_GROUP_LABEL = "Прочие знаки"
-_PRONUNCIATION_SOURCES_LINK_LABEL = "Источники транскрипций и лицензии"
-_PRONUNCIATION_SOURCES_INTRO = (
-    "Сведения об источнике добавленных транскрипций и условия использования словарных данных."
-)
-_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
-_COMMENT_PREFIX_RE = re.compile(r"^\s*# ?")
-_BARE_URL_RE = re.compile(r"https?://[^\s<>()]+")
-_INLINE_MARKDOWN_RE = re.compile(
-    r"`(?P<code>[^`\n]+)`"
-    r"|\[(?P<label>[^\]]+)\]\((?P<link_url>https?://[^\s)]+)\)"
-    r"|(?P<url>https?://[^\s<>()]+)"
-)
-_LICENSE_START_PREFIXES = (
-    "the mit license",
-    "gnu general public license",
-    "copyright (c)",
-    "# copyright",
-)
 _REVIEW_INTRO = (
     "Эти слова уже объяснялись и снова встретятся в главе. "
     "В тексте главы примечания к ним не повторяются."
@@ -98,7 +71,6 @@ def legend_document(
     *,
     language: str,
     stylesheet: str,
-    ipa_key_href: str | None = None,
     source_language: str | None = None,
     include_example: bool = False,
     english_help: bool = False,
@@ -106,7 +78,7 @@ def legend_document(
     has_standalone_ipa: bool = False,
     has_speakers: bool = False,
 ) -> etree._Element:
-    """One paragraph per legend sentence. The key phrase is a link only when given."""
+    """One paragraph per legend sentence."""
     root = _xhtml_document(title=LEGEND_TITLE, language=language, stylesheet=stylesheet)
     body = root.find(f"{{{_XHTML_NAMESPACE}}}body")
     section = _sub(
@@ -116,7 +88,7 @@ def legend_document(
     )
     _sub(section, "h1").text = LEGEND_TITLE
     for line in lines:
-        _append_legend_line(section, line, ipa_key_href)
+        _sub(section, "p").text = line
     if include_example and source_language == "en":
         if english_help and not has_translation:
             _append_english_help_legend_example(
@@ -202,8 +174,11 @@ def _append_english_help_legend_example(
         _sub(ipa_item, "span", {"class": "lg-ipa"}).text = "/mɪˈstɪərɪəs/"
 
     if has_speakers:
-        speaker_item = _sub(notes, "li", {"class": "lg-note-plain"})
-        _sub(speaker_item, "p").text = "Говорит Анна"
+        _append_speaker_legend_example(
+            section,
+            language=language,
+            source_language=source_language,
+        )
 
 
 def _append_english_legend_example(
@@ -276,8 +251,33 @@ def _append_english_legend_example(
         _sub(ipa_item, "span", {"class": "lg-ipa"}).text = "/mɪˈstɪərɪəs/"
 
     if has_speakers:
-        speaker_item = _sub(notes, "li", {"class": "lg-note-plain"})
-        _sub(speaker_item, "p").text = "Говорит Анна"
+        _append_speaker_legend_example(
+            section,
+            language=language,
+            source_language=source_language,
+        )
+
+
+def _append_speaker_legend_example(
+    section: etree._Element,
+    *,
+    language: str,
+    source_language: str,
+) -> None:
+    """Append a compact untranslated dialogue mini-unit illustrating speaker attribution."""
+    speaker_unit = _sub(section, "div", {"class": "lg-unit lg-end"})
+    _sub(
+        speaker_unit,
+        "p",
+        {"class": "lg-src", **_lang_attrs(source_language)},
+    ).text = "‘Are you ready?’"
+    speaker_notes = _sub(
+        speaker_unit,
+        "ol",
+        {"class": "lg-notes", **_lang_attrs(language)},
+    )
+    speaker_item = _sub(speaker_notes, "li", {"class": "lg-note-plain"})
+    _sub(speaker_item, "p").text = "Говорит Анна"
 
 
 def ipa_key_document(
@@ -286,8 +286,6 @@ def ipa_key_document(
     language: str,
     example_language: str,
     stylesheet: str,
-    sources_href: str | None = None,
-    has_standalone_ipa: bool = True,
     ipa_variants: frozenset[str] = frozenset(),
 ) -> etree._Element:
     """Grouped IPA table containing only the given signs, variant-clean for UK/US books."""
@@ -305,8 +303,6 @@ def ipa_key_document(
     }
     if active_variants == {"uk"}:
         _sub(section, "p").text = _IPA_UK_NON_RHOTIC_NOTE
-    if has_standalone_ipa:
-        _sub(section, "p").text = _IPA_STANDALONE_NOTE
     table = _sub(section, "table", {"class": "lg-key"})
     head = _sub(_sub(table, "thead"), "tr")
     for label in ("Знак", "Пример", "Как звучит"):
@@ -337,11 +333,6 @@ def ipa_key_document(
             _sub(row, "td").text = item.symbol
             _sub(row, "td", _lang_attrs(example_language)).text = example
             _sub(row, "td").text = description
-    link_href = sources_ipa_key_href(sources_href)
-    if link_href is not None:
-        paragraph = _sub(section, "p")
-        link = _sub(paragraph, "a", {"href": link_href})
-        link.text = _PRONUNCIATION_SOURCES_LINK_LABEL
     return root
 
 
@@ -368,43 +359,6 @@ def who_is_who_document(
         show_first_chapter=True,
         group_heading="h2",
     )
-    return root
-
-
-def pronunciation_sources_document(
-    notices_text: str,
-    *,
-    title: str,
-    language: str,
-    stylesheet: str,
-    provenance_href: str,
-    ipa_key_href: str | None = None,
-) -> etree._Element:
-    """Render verified pronunciation notices and licenses as semantic XHTML without <pre>."""
-    root = _xhtml_document(title=title, language=language, stylesheet=stylesheet)
-    root.set(_XML_LANG, language)
-    body = root.find(f"{{{_XHTML_NAMESPACE}}}body")
-    assert body is not None
-    section = _sub(
-        body,
-        "section",
-        {
-            "id": "pronunciation-sources",
-            "class": "lg-sec lg-newpage linguary-pronunciation-sources",
-            **_lang_attrs(language),
-        },
-    )
-    _sub(section, "h1").text = title
-    _sub(section, "p").text = _PRONUNCIATION_SOURCES_INTRO
-    link_href = sources_ipa_key_href(ipa_key_href)
-    if link_href is not None:
-        paragraph = _sub(section, "p")
-        link = _sub(paragraph, "a", {"href": link_href})
-        link.text = IPA_KEY_LINK_LABEL
-    provenance_para = _sub(section, "p")
-    provenance_para.text = "Использованные транскрипции (JSON): "
-    _sub(provenance_para, "code").text = provenance_href
-    _append_notice_blocks(section, format_epub_pronunciation_notices(notices_text))
     return root
 
 
@@ -447,19 +401,6 @@ def append_review(
         head.text = entry.expression
         head.tail = f" — {entry.translation} "
         _sub(item, "span", {"class": "lg-src-ref"}).text = f"(гл. {_roman(entry.first_chapter)})"
-
-
-def _append_legend_line(parent: etree._Element, line: str, ipa_key_href: str | None) -> None:
-    paragraph = _sub(parent, "p")
-    if not ipa_key_href or IPA_KEY_LINK_LABEL not in line:
-        paragraph.text = line
-        return
-    before, _, after = line.partition(IPA_KEY_LINK_LABEL)
-    if before:
-        paragraph.text = before
-    link = _sub(paragraph, "a", {"href": ipa_key_href})
-    link.text = IPA_KEY_LINK_LABEL
-    link.tail = after
 
 
 def _append_who_groups(
@@ -520,194 +461,3 @@ def _roman(number: int) -> str:
             glyphs.append(glyph)
             remaining -= value
     return "".join(glyphs)
-
-
-def _append_notice_blocks(section: etree._Element, notices_text: str) -> None:
-    """Parse NOTICE.md + LICENSES.txt text into headings, lists, paragraphs, and license divs."""
-    lines = notices_text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
-    total = len(lines)
-    index = 0
-    license_div: etree._Element | None = None
-
-    while index < total:
-        if not lines[index].strip():
-            index += 1
-            continue
-
-        if _is_comment_license_start(lines, index):
-            comment_lines: list[str] = []
-            while index < total and lines[index].lstrip().startswith("#"):
-                comment_lines.append(lines[index])
-                index += 1
-            if license_div is None:
-                license_div = _open_license_div(section)
-            _append_commented_license_paragraphs(license_div, comment_lines)
-            continue
-
-        heading_match = _HEADING_RE.match(lines[index].strip())
-        if heading_match is not None:
-            license_div = None
-            level = len(heading_match.group(1))
-            tag = f"h{min(level + 1, 4)}"
-            heading = _sub(section, tag)
-            _append_inline(heading, heading_match.group(2), allow_markdown=True)
-            index += 1
-            continue
-
-        if lines[index].lstrip().startswith("- "):
-            license_div = None
-            listing = _sub(section, "ul")
-            while index < total and lines[index].strip():
-                if not lines[index].lstrip().startswith("- "):
-                    break
-                item_lines = [lines[index].lstrip()[2:].strip()]
-                index += 1
-                while (
-                    index < total
-                    and lines[index].strip()
-                    and not lines[index].lstrip().startswith("- ")
-                    and not _is_comment_license_start(lines, index)
-                    and _HEADING_RE.match(lines[index].strip()) is None
-                ):
-                    item_lines.append(lines[index].strip())
-                    index += 1
-                item = _sub(listing, "li")
-                _append_inline(item, _fold_lines(item_lines), allow_markdown=True)
-            continue
-
-        para_lines: list[str] = []
-        while (
-            index < total
-            and lines[index].strip()
-            and not lines[index].lstrip().startswith("- ")
-            and not _is_comment_license_start(lines, index)
-            and _HEADING_RE.match(lines[index].strip()) is None
-        ):
-            para_lines.append(lines[index])
-            index += 1
-
-        folded = _fold_lines(para_lines)
-        if _is_english_license_start(folded) or (
-            license_div is not None and not _has_cyrillic(folded)
-        ):
-            if license_div is None:
-                license_div = _open_license_div(section)
-            paragraph = _sub(license_div, "p")
-            _append_inline(paragraph, folded, allow_markdown=False)
-        else:
-            license_div = None
-            paragraph = _sub(section, "p")
-            _append_inline(paragraph, folded, allow_markdown=True)
-
-
-def _open_license_div(section: etree._Element) -> etree._Element:
-    return _sub(
-        section,
-        "div",
-        {"class": "lg-license", "lang": "en", _XML_LANG: "en"},
-    )
-
-
-def _is_comment_license_start(lines: Sequence[str], index: int) -> bool:
-    stripped = lines[index].lstrip()
-    if not stripped.startswith("#") or stripped.startswith("##"):
-        return False
-    if stripped.casefold().startswith("# copyright") or stripped == "#":
-        return True
-    if _has_cyrillic(stripped):
-        return False
-    return (
-        index + 1 < len(lines)
-        and lines[index + 1].lstrip().startswith("#")
-        and not lines[index + 1].lstrip().startswith("##")
-    )
-
-
-def _append_commented_license_paragraphs(
-    container: etree._Element,
-    raw_lines: Sequence[str],
-) -> None:
-    paragraph_lines: list[str] = []
-    for raw in raw_lines:
-        cleaned = _COMMENT_PREFIX_RE.sub("", raw).strip()
-        if cleaned:
-            paragraph_lines.append(cleaned)
-        elif paragraph_lines:
-            paragraph = _sub(container, "p")
-            _append_inline(paragraph, _fold_lines(paragraph_lines), allow_markdown=False)
-            paragraph_lines.clear()
-    if paragraph_lines:
-        paragraph = _sub(container, "p")
-        _append_inline(paragraph, _fold_lines(paragraph_lines), allow_markdown=False)
-
-
-def _is_english_license_start(text: str) -> bool:
-    folded = text.lstrip().casefold()
-    if folded.startswith(_LICENSE_START_PREFIXES):
-        return True
-    without_urls = _BARE_URL_RE.sub("", text).strip()
-    if len(without_urls) <= 40 or _has_cyrillic(without_urls):
-        return False
-    letters = [ch for ch in without_urls if ch.isalpha()]
-    if not letters:
-        return False
-    latin = sum(1 for ch in letters if ch.isascii() and ch.isalpha())
-    return (latin / len(letters)) > 0.7
-
-
-def _has_cyrillic(text: str) -> bool:
-    return any("\u0400" <= ch <= "\u04ff" for ch in text)
-
-
-def _fold_lines(lines: Sequence[str]) -> str:
-    return " ".join(part for line in lines if (part := " ".join(line.split())))
-
-
-def _append_inline(
-    element: etree._Element,
-    text: str,
-    *,
-    allow_markdown: bool,
-) -> None:
-    cursor = 0
-    if not allow_markdown:
-        for match in _BARE_URL_RE.finditer(text):
-            _append_text(element, text[cursor : match.start()])
-            url, trailing = _split_trailing_url_punctuation(match.group(0))
-            _sub(element, "span", {"class": "lg-url"}).text = url
-            _append_text(element, trailing)
-            cursor = match.end()
-        _append_text(element, text[cursor:])
-        return
-
-    for match in _INLINE_MARKDOWN_RE.finditer(text):
-        _append_text(element, text[cursor : match.start()])
-        code_text = match.group("code")
-        label_text = match.group("label")
-        if code_text is not None:
-            _sub(element, "code").text = code_text
-        elif label_text is not None:
-            _append_text(element, f"{label_text} (")
-            _sub(element, "span", {"class": "lg-url"}).text = match.group("link_url")
-            _append_text(element, ")")
-        else:
-            url, trailing = _split_trailing_url_punctuation(match.group("url"))
-            _sub(element, "span", {"class": "lg-url"}).text = url
-            _append_text(element, trailing)
-        cursor = match.end()
-    _append_text(element, text[cursor:])
-
-
-def _append_text(element: etree._Element, chunk: str) -> None:
-    if not chunk:
-        return
-    if len(element):
-        last = element[-1]
-        last.tail = (last.tail or "") + chunk
-    else:
-        element.text = (element.text or "") + chunk
-
-
-def _split_trailing_url_punctuation(raw: str) -> tuple[str, str]:
-    trimmed = raw.rstrip(".,;:!?")
-    return trimmed, raw[len(trimmed) :]
