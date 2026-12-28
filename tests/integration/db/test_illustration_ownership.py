@@ -804,3 +804,108 @@ async def test_late_tx3_on_unsupported_policy_stops_in_place_and_protects_replac
             assert new_gen is not None and new_gen.state is IllustrationGenerationState.READY
     finally:
         await app2.aclose()
+
+
+async def test_resubmitting_running_design_task_makes_no_extra_call_or_dangling_reserve(
+    tmp_path: Path,
+) -> None:
+    """Re-running an already-running DESIGN task must not invoke the LLM again or leave calls_reserved > 0."""
+    from sqlalchemy import select
+
+    from linguary.adapters.db.illustration_models import IllustrationAttemptRow
+    from linguary.application.illustration_dto import (
+        IllustrationAliasDecisionDTO,
+        IllustrationAliasResponse,
+        IllustrationDesignV2Response,
+        IllustrationFormEvidenceDTO,
+        IllustrationMentionV2DTO,
+        IllustrationVisualPartDTO,
+        TextEvidenceDTO,
+    )
+
+    design_started = asyncio.Event()
+    design_release = asyncio.Event()
+    design_calls = 0
+
+    async def _handler(req: LLMRequest[Any], _call_no: int) -> Any:
+        nonlocal design_calls
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            unit = data["units"][0]
+            blk = unit["blocks"][0]
+            text = blk["text"]
+            return IllustrationExtractV2Response(
+                mentions=(
+                    IllustrationMentionV2DTO(
+                        "m1", "Alice", "person", None, TextEvidenceDTO(blk["block_id"], text, "Alice", 1),
+                        IllustrationFormEvidenceDTO("human", "woman", "adult", TextEvidenceDTO(blk["block_id"], text, "Alice", 1)),
+                    ),
+                    IllustrationMentionV2DTO(
+                        "m2", "Alice", "person", None, TextEvidenceDTO(blk["block_id"], text, "Alice", 2), None,
+                    ),
+                ),
+                facts=(),
+                covered_source_unit_ids=(unit["source_unit_id"],),
+                complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return IllustrationAliasResponse(
+                decisions=tuple(IllustrationAliasDecisionDTO(p["pair_id"], "same_entity", ()) for p in data["pairs"])
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
+            design_calls += 1
+            design_started.set()
+            await design_release.wait()
+            return IllustrationDesignV2Response(
+                data["form_key"],
+                (IllustrationVisualPartDTO(("silhouette",), "Slender figure", "design_assumption", (), "Силуэт"),),
+            )
+        return IllustrationCandidatesV2Response(
+            scene_id=data["scene_id"], events=(), zero_reason_ru="Тихая сцена.",
+            covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]), complete=True,
+        )
+
+    client = _AsyncScriptedClient(_handler)
+    app = _make_app(tmp_path, client)
+    try:
+        _seed_book(app, tmp_path, book_id="book-dup-design", text="Alice walked. Alice stopped in the courtyard.")
+        view = await app.illustrations.prepare("book-dup-design", expected_revision=1)
+        gen_id = view.active_generation_id
+        assert gen_id is not None
+
+        # Finish EXTRACT and ALIAS first so a single PENDING DESIGN task is ready.
+        for _ in range(5):
+            with app.unit_of_work.read_transaction() as tx:
+                if tx.illustrations.list_scopes(gen_id, stage=IllustrationScopeStage.DESIGN):
+                    break
+            await app.runner.run_next()
+
+        with app.unit_of_work.read_transaction() as tx:
+            design_scope = tx.illustrations.list_scopes(gen_id, stage=IllustrationScopeStage.DESIGN)[0]
+            assert design_scope.task_id is not None
+            design_task = tx.tasks.get(design_scope.task_id)
+            assert design_task is not None
+
+        first_run = asyncio.create_task(app.runner.run_next())
+        await design_started.wait()
+
+        # Re-submit / re-claim the already-running DESIGN task directly while call is in flight.
+        await app.runner._handlers[TaskType.PREPARE_ILLUSTRATION_REFERENCE](design_task)
+        assert design_calls == 1
+
+        design_release.set()
+        await first_run
+        await drain_tasks(app)
+
+        assert design_calls == 1
+        with app.unit_of_work.read_transaction() as tx:
+            gen = tx.illustrations.get_generation("book-dup-design", gen_id)
+            assert gen is not None
+            assert gen.state is IllustrationGenerationState.READY
+            assert gen.calls_reserved == 0
+            attempts = tx.illustrations._session.scalars(
+                select(IllustrationAttemptRow).where(IllustrationAttemptRow.scope_id == design_scope.id)
+            ).all()
+            assert len(attempts) == 1
+    finally:
+        await app.aclose()

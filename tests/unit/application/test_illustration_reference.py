@@ -3760,3 +3760,494 @@ async def test_mr1a_person_glossary_short_tokens_and_orphan_cluster_merge(tmp_pa
         assert mcg[0]["mention_count"] == 3
         assert mcg[0]["fact_count"] == 0
         assert sum(1 for p in payloads if p["canonical_name"] == "Dursley") == 3
+
+
+def test_card_inputs_skips_set_fact_with_filtered_description_and_preserves_clear() -> None:
+    """Set facts whose descriptions leak a proper name fall back to an earlier safe set while preserving clear."""
+    from linguary.application.illustration_reference import _card_inputs
+
+    entity = {
+        "canonical_name": "Harry Potter",
+        "aliases": ["Harry", "boy"],
+        "forms": [
+            {
+                "form_key": "fk-infant",
+                "family": "human",
+                "form_class_en": "boy",
+                "age_band": "infant",
+                "known_at_position_key": "000001:000010:00000050",
+            }
+        ],
+    }
+    facts = [
+        {
+            "fact_id": "f-earlier-safe",
+            "temporal_scope": "permanent",
+            "form_key": "fk-infant",
+            "position_key": "000001:000002:00000010",
+            "slots": ["silhouette"],
+            "operation": "set",
+            "description_en": "Compact infant build",
+        },
+        {
+            "fact_id": "f-leaks-proper-name",
+            "temporal_scope": "permanent",
+            "form_key": "fk-infant",
+            "position_key": "000001:000005:00000020",
+            "slots": ["silhouette"],
+            "operation": "set",
+            "description_en": "Harry's small build.",
+        },
+        {
+            "fact_id": "f-clear-headwear",
+            "temporal_scope": "permanent",
+            "form_key": "fk-infant",
+            "position_key": "000001:000006:00000030",
+            "slots": ["headwear"],
+            "operation": "clear",
+            "description_en": "No hat on Harry",
+        },
+    ]
+
+    result = _card_inputs(entity, facts, "ink_watercolor")
+    assert len(result) == 1
+    _cutoff, request_input, fact_aliases = result[0]
+    by_slot = {tuple(f["slots"]): f for f in request_input["facts"]}
+
+    # Common noun form_class_en is preserved even when "boy" is an alias.
+    assert request_input["form_class_en"] == "boy"
+
+    # Filtered set fact is skipped so the earlier safe permanent fact for silhouette still applies.
+    assert ("silhouette",) in by_slot
+    assert by_slot[("silhouette",)]["description_en"] == "Compact infant build"
+    assert fact_aliases[by_slot[("silhouette",)]["fact_id"]] == "f-earlier-safe"
+
+    # Latest clear fact without a safe description is preserved to block assumptions on that slot.
+    assert ("headwear",) in by_slot
+    assert by_slot[("headwear",)]["operation"] == "clear"
+    assert "description_en" not in by_slot[("headwear",)]
+
+
+def test_card_forbidden_names_allows_common_nouns_and_protects_proper_names(tmp_path: Path) -> None:
+    """Common nouns in any case pass both card input and validation; proper names stay protected everywhere."""
+    from datetime import UTC, datetime
+
+    from linguary.application.illustration_reference import (
+        _card_inputs,
+        _is_anonymous_person_descriptor,
+    )
+    from linguary.domain.illustrations import IllustrationScope
+
+    entity = {
+        "canonical_name": "Harry Potter",
+        "aliases": [
+            "boy", "Boy", "BOY", "the boy", "giant", "Giant", "the giant",
+            "tabby cat", "black cat", "white owl", "the tall bearded man",
+            "the boy Harry", "giant Hagrid", "harry", "hagrid", "dumbledore", "boy in glasses",
+            "Mr Brown", "Mrs White",
+        ],
+        "glossary_translation_ru": "юный Гарри",
+        "alias_translations_ru": {"boy": "Мальчик", "giant": "Великан"},
+        "forms": [
+            {
+                "form_key": "fk-child",
+                "family": "human",
+                "form_class_en": "boy",
+                "age_band": "child",
+                "known_at_position_key": "000001:000010:00000050",
+            },
+            {
+                "form_key": "fk-cat",
+                "family": "nonhuman",
+                "form_class_en": "tabby cat",
+                "age_band": None,
+                "known_at_position_key": "000001:000010:00000050",
+            },
+            {
+                "form_key": "fk-leaked-class",
+                "family": "human",
+                "form_class_en": "harry boy",
+                "age_band": "child",
+                "known_at_position_key": "000001:000010:00000050",
+            },
+        ],
+    }
+    facts = [
+        {
+            "fact_id": "f-common-boy", "temporal_scope": "permanent", "form_key": "fk-child",
+            "position_key": "000001:000002:00000010", "slots": ["silhouette"], "operation": "set",
+            "description_en": "Little boy with giant boots",
+        },
+        {
+            "fact_id": "f-glasses", "temporal_scope": "permanent", "form_key": "fk-child",
+            "position_key": "000001:000003:00000010", "slots": ["accessory"], "operation": "set",
+            "description_en": "Round glasses",
+        },
+        {
+            "fact_id": "f-brown-coat", "temporal_scope": "permanent", "form_key": "fk-child",
+            "position_key": "000001:000004:00000010", "slots": ["upper"], "operation": "set",
+            "description_en": "Brown wool coat",
+        },
+        {
+            "fact_id": "f-leaks-lower", "temporal_scope": "permanent", "form_key": "fk-child",
+            "position_key": "000001:000005:00000010", "slots": ["hair"], "operation": "set",
+            "description_en": "Untidy harry hair",
+        },
+        {
+            "fact_id": "f-tabby-cat", "temporal_scope": "permanent", "form_key": "fk-cat",
+            "position_key": "000001:000002:00000010", "slots": ["surface"], "operation": "set",
+            "description_en": "Small tabby cat",
+        },
+        {
+            "fact_id": "f-black-cat", "temporal_scope": "permanent", "form_key": "fk-cat",
+            "position_key": "000001:000003:00000010", "slots": ["silhouette"], "operation": "set",
+            "description_en": "Black cat posture",
+        },
+        {
+            "fact_id": "f-leaks-compound", "temporal_scope": "permanent", "form_key": "fk-child",
+            "position_key": "000001:000006:00000010", "slots": ["face"], "operation": "set",
+            "description_en": "Beard like hagrid",
+        },
+    ]
+    by_form = {req["form_key"]: req for _, req, _ in _card_inputs(entity, facts, "ink_watercolor")}
+    assert by_form["fk-child"]["form_class_en"] == "boy"
+    assert by_form["fk-cat"]["form_class_en"] == "tabby cat"
+    assert by_form["fk-leaked-class"]["form_class_en"] is None
+    kept_slots = {tuple(f["slots"]): f["description_en"] for f in by_form["fk-child"]["facts"]}
+    assert kept_slots == {
+        ("silhouette",): "Little boy with giant boots",
+        ("accessory",): "Round glasses",
+        ("upper",): "Brown wool coat",
+    }
+    cat_slots = {tuple(f["slots"]): f["description_en"] for f in by_form["fk-cat"]["facts"]}
+    assert cat_slots == {
+        ("surface",): "Small tabby cat",
+        ("silhouette",): "Black cat posture",
+    }
+
+    harness = _seed_book_with_narrative(
+        tmp_path,
+        sections_blocks=[("sec-0", "Chapter 1", [("b0", "A quiet street.")])],
+        handler=lambda _req: None,
+        policy=IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY),
+    )
+    ref = IllustrationReference(harness.uow, source=harness.source, runtime=harness.runtime)
+    now = datetime.now(UTC)
+    scope = IllustrationScope(
+        id="scope-names", generation_id="gen-1", parent_scope_id=None, stage=IllustrationScopeStage.DESIGN,
+        scope_key="card:ent-1:fk-child", section_id=None, section_order=None, section_title=None, task_id=None,
+        input_sha256="sha-in", state=IllustrationScopeState.RUNNING, reason_code=None, attempt_id=None,
+        output_sha256=None, payload=None, created_at=now, updated_at=now,
+        summary={
+            "entity_id": "ent-1",
+            "entity_names": [
+                "boy", "Boy", "giant", "Giant", "мальчик", "Мальчик", "Великан",
+                "tabby cat", "black cat", "white owl", "the tall bearded man",
+                "harry potter", "dumbledore", "гарри", "the boy Harry", "giant Hagrid",
+                "мальчик Гарри", "юный Гарри", "Mara the keeper", "Mr Brown", "Mrs White",
+            ],
+            "style": "ink_watercolor",
+            "design_cutoff_position_key": "000001:000010:00000050",
+            "fact_aliases": {},
+            "request_input": {
+                "form_key": "fk-child", "family": "human", "form_class_en": "boy",
+                "age_band": "child", "style": "ink_watercolor", "facts": [],
+            },
+        },
+    )
+    assert ref._validate_card(
+        scope,
+        IllustrationDesignV2Response(
+            "fk-child",
+            (
+                IllustrationVisualPartDTO(("silhouette",), "Small tabby cat beside white owl", "design_assumption", (), "Силуэт мальчика и великана"),
+                IllustrationVisualPartDTO(("surface",), "Black cat fur and striped coat", "design_assumption", (), "Полосатая шерсть"),
+            ),
+        ),
+    ).ok
+    for bad_desc, bad_ru in (
+        ("harry with dark hair", "Облик"),
+        ("Harry Potter with dark hair", "Облик"),
+        ("dumbledore beard", "Облик"),
+        ("hagrid beard", "Облик"),
+        ("Mara smiles", "Облик"),
+        ("Mr Brown coat", "Облик"),
+        ("Mrs White shawl", "Облик"),
+        ("Compact frame", "Облик гарри"),
+    ):
+        assert not ref._validate_card(
+            scope,
+            IllustrationDesignV2Response(
+                "fk-child",
+                (IllustrationVisualPartDTO(("silhouette",), bad_desc, "design_assumption", (), bad_ru),),
+            ),
+        ).ok
+
+    # Standalone color surname stays blocked while multi-token "black cat" does not.
+    surname_summary = {**scope.summary, "entity_names": ["Black", "Brown"]}
+    assert not ref._validate_card(
+        surname_summary,
+        IllustrationDesignV2Response(
+            "fk-child",
+            (IllustrationVisualPartDTO(("silhouette",), "Black figure", "design_assumption", (), "Силуэт"),),
+        ),
+    ).ok
+
+    # Non-collection summary["entity_names"] (None or bare str) must not crash or iterate characters.
+    for bad_names_field in (None, "Harry"):
+        odd_summary = {**scope.summary, "entity_names": bad_names_field}
+        assert ref._validate_card(
+            odd_summary,
+            IllustrationDesignV2Response(
+                "fk-child",
+                (IllustrationVisualPartDTO(("silhouette",), "Compact silhouette", "design_assumption", (), "Силуэт"),),
+            ),
+        ).ok
+
+    # ALIAS anonymous-mention heuristic keeps its case-based contract untouched.
+    assert _is_anonymous_person_descriptor("the boy") is True
+    assert _is_anonymous_person_descriptor("Boy") is False
+    assert _is_anonymous_person_descriptor("Harry") is False
+
+
+def test_card_inputs_unsafe_late_set_excludes_earlier_clear_and_keeps_garment_atomicity() -> None:
+    """An unusable late set skips its text and suppresses earlier clears on overlapping slots atomically."""
+    from linguary.application.illustration_reference import _card_inputs
+
+    entity = {
+        "canonical_name": "Harry Potter",
+        "aliases": ["Harry"],
+        "forms": [{
+            "form_key": "fk-1", "family": "human", "form_class_en": "boy",
+            "age_band": "child", "known_at_position_key": "000001:000099:00000000",
+        }],
+    }
+    # Case 1: earlier clear(headwear) + later unsafe set(headwear); earlier set+clear+unsafe set on hair;
+    # too-long and empty late sets fall back to earlier safe sets; actual latest clear on mark stays.
+    facts = [
+        {"fact_id": "h-clear", "temporal_scope": "permanent", "form_key": "fk-1",
+         "position_key": "000001:000001:00000000", "slots": ["headwear"], "operation": "clear", "description_en": "No hat"},
+        {"fact_id": "h-unsafe-set", "temporal_scope": "permanent", "form_key": "fk-1",
+         "position_key": "000001:000002:00000000", "slots": ["headwear"], "operation": "set", "description_en": "Harry's pointed hat"},
+        {"fact_id": "hair-old", "temporal_scope": "permanent", "form_key": "fk-1",
+         "position_key": "000001:000001:00000000", "slots": ["hair"], "operation": "set", "description_en": "Short dark hair"},
+        {"fact_id": "hair-clear", "temporal_scope": "permanent", "form_key": "fk-1",
+         "position_key": "000001:000002:00000000", "slots": ["hair"], "operation": "clear", "description_en": "Shaved head"},
+        {"fact_id": "hair-unsafe-set", "temporal_scope": "permanent", "form_key": "fk-1",
+         "position_key": "000001:000003:00000000", "slots": ["hair"], "operation": "set", "description_en": "Harry's messy hair"},
+        {"fact_id": "sil-safe", "temporal_scope": "permanent", "form_key": "fk-1",
+         "position_key": "000001:000001:00000000", "slots": ["silhouette"], "operation": "set", "description_en": "Slender frame"},
+        {"fact_id": "sil-long", "temporal_scope": "permanent", "form_key": "fk-1",
+         "position_key": "000001:000002:00000000", "slots": ["silhouette"], "operation": "set", "description_en": "x" * 125},
+        {"fact_id": "face-safe", "temporal_scope": "permanent", "form_key": "fk-1",
+         "position_key": "000001:000001:00000000", "slots": ["face"], "operation": "set", "description_en": "Oval face"},
+        {"fact_id": "face-empty", "temporal_scope": "permanent", "form_key": "fk-1",
+         "position_key": "000001:000002:00000000", "slots": ["face"], "operation": "set", "description_en": "   "},
+        {"fact_id": "mark-set", "temporal_scope": "permanent", "form_key": "fk-1",
+         "position_key": "000001:000001:00000000", "slots": ["mark"], "operation": "set", "description_en": "Thin scar"},
+        {"fact_id": "mark-clear", "temporal_scope": "permanent", "form_key": "fk-1",
+         "position_key": "000001:000002:00000000", "slots": ["mark"], "operation": "clear", "description_en": "No visible mark"},
+        # Two-slot clear(["upper", "lower"]) suppressed atomically by later unsafe set(["upper"]).
+        {"fact_id": "garment-clear", "temporal_scope": "permanent", "form_key": "fk-1",
+         "position_key": "000001:000001:00000000", "slots": ["upper", "lower"], "operation": "clear", "description_en": "No robe"},
+        {"fact_id": "upper-unsafe", "temporal_scope": "permanent", "form_key": "fk-1",
+         "position_key": "000001:000002:00000000", "slots": ["upper"], "operation": "set", "description_en": "Harry's tunic"},
+    ]
+    _, req, aliases = _card_inputs(entity, facts, "ink_watercolor")[0]
+    by_slot = {tuple(f["slots"]): f for f in req["facts"]}
+    assert ("headwear",) not in by_slot
+    assert ("hair",) not in by_slot
+    assert ("upper", "lower") not in by_slot and ("upper",) not in by_slot and ("lower",) not in by_slot
+    assert by_slot[("silhouette",)]["description_en"] == "Slender frame"
+    assert by_slot[("face",)]["description_en"] == "Oval face"
+    assert by_slot[("mark",)]["operation"] == "clear"
+    assert aliases[by_slot[("mark",)]["fact_id"]] == "mark-clear"
+
+    # Case 2: earlier safe two-slot garment set stays atomic when later single-slot set is unsafe,
+    # and is suppressed atomically when later single-slot clear is latest.
+    safe_robe_facts = [
+        {"fact_id": "robe-safe", "temporal_scope": "permanent", "form_key": "fk-1",
+         "position_key": "000001:000001:00000000", "slots": ["upper", "lower"], "operation": "set", "description_en": "Long dark robe"},
+        {"fact_id": "upper-unsafe", "temporal_scope": "permanent", "form_key": "fk-1",
+         "position_key": "000001:000002:00000000", "slots": ["upper"], "operation": "set", "description_en": "Harry's vest"},
+    ]
+    _, req_robe, _ = _card_inputs(entity, safe_robe_facts, "ink_watercolor")[0]
+    assert [tuple(f["slots"]) for f in req_robe["facts"]] == [("upper", "lower")]
+
+    cleared_robe_facts = [
+        safe_robe_facts[0],
+        {"fact_id": "upper-clear", "temporal_scope": "permanent", "form_key": "fk-1",
+         "position_key": "000001:000002:00000000", "slots": ["upper"], "operation": "clear", "description_en": "No coat"},
+    ]
+    _, req_cleared, _ = _card_inputs(entity, cleared_robe_facts, "ink_watercolor")[0]
+    assert [(tuple(f["slots"]), f["operation"]) for f in req_cleared["facts"]] == [(("upper",), "clear")]
+
+
+def test_validate_card_unblocks_persisted_descriptionless_set_fact_while_guarding_clear(
+    tmp_path: Path,
+) -> None:
+    """Legacy description-less set rejects source_fact, allows design_assumption, guards clear, and validates DB dicts."""
+    from datetime import UTC, datetime
+
+    from linguary.domain.illustrations import IllustrationScope
+
+    harness = _seed_book_with_narrative(
+        tmp_path,
+        sections_blocks=[("sec-0", "Chapter 1", [("b0", "A quiet street.")])],
+        handler=lambda _req: None,
+        policy=IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY),
+    )
+    ref = IllustrationReference(harness.uow, source=harness.source, runtime=harness.runtime)
+    now = datetime.now(UTC)
+
+    def _make_scope(*, style: str, extra_facts: list[dict[str, Any]] | None = None) -> IllustrationScope:
+        facts = [
+            {"fact_id": "f1", "slots": ["silhouette"], "operation": "set"},
+            {"fact_id": "f2", "slots": ["headwear"], "operation": "clear"},
+            *(extra_facts or ()),
+        ]
+        aliases = {
+            "f1": "extract:p0001::f_harry_silhouette",
+            "f2": "extract:p0001::f_no_hat",
+            **{f["fact_id"]: f"extract:p0001::{f['fact_id']}" for f in (extra_facts or ())},
+        }
+        return IllustrationScope(
+            id="scope-legacy-card", generation_id="gen-1", parent_scope_id=None,
+            stage=IllustrationScopeStage.DESIGN, scope_key="card:ent-1:fk-infant",
+            section_id=None, section_order=None, section_title=None, task_id=None,
+            input_sha256="sha-in", state=IllustrationScopeState.RUNNING, reason_code=None,
+            attempt_id=None, output_sha256=None, payload=None, created_at=now, updated_at=now,
+            summary={
+                "entity_id": "ent-1",
+                "entity_names": ["Harry Potter", "boy"],
+                "style": style,
+                "design_cutoff_position_key": "000001:000010:00000050",
+                "fact_aliases": aliases,
+                "request_input": {
+                    "form_key": "fk-infant", "family": "human", "form_class_en": None,
+                    "age_band": "infant", "style": style, "facts": facts,
+                },
+            },
+        )
+
+    scope = _make_scope(
+        style="ink_watercolor",
+        extra_facts=[{"fact_id": "f3", "slots": ["face"], "operation": "set", "description_en": "Bright green eyes"}],
+    )
+    eye_part = IllustrationVisualPartDTO(("face",), "Bright green eyes", "source_fact", ("f3",), None)
+
+    # Regression #1 fix: source_fact referencing legacy description-less set fact MUST be rejected.
+    res_source = ref._validate_card(
+        scope,
+        IllustrationDesignV2Response(
+            "fk-infant",
+            (
+                IllustrationVisualPartDTO(("silhouette",), "Huge broad frame", "source_fact", ("f1",), None),
+                eye_part,
+            ),
+        ),
+    )
+    assert not res_source.ok
+
+    # Design assumption on that legacy slot is accepted without fact reference while required f3 stays verbatim.
+    res_assumption = ref._validate_card(
+        scope,
+        IllustrationDesignV2Response(
+            "fk-infant",
+            (
+                IllustrationVisualPartDTO(("silhouette",), "Small boy proportions", "design_assumption", (), "Пропорции младенца"),
+                eye_part,
+            ),
+        ),
+    )
+    assert res_assumption.ok and res_assumption.payload is not None
+
+    # Verbatim check still rejects paraphrased source_fact in ink_watercolor.
+    assert not ref._validate_card(
+        scope,
+        IllustrationDesignV2Response(
+            "fk-infant",
+            (IllustrationVisualPartDTO(("face",), "Vivid emerald eyes", "source_fact", ("f3",), None),),
+        ),
+    ).ok
+
+    # Monochrome palette rewrite exception still applies to chromatic facts, while monochrome facts stay verbatim.
+    mono_scope = _make_scope(
+        style="monochrome_ink",
+        extra_facts=[
+            {"fact_id": "f3", "slots": ["face"], "operation": "set", "description_en": "Bright green eyes"},
+            {"fact_id": "f4", "slots": ["hair"], "operation": "set", "description_en": "Untidy dark hair"},
+        ],
+    )
+    assert ref._validate_card(
+        mono_scope,
+        IllustrationDesignV2Response(
+            "fk-infant",
+            (
+                IllustrationVisualPartDTO(("hair",), "Untidy dark hair", "source_fact", ("f4",), None),
+                IllustrationVisualPartDTO(("face",), "Bright intense eyes", "source_fact", ("f3",), None),
+            ),
+        ),
+    ).ok
+    assert not ref._validate_card(
+        mono_scope,
+        IllustrationDesignV2Response(
+            "fk-infant",
+            (
+                IllustrationVisualPartDTO(("hair",), "Messy dark hair", "source_fact", ("f4",), None),
+                IllustrationVisualPartDTO(("face",), "Bright intense eyes", "source_fact", ("f3",), None),
+            ),
+        ),
+    ).ok
+
+    # Clear fact slot remains strictly forbidden for both design_assumption and source_fact.
+    assert not ref._validate_card(
+        scope,
+        IllustrationDesignV2Response(
+            "fk-infant",
+            (eye_part, IllustrationVisualPartDTO(("headwear",), "Cloth cap", "design_assumption", (), "Шапочка")),
+        ),
+    ).ok
+    assert not ref._validate_card(
+        scope,
+        IllustrationDesignV2Response(
+            "fk-infant",
+            (eye_part, IllustrationVisualPartDTO(("headwear",), "Bare head", "source_fact", ("f2",), None)),
+        ),
+    ).ok
+
+    # Direct DTO contract checks (without Pydantic schema): empty fact_ids, invalid origin/assumption/slots/len.
+    for bad_part in (
+        IllustrationVisualPartDTO(("silhouette",), "Compact frame", "source_fact", (), None),
+        IllustrationVisualPartDTO(("face",), "Bright green eyes", "source_fact", ("f3",), "Лишнее"),
+        IllustrationVisualPartDTO(("silhouette",), "Compact frame", "design_assumption", ("f1",), "Пояснение"),
+        IllustrationVisualPartDTO(("silhouette",), "Compact frame", "design_assumption", (), None),
+        IllustrationVisualPartDTO(("hair", "face"), "Combined slot", "design_assumption", (), "Пояснение"),  # type: ignore[arg-type]
+        IllustrationVisualPartDTO(("silhouette",), " " + ("x" * 120), "design_assumption", (), "Пояснение"),
+        IllustrationVisualPartDTO(("silhouette",), "Compact frame", "design_assumption", (), " " + ("а" * 600)),
+    ):
+        parts = (bad_part,) if bad_part.slots == ("face",) else (eye_part, bad_part)
+        assert not ref._validate_card(scope, IllustrationDesignV2Response("fk-infant", parts)).ok
+
+    # Persisted DB card payload dict passes the exact same contract.
+    persisted = dict(res_assumption.payload)
+    assert ref._validate_card(scope, persisted).ok
+    assert not ref._validate_card(scope, {**persisted, "schema_version": 2.0}).ok
+    bad_persisted_empty_fids = {
+        **persisted,
+        "parts": [
+            {"slots": ["silhouette"], "description_en": "Compact frame", "origin": "source_fact", "fact_ids": [], "assumption_ru": None},
+            persisted["parts"][1],
+        ],
+    }
+    assert not ref._validate_card(scope, bad_persisted_empty_fids).ok
+    bad_persisted_legacy_ref = {
+        **persisted,
+        "parts": [
+            {"slots": ["silhouette"], "description_en": "Huge frame", "origin": "source_fact", "fact_ids": ["extract:p0001::f_harry_silhouette"], "assumption_ru": None},
+            persisted["parts"][1],
+        ],
+    }
+    assert not ref._validate_card(scope, bad_persisted_legacy_ref).ok
+    assert not ref._validate_card(scope, {**persisted, "visual_anchor_en": "Tampered."}).ok
+

@@ -38,6 +38,8 @@ from linguary.application.illustration_dto import (
     IllustrationExtractV2Response,
     IllustrationFactV2DTO,
     IllustrationMentionV2DTO,
+    IllustrationVisualPartDTO,
+    VisualSlot,
 )
 from linguary.application.illustration_source import (
     IllustrationSource,
@@ -206,8 +208,22 @@ _BLOCKING_STOPWORDS = frozenset(
         "место",
     }
 )
-_VISUAL_SLOT_ORDER = (
+_VISUAL_SLOT_ORDER: tuple[VisualSlot, ...] = (
     "silhouette", "hair", "face", "upper", "lower", "footwear", "headwear", "accessory", "mark", "surface",
+)
+_DESIGN_CARD_RULES_VERSION = 2
+_VALID_VISUAL_SLOTS: Mapping[str, VisualSlot] = {slot: slot for slot in _VISUAL_SLOT_ORDER}
+_CARD_NEUTRAL_COLOR_TOKENS = frozenset({"black", "white", "grey", "gray", "silver"})
+_CARD_EXTRA_GENERIC_TOKENS = frozenset(
+    "boys girls men women children babies giants infant toddler kid youth adult stranger figure "
+    "wizard witch keeper cat owl dog huge elderly tabby striped spotted bearded bald pale plump "
+    "skinny slender with from who "
+    "великан великаны гигант гиганты мальчики мальчишка девочки мужчины женщины дети малыш младенец "
+    "юноша девушка старик старуха незнакомец незнакомка волшебник волшебница ведьма хранитель "
+    "люди кот кошка сова старый старая молодой молодая маленький маленькая большой большая "
+    "высокий высокая низкий низкая худой худая толстый толстая огромный огромная "
+    "полосатый полосатая бородатый лысый бледный пухлый рыжий рыжая седой седая юный юная "
+    "из в на с у к от по и или".split()
 )
 _MAX_EXTRACT_TARGET_BYTES = 12_288
 _MAX_EXTRACT_BLOCKS_PER_PAGE = 16
@@ -1124,6 +1140,51 @@ def _build_bounded_design_input(
     )
 
 
+def _raw_entity_names(entity: Mapping[str, Any]) -> list[str]:
+    aliases, alias_tr = entity.get("aliases"), entity.get("alias_translations_ru")
+    raw = (
+        entity.get("canonical_name"), *(aliases if isinstance(aliases, (list, tuple, set)) else ()),
+        entity.get("glossary_translation_ru"), *(alias_tr.values() if isinstance(alias_tr, Mapping) else ()),
+    )
+    return list(dict.fromkeys(str(n).strip() for n in raw if n is not None and str(n).strip()))
+
+
+def _card_forbidden_names(names: Sequence[str]) -> tuple[str, ...]:
+    preps = (_INNER_CONNECTOR_WORDS - {"the", "a", "an"}) | {"with", "from", "who", "из", "в", "на", "с", "у", "к", "от", "по", "и", "или"}
+    generic = _HONORIFICS | _BLOCKING_STOPWORDS | _LEADING_GENERIC_WORDS | _INNER_CONNECTOR_WORDS | _CARD_EXTRA_GENERIC_TOKENS
+    wrappers = generic - preps
+    forbidden: set[str] = set()
+
+    def _is_color(tok: str) -> bool:
+        return tok in _CARD_NEUTRAL_COLOR_TOKENS or bool(find_monochrome_color_word(tok, strict_palette=True))
+
+    for raw in names:
+        normalized = normalize_name_token(str(raw).replace("-", " "))
+        tokens = normalized.split()
+        if not tokens or all(tok in generic for tok in tokens):
+            continue
+        if len(tokens) > 1 and any(tok in generic for tok in tokens) and not any(tok in _HONORIFICS for tok in tokens) and all(tok in generic or _is_color(tok) for tok in tokens):
+            continue
+        forbidden.add(normalized)
+        lo = next((i for i, tok in enumerate(tokens) if tok not in wrappers), len(tokens))
+        hi = len(tokens)
+        if "the" in tokens[lo + 1 :]:
+            the_idx = tokens.index("the", lo + 1)
+            if the_idx + 1 < hi and all(tok in wrappers for tok in tokens[the_idx + 1 :]):
+                hi = the_idx
+        core = tokens[lo:hi]
+        if core and core != tokens and core[0] not in preps and core[-1] not in preps:
+            core_text = " ".join(core)
+            if len(core) > 1 or not _is_color(core_text):
+                forbidden.add(core_text)
+    return tuple(sorted(forbidden))
+
+
+def _has_usable_card_description(description: Any, forbidden_names: Sequence[str]) -> bool:
+    cleaned = description.strip() if isinstance(description, str) else ""
+    return bool(cleaned and len(cleaned) <= 120 and not has_cyrillic(cleaned) and not _contains_entity_name(cleaned, forbidden_names))
+
+
 def _contains_entity_name(text: str, names: Sequence[str]) -> bool:
     normalized = f" {normalize_name_token(text.replace('-', ' '))} "
     normalized_names = (normalize_name_token(name.replace("-", " ")) for name in names)
@@ -1141,7 +1202,7 @@ def _card_inputs(
             keys_at_position[form["known_at_position_key"]].add(form["form_key"])
 
     positions = list(keys_at_position)
-    names = [entity["canonical_name"], *entity["aliases"]]
+    names = _card_forbidden_names(_raw_entity_names(entity))
     permanent_by_form: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for fact in facts:
         if fact["temporal_scope"] != "permanent":
@@ -1159,24 +1220,37 @@ def _card_inputs(
     for form_key, form in sorted(forms.items()):
         cutoff = form["known_at_position_key"]
         occupied: set[str] = set()
+        superseded_clears: set[str] = set()
+        cleared_slots: set[str] = set()
         applicable: list[dict[str, Any]] = []
         fact_aliases: dict[str, str] = {}
-        for fact in reversed(permanent_by_form.get(form_key, ())):
+        ordered_facts = sorted(permanent_by_form.get(form_key, ()), key=lambda f: (str(f["position_key"]), str(f["fact_id"])))
+        for fact in reversed(ordered_facts):
             slots = fact["slots"]
             if fact["position_key"] > cutoff or not slots or occupied.intersection(slots):
+                continue
+            description = fact["description_en"]
+            has_safe_description = _has_usable_card_description(description, names)
+            if fact["operation"] == "set":
+                if cleared_slots.intersection(slots):
+                    continue
+                if not has_safe_description:
+                    superseded_clears.update(slots)
+                    continue
+            elif superseded_clears.intersection(slots):
+                cleared_slots.update(slots)
                 continue
             occupied.update(slots)
             alias = f"f{len(fact_aliases) + 1}"
             fact_aliases[alias] = fact["fact_id"]
             part = {"fact_id": alias, "slots": slots, "operation": fact["operation"]}
-            description = fact["description_en"]
-            if description and len(description) <= 120 and not _contains_entity_name(description, names):
-                part["description_en"] = description
+            if has_safe_description:
+                part["description_en"] = description.strip()
             applicable.append(part)
         form_class = form["form_class_en"]
         inputs.append((cutoff, {
             "form_key": form_key, "family": form["family"],
-            "form_class_en": None if _contains_entity_name(form_class, names) else form_class,
+            "form_class_en": None if (not form_class or _contains_entity_name(form_class, names)) else form_class,
             "age_band": form["age_band"], "style": style, "facts": applicable,
         }, fact_aliases))
     return inputs
@@ -1193,34 +1267,17 @@ def _build_design_scope_spec(
 ) -> IllustrationScopeSpec:
     entity_id = str(entity["entity_id"])
     entity_kind = str(entity["entity_kind"])
-    raw_aliases = entity.get("aliases", ())
-    alias_items = (
-        list(raw_aliases)
-        if isinstance(raw_aliases, (list, tuple, set))
-        else []
-    )
-    raw_alias_tr = entity.get("alias_translations_ru")
-    alias_tr_values = (
-        list(raw_alias_tr.values()) if isinstance(raw_alias_tr, Mapping) else []
-    )
-    entity_names = list(
-        dict.fromkeys(
-            str(n).strip()
-            for n in [
-                entity.get("canonical_name"),
-                *alias_items,
-                entity.get("glossary_translation_ru"),
-                *alias_tr_values,
-            ]
-            if n is not None and str(n).strip()
-        )
-    )
+    entity_names = _raw_entity_names(entity)
     form_key = request_input.get("form_key")
     scope_key = f"card:{entity_id}:{form_key}" if form_key else f"design:{entity_id}"
+    forbidden_names = _card_forbidden_names(entity_names) if form_key else ()
     input_sha256 = canonical_sha(
         {
             "stage": IllustrationScopeStage.DESIGN.value,
-            **({"card_key": scope_key, "fact_aliases": fact_aliases, "cutoff": design_cutoff} if form_key else {}),
+            **({
+                "card_key": scope_key, "card_rules_version": _DESIGN_CARD_RULES_VERSION,
+                "forbidden_names": list(forbidden_names), "fact_aliases": fact_aliases, "cutoff": design_cutoff,
+            } if form_key else {}),
             "request_input": thaw(request_input),
             "model_reference": revision.settings.model_for_stage(IllustrationScopeStage.DESIGN),
             "route_id": route_id,
@@ -1236,6 +1293,7 @@ def _build_design_scope_spec(
         "entity_names": entity_names,
         "style": revision.settings.style,
         "allowed_traits": list(closed_traits_for_kind(entity_kind)),
+        **({"card_rules_version": _DESIGN_CARD_RULES_VERSION} if form_key else {}),
         **({"design_cutoff_position_key": design_cutoff, "fact_aliases": fact_aliases} if design_cutoff else {}),
         "request_input": thaw(request_input),
     }
@@ -1533,11 +1591,7 @@ class IllustrationReference:
                     reusable = tx.illustrations.find_reusable_scope(
                         book_id, stage=scope.stage, input_sha256=scope.input_sha256
                     )
-                    if (
-                        reusable is not None
-                        and reusable.payload is not None
-                        and reusable.output_sha256 is not None
-                    ):
+                    if reusable is not None and reusable.payload is not None and reusable.output_sha256 is not None and self._can_reuse_scope_payload(scope.stage, scope.summary, reusable):
                         tx.illustrations.accept_scope(
                             scope.id,
                             attempt_id=None,
@@ -2308,24 +2362,86 @@ class IllustrationReference:
             payload={"schema_version": 1, "decisions": decisions},
         )
 
-    def _validate_card(self, scope: IllustrationScope, dto: IllustrationDesignV2Response) -> _ValidationResult:
-        request = scope.summary["request_input"]
-        if dto.form_key != request["form_key"]:
+    def _can_reuse_scope_payload(self, stage: IllustrationScopeStage, target: Mapping[str, Any], reusable: IllustrationScope) -> bool:
+        req = target.get("request_input")
+        if stage is not IllustrationScopeStage.DESIGN or not (isinstance(req, Mapping) and req.get("form_key")):
+            return True
+        return (
+            reusable.payload is not None and target.get("card_rules_version") == _DESIGN_CARD_RULES_VERSION
+            and reusable.summary.get("card_rules_version") == _DESIGN_CARD_RULES_VERSION
+            and self._validate_card(target, reusable.payload).ok
+        )
+
+    @staticmethod
+    def _card_dto_from_payload(summary: Mapping[str, Any], payload: Mapping[str, Any]) -> IllustrationDesignV2Response | None:
+        request, raw_parts = summary.get("request_input"), payload.get("parts")
+        if (not isinstance(request, Mapping) or type(payload.get("schema_version")) is not int or payload.get("schema_version") != 2
+                or not isinstance(raw_parts, (list, tuple)) or not raw_parts
+                or payload.get("entity_id") != summary.get("entity_id")
+                or payload.get("design_cutoff_position_key") != summary.get("design_cutoff_position_key")
+                or any(payload.get(k) != request.get(k) for k in ("form_key", "family", "age_band", "form_class_en"))):
+            return None
+        raw_aliases = summary.get("fact_aliases")
+        rev = {str(c): str(a) for a, c in raw_aliases.items()} if isinstance(raw_aliases, Mapping) else {}
+        dto_parts: list[IllustrationVisualPartDTO] = []
+        for raw in raw_parts:
+            if not isinstance(raw, Mapping):
+                return None
+            slots, fids, desc, orig, assump = (raw.get(k) for k in ("slots", "fact_ids", "description_en", "origin", "assumption_ru"))
+            if (not isinstance(slots, (list, tuple)) or not isinstance(fids, (list, tuple)) or not isinstance(desc, str)
+                    or orig not in {"source_fact", "design_assumption"} or (assump is not None and not isinstance(assump, str))
+                    or any(not isinstance(s, str) or s not in _VALID_VISUAL_SLOTS for s in slots)
+                    or any(not isinstance(f, str) or f not in rev for f in fids)):
+                return None
+            dto_parts.append(IllustrationVisualPartDTO(
+                tuple(_VALID_VISUAL_SLOTS[s] for s in slots), desc,
+                "source_fact" if orig == "source_fact" else "design_assumption",
+                tuple(rev[f] for f in fids), assump,
+            ))
+        return IllustrationDesignV2Response(str(payload["form_key"]), tuple(dto_parts))
+
+    def _validate_card(
+        self,
+        scope: IllustrationScope | Mapping[str, Any],
+        dto: IllustrationDesignV2Response | Mapping[str, Any],
+    ) -> _ValidationResult:
+        summary = scope.summary if isinstance(scope, IllustrationScope) else scope
+        persisted_payload = dto if isinstance(dto, Mapping) else None
+        if isinstance(dto, Mapping):
+            parsed = self._card_dto_from_payload(summary, dto)
+            if parsed is None:
+                return _ValidationResult(ok=False, repair_reason="сохранённая карточка не соответствует контракту")
+            card_dto = parsed
+        else:
+            card_dto = dto
+        request = summary["request_input"]
+        if card_dto.form_key != request["form_key"]:
             return _ValidationResult(ok=False, repair_reason="повтори form_key из запроса")
-        style = str(scope.summary.get("style", request.get("style", ILLUSTRATION_STYLE_MONOCHROME_INK)))
+        if not card_dto.parts:
+            return _ValidationResult(ok=False, repair_reason="карточка должна содержать хотя бы одну часть")
+        style = str(summary.get("style", request.get("style", ILLUSTRATION_STYLE_MONOCHROME_INK)))
         is_monochrome = style == ILLUSTRATION_STYLE_MONOCHROME_INK
+        raw_names = summary.get("entity_names")
+        names = _card_forbidden_names(tuple(raw_names) if isinstance(raw_names, (list, tuple, set)) else ())
         facts = {fact["fact_id"]: fact for fact in request["facts"]}
-        reserved_slots = {slot for fact in facts.values() for slot in fact["slots"]}
         required_facts = {
             fact_id for fact_id, fact in facts.items()
-            if fact["operation"] == "set" and fact.get("description_en")
+            if fact["operation"] == "set" and _has_usable_card_description(fact.get("description_en"), names)
         }
+        reserved_slots = {
+            slot for fid, fact in facts.items() if fact["operation"] == "clear" or fid in required_facts for slot in fact["slots"]
+        }
+        fact_aliases = summary.get("fact_aliases") or {}
         seen_facts: set[str] = set()
         seen_slots: set[str] = set()
-        names = scope.summary["entity_names"]
-        for part in dto.parts:
+        for part in card_dto.parts:
+            if (not part.slots or len(part.slots) > 2 or len(set(part.slots)) != len(part.slots)
+                    or any(slot not in _VALID_VISUAL_SLOTS for slot in part.slots)
+                    or (len(part.slots) == 2 and set(part.slots) != {"upper", "lower"})):
+                return _ValidationResult(ok=False, repair_reason="недопустимый набор слотов части карточки")
             description = part.description_en.strip()
-            if (not description or has_cyrillic(description) or _contains_entity_name(description, names)
+            if (not description or len(part.description_en) > 120 or has_cyrillic(description)
+                    or _contains_entity_name(description, names)
                     or _contains_entity_name(part.assumption_ru or "", names)):
                 return _ValidationResult(ok=False, repair_reason="используй визуальное описание на английском без имён")
             if is_monochrome and find_monochrome_color_word(description, allowed_names=(), strict_palette=False):
@@ -2334,13 +2450,18 @@ class IllustrationReference:
                 return _ValidationResult(ok=False, repair_reason="части карточки пересекаются по слотам")
             seen_slots.update(part.slots)
             if part.origin == "design_assumption":
+                if part.fact_ids or not isinstance(part.assumption_ru, str) or not part.assumption_ru.strip() or len(part.assumption_ru) > 600:
+                    return _ValidationResult(ok=False, repair_reason="для допущения требуется пояснение без ссылок на факты")
                 if reserved_slots.intersection(part.slots):
                     return _ValidationResult(ok=False, repair_reason="допущение занимает слот подтверждённого факта")
-            else:
+            elif part.origin == "source_fact":
+                if not part.fact_ids or part.assumption_ru is not None:
+                    return _ValidationResult(ok=False, repair_reason="подтверждённый признак должен ссылаться на факты")
                 for fact_id in part.fact_ids:
-                    if fact_id not in required_facts or set(facts[fact_id]["slots"]) != set(part.slots):
+                    if (fact_id not in required_facts or fact_id not in fact_aliases
+                            or fact_id in seen_facts or set(facts[fact_id]["slots"]) != set(part.slots)):
                         return _ValidationResult(ok=False, repair_reason="источник части должен подтверждать те же слоты")
-                    original = facts[fact_id]["description_en"]
+                    original = str(facts[fact_id]["description_en"]).strip()
                     needs_palette_rewrite = is_monochrome and bool(
                         find_monochrome_color_word(original, allowed_names=(), strict_palette=False)
                     )
@@ -2354,19 +2475,22 @@ class IllustrationReference:
                             ),
                         )
                     seen_facts.add(fact_id)
+            else:
+                return _ValidationResult(ok=False, repair_reason="недопустимый источник части карточки")
         if not required_facts <= seen_facts:
             return _ValidationResult(ok=False, repair_reason="включи все переданные описания исходных фактов")
-        parts = sorted(dto.parts, key=lambda part: min(_VISUAL_SLOT_ORDER.index(slot) for slot in part.slots))
+        parts = sorted(card_dto.parts, key=lambda part: min(_VISUAL_SLOT_ORDER.index(slot) for slot in part.slots))
         anchor = ", ".join(part.description_en.strip() for part in parts)
         if anchor and anchor[-1] not in ".!?":
             anchor += "."
         if not anchor or len(anchor) > 600:
             return _ValidationResult(ok=False, repair_reason="полный якорь должен занимать от 1 до 600 символов")
-        fact_aliases = scope.summary["fact_aliases"]
+        if persisted_payload is not None and persisted_payload.get("visual_anchor_en") != anchor:
+            return _ValidationResult(ok=False, repair_reason="якорь сохранённой карточки не совпадает с частями")
         return _ValidationResult(ok=True, payload={
-            "schema_version": 2, "entity_id": scope.summary["entity_id"], "form_key": dto.form_key,
+            "schema_version": 2, "entity_id": summary["entity_id"], "form_key": card_dto.form_key,
             "family": request["family"], "age_band": request["age_band"], "form_class_en": request["form_class_en"],
-            "design_cutoff_position_key": scope.summary["design_cutoff_position_key"],
+            "design_cutoff_position_key": summary["design_cutoff_position_key"],
             "parts": [
                 asdict(replace(part, description_en=part.description_en.strip(),
                                fact_ids=tuple(fact_aliases[fact_id] for fact_id in part.fact_ids)))
@@ -3337,7 +3461,7 @@ class IllustrationReference:
                 reusable = tx.illustrations.find_reusable_scope(
                     generation.book_id, stage=IllustrationScopeStage.DESIGN, input_sha256=draft.input_sha256,
                 )
-                if reusable is not None and reusable.payload is not None and reusable.output_sha256 is not None:
+                if reusable is not None and reusable.payload is not None and reusable.output_sha256 is not None and self._can_reuse_scope_payload(IllustrationScopeStage.DESIGN, draft.summary, reusable):
                     design_specs[index] = replace(
                         draft, state=IllustrationScopeState.ACCEPTED, payload=reusable.payload,
                         output_sha256=reusable.output_sha256,
