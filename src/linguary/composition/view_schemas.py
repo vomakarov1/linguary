@@ -62,6 +62,7 @@ class LLMConfigResponse(BaseModel):
     analysis_model: str | None = None
     processing_model: str | None = None
     correction_model: str | None = None
+    correction_review_model: str | None = None
     temperature: float | None = None
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     proxy_mode: Literal["auto", "direct", "custom"] = "auto"
@@ -93,6 +94,7 @@ class LLMConfigResponse(BaseModel):
             analysis_model=public_text(llm.analysis_model) or None,
             processing_model=public_text(llm.processing_model) or None,
             correction_model=public_text(llm.correction_model) or None,
+            correction_review_model=public_text(llm.correction_review_model) or None,
             temperature=llm.temperature,
             timeout_seconds=llm.timeout_seconds,
             proxy_mode=llm.proxy_mode,

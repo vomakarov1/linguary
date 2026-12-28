@@ -169,6 +169,7 @@ class LLMSettings:
     staged_analysis: bool = True
     processing_model: str = ""
     correction_model: str = ""
+    correction_review_model: str = ""
     api_key: str | None = field(default=None, repr=False)
     proxy_mode: Literal["auto", "direct", "custom"] = "auto"
     proxy_url: str | None = field(default=None, repr=False)
@@ -198,6 +199,8 @@ class LLMSettings:
                 raise SettingsError("модель прохода анализа должна быть строкой")
         if not isinstance(self.correction_model, str):
             raise SettingsError("модель исправления должна быть строкой")
+        if not isinstance(self.correction_review_model, str):
+            raise SettingsError("модель проверки исправлений должна быть строкой")
         if not self.provider.strip():
             raise SettingsError("провайдер LLM не задан")
         if not self.base_url.strip():
@@ -320,6 +323,11 @@ class LLMSettings:
     def effective_correction_model(self) -> str:
         """Model for chapter correction: explicit correction_model or fallback to model."""
         return self.correction_model.strip() or self.model
+
+    @property
+    def effective_correction_review_model(self) -> str:
+        """Model for correction review: explicit correction_review_model or fallback to correction model."""
+        return self.correction_review_model.strip() or self.effective_correction_model
 
     @property
     def is_ready(self) -> bool:

@@ -158,3 +158,79 @@ def test_homonym_filter_respects_sentence_start_and_does_not_pollute_covered_spa
     )
     assert len(warns_person) == 1
     assert "Форест" in warns_person[0]
+
+
+def test_polysemous_lowercase_glossary_terms_and_context_notes_filter_without_masking() -> None:
+    """WS-2.1: polysemous lowercase TERM/FICTIONAL_CONCEPT skip drift warnings without masking peers."""
+    house_term = GlossarySnapshotEntry(
+        source_text="house",
+        translation="факультет",
+        type=ConceptType.TERM,
+        status=TermStatus.APPROVED,
+    )
+    point_fc = GlossarySnapshotEntry(
+        source_text="point",
+        translation="очко",
+        type=ConceptType.FICTIONAL_CONCEPT,
+        status=TermStatus.APPROVED,
+    )
+    hogwarts_house = GlossarySnapshotEntry(
+        source_text="Hogwarts house",
+        translation="факультет Хогвартса",
+        type=ConceptType.TERM,
+        status=TermStatus.APPROVED,
+        aliases=("house",),
+    )
+    context_note_term = GlossarySnapshotEntry(
+        source_text="owl",
+        translation="почтовая сова",
+        type=ConceptType.TERM,
+        status=TermStatus.APPROVED,
+        note="Переводить как «почтовая сова», а не просто «птица» только в значении почты.",
+    )
+    plain_owl = GlossarySnapshotEntry(
+        source_text="owl",
+        translation="сова",
+        type=ConceptType.TERM,
+        status=TermStatus.APPROVED,
+        note="Ночная птица.",
+    )
+    house_org = GlossarySnapshotEntry(
+        source_text="House",
+        translation="Дом",
+        type=ConceptType.ORGANIZATION,
+        status=TermStatus.APPROVED,
+    )
+
+    # 1. Polysemous curated lowercase TERM / FICTIONAL_CONCEPT produce 0 warnings on ordinary prose.
+    assert (
+        _warnings(
+            "He went to the house and saw the point.",
+            "Он пошёл домой и понял суть.",
+            (house_term, point_fc),
+        )
+        == ()
+    )
+
+    # 2. Alias "house" is skipped, while full multi-word "Hogwarts house" still warns.
+    assert _warnings("They left the house.", "Они вышли из дома.", (hogwarts_house,)) == ()
+    warns_multi = _warnings(
+        "Each Hogwarts house had a table.",
+        "У каждого отряда был свой стол.",
+        (hogwarts_house,),
+    )
+    assert len(warns_multi) == 1 and "'Hogwarts house'" in warns_multi[0]
+
+    # 3. Context-dependent note skips lowercase TERM; plain note preserves warning on non-polysemous word.
+    assert _warnings("An owl flew past.", "Мимо пролетела птица.", (context_note_term,)) == ()
+    warns_owl = _warnings("An owl flew past.", "Мимо пролетела птица.", (plain_owl,))
+    assert len(warns_owl) == 1 and "'owl'" in warns_owl[0]
+
+    # 4. Skipped lowercase TERM "house" does NOT mask ORGANIZATION "House" on the same span.
+    warns_org = _warnings(
+        "The House voted unanimously.",
+        "Собрание проголосовало единогласно.",
+        (house_term, house_org),
+    )
+    assert len(warns_org) == 1 and "Дом" in warns_org[0]
+

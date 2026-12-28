@@ -1663,6 +1663,8 @@ def test_cli_corrections_list_resolve_and_export_strict_corrections(
     assert listed["items"][0]["section_id"] == section.id
     assert listed["items"][0]["proposal_sha256"] == expected_prop_sha
     assert listed["items"][0]["review_reason"] == "Проверьте пунктуацию"
+    assert listed["items"][0]["original_text"] == block.text
+    assert listed["items"][0]["current_text"] == "Исходный перевод."
     assert listed["items"][0]["proposed_text"] == "Исправленный перевод."
 
     out_epub = tmp_path / "strict.epub"
@@ -1996,6 +1998,123 @@ def test_wp5_cli_analyze_pronunciation_variant_auto_detects_uk_and_falls_back_to
             assert en_cond.pronunciation_variant == "us"
     finally:
         asyncio.run(app.aclose())
+
+
+def test_cli_corrections_list_json_includes_original_and_current_text_with_db_fallbacks(
+    tmp_path: Path, capsys
+) -> None:
+    """WS-2.5: `corrections list --json` resolves `original_text` and `current_text` from payload or DB fallback."""
+    import asyncio
+    import json
+    from linguary.adapters.config import load_settings
+    from linguary.adapters.db.models import CorrectionCandidateRow
+    from linguary.composition import build_application
+    from linguary.domain import (
+        BlockProcessingResult,
+        BlockTreatment,
+        GlossarySnapshot,
+        LLMSettingsSnapshot,
+        ProcessingRun,
+        ProcessingRunStatus,
+    )
+    from linguary.domain.content_plan import canonical_sha
+
+    config = _config(tmp_path, llm_model="gpt-test", api_key="test-key")
+    assert main(["--config", str(config), "import", str(SYNTHETIC_EPUB), "--book-id", "book-corr-ctx"]) == 0
+    assert main(["--config", str(config), "worker", "--once"]) == 0
+    capsys.readouterr()
+
+    app = build_application(settings=load_settings(config_path=config))
+    try:
+        cond_id = app.book_conditions.freeze_before_analysis("book-corr-ctx", expected_settings_revision=0)
+        with app.unit_of_work.transaction() as tx:
+            doc = tx.documents.get("book-corr-ctx")
+            assert doc is not None
+            section = doc.ordered_sections[0]
+            b1, b2 = section.blocks[0], section.blocks[1]
+            run = ProcessingRun(
+                id="run-ctx-1",
+                book_id="book-corr-ctx",
+                status=ProcessingRunStatus.ACTIVE,
+                glossary_snapshot=GlossarySnapshot(),
+                llm_settings_snapshot=LLMSettingsSnapshot(provider="openai_compatible", model="gpt-test"),
+            )
+            tx.runs.add(run)
+            tx.results.replace_results(
+                run.id,
+                (
+                    BlockProcessingResult(
+                        block_id=b2.id,
+                        treatment=BlockTreatment.TRANSLATE,
+                        translated_text="Текущий перевод из БД.",
+                    ),
+                ),
+            )
+            base_meta = {
+                "schema_version": 1,
+                "book_id": "book-corr-ctx",
+                "run_id": run.id,
+                "conditions_id": cond_id,
+                "section_id": section.id,
+                "input_sha256": "in-sha",
+                "input_generation": 1,
+                "group_id": "grp-1",
+                "proposal_attempt_id": "att-1",
+            }
+            payload_from_snapshot = {
+                **base_meta,
+                "block_id": b1.id,
+                "original": {"text": "Explicit snapshot original."},
+                "current_result": {
+                    "block_id": b1.id,
+                    "treatment": "translate",
+                    "translated_text": None,
+                    "segment_translations": ["Часть один.", "Часть два."],
+                },
+                "result": {"block_id": b1.id, "translated_text": "Предложенный перевод 1."},
+            }
+            payload_fallback = {
+                **base_meta,
+                "block_id": b2.id,
+                "result": {"block_id": b2.id, "translated_text": "Предложенный перевод 2."},
+            }
+            for cid, blk, pay in (
+                ("cand-snap", b1, payload_from_snapshot),
+                ("cand-fb", b2, payload_fallback),
+            ):
+                tx.work._session.add(
+                    CorrectionCandidateRow(
+                        candidate_id=cid,
+                        book_id="book-corr-ctx",
+                        run_id=run.id,
+                        conditions_id=cond_id,
+                        section_id=section.id,
+                        block_id=blk.id,
+                        input_sha256="in-sha",
+                        input_generation=1,
+                        proposal_sha256=canonical_sha(pay),
+                        payload_json=pay,
+                        group_id="grp-1",
+                        proposal_attempt_id="att-1",
+                        state="awaiting_human",
+                        review_json={"reason": "Проверка"},
+                    )
+                )
+    finally:
+        asyncio.run(app.aclose())
+
+    assert main(["--config", str(config), "corrections", "list", "book-corr-ctx", "--json"]) == 0
+    items = {
+        item["candidate_id"]: item
+        for item in json.loads(capsys.readouterr().out)["items"]
+    }
+    assert items["cand-snap"]["original_text"] == "Explicit snapshot original."
+    assert items["cand-snap"]["current_text"] == "Часть один. Часть два."
+    assert items["cand-snap"]["proposed_text"] == "Предложенный перевод 1."
+    assert items["cand-fb"]["original_text"] == b2.text
+    assert items["cand-fb"]["current_text"] == "Текущий перевод из БД."
+    assert items["cand-fb"]["proposed_text"] == "Предложенный перевод 2."
+
 
 
 

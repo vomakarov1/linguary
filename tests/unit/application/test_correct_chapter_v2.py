@@ -4862,6 +4862,70 @@ def test_owned_response_keeps_exact_receipt_check_and_relaxes_only_current_manif
         )
 
 
+def test_correct_chapter_v2_call_assigns_effective_review_model_for_review_stage() -> None:
+    """WS-2.4: CorrectChapterV2._call uses snapshot.effective_review_model for CHAPTER_CORRECTION_REVIEW."""
+    from linguary.application.ports.llm import LLMRequest
+    from linguary.domain import LLMCallStage
+
+    section = make_analysis_section(texts=("Block one.",))
+    doc = make_analysis_document((section,))
+    b1 = section.blocks[0]
+    snapshot = CorrectionSnapshotV2(
+        model="gpt-corr",
+        review_model="gpt-review",
+        route={"provider": "openai_compatible", "base_url": "https://example.test/v1", "proxy": "", "route_id": "r1"},
+        parameters={
+            "temperature": 0.0,
+            "max_output_tokens": 1000,
+            "timeout_seconds": 30,
+            "max_attempts": 1,
+            "max_unit_source_chars": 8000,
+            "input_price_per_mtok": 0,
+            "output_price_per_mtok": 0,
+        },
+        prompt="Propose.",
+        review_prompt="Review.",
+        versions=CORRECTION_VERSIONS_V2,
+    )
+    handler = CorrectChapterV2(
+        unit_of_work=SimpleNamespace(),
+        llm_client=SimpleNamespace(),
+        snapshot=snapshot,
+        validator=make_validator(),
+    )
+    bound: list[tuple[str, str]] = []
+    tx = SimpleNamespace(work=SimpleNamespace(bind=lambda kind, aid, **kw: bound.append((kind, aid))))
+    cond_id, run_id, task_id = str(uuid4()), str(uuid4()), str(uuid4())
+    inputs = SimpleNamespace(
+        conditions=SimpleNamespace(id=cond_id),
+        section=section,
+        run=SimpleNamespace(id=run_id),
+        manifest="manifest-1",
+    )
+    task = SimpleNamespace(id=task_id, book_id=doc.id, attempts=1)
+    payload = {"input_generation": 1}
+
+    propose_req = LLMRequest.for_chapter_correction(
+        instructions=snapshot.prompt,
+        input_text="{}",
+        ordered_block_ids=(b1.id,),
+        contract_version=2,
+    ).with_logging(book_id=doc.id, stage=LLMCallStage.CHAPTER_CORRECTION, task_id=task.id, scope_id=section.id, run_id=run_id)
+    _, propose_ctx = handler._call(tx, inputs, task, payload, propose_req, 1, kind="correction_request")
+    assert propose_ctx.assigned_model == "gpt-corr"
+
+    review_req = LLMRequest.for_chapter_correction_review(
+        instructions=snapshot.review_prompt,
+        input_text="{}",
+        ordered_block_ids=(b1.id,),
+        candidate_refs=(("c1", "a" * 64),),
+    ).with_logging(book_id=doc.id, stage=LLMCallStage.CHAPTER_CORRECTION_REVIEW, task_id=task.id, scope_id=section.id, run_id=run_id)
+    _, review_ctx = handler._call(tx, inputs, task, payload, review_req, 1, kind="correction_review_request")
+    assert review_ctx.assigned_model == "gpt-review"
+    assert len(bound) == 2
+
+
+
 
 
 

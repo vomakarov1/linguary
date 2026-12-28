@@ -878,3 +878,59 @@ def test_pass1_and_pass3_preserve_short_only_neutral_title_and_legacy_decided_gu
         "Aunt Petunia",
         "Mrs Dursley",
     }
+
+
+def test_expanded_note_gender_markers_preserve_pass1_guard_for_ambiguous_professions() -> None:
+    """WS-2.3: unambiguous Russian gender markers infer gender; ambiguous professions stay unknown."""
+    from linguary.application.glossary_review import _note_gender
+
+    for male_note in (
+        "мужское имя",
+        "мужчина из Лондона",
+        "мальчик-волшебник",
+        "юноша",
+        "старик",
+        "отец Драко",
+        "старший брат Рона",
+        "дядя Гарри",
+    ):
+        assert _note_gender(male_note) == "male", male_note
+
+    for female_note in (
+        "женское имя",
+        "женщина в мантии",
+        "девочка с факультета",
+        "девушка",
+        "старуха",
+        "мать Гарри",
+        "младшая сестра",
+        "тётя Гарри",
+        "тетя Гарри",
+    ):
+        assert _note_gender(female_note) == "female", female_note
+
+    # Ambiguous professions and oblique/mixed mentions remain None.
+    for neutral_note in ("профессор", "директор школы", "учитель", "жена брата", "сын сестры"):
+        assert _note_gender(neutral_note) is None, neutral_note
+
+    # Pass 1 merges compatible gendered Title Last when note gives unambiguous gender ("дядя").
+    a_merge = _analysis(
+        "a-uncle",
+        "sec-1",
+        _candidate("c1", "a-uncle", "Mr Dursley", "мистер Дёрсли"),
+        _candidate("c2", "a-uncle", "Vernon Dursley", "Вернон Дёрсли", note="дядя Гарри"),
+    )
+    rev_merge = build_glossary_review(book_id="book-1", analyses=(a_merge,), confidence_threshold=0.8)
+    assert len(rev_merge.items) == 1
+    assert set(rev_merge.items[0].spellings) == {"Vernon Dursley", "Mr Dursley"}
+
+    # Pass 1 still blocks merge when note only names an ambiguous profession (NG-6 guard intact).
+    a_guard = _analysis(
+        "a-prof",
+        "sec-1",
+        _candidate("c1", "a-prof", "Mr Dursley", "мистер Дёрсли"),
+        _candidate("c2", "a-prof", "Petunia Dursley", "Петуния Дёрсли", note="директор"),
+    )
+    rev_guard = build_glossary_review(book_id="book-1", analyses=(a_guard,), confidence_threshold=0.8)
+    assert {item.source_text for item in rev_guard.items} == {"Mr Dursley", "Petunia Dursley"}
+

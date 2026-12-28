@@ -9,6 +9,26 @@ from linguary.application.context_builder import textual_blocks
 from linguary.domain import CanonicalDocument, glossary_key
 
 
+def _spelling_pattern(spelling: str) -> re.Pattern[str]:
+    """Word-bounded regex matching `spelling` and regular English plurals of its final token."""
+    prefix, sep, last = spelling.rpartition(" ")
+    if len(last) >= 3 and last.isascii() and last.isalpha():
+        if last.endswith("y") and last[-2] not in "aeiou":
+            last_pattern = f"{re.escape(last[:-1])}(?:y|ies)"
+        elif last.endswith(("s", "x", "z", "ch", "sh")):
+            last_pattern = f"{re.escape(last)}(?:es)?"
+        else:
+            last_pattern = f"{re.escape(last)}s?"
+        body = (
+            f"{re.escape(prefix)}{re.escape(sep)}{last_pattern}"
+            if sep
+            else last_pattern
+        )
+    else:
+        body = re.escape(spelling)
+    return re.compile(r"(?<!\w)" + body + r"(?!\w)")
+
+
 def mention_counter(document: CanonicalDocument) -> Callable[[Iterable[str]], int]:
     """Counts spelling occurrences on word boundaries without double-counting overlaps."""
     texts = tuple(
@@ -20,7 +40,7 @@ def mention_counter(document: CanonicalDocument) -> Callable[[Iterable[str]], in
     def count(spellings: Iterable[str]) -> int:
         normalized = {glossary_key(spelling) for spelling in spellings}
         patterns = tuple(
-            re.compile(r"(?<!\w)" + re.escape(spelling) + r"(?!\w)")
+            _spelling_pattern(spelling)
             for spelling in normalized if spelling
         )
         total = 0

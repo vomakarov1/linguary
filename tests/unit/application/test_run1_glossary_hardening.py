@@ -429,3 +429,88 @@ def test_mention_count_case_sensitive_guard_for_sirius_black() -> None:
     assert by_source["Sirius Black"].mention_count == 2  # "Sirius Black" + "while Black"
     assert by_source["Harry Potter"].mention_count == 2  # "Harry Potter" + "Harry waved" (not "Potter")
     assert by_source["James Potter"].mention_count == 1  # "James Potter" (not "Potter")
+
+
+def test_sanitize_glossary_note_analysis_payload_and_review_preserve_user_decisions() -> None:
+    """WS-2.3: sanitize monologue/contradictory declension before ReaderTextPolicy and on suggested_note only."""
+    from linguary.application.llm_dto import ChapterAnalysisResponse, GlossaryCandidateResponse
+    from linguary.application.reader_text import prepare_analysis_payload, sanitize_glossary_note
+    from linguary.domain import TermConcept, TermVariant
+
+    # 1. Internal monologue stripping across cues.
+    assert sanitize_glossary_note("Фамилия мальчика. Склоняется? Нет: не склоняется.") == "Фамилия мальчика."
+    assert sanitize_glossary_note("Дядя Гарри (склонять? Да: склоняется)") == "Дядя Гарри"
+    assert sanitize_glossary_note("Склонять? Или: оставить как есть.") == ""
+    assert sanitize_glossary_note("Школа волшебства. Переводить? Точнее: транскрибировать.") == "Школа волшебства."
+    assert sanitize_glossary_note("Прозвище? Хотя: лучше оставить.") == ""
+
+    # 2. Self-contradictory "<word> не склоняется" cleared; valid caveats and unchanged forms preserved.
+    assert sanitize_glossary_note("Фамилия «Дёрсли» не склоняется (у Дёрслей).") == ""
+    assert (
+        sanitize_glossary_note("Дядя Гарри. Фамилия «Поттер» не склоняется (Гарри Поттера).")
+        == "Дядя Гарри."
+    )
+    assert sanitize_glossary_note("Слово «магл» не склоняется (маглы, маглов).") == ""
+    gender_split = "Фамилия «Поттер» не склоняется для женщин, но склоняется для мужчин (Гарри Поттера)."
+    assert sanitize_glossary_note(gender_split) == gender_split
+    unchanged = "Фамилия «Грейнджер» не склоняется (Гермионы Грейнджер)."
+    assert sanitize_glossary_note(unchanged) == unchanged
+    assert sanitize_glossary_note("Имя не склоняется.") == "Имя не склоняется."
+
+    # 3. prepare_analysis_payload sanitizes BEFORE ReaderTextPolicy.prepare (no protected_quote/erased errors).
+    raw_payload = ChapterAnalysisResponse(
+        chapter_summary="Harry met the Dursleys.",
+        translation_instructions="Keep names consistent.",
+        glossary_candidates=(
+            GlossaryCandidateResponse(
+                source_text="Dursley",
+                type=ConceptType.PERSON,
+                suggested_translation="Дёрсли",
+                confidence=0.95,
+                model_flagged_review=False,
+                note="Склонять Dursley? Нет: оставить Дёрсли.",
+            ),
+            GlossaryCandidateResponse(
+                source_text="Potter",
+                type=ConceptType.PERSON,
+                suggested_translation="Поттер",
+                confidence=0.95,
+                model_flagged_review=False,
+                note="Главный герой. Склонять Potter? Нет: оставить Поттер.",
+            ),
+        ),
+    )
+    prepared = prepare_analysis_payload(raw_payload)
+    assert prepared.glossary_candidates[0].note == ""
+    assert prepared.glossary_candidates[1].note == "Главный герой."
+
+    # 4. build_glossary_review sanitizes suggested_note (falling back to next clean note)
+    #    and NEVER mutates explicit user decision.note.
+    analysis = _analysis(
+        "a1",
+        "sec-1",
+        _person_candidate("c1", "Vernon Dursley", "Вернон Дёрсли", note="Фамилия «Дёрсли» не склоняется (у Дёрслей).", confidence=0.98),
+        _person_candidate("c2", "Vernon Dursley", "Вернон Дёрсли", note="Дядя Гарри.", confidence=0.85),
+        _person_candidate("c3", "Harry Potter", "Гарри Поттер", note="Главный герой. Склонять? Нет: оставить.", confidence=0.95),
+    )
+    user_note = "Пользовательская заметка? Нет: оставить как есть."
+    user_decision = TermConcept(
+        id="tc-hp",
+        book_id="book-1",
+        canonical_source_text="Harry Potter",
+        type=ConceptType.PERSON,
+        variants=(TermVariant(concept_id="tc-hp", language="ru", text="Гарри Поттер", status=TermStatus.APPROVED),),
+        status=TermStatus.APPROVED,
+        note=user_note,
+    )
+    review = build_glossary_review(
+        book_id="book-1",
+        analyses=(analysis,),
+        decisions=(user_decision,),
+        confidence_threshold=0.8,
+    )
+    by_src = {item.source_text: item for item in review.items}
+    assert by_src["Vernon Dursley"].suggested_note == "Дядя Гарри."
+    assert by_src["Harry Potter"].suggested_note == "Главный герой."
+    assert by_src["Harry Potter"].note == user_note
+

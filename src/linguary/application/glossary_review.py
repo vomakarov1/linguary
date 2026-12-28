@@ -31,6 +31,7 @@ import re
 from linguary.application.chapter_instructions import note_respecting_glossary
 from linguary.application.context_builder import textual_blocks
 from linguary.application.errors import ApplicationError
+from linguary.application.reader_text import sanitize_glossary_note
 from linguary.domain import (
     BookStatus,
     CanonicalDocument,
@@ -99,8 +100,14 @@ _PERSON_NAME_STOPWORDS: frozenset[str] = frozenset(
 )
 _PERSON_TOKEN_RE = re.compile(r"^[a-z\u00c0-\u024fа-яё]+(?:['-][a-z\u00c0-\u024fа-яё]+)*$")
 _TRANSLATION_WORD_RE = re.compile(r"[a-z\u00c0-\u024fа-яё]+(?:-[a-z\u00c0-\u024fа-яё]+)*")
-_NOTE_MALE_GENDER_RE = re.compile(r"\bмужск(?:ой|ого|ом)\s+род\w*", re.IGNORECASE)
-_NOTE_FEMALE_GENDER_RE = re.compile(r"\bженск(?:ий|ого|ом)\s+род\w*", re.IGNORECASE)
+_NOTE_MALE_GENDER_RE = re.compile(
+    r"\b(?:мужск\w+\s+(?:род|им)\w*|мужчина|мальчик|юноша|старик|отец|брат|дядя)\b",
+    re.IGNORECASE,
+)
+_NOTE_FEMALE_GENDER_RE = re.compile(
+    r"\b(?:женск\w+\s+(?:род|им)\w*|женщина|девочка|девушка|старуха|мать|сестра|т[её]тя)\b",
+    re.IGNORECASE,
+)
 _COMMON_ENGLISH_SURNAME_WORDS: frozenset[str] = frozenset(
     {
         "black",
@@ -1367,11 +1374,11 @@ def _review_item(
         )
     suggested_note = next(
         (
-            candidate.note
+            cleaned
             for candidate in sorted(
                 group, key=lambda candidate: candidate.confidence, reverse=True
             )
-            if candidate.note.strip()
+            if (cleaned := sanitize_glossary_note(candidate.note))
         ),
         "",
     )

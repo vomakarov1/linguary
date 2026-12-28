@@ -554,6 +554,365 @@ def test_wp6_correction_prompts_guard_free_indirect_speech_and_expand_calque_che
     assert "proposal_sha256" not in CORRECTION_REVIEW_PROMPT
 
 
+@pytest.mark.asyncio
+async def test_correction_review_model_settings_snapshot_routing_and_legacy_binding(
+    tmp_path,
+) -> None:
+    """WS-2.4: correction_review_model loads, snapshots, routes review calls, and keeps legacy WorkBindingRow compatible."""
+    from dataclasses import replace
+
+    from linguary.adapters.config.loader import load_settings
+    from linguary.adapters.config.settings import SettingsError
+    from linguary.adapters.llm.rate_limit import LLMRateLimiter
+    from linguary.application.book_conditions import ConditionsError
+    from linguary.application.correction_dto import (
+        ChapterCorrectionReviewResponse,
+        ChapterCorrectionV2Response,
+        CorrectionSnapshotV2,
+        CorrectionVerdict,
+        UnchangedBlockResponse,
+        parse_correction_snapshot,
+    )
+    from linguary.application.llm_dto import LLMPayloadError
+    from linguary.application.ports.llm import LLMRequest, LLMResponse
+    from linguary.domain import LLMCallStage, TaskStatus, TaskType
+    from linguary.domain.correction import correction_task_identity
+    from linguary.domain.llm_log import CallContext
+    from linguary.domain.recovery import CallAttempt
+
+    # 1. Settings validation, fallback chain, TOML and env loading.
+    base_llm = LLMSettings(model="base-m")
+    assert base_llm.effective_correction_review_model == "base-m"
+    corr_llm = LLMSettings(model="base-m", correction_model="corr-m")
+    assert corr_llm.effective_correction_review_model == "corr-m"
+    rev_llm = LLMSettings(model="base-m", correction_model="corr-m", correction_review_model="rev-m")
+    assert rev_llm.effective_correction_review_model == "rev-m"
+    with pytest.raises(SettingsError):
+        LLMSettings(model="base-m", correction_review_model=123)  # type: ignore[arg-type]
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        '[llm]\nmodel = "base-m"\ncorrection_model = "corr-m"\ncorrection_review_model = "rev-toml"\n',
+        encoding="utf-8",
+    )
+    loaded = load_settings(config_path=cfg, environ={})
+    assert loaded.llm.correction_review_model == "rev-toml"
+    assert loaded.llm.effective_correction_review_model == "rev-toml"
+    loaded_env = load_settings(
+        config_path=cfg,
+        environ={"LINGUARY_LLM_CORRECTION_REVIEW_MODEL": "rev-env"},
+    )
+    assert loaded_env.llm.correction_review_model == "rev-env"
+
+    # 2. CorrectionSnapshotV2 payload omission when empty & legacy WorkBindingRow compatibility.
+    same_settings = AppSettings(
+        llm=LLMSettings(
+            provider="openai_compatible",
+            base_url="https://api.example.com/v1",
+            model="corr-m",
+            correction_model="corr-m",
+            correction_review_model="corr-m",
+            api_key="sk-test",
+            proxy_mode="direct",
+        )
+    )
+    same_snap = correction_snapshot(same_settings)
+    assert same_snap.review_model == ""
+    assert same_snap.effective_review_model == "corr-m"
+    assert "review_model" not in same_snap.to_payload()
+
+    legacy_payload = dict(same_snap.to_payload())
+    assert "review_model" not in legacy_payload
+    parsed_legacy = parse_correction_snapshot(legacy_payload)
+    assert isinstance(parsed_legacy, CorrectionSnapshotV2)
+    assert parsed_legacy.effective_review_model == "corr-m"
+    assert parsed_legacy.to_payload() == legacy_payload
+
+    with pytest.raises(LLMPayloadError):
+        CorrectionSnapshotV2(
+            model="corr-m",
+            route=same_snap.route,
+            parameters=same_snap.parameters,
+            prompt=same_snap.prompt,
+            review_prompt=same_snap.review_prompt,
+            versions=same_snap.versions,
+            policy_version=same_snap.policy_version,
+            review_model=99,  # type: ignore[arg-type]
+        )
+
+    # 3. Distinct review_model routes CHAPTER_CORRECTION and CHAPTER_CORRECTION_REVIEW separately
+    #    with shared limiter and exact assigned_model provenance.
+    split_settings = AppSettings(
+        llm=LLMSettings(
+            provider="openai_compatible",
+            base_url="https://api.example.com/v1",
+            model="base-m",
+            correction_model="corr-m",
+            correction_review_model="rev-m",
+            api_key="sk-test",
+            proxy_mode="direct",
+        )
+    )
+    split_snap = correction_snapshot(split_settings)
+    assert split_snap.model == "corr-m"
+    assert split_snap.review_model == "rev-m"
+    assert split_snap.effective_review_model == "rev-m"
+    assert split_snap.to_payload()["review_model"] == "rev-m"
+    assert parse_correction_snapshot(split_snap.to_payload()) == split_snap
+
+    book = SimpleNamespace(source_language="en", target_language="ru")
+    conditions = BookConditions(
+        id=str(uuid4()),
+        book_id="book-1",
+        revision=1,
+        payload=conditions_payload(book, split_settings, 1, "content-plan-v3"),
+        created_at=datetime.now(UTC),
+    )
+
+    async def _run_scenario(
+        label: str, active_snap: CorrectionSnapshotV2, expected_rev_model: str
+    ) -> None:
+        run_id = str(uuid4())
+        task_id = str(uuid4())
+        sec_id = "sec-1"
+        run = SimpleNamespace(id=run_id, book_id="book-1", status=ProcessingRunStatus.ACTIVE)
+        task = SimpleNamespace(
+            id=task_id,
+            book_id="book-1",
+            task_type=TaskType.CHAPTER_CORRECTION,
+            status=TaskStatus.RUNNING,
+            scope_id=sec_id,
+            operation_id=f"op-{label}",
+            attempts=1,
+            policy_version=active_snap.policy_version,
+            identity=correction_task_identity(
+                book_id="book-1",
+                run_id=run_id,
+                section_id=sec_id,
+                input_generation="gen-1",
+                policy_version=active_snap.policy_version,
+            ),
+        )
+        run_binding = {
+            "book_id": "book-1",
+            "conditions_id": conditions.id,
+            "payload_json": {
+                "schema_version": 1,
+                "correction": (
+                    legacy_payload if label == "legacy_no_review_key" else active_snap.to_payload()
+                ),
+            },
+        }
+        task_binding = {
+            "book_id": "book-1",
+            "conditions_id": conditions.id,
+            "payload_json": {
+                "run_id": run_id,
+                "section_id": sec_id,
+                "input_generation": "gen-1",
+            },
+        }
+        attempts: dict[str, CallAttempt] = {}
+        logged_calls: list[dict] = []
+
+        class _Work:
+            def get_binding(self, kind: str, entity_id: str):
+                if kind == "run" and entity_id == run_id:
+                    return run_binding
+                if kind == "task" and entity_id == task_id:
+                    return task_binding
+                return None
+
+            def get_attempt(self, attempt_id: str):
+                return attempts.get(attempt_id)
+
+            def add_attempt(self, attempt: CallAttempt):
+                attempts[attempt.id] = attempt
+
+            def list_task_attempts(self, tid: str):
+                return tuple(a for a in attempts.values() if a.task_id == tid)
+
+            def transition_attempt(self, attempt_id: str, new_state: str, *, expected_state: str, outcome=None):
+                cur = attempts[attempt_id]
+                assert cur.state == expected_state
+                attempts[attempt_id] = replace(cur, state=new_state, outcome=outcome)
+
+            def cancel_unsent_attempt(self, attempt_id: str):
+                attempts.pop(attempt_id, None)
+
+        class _LLMCalls:
+            def add(self, entry):
+                logged_calls.append({"stage": entry.stage, "model": entry.model, "id": entry.id, "book_id": entry.book_id})
+
+            def enforce_diagnostics_policy(self, policy, now, *, book_id=None):
+                return None
+
+            def diagnostic_record(self, *, call_id=None, attempt_id=None):
+                return {
+                    "call_id": call_id or "call-1",
+                    "book_id": "book-1",
+                    "metadata": {},
+                    "body": None,
+                    "started_at": datetime.now(UTC),
+                }
+
+            def update_diagnostics(self, call_id, *, metadata):
+                return None
+
+            def store_diagnostic_body(self, call_id, body):
+                return None
+
+        class _UoW:
+            @contextmanager
+            def transaction(self):
+                yield SimpleNamespace(
+                    runs=SimpleNamespace(get=lambda rid: run if rid == run_id else None),
+                    tasks=SimpleNamespace(get=lambda tid: task if tid == task_id else None),
+                    work=_Work(),
+                    llm_calls=_LLMCalls(),
+                )
+
+            @contextmanager
+            def read_transaction(self):
+                with self.transaction() as tx:
+                    yield tx
+
+        dispatched_models: list[tuple[LLMCallStage, str]] = []
+
+        class _RecordingConfiguredClient(_FakeConfiguredClient):
+            def client_for(self, model_name: str):
+                class _Bound:
+                    async def generate(self_bound, req):
+                        dispatched_models.append((req.stage, model_name))
+                        if req.stage == LLMCallStage.CHAPTER_CORRECTION_REVIEW:
+                            payload = ChapterCorrectionReviewResponse(
+                                candidates=(
+                                    CorrectionVerdict(
+                                        candidate_id="c1",
+                                        proposal_sha256="a" * 64,
+                                        verdict="confirmed",
+                                        error_supported=True,
+                                        evidence_valid=True,
+                                        minimal=True,
+                                        no_semantic_loss=True,
+                                        reason="Подтверждено",
+                                    ),
+                                )
+                            )
+                        else:
+                            payload = ChapterCorrectionV2Response(
+                                blocks=(UnchangedBlockResponse(block_id="b1"),)
+                            )
+                        return LLMResponse(
+                            payload=payload,
+                            raw_content="{}",
+                            provider="openai_compatible",
+                            model=model_name,
+                            call_context=req.call_context,
+                        )
+
+                return _Bound()
+
+        service = SimpleNamespace(uow=_UoW(), require=lambda book_id, transaction=None: conditions)
+        runtime = SimpleNamespace(current=SimpleNamespace(settings=split_settings))
+        limiter = LLMRateLimiter(requests_per_minute=None, max_concurrency=2)
+        resolver = CorrectionRuntimeResolver(
+            service,
+            runtime,
+            limiter=limiter,
+            client_factory=_RecordingConfiguredClient,
+        )
+
+        # Fingerprint distinguishes review_model.
+        assert resolver._fingerprint(conditions, split_snap, split_settings) != resolver._fingerprint(
+            conditions, same_snap, split_settings
+        )
+
+        async with resolver.lease(run_id) as leased:
+            if label == "split":
+                assert leased.llm_client.review_inner is not None
+                assert leased.llm_client.review_inner._limiter is limiter
+                assert leased.llm_client.inner._limiter is limiter
+            else:
+                assert leased.llm_client.review_inner is None
+
+            corr_req = LLMRequest.for_chapter_correction(
+                instructions=active_snap.prompt,
+                input_text="{}",
+                ordered_block_ids=("b1",),
+                contract_version=2,
+            ).with_logging(
+                book_id="book-1",
+                stage=LLMCallStage.CHAPTER_CORRECTION,
+                task_id=task_id,
+                scope_id=sec_id,
+                run_id=run_id,
+            )
+            await leased.llm_client.generate(corr_req)
+
+            rev_req = LLMRequest.for_chapter_correction_review(
+                instructions=active_snap.review_prompt,
+                input_text="{}",
+                ordered_block_ids=("b1",),
+                candidate_refs=(("c1", "a" * 64),),
+            ).with_logging(
+                book_id="book-1",
+                stage=LLMCallStage.CHAPTER_CORRECTION_REVIEW,
+                task_id=task_id,
+                scope_id=sec_id,
+                run_id=run_id,
+            )
+            await leased.llm_client.generate(rev_req)
+
+            # Wrong assigned_model on review call is rejected.
+            bad_ctx = CallContext(
+                conditions_id=conditions.id,
+                stage=LLMCallStage.CHAPTER_CORRECTION_REVIEW.value,
+                scope_id=sec_id,
+                ordered_block_ids=("b1",),
+                attempt_id=str(uuid4()),
+                generation=1,
+                assigned_model="wrong-model",
+                prompt_hash="0" * 64,
+                run_id=run_id,
+                task_id=task_id,
+                policy_version=active_snap.policy_version,
+            )
+            with pytest.raises(ConditionsError, match="correction_policy_unavailable"):
+                await leased.llm_client.generate(replace(rev_req, call_context=bad_ctx))
+
+        assert dispatched_models == [
+            (LLMCallStage.CHAPTER_CORRECTION, "corr-m"),
+            (LLMCallStage.CHAPTER_CORRECTION_REVIEW, expected_rev_model),
+        ]
+        assert [(c["stage"], c["model"]) for c in logged_calls] == [
+            (LLMCallStage.CHAPTER_CORRECTION, "corr-m"),
+            (LLMCallStage.CHAPTER_CORRECTION_REVIEW, expected_rev_model),
+        ]
+        await resolver.aclose()
+
+        # Verify injected_client is preserved for review_inner when review_model is distinct.
+        if label == "split":
+            sentinel_client = SimpleNamespace()
+            injected_resolver = CorrectionRuntimeResolver(
+                service,
+                runtime,
+                limiter=limiter,
+                client_factory=_FakeConfiguredClient,
+                injected_client=sentinel_client,
+            )
+            async with injected_resolver.lease(run_id) as leased_inj:
+                assert leased_inj.llm_client.inner._inner.inner is sentinel_client
+                assert leased_inj.llm_client.review_inner is not None
+                assert leased_inj.llm_client.review_inner._inner.inner is sentinel_client
+                assert leased_inj.llm_client.review_inner._inner.model == "rev-m"
+            await injected_resolver.aclose()
+
+    await _run_scenario("split", split_snap, "rev-m")
+    await _run_scenario("legacy_no_review_key", parsed_legacy, "corr-m")
+
+
+
 
 
 

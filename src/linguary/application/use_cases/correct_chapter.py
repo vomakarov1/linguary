@@ -2599,9 +2599,14 @@ class CorrectChapterV2(CorrectChapter):
                 return CorrectChapterResult(command.section_id, inputs.run.id, checked)
 
     def _call(self, tx, inputs, task, payload, request, ordinal, *, kind, refs=()):
+        assigned_model = (
+            self.snapshot.effective_review_model
+            if request.stage == LLMCallStage.CHAPTER_CORRECTION_REVIEW
+            else self.snapshot.model
+        )
         context = CallContext(conditions_id=inputs.conditions.id, stage=request.stage.value,
             scope_id=inputs.section.id, ordered_block_ids=request.ordered_block_ids,
-            attempt_id=str(uuid4()), generation=task.attempts, assigned_model=self.snapshot.model,
+            attempt_id=str(uuid4()), generation=task.attempts, assigned_model=assigned_model,
             prompt_hash=sha256(request.instructions.encode()).hexdigest(), run_id=inputs.run.id,
             task_id=task.id, policy_version=self.snapshot.policy_version)
         request = replace(request, call_context=context, attempt=ordinal,

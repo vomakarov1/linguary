@@ -208,6 +208,7 @@ class CorrectionSnapshotV2:
     versions: Mapping
     required: bool = True
     policy_version: str = CORRECTION_POLICY_VERSION_V2
+    review_model: str = ""
 
     def __post_init__(self):
         if self.required is not True or not is_candidate_correction_policy(self.policy_version):
@@ -217,15 +218,24 @@ class CorrectionSnapshotV2:
         expected = (CORRECTION_VERSIONS_V3 if self.policy_version == CORRECTION_POLICY_VERSION_V3
                     else CORRECTION_VERSIONS_V2)
         if (not isinstance(self.review_prompt, str) or not self.review_prompt.strip()
+                or not isinstance(self.review_model, str)
                 or not isinstance(self.versions, Mapping) or dict(self.versions) != expected
                 or any(type(v) is not int for v in self.versions.values())):
             raise LLMPayloadError('неполный снимок проверки кандидатов')
+        object.__setattr__(self, 'review_model', self.review_model.strip())
         object.__setattr__(self, 'route', base.route)
         object.__setattr__(self, 'parameters', base.parameters)
         object.__setattr__(self, 'versions', freeze(self.versions))
 
+    @property
+    def effective_review_model(self) -> str:
+        return self.review_model or self.model
+
     def to_payload(self):
-        return {name: thaw(getattr(self, name)) for name in self.__dataclass_fields__}
+        payload = {name: thaw(getattr(self, name)) for name in self.__dataclass_fields__}
+        if not self.review_model:
+            payload.pop('review_model', None)
+        return payload
 
 
 def unchanged_reader_texts(previous: BlockProcessingResult) -> frozenset[str]:
@@ -253,8 +263,11 @@ def parse_correction_snapshot(payload):
         raise LLMPayloadError('неполный снимок исправления главы')
     if payload.get('policy_version') == CORRECTION_POLICY_VERSION:
         return CorrectionSnapshot.from_payload(payload)
+    all_fields = set(CorrectionSnapshotV2.__dataclass_fields__)
+    required_fields = all_fields - {'review_model'}
+    keys = set(payload)
     if (not is_candidate_correction_policy(payload.get('policy_version'))
-            or set(payload) != set(CorrectionSnapshotV2.__dataclass_fields__)):
+            or not (required_fields <= keys <= all_fields)):
         raise LLMPayloadError('неполный снимок проверки кандидатов')
     return CorrectionSnapshotV2(**payload)
 
