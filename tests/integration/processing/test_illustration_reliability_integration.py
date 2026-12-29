@@ -5352,7 +5352,11 @@ async def test_mr1_to_mr4_combined_end_to_end_scenario(tmp_path: Path) -> None:
     assert "(old man, adult): Tiny stature, Dark heavy cloak." in old_man_m.prompt_en
     owl_m = next(m for m in ch0_moments if "(owl)" in m.prompt_en)
     assert "Speckled feathers" in owl_m.prompt_en and "brown" not in owl_m.prompt_en.casefold()
-    leo_after_jump = next(m for m in ch1_moments if "Lightning scar" in m.prompt_en)
+    leo_at_jump = next(m for m in ch1_moments if m.insert_after_block_id == "sec1-b0")
+    assert "(human, child)" in leo_at_jump.prompt_en
+    assert "Black hair" in leo_at_jump.prompt_en and "Lightning scar" in leo_at_jump.prompt_en
+    leo_after_jump = next(m for m in ch1_moments if m.insert_after_block_id == "sec1-b2")
+    assert "Lightning scar" in leo_after_jump.prompt_en
     assert "Black hair" in leo_after_jump.prompt_en and "Thick fringe" in leo_after_jump.prompt_en
 
     # (c) Long ch0 selects 5 moments with unified effective_min_block_gap(60, 5)==3 (sec0-b45 shifted to sec0-b46);

@@ -399,10 +399,14 @@ def _canonicalize_form_timeline(
         if raw.get("family") is not None
     }
     has_valid_form = False
+    last_injected_jump_block: str | None = None
+
+    def _min_jump_years(age: str | None) -> int | None:
+        return 2 if age == "infant" else (5 if age in {"child", "adolescent"} else None)
 
     def _maybe_jump(before_pos: str) -> None:
-        nonlocal active_age, active_key, ageless_human_key, last_pos, barrier_active
-        min_yrs = 2 if active_age == "infant" else (5 if active_age in {"child", "adolescent"} else None)
+        nonlocal active_age, active_key, ageless_human_key, last_pos, barrier_active, last_injected_jump_block
+        min_yrs = _min_jump_years(active_age)
         if min_yrs is None or last_pos is None:
             return
         for j_sec, j_blk, j_char, j_years in time_jumps:
@@ -419,6 +423,7 @@ def _canonicalize_form_timeline(
                 keys_at_pos[j_pos]
                 active_age = active_key = ageless_human_key = last_pos = None
                 barrier_active = True
+                last_injected_jump_block = f"{j_sec:06d}:{j_blk:06d}:"
                 return
 
     for mk, raw in ordered:
@@ -431,6 +436,24 @@ def _canonicalize_form_timeline(
                     if mk is not None:
                         mention_keys[mk] = active_key
                     continue
+                if (
+                    last_injected_jump_block is not None
+                    and pos.startswith(last_injected_jump_block)
+                    and form.get("delta_years") is None
+                ):
+                    if mk is not None:
+                        mention_keys[mk] = None
+                    continue
+                if form.get("delta_years") is None and last_pos is not None:
+                    min_yrs = _min_jump_years(active_age)
+                    if min_yrs is not None:
+                        for j_sec, j_blk, j_char, j_years in time_jumps:
+                            j_block = f"{j_sec:06d}:{j_blk:06d}:"
+                            j_pos = format_position_key(j_sec, j_blk, j_char)
+                            if pos.startswith(j_block) and j_years >= min_yrs and last_pos < j_pos:
+                                form["delta_years"] = j_years
+                                last_injected_jump_block = j_block
+                                break
                 form["form_key"] = TIME_JUMP_FORM_KEY
                 active_age = active_key = ageless_human_key = last_pos = None
                 barrier_active = True
@@ -444,6 +467,7 @@ def _canonicalize_form_timeline(
             normalized.append(form)
             continue
         has_valid_form = True
+        last_injected_jump_block = None
         if family == "human":
             age = form.get("age_band")
             if age is not None:

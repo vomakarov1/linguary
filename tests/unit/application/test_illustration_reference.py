@@ -6946,6 +6946,144 @@ def test_mri1_time_jumps_skip_headings_and_timeline_skips_non_jump_none_family(t
     assert by_id["m-goblin"]["family"] is None
 
 
+def test_mri1_duplicate_llm_time_jump_in_same_block_preserves_inferred_age_and_indelible_traits() -> None:
+    """MR I1 regression: LLM-emitted TIME_JUMP_FORM_KEY in the same block as a confirmed time jump
+    (either after or before j_char) must not erase delta_years / inferred AgeBand / indelible traits,
+    while an unconfirmed LLM time jump in a separate block keeps strict refusal."""
+    from linguary.application.illustration_reference import _canonicalize_form_timeline
+    from linguary.domain.illustration_appearance import (
+        CharacterCard,
+        FormEvidence,
+        LEGACY_HUMAN_FORM_KEY,
+        TIME_JUMP_FORM_KEY,
+        VisualPart,
+        build_form_key,
+        resolve_character_appearance,
+    )
+
+    fk_infant = build_form_key("human", "baby", "infant")
+    fk_child = build_form_key("human", "human", "child")
+
+    infant_frame = VisualPart(("silhouette",), "Compact infant frame", "design_assumption", (), "Младенец")
+    swaddle = VisualPart(("upper", "lower"), "Wrapped in blankets", "source_fact", ("f-swaddle",), temporal_scope="permanent")
+    black_hair = VisualPart(("hair",), "Jet-black hair", "source_fact", ("f-hair",), temporal_scope="permanent")
+    scar = VisualPart(("mark",), "Lightning scar on forehead", "source_fact", ("f-scar",), temporal_scope="permanent")
+    cloak = VisualPart(("upper",), "Dark wool cloak", "source_fact", ("f-cloak",), temporal_scope="permanent")
+    infant_card = CharacterCard(
+        FormEvidence(fk_infant, "human", "infant", "000000:000001:00000010", form_class_en="baby"),
+        (infant_frame,),
+    )
+    facts = [
+        ("000000:000001:00000010", fk_infant, swaddle),
+        ("000000:000001:00000012", fk_infant, black_hair),
+        ("000000:000001:00000014", fk_infant, scar),
+        ("000001:000002:00000050", None, cloak),
+    ]
+    confirmed_jumps = ((1, 2, 7, 10),)
+
+    def _to_domain_forms(raw_forms: list[dict[str, Any]]) -> list[FormEvidence]:
+        return [
+            FormEvidence(
+                f["form_key"],
+                f["family"],
+                f["age_band"],
+                f["known_at_position_key"],
+                form_class_en=f.get("form_class_en"),
+                delta_years=f.get("delta_years"),
+            )
+            for f in raw_forms
+        ]
+
+    # 1. LLM time jump AFTER j_char (typical: proof end :27 vs m.start() :07) AND BEFORE j_char (:02 vs :07)
+    #    in the same block (1, 2): both keep a single delta_years=10 jump, infer child, and transfer indelible traits.
+    for llm_pos in ("000001:000002:00000027", "000001:000002:00000002"):
+        norm, mkeys, _, cards, _ = _canonicalize_form_timeline(
+            [
+                ("m0", {"form_key": fk_infant, "family": "human", "form_class_en": "baby", "age_band": "infant", "known_at_position_key": "000000:000001:00000010"}),
+                ("m-jump", {"form_key": TIME_JUMP_FORM_KEY, "family": None, "form_class_en": "time jump", "age_band": None, "known_at_position_key": llm_pos}),
+            ],
+            time_jumps=confirmed_jumps,
+        )
+        jumps_out = [f for f in norm if f["form_key"] == TIME_JUMP_FORM_KEY]
+        assert len(jumps_out) == 1, (llm_pos, norm)
+        assert jumps_out[0]["delta_years"] == 10, (llm_pos, jumps_out)
+        assert mkeys["m-jump"] is None
+        assert list(cards) == [fk_infant]
+
+        resolved = resolve_character_appearance(
+            _to_domain_forms(norm),
+            (infant_card,),
+            facts,
+            event_position="000001:000002:00000060",
+        )
+        assert resolved.form_key == fk_child, (llm_pos, resolved)
+        assert resolved.form_label == "human, child", (llm_pos, resolved)
+        assert resolved.parts == (black_hair, cloak, scar), (llm_pos, resolved)
+        assert "Wrapped in blankets" not in resolved.visual_anchor_en
+        assert "Compact infant frame" not in resolved.visual_anchor_en
+
+        # Also works when a subsequent human(age_band=None) mention follows in a later block.
+        norm_later, _, _, _, _ = _canonicalize_form_timeline(
+            [
+                ("m0", {"form_key": fk_infant, "family": "human", "form_class_en": "baby", "age_band": "infant", "known_at_position_key": "000000:000001:00000010"}),
+                ("m-jump", {"form_key": TIME_JUMP_FORM_KEY, "family": None, "form_class_en": "time jump", "age_band": None, "known_at_position_key": llm_pos}),
+                ("m2", {"form_key": LEGACY_HUMAN_FORM_KEY, "family": "human", "form_class_en": "boy", "age_band": None, "known_at_position_key": "000001:000003:00000010"}),
+            ],
+            time_jumps=confirmed_jumps,
+        )
+        res_later = resolve_character_appearance(
+            _to_domain_forms(norm_later),
+            (infant_card,),
+            facts,
+            event_position="000001:000003:00000020",
+        )
+        assert res_later.form_key == fk_child
+        assert res_later.form_label == "human: boy, child"
+        assert res_later.parts == (black_hair, cloak, scar)
+
+    # 2. Unconfirmed LLM time jump in another block with NO matching confirmed time_jumps keeps strict refusal.
+    unconfirmed_norm, _, _, _, _ = _canonicalize_form_timeline(
+        [
+            ("m0", {"form_key": fk_infant, "family": "human", "form_class_en": "baby", "age_band": "infant", "known_at_position_key": "000000:000001:00000010"}),
+            ("m-jump", {"form_key": TIME_JUMP_FORM_KEY, "family": None, "form_class_en": "time jump", "age_band": None, "known_at_position_key": "000002:000005:00000010"}),
+        ],
+        time_jumps=(),
+    )
+    assert len([f for f in unconfirmed_norm if f["form_key"] == TIME_JUMP_FORM_KEY]) == 1
+    assert unconfirmed_norm[-1].get("delta_years") is None
+    strict_res = resolve_character_appearance(
+        _to_domain_forms(unconfirmed_norm),
+        (infant_card,),
+        [("000000:000001:00000010", fk_infant, swaddle), ("000000:000001:00000014", fk_infant, scar)],
+        event_position="000002:000005:00000020",
+    )
+    assert strict_res.form_key is None
+    assert strict_res.form_label is None
+    assert strict_res.parts == ()
+
+    # 3. Separate LLM time jump in a DIFFERENT block after a confirmed jump in (1, 2) is NOT suppressed.
+    separate_norm, _, _, _, _ = _canonicalize_form_timeline(
+        [
+            ("m0", {"form_key": fk_infant, "family": "human", "form_class_en": "baby", "age_band": "infant", "known_at_position_key": "000000:000001:00000010"}),
+            ("m-other-jump", {"form_key": TIME_JUMP_FORM_KEY, "family": None, "form_class_en": "time jump", "age_band": None, "known_at_position_key": "000002:000005:00000010"}),
+        ],
+        time_jumps=confirmed_jumps,
+    )
+    separate_jumps = [f for f in separate_norm if f["form_key"] == TIME_JUMP_FORM_KEY]
+    assert len(separate_jumps) == 2
+    assert separate_jumps[0]["delta_years"] == 10
+    assert separate_jumps[1].get("delta_years") is None
+    separate_res = resolve_character_appearance(
+        _to_domain_forms(separate_norm),
+        (infant_card,),
+        [("000000:000001:00000014", fk_infant, scar)],
+        event_position="000002:000005:00000020",
+    )
+    assert separate_res.form_key is None
+    assert separate_res.parts == ()
+
+
+
 
 
 
