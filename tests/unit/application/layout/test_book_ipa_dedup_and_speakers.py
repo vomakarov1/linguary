@@ -487,3 +487,194 @@ def test_strip_quoted_speech_uses_domain_dialogue_quotes() -> None:
         )
         is False
     )
+
+
+def test_mr5_a2_deprioritizes_simple_standalone_ipa_while_preserving_attached_manual_labels_and_key() -> None:
+    """MR 5: A2 deprioritizes confirmed simple standalone words, keeps attached/manual/labels, and cleans ipa_key."""
+    from linguary.domain import GlossaryHint
+    from linguary.domain.pronunciation import (
+        GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+        GLOSSARY_PRONUNCIATION_SOURCE_ID,
+        GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+    )
+
+    filler = " ".join(["calm"] * 45)
+    # Mixed short A2 chapter (limit=2):
+    # - `appear` (score=4, A2 core) & `disappear` (score=5, A2 core) on READ_AS_IS -> deprioritized!
+    # - `marshmallow` (score=5, non-core) & `creature` (score=2, non-core) on TRANSLATE -> WIN the 2 slots!
+    # - `scented` (auto-picked unstressed UK /sɛntɪd/) -> excluded from projection!
+    # - `mirror` (A2 core, attached to GlossaryHint) -> preserved as attached IPA!
+    # - `direction` (A2 core, explicit glossary_approved) -> preserved as explicit user decision!
+    # - `daydress` (UK /ˈdeɪdres/ -> /ˈdeɪdrɛs/) attached -> verifies /ɛ/ + /eɪ/ without standalone /e/ in ipa_key!
+    b0_read = _block("ch1", 0, f"A scented ghost will appear and disappear beside direction {filler}.")
+    b1_tr = _block("ch1", 1, f"A strange creature roasted a marshmallow {filler}.")
+    b2_att = _block("ch1", 2, f"She checked her mirror in a silk daydress {filler}.")
+
+    gl_direction = PronunciationAssistance(
+        _anchor(b0_read, "direction"),
+        "direction",
+        "dɪˈrɛkʃən",
+        "uk",
+        "p-gl-dir",
+        PronunciationEvidence(
+            GLOSSARY_PRONUNCIATION_SOURCE_ID,
+            GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+            "glossary:direction:uk",
+            None,
+            None,
+            "direction",
+            "dɪˈrɛkʃən",
+            GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+            kind="glossary_approved",
+        ),
+    )
+
+    doc = _document((_section("ch1", 0, "Chapter 1", (b0_read, b1_tr, b2_att)),))
+    results = {
+        b0_read.id: BlockProcessingResult(
+            b0_read.id,
+            BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(
+                _pronunciation(b0_read, "scented", "sɛntɪd", "p-scented"),
+                _pronunciation(b0_read, "appear", "əˈpɪə", "p-appear"),
+                _pronunciation(b0_read, "disappear", "ˌdɪsəˈpɪə", "p-disappear"),
+                gl_direction,
+            ),
+        ),
+        b1_tr.id: BlockProcessingResult(
+            b1_tr.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Странное существо поджарило зефир.",
+            pronunciation_assistances=(
+                _pronunciation(b1_tr, "creature", "ˈkriːtʃə", "p-creature"),
+                _pronunciation(b1_tr, "marshmallow", "mɑːʃˈmæləʊ", "p-marshmallow"),
+            ),
+        ),
+        b2_att.id: BlockProcessingResult(
+            b2_att.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(
+                GlossaryHint("mirror", "зеркало"),
+                GlossaryHint("daydress", "повседневное платье"),
+            ),
+            pronunciation_assistances=(
+                _pronunciation(b2_att, "mirror", "ˈmɪrə", "p-mirror"),
+                _pronunciation(b2_att, "daydress", "ˈdeɪdres", "p-daydress"),
+            ),
+        ),
+    }
+
+    a2_layout = build_book_layout(LayoutInputs(doc, results, (), (), reader_level="a2"))
+    standalone = [
+        (item.note.term, item.note.ipa, item.note.labels, item.note.variant)
+        for grouped in a2_layout.chapters["ch1"].units.values()
+        for unit in grouped
+        for item in unit.notes
+        if item.note.is_standalone_ipa
+    ]
+    assert standalone == [
+        ("direction", "/dɪˈrɛkʃən/", ("Произношение.",), "uk"),
+        ("creature", "/ˈkriːtʃə/", ("Произношение.",), "uk"),
+        ("marshmallow", "/ˌmɑːʃˈmæləʊ/", ("Произношение.",), "uk"),
+    ]
+    assert a2_layout.features.ipa_variants == frozenset({"uk"})
+
+    # Attached IPA on simple A2 word (`mirror`) and DRESS-normalized `daydress` are both preserved.
+    attached = [
+        (note.term, note.ipa, note.is_standalone_ipa)
+        for note in _all_notes(a2_layout, "ch1", b2_att.id)
+    ]
+    assert attached == [
+        ("mirror", "/ˈmɪrə/", False),
+        ("daydress", "/ˈdeɪdrɛs/", False),
+    ]
+
+    # IPA reference built strictly from displayed UK transcriptions: no standalone `e`, updated `ə` copy.
+    key_by_symbol = {item.symbol: item for item in a2_layout.ipa_key}
+    assert "e" not in key_by_symbol
+    assert {"ɛ", "eɪ", "ə"} <= set(key_by_symbol)
+    assert (
+        key_by_symbol["ə"].description
+        == "слабый безударный звук между «а» и «э» (как первое «о» в «молоко»)"
+    )
+
+    # Non-A2 reader level does NOT apply the A2 simple-word penalty (`disappear` + `appear` on READ_AS_IS outrank `creature`).
+    b1_layout = build_book_layout(LayoutInputs(doc, results, (), (), reader_level="b1"))
+    b1_standalone_terms = {
+        item.note.term
+        for grouped in b1_layout.chapters["ch1"].units.values()
+        for unit in grouped
+        for item in unit.notes
+        if item.note.is_standalone_ipa
+    }
+    assert "disappear" in b1_standalone_terms
+    assert "scented" not in b1_standalone_terms
+
+
+def test_mr5_a2_simple_word_in_sparse_quintile_does_not_steal_slot_from_harder_quintile() -> None:
+    """In a 50-block A2 chapter, a low-effective-score simple A2 word in Q0 yields to non-core words in Q1..Q4."""
+    filler = " ".join(["calmly"] * 60)
+    non_core_words = [
+        ("moustache", "məˈstɑːʃ"),
+        ("champagne", "ʃæmˈpeɪn"),
+        ("chameleon", "kəˈmiːliən"),
+        ("choreograph", "ˈkɒriəɡrɑːf"),
+        ("courageous", "kəˈreɪdʒəs"),
+        ("chauffeur", "ˈʃəʊfə"),
+        ("colonel", "ˈkɜːnəl"),
+        ("draught", "drɑːft"),
+        ("marshmallow", "mɑːʃˈmæləʊ"),
+        ("whistle", "ˈwɪsəl"),
+        ("aisle", "aɪl"),
+        ("salmon", "ˈsæmən"),
+        ("sword", "sɔːd"),
+        ("fascinating", "ˈfæsɪˌneɪtɪŋ"),
+        ("creature", "ˈkriːtʃə"),
+    ]
+    blocks: list[DocumentBlock] = []
+    results: dict[str, BlockProcessingResult] = {}
+    # Q0 (blocks 0..9): only 1 confirmed simple A2 word (`appear`, score=4, eff=1) on READ_AS_IS.
+    b_q0 = _block("ch1", 0, f"A shadow might appear here {filler}.")
+    blocks.append(b_q0)
+    results[b_q0.id] = BlockProcessingResult(
+        b_q0.id,
+        BlockTreatment.READ_AS_IS,
+        pronunciation_assistances=(_pronunciation(b_q0, "appear", "əˈpɪə", "p-q0-appear"),),
+    )
+    for idx in range(1, 10):
+        blk = _block("ch1", idx, f"Plain line {idx} {filler}.")
+        blocks.append(blk)
+        results[blk.id] = BlockProcessingResult(blk.id, BlockTreatment.READ_AS_IS)
+    # Q1..Q4 (blocks 10..49): 15 non-core words distributed across Q1..Q4 (4, 4, 4, 3).
+    word_iter = iter(non_core_words)
+    for q_idx, count in ((1, 4), (2, 4), (3, 4), (4, 3)):
+        base = q_idx * 10
+        for offset in range(10):
+            idx = base + offset
+            if offset < count:
+                word, ipa = next(word_iter)
+                blk = _block("ch1", idx, f"Translated line with {word} inside {filler}.")
+                blocks.append(blk)
+                results[blk.id] = BlockProcessingResult(
+                    blk.id,
+                    BlockTreatment.TRANSLATE,
+                    translated_text="Перевод.",
+                    pronunciation_assistances=(_pronunciation(blk, word, ipa, f"p-nc-{idx}"),),
+                )
+            else:
+                blk = _block("ch1", idx, f"Filler {idx} {filler}.")
+                blocks.append(blk)
+                results[blk.id] = BlockProcessingResult(blk.id, BlockTreatment.READ_AS_IS)
+
+    layout = build_book_layout(
+        LayoutInputs(_document((_section("ch1", 0, "Chapter 1", blocks),)), results, (), (), reader_level="a2")
+    )
+    chosen = {
+        item.note.term
+        for grouped in layout.chapters["ch1"].units.values()
+        for unit in grouped
+        for item in unit.notes
+        if item.note.is_standalone_ipa
+    }
+    assert chosen == {word for word, _ in non_core_words}
+    assert "appear" not in chosen

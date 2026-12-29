@@ -13,6 +13,7 @@ _S_VOICELESS_RE = re.compile(r"([pkftθ])z$")
 _POSSESSIVE_SUFFIX_RE = re.compile(r"['’]s$")
 _UK_WEAK_FINAL_SEC_STRESS_RE = re.compile(r"ˌ(i|iz|ɪvz?)$")
 _UK_PALATAL_YOD_RE = re.compile(r"(tʃ|dʒ|ʃ)j([ˈˌ]?(?:uː|ɔː))")
+_UK_DRESS_E_RE = re.compile(r"e(?![ɪə])")
 _STRESS_INSIDE_CLUSTER_RE = re.compile(r"tˈʃ|dˈʒ|tʃˈj|dʒˈj")
 _UK_PALATAL_YOD_ISSUE_RE = re.compile(r"(?:tʃ|dʒ|ʃ)j(?:uː|ɔː)")
 _VOICELESS_VOICED_END_RE = re.compile(r"(?:[pkfsθʃ]|tʃ)d$|(?:[pkftθsʃ]|tʃ)z$")
@@ -76,6 +77,8 @@ _UK_DISPLAY_ERRATA: Mapping[str, str] = {
     "tureen": "tjʊəˈriːn",
     "tureens": "tjʊəˈriːnz",
     "merry": "ˈmɛri",
+    "marshmallow": "ˌmɑːʃˈmæləʊ",
+    "marshmallows": "ˌmɑːʃˈmæləʊz",
 }
 
 _VOWEL_CHARS: frozenset[str] = frozenset("ɪieɛæʌɒɑɔʊuəɜɝao")
@@ -142,6 +145,7 @@ _NUCLEUS_RE = re.compile(
     r"|[ɪieɛæʌɒɑɔʊuəɜɝao]"
     r"|[mnl]\u0329"
 )
+_TRIPHTHONG_RE = re.compile(r"(?:aɪ|aʊ|eɪ|əʊ|ɔɪ)ə(?!ʊ)")
 
 _ASCII_VOWELS: frozenset[str] = frozenset("aeiouy")
 _DOUBLED_LEMMA_CONSONANTS: frozenset[str] = frozenset("bdgmnprt")
@@ -378,7 +382,13 @@ def validate_learner_ipa(ipa: str, *, variant: str = "uk") -> str:
     return canonical
 
 
-def normalize_display_ipa(ipa: str, *, variant: str, form: str | None = None) -> str:
+def normalize_display_ipa(
+    ipa: str,
+    *,
+    variant: str,
+    form: str | None = None,
+    apply_errata: bool = True,
+) -> str:
     """Normalize narrow dictionary IPA into broad learner display IPA in `/.../`.
 
     Preserves raw dictionary strings elsewhere; operates purely on the display string.
@@ -390,7 +400,12 @@ def normalize_display_ipa(ipa: str, *, variant: str, form: str | None = None) ->
     alternatives = [part.strip() for part in raw.split(",") if part.strip()]
     if not alternatives:
         return ""
-    if normalized_variant == "uk" and form is not None and len(alternatives) == 1:
+    if (
+        apply_errata
+        and normalized_variant == "uk"
+        and form is not None
+        and len(alternatives) == 1
+    ):
         words = alternatives[0].split()
         if len(words) == 1:
             override = _UK_DISPLAY_ERRATA.get(form.strip().casefold())
@@ -430,6 +445,7 @@ def _normalize_token(token: str, *, variant: str, form: str | None) -> str:
     if variant == "uk":
         text = text.replace("mˈʌnk", "mˈʌŋk").replace("mʌnk", "mʌŋk")
         text = _UK_PALATAL_YOD_RE.sub(r"\1\2", text)
+        text = _UK_DRESS_E_RE.sub("ɛ", text)
         if "ˈ" in text and text.rfind("ˌ") > text.rfind("ˈ"):
             text = _UK_WEAK_FINAL_SEC_STRESS_RE.sub(r"\1", text)
     if folded is not None:
@@ -542,6 +558,23 @@ def _longest_onset_suffix(consonants: str) -> int:
 
 def _count_syllable_nuclei(token: str) -> int:
     return len(_NUCLEUS_RE.findall(token))
+
+
+def is_missing_polysyllabic_stress(display_ipa: str) -> bool:
+    """Return True when any token has >= 2 syllable nuclei without primary stress `ˈ`."""
+    cleaned = display_ipa.strip().strip("/")
+    if not cleaned:
+        return False
+    tokens = [
+        tok
+        for raw_tok in re.split(r"[\s,]+", cleaned)
+        if (tok := raw_tok.strip("/"))
+    ]
+    return any(
+        "ˈ" not in tok
+        and (_count_syllable_nuclei(tok) - len(_TRIPHTHONG_RE.findall(tok))) >= 2
+        for tok in tokens
+    )
 
 
 def ipa_sanity_issues(display_ipa: str, *, variant: str) -> tuple[str, ...]:

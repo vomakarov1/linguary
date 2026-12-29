@@ -90,6 +90,7 @@ _logger = logging.getLogger(__name__)
 MAX_STANDALONE_IPA_PER_CHAPTER = 15
 _STANDALONE_IPA_BUCKETS = 5
 _MIN_STANDALONE_IPA_SCORE = 2
+_CORE_A2_IPA_PENALTY = 3
 _GLOSSARY_PROPER_NAME_TYPES: frozenset[ConceptType] = frozenset(
     {ConceptType.PERSON, ConceptType.PLACE, ConceptType.ORGANIZATION}
 )
@@ -618,6 +619,7 @@ class _StandaloneCandidate:
     seen_in_prior_chapters: bool = False
     is_proper_noun: bool = False
     is_glossary_proper_name: bool = False
+    is_core_a2_simple: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -796,16 +798,29 @@ def _select_chapter_standalone_ipa(
 
     def _effective_score(cand: _StandaloneCandidate) -> int:
         eff = cand.score
-        if mixed_treatments and cand.is_read_as_is and cand.score >= _MIN_STANDALONE_IPA_SCORE:
+        if (
+            mixed_treatments
+            and cand.is_read_as_is
+            and not cand.is_core_a2_simple
+            and cand.score >= _MIN_STANDALONE_IPA_SCORE
+        ):
             eff += 2
         if cand.is_glossary_proper_name and cand.score >= _MIN_STANDALONE_IPA_SCORE:
             eff += 2
         if cand.seen_in_prior_chapters:
             eff -= 2
+        if cand.is_core_a2_simple:
+            eff -= _CORE_A2_IPA_PENALTY
         return eff
 
-    def _rank(cand: _StandaloneCandidate) -> tuple[int, int, int, int]:
-        return (-_effective_score(cand), -cand.score, cand.block_index, cand.occ.start)
+    def _rank(cand: _StandaloneCandidate) -> tuple[int, int, int, int, int]:
+        return (
+            -_effective_score(cand),
+            1 if cand.is_core_a2_simple else 0,
+            -cand.score,
+            cand.block_index,
+            cand.occ.start,
+        )
 
     base_quota = limit // _STANDALONE_IPA_BUCKETS
     chosen_keys: set[tuple[str, int, int]] = set()
@@ -819,7 +834,9 @@ def _select_chapter_standalone_ipa(
                 (
                     cand
                     for cand in bucket_items
-                    if cand.is_read_as_is and cand.score >= _MIN_STANDALONE_IPA_SCORE
+                    if cand.is_read_as_is
+                    and not cand.is_core_a2_simple
+                    and cand.score >= _MIN_STANDALONE_IPA_SCORE
                 ),
                 None,
             )
@@ -829,6 +846,8 @@ def _select_chapter_standalone_ipa(
         for cand in bucket_items:
             if taken >= base_quota:
                 break
+            if cand.is_core_a2_simple and _effective_score(cand) < _MIN_STANDALONE_IPA_SCORE:
+                continue
             key = (cand.block_id, cand.occ.start, cand.occ.end)
             if key in chosen_keys:
                 continue
@@ -896,6 +915,10 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
     pronunciations = project_pronunciations(tuple(document.blocks()), inputs.results)
     glossary_proper_tokens = _glossary_proper_name_tokens(inputs.concepts)
     approved_proper_names = _approved_proper_name_translations(inputs.concepts, document.target_language)
+    is_a2 = (
+        isinstance(inputs.reader_level, str)
+        and inputs.reader_level.strip().lower() == "a2"
+    )
     chapters: dict[str, ChapterLayout] = {}
     hint_history: dict[str, _HintSeen] = {}
     grammar_history: dict[str, _GrammarSeen] = {}
@@ -1005,6 +1028,12 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                         is_proper_noun
                         and _proper_name_lookup_token(occ.quote) in glossary_proper_tokens
                     )
+                    is_core_a2_simple = (
+                        is_a2
+                        and not is_opaque_exception
+                        and not is_proper_noun
+                        and is_core_a2_word(occ.quote)
+                    )
                     chapter_candidates.append(
                         _StandaloneCandidate(
                             block_index=block_index,
@@ -1016,6 +1045,7 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                             seen_in_prior_chapters=lemma in prior_chapter_lemmas,
                             is_proper_noun=is_proper_noun,
                             is_glossary_proper_name=is_glossary_proper_name,
+                            is_core_a2_simple=is_core_a2_simple,
                         )
                     )
             block_seq += 1

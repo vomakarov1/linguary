@@ -115,7 +115,10 @@ def test_ipa_reference_uses_accessible_russian_wording_without_jargon() -> None:
     from linguary.application.layout.ipa_reference import ipa_symbol_display
 
     by_symbol = {item.symbol: item for item in IPA_REFERENCE}
-    assert by_symbol["ə"].description == "слабый безударный звук между «а» и «э» (как «а» в «молоко»)"
+    assert (
+        by_symbol["ə"].description
+        == "слабый безударный звук между «а» и «э» (как первое «о» в «молоко»)"
+    )
     assert by_symbol["ˌ"].description == "второе, более слабое ударение в длинном слове"
     assert by_symbol["əʊ"].description == "от слабого «э»/«а» к «у»; в US — /oʊ/"
     assert by_symbol["ɪə"].description == "от краткого «и» к слабому «э»/«а»"
@@ -128,3 +131,15 @@ def test_ipa_reference_uses_accessible_russian_wording_without_jargon() -> None:
             folded = desc.casefold()
             assert "неясн" not in folded, (item.symbol, variants, desc)
             assert "побочн" not in folded, (item.symbol, variants, desc)
+
+
+def test_ipa_key_for_uk_normalized_dress_and_diphthongs_omits_standalone_e() -> None:
+    displayed = (
+        normalize_display_ipa("/dres/", variant="uk", form="dress"),
+        normalize_display_ipa("/ˈdeɪdres/", variant="uk", form="daydress"),
+        normalize_display_ipa("/skweə/", variant="uk", form="square"),
+        normalize_display_ipa("/mɑːʃˈmæləʊ/", variant="uk", form="marshmallow"),
+    )
+    symbols = {item.symbol for item in ipa_key(displayed)}
+    assert "e" not in symbols
+    assert {"ɛ", "eɪ", "eə", "ˌ", "ˈ", "ɑː", "æ", "əʊ"} <= symbols

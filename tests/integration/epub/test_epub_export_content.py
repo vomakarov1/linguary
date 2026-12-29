@@ -1201,7 +1201,7 @@ async def test_ws3_epub_export_ipa_key_friendly_wording_and_proper_name_case(tmp
     docs = documents_of(run.path)
     ipa_key_doc = next(root for name, root in docs.items() if name.endswith('ipa-key.xhtml'))
     ipa_key_text = ''.join(ipa_key_doc.itertext())
-    assert 'слабый безударный звук между «а» и «э» (как «а» в «молоко»)' in ipa_key_text
+    assert 'слабый безударный звук между «а» и «э» (как первое «о» в «молоко»)' in ipa_key_text
     assert 'второе, более слабое ударение в длинном слове' in ipa_key_text
     assert 'неясн' not in ipa_key_text.casefold()
     assert 'побочн' not in ipa_key_text.casefold()

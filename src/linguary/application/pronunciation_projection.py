@@ -15,9 +15,38 @@ from linguary.domain.pronunciation import (
     PronunciationAssistance,
 )
 from linguary.domain.pronunciation_normalize import (
+    is_missing_polysyllabic_stress,
     normalize_display_ipa,
     pronunciation_lemma_key,
 )
+
+
+def _is_manual_pronunciation(item: PronunciationAssistance) -> bool:
+    """Return True for manually approved/user-decided glossary pronunciations."""
+    evidence = getattr(item, "evidence", None)
+    if evidence is None:
+        return False
+    return (
+        evidence.kind == "glossary_approved"
+        or evidence.entry_id.startswith(GLOSSARY_PRONUNCIATION_ENTRY_PREFIX)
+    )
+
+
+def _display_ipa(item: PronunciationAssistance) -> str:
+    """Normalize display IPA without letting dictionary errata override manual glossary entries."""
+    return normalize_display_ipa(
+        item.ipa,
+        variant=item.variant,
+        form=item.form,
+        apply_errata=not _is_manual_pronunciation(item),
+    )
+
+
+def _is_excluded_unstressed_uk(item: PronunciationAssistance) -> bool:
+    """Exclude auto-picked polysyllabic UK entries whose display IPA lacks primary stress."""
+    if item.variant != "uk" or _is_manual_pronunciation(item):
+        return False
+    return is_missing_polysyllabic_stress(_display_ipa(item))
 
 
 def _should_preserve_case(item: PronunciationAssistance) -> bool:
@@ -25,15 +54,12 @@ def _should_preserve_case(item: PronunciationAssistance) -> bool:
     pos = (item.evidence.part_of_speech or "").strip().casefold()
     if pos in {"proper_noun", "proper noun"}:
         return True
-    return (
-        item.evidence.kind == "glossary_approved"
-        or item.evidence.entry_id.startswith(GLOSSARY_PRONUNCIATION_ENTRY_PREFIX)
-    ) and item.form[:1].isupper()
+    return _is_manual_pronunciation(item) and item.form[:1].isupper()
 
 
 def pronunciation_projection_key(item) -> tuple[str, str, str]:
     """Normalized book-wide projection key `(lemma_key, variant, display_ipa_bare)`."""
-    display_ipa = normalize_display_ipa(item.ipa, variant=item.variant, form=item.form)
+    display_ipa = _display_ipa(item)
     return (
         pronunciation_lemma_key(item.form),
         item.variant,
@@ -79,6 +105,8 @@ def project_pronunciations(
                 continue
             if not is_complete_pronunciation_form(block.text, item.anchor.start, item.anchor.end):
                 continue
+            if _is_excluded_unstressed_uk(item):
+                continue
             accepted.append(item)
     projected = []
     for group in group_pronunciations(accepted, block_order=order):
@@ -94,7 +122,7 @@ def project_pronunciations(
         hint_id = prior_hint_id if prior_hint_id is not None else group.hint_id
         for item in group.occurrences:
             anchor = item.anchor
-            display_ipa = normalize_display_ipa(item.ipa, variant=item.variant, form=item.form)
+            display_ipa = _display_ipa(item)
             projected.append(PronunciationOccurrence(
                 hint_id, anchor.block_id, anchor.start, anchor.end, anchor.quote,
                 display_ipa, item.variant, item.evidence.attribution, item.evidence.entry_id,

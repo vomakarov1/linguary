@@ -3201,3 +3201,224 @@ async def test_mr4_persisted_a2_layout_rules_match_across_web_and_epub_export(
     assert sum(1 for t in ch2_note_texts if "cauldron" in t and "котёл" in t) == 1
 
 
+async def test_mr5_persisted_uk_ipa_projection_and_a2_priority_match_across_web_and_epub(
+    client: TestClient, application: Application
+) -> None:
+    """MR 5: Web result and EPUB export produce identical UK IPA normalization, unstressed filter,
+    manual override preservation, updated `ə` reference, and A2 simple-word deprioritization."""
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    from linguary.domain import GlossaryHint
+    from linguary.domain.content_plan import ContentEvidence, ContentPlan, SourceAnchor
+    from linguary.domain.pronunciation import (
+        GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+        GLOSSARY_PRONUNCIATION_SOURCE_ID,
+        GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+        PronunciationAssistance,
+        PronunciationEvidence,
+    )
+
+    filler = " ".join(["calm"] * 45)
+    t0 = f"A scented ghost will appear and disappear near direction {filler}."
+    t1 = f"The creature roasted a marshmallow beside quidditch {filler}."
+    t2 = f"She wore a daydress near the mirror {filler}."
+    scenario = store_book(
+        application,
+        book_id="book-mr5-uk-ipa-parity",
+        status=BookStatus.READY_TO_EXPORT,
+        chapters=((t0, t1, t2),),
+        treatments={
+            0: (
+                BlockTreatment.READ_AS_IS,
+                BlockTreatment.TRANSLATE,
+                BlockTreatment.GLOSSARY_ONLY,
+            ),
+        },
+    )
+    plan = ContentPlan(version=3, profile="content-plan-v3")
+    with application.unit_of_work.transaction() as uow:
+        book = uow.books.get(scenario.book_id)
+        assert book is not None
+        application.book_conditions.create(
+            uow,
+            book,
+            application.runtime_settings.revision,
+            reader_level="a2",
+            pronunciation_variant="uk",
+        )
+        for analysis in uow.analyses.list_for_book(scenario.book_id):
+            uow.analyses.save(scenario.book_id, replace(analysis, content_plan=plan))
+
+    b0, b1, b2 = scenario.block_ids(0)
+    ev = ContentEvidence(plan.sha256, (), version=plan.version)
+
+    def _auto(block_id: str, text: str, word: str, ipa: str, pid: str) -> PronunciationAssistance:
+        start = text.index(word)
+        return PronunciationAssistance(
+            SourceAnchor(block_id, start, start + len(word), word),
+            word,
+            ipa,
+            "uk",
+            pid,
+            PronunciationEvidence(
+                "wiktionary-kaikki",
+                "wiktionary-kaikki@2026-10-30:parser-1",
+                f"uk:1:{word}",
+                None,
+                None,
+                word,
+                ipa,
+                "Wiktionary",
+                kind="lexicon_form",
+                license_id="CC-BY-SA-4.0",
+                source_uri="https://kaikki.org/dictionary/English/kaikki.org-dictionary-English.jsonl.gz",
+            ),
+        )
+
+    def _manual(block_id: str, text: str, word: str, ipa: str, pid: str) -> PronunciationAssistance:
+        start = text.index(word)
+        return PronunciationAssistance(
+            SourceAnchor(block_id, start, start + len(word), word),
+            word,
+            ipa,
+            "uk",
+            pid,
+            PronunciationEvidence(
+                GLOSSARY_PRONUNCIATION_SOURCE_ID,
+                GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+                f"glossary:{word}:uk",
+                None,
+                None,
+                word,
+                ipa,
+                GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+                kind="glossary_approved",
+            ),
+        )
+
+    start_run(
+        application,
+        scenario,
+        results=(
+            BlockProcessingResult(
+                b0,
+                BlockTreatment.READ_AS_IS,
+                pronunciation_assistances=(
+                    _auto(b0, t0, "scented", "sɛntɪd", "ph-scented-auto"),
+                    _auto(b0, t0, "appear", "əˈpɪə", "ph-appear"),
+                    _auto(b0, t0, "disappear", "ˌdɪsəˈpɪə", "ph-disappear"),
+                    _manual(b0, t0, "direction", "dɪˈrɛkʃən", "ph-dir-manual"),
+                ),
+                content_evidence=ev,
+            ),
+            BlockProcessingResult(
+                b1,
+                BlockTreatment.TRANSLATE,
+                translated_text="Существо поджарило зефир рядом с квиддичем.",
+                pronunciation_assistances=(
+                    _auto(b1, t1, "creature", "ˈkriːtʃə", "ph-creature"),
+                    _auto(b1, t1, "marshmallow", "mɑːʃˈmæləʊ", "ph-marshmallow"),
+                    _manual(b1, t1, "quidditch", "kwɪdɪtʃ", "ph-quid-manual"),
+                ),
+                content_evidence=ev,
+            ),
+            BlockProcessingResult(
+                b2,
+                BlockTreatment.GLOSSARY_ONLY,
+                glossary_hints=(
+                    GlossaryHint("daydress", "повседневное платье"),
+                    GlossaryHint("mirror", "зеркало"),
+                ),
+                pronunciation_assistances=(
+                    _auto(b2, t2, "daydress", "ˈdeɪdres", "ph-daydress"),
+                    _auto(b2, t2, "mirror", "ˈmɪrə", "ph-mirror"),
+                ),
+                content_evidence=ev,
+            ),
+        ),
+    )
+
+    pin_conditions(application, scenario.book_id)
+    web_body = client.get(f"/books/{scenario.book_id}/result").json()
+    web_blocks = {b["block_id"]: b for ch in web_body["chapters"] for b in ch["blocks"]}
+
+    # Persisted auto-picked unstressed UK `scented /sɛntɪd/` is excluded; manual `direction` & `quidditch` survive;
+    # A2 simple `appear` & `disappear` lose standalone slots to `creature` & `marshmallow` (`/ˌmɑːʃˈmæləʊ/`);
+    # attached `daydress` (`/ˈdeɪdrɛs/`) & `mirror` (`/ˈmɪrə/`) survive.
+    assert [
+        (n["term"], n["ipa"], n["variant"], n["is_standalone_ipa"])
+        for n in web_blocks[b0]["units"][0]["notes"]
+    ] == [("direction", "/dɪˈrɛkʃən/", "uk", True)]
+    assert [
+        (n["term"], n["ipa"], n["variant"], n["is_standalone_ipa"])
+        for n in web_blocks[b1]["units"][0]["notes"]
+    ] == [
+        ("creature", "/ˈkriːtʃə/", "uk", True),
+        ("marshmallow", "/ˌmɑːʃˈmæləʊ/", "uk", True),
+        ("quidditch", "/kwɪdɪtʃ/", "uk", True),
+    ]
+    assert [
+        (n["term"], n["ipa"], n["is_standalone_ipa"])
+        for n in web_blocks[b2]["units"][0]["notes"]
+    ] == [
+        ("daydress", "/ˈdeɪdrɛs/", False),
+        ("mirror", "/ˈmɪrə/", False),
+    ]
+    assert "scented" not in {
+        occ["quote"] for b in web_blocks.values() for occ in b.get("pronunciations", [])
+    }
+
+    web_ipa_by_symbol = {row["symbol"]: row for row in web_body["ipa_key"]}
+    assert "e" not in web_ipa_by_symbol
+    assert {"ɛ", "eɪ", "ə"} <= set(web_ipa_by_symbol)
+    assert (
+        web_ipa_by_symbol["ə"]["description"]
+        == "слабый безударный звук между «а» и «э» (как первое «о» в «молоко»)"
+    )
+
+    web_tree = _groups_tree(client, scenario)
+    web_html_text = web_tree.text_content()
+    assert "/ˌmɑːʃˈmæləʊ/" in web_html_text
+    assert "/ˈdeɪdrɛs/" in web_html_text
+    assert "/kwɪdɪtʃ/" in web_html_text
+    assert "/sɛntɪd/" not in web_html_text
+    assert "слабый безударный звук между «а» и «э» (как первое «о» в «молоко»)" in web_html_text
+
+    # Export EPUB and verify exact parity with Web.
+    export_resp = client.post(f"/books/{scenario.book_id}/export")
+    assert export_resp.status_code == 202, export_resp.text
+    assert all(t.status is TaskStatus.SUCCEEDED for t in await drain_tasks(application))
+    dl = client.get(f"/books/{scenario.book_id}/download")
+    assert dl.status_code == 200
+
+    with ZipFile(BytesIO(dl.content)) as zf:
+        sec_path = scenario.document.ordered_sections[0].source_resource_path
+        ch_tree = html.fromstring(
+            zf.read(next(n for n in zf.namelist() if n.endswith(sec_path)))
+        )
+        ipa_key_tree = html.fromstring(
+            zf.read(next(n for n in zf.namelist() if n.endswith("ipa-key.xhtml")))
+        )
+
+    epub_note_texts = [li.text_content() for li in ch_tree.xpath('.//ol[@class="lg-notes"]/li')]
+    epub_joined = "\n".join(epub_note_texts)
+    assert "/ˌmɑːʃˈmæləʊ/" in epub_joined
+    assert "/ˈdeɪdrɛs/" in epub_joined
+    assert "/ˈmɪrə/" in epub_joined
+    assert "/dɪˈrɛkʃən/" in epub_joined
+    assert "/kwɪdɪtʃ/" in epub_joined
+    assert "/ˈkriːtʃə/" in epub_joined
+    assert "/sɛntɪd/" not in epub_joined
+    assert "/əˈpɪə/" not in epub_joined
+    assert "/ˌdɪsəˈpɪə/" not in epub_joined
+
+    epub_key_symbols = [
+        cell.text_content().strip()
+        for cell in ipa_key_tree.xpath('.//table[@class="lg-key"]//td[1]')
+    ]
+    assert epub_key_symbols == [row["symbol"] for row in web_body["ipa_key"]]
+    assert "e" not in epub_key_symbols
+    assert "слабый безударный звук между «а» и «э» (как первое «о» в «молоко»)" in ipa_key_tree.text_content()
+
+
