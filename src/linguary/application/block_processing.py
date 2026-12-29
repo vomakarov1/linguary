@@ -572,6 +572,7 @@ class TranslationCall:
                         {item.block.id: item.block.text for item in unit.items},
                         blocks={item.block.id: item.block for item in unit.items},
                         check_translated_excerpt=policy_level >= 3,
+                        check_glossary_hints=True,
                     )
                     record_reader_warnings(self._unit_of_work, response,
                         [('translation', result.translated_text or '') for result in results],

@@ -428,4 +428,57 @@ def test_validate_note_sources_translated_excerpt_rules():
     assert mixed_exc.value.violation.rule_code == 'note_translated_excerpt_missing'
 
 
+def test_validate_note_sources_check_glossary_hints_flag():
+    """MR P1: `check_glossary_hints=True` rejects ungrounded hints with local `hint_source_missing`, default stays compatible."""
+    from linguary.application.validators.content_plan import validate_note_sources
+
+    texts = {
+        'b62': 'He was knitting a bright yellow circus tent.',
+        'b63': 'as he counted stitches and packed his work robes beside sharp knives.',
+    }
+    phantom_result = BlockProcessingResult(
+        'b62',
+        BlockTreatment.TRANSLATE,
+        translated_text='Он вязал ярко-жёлтый цирковой шатёр.',
+        glossary_hints=(GlossaryHint('stitches', 'петли', 'Петли при вязании.'),),
+    )
+
+    # Default `check_glossary_hints=False` keeps legacy / export compatibility.
+    validate_note_sources((phantom_result,), texts)
+
+    # `check_glossary_hints=True` rejects phantom `stitches` with local violation on `b62`.
+    with pytest.raises(ResultValidationError) as exc_info:
+        validate_note_sources((phantom_result,), texts, check_glossary_hints=True)
+    assert exc_info.value.violation is not None
+    assert exc_info.value.violation.rule_code == 'hint_source_missing'
+    assert exc_info.value.violation.scope == 'local'
+    assert exc_info.value.violation.block_ids == ('b62',)
+
+    # Partial multi-word overlap (`silver stitches` when only `silver` is absent or only `stitches` is present) fails.
+    partial_multiword = BlockProcessingResult(
+        'b63',
+        BlockTreatment.GLOSSARY_ONLY,
+        glossary_hints=(GlossaryHint('silver stitches', 'серебряные петли'),),
+    )
+    with pytest.raises(ResultValidationError) as mw_exc:
+        validate_note_sources((partial_multiword,), texts, check_glossary_hints=True)
+    assert mw_exc.value.violation is not None
+    assert mw_exc.value.violation.rule_code == 'hint_source_missing'
+    assert mw_exc.value.violation.block_ids == ('b63',)
+
+    # Grounded hints (exact, stem singular/plural, irregular noun, multi-word all-stem, infinitive) pass.
+    grounded_result = BlockProcessingResult(
+        'b63',
+        BlockTreatment.GLOSSARY_ONLY,
+        glossary_hints=(
+            GlossaryHint('stitches', 'петли'),
+            GlossaryHint('stitch', 'петля'),
+            GlossaryHint('work robe', 'рабочая мантия'),
+            GlossaryHint('knife', 'нож'),
+            GlossaryHint('to count', 'считать'),
+        ),
+    )
+    validate_note_sources((grounded_result,), texts, check_glossary_hints=True)
+
+
 

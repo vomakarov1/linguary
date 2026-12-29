@@ -206,16 +206,17 @@ def test_hint_marker_after_first_occurrence() -> None:
 
 
 def test_note_without_occurrence_has_no_marker() -> None:
-    """A missing excerpt stays in the list after every note that has a marker."""
+    """Grounded hints without exact span and unmatched language notes stay after marked notes; phantom hints drop."""
     text = "The tale is told."
     block = _block(text)
     missing_hint = GlossaryHint("missing", "нет")
+    stem_hint = GlossaryHint("tales", "сказки")
     present = LanguageNote("n-tale", block.id, "tale", "Про сказку.")
     absent = LanguageNote("n-absent", block.id, "never-seen", "Нет в тексте.")
     result = _result(
         block,
         treatment=BlockTreatment.GLOSSARY_ONLY,
-        hints=(missing_hint,),
+        hints=(missing_hint, stem_hint),
         notes=(present, absent),
     )
 
@@ -223,7 +224,7 @@ def test_note_without_occurrence_has_no_marker() -> None:
 
     assert notes == (
         LayoutNote((), None, None, None, ("Про сказку.",), _end(text, "tale"), "language_note", ()),
-        LayoutNote((), "missing", None, None, ("нет",), None, "glossary_hint", ()),
+        LayoutNote((), "tales", None, None, ("сказки",), None, "glossary_hint", ()),
         LayoutNote((), None, None, None, ("Нет в тексте.",), None, "language_note", ()),
     )
 
@@ -1419,6 +1420,8 @@ def test_same_verb_and_find_end_reject_false_positives_and_cross_sentence_gaps()
         ("He taped the box shut.", "to tap"),
         ("‘I don’t know.’", "don'"),
     )
+    from linguary.application.layout.notes import find_hint_marker_end, hint_grounded_in_text
+
     for text, original in false_pairs:
         block = _block(text)
         result = _result(
@@ -1426,7 +1429,9 @@ def test_same_verb_and_find_end_reject_false_positives_and_cross_sentence_gaps()
             treatment=BlockTreatment.GLOSSARY_ONLY,
             hints=(GlossaryHint(original, "перевод"),),
         )
-        assert block_notes(block, result, None, ())[0].marker_end is None, (original, text)
+        assert find_hint_marker_end(text, original) is None, (original, text)
+        assert hint_grounded_in_text(text, original) is False, (original, text)
+        assert block_notes(block, result, None, ()) == (), (original, text)
 
     # Trailing-apostrophe truncation (`don'`) skips `don’t` and matches standalone `don’`.
     trunc_text = "‘I don’t know — don’ ask me.’"
@@ -1473,7 +1478,9 @@ def test_same_verb_and_find_end_reject_false_positives_and_cross_sentence_gaps()
         treatment=BlockTreatment.GLOSSARY_ONLY,
         hints=(GlossaryHint("not … to", "не … чтобы"),),
     )
-    assert block_notes(gap_block, gap_res, None, ())[0].marker_end is None
+    assert find_hint_marker_end(two_sentences, "not … to") is None
+    assert hint_grounded_in_text(two_sentences, "not … to") is False
+    assert block_notes(gap_block, gap_res, None, ()) == ()
 
     quoted_gap = "‘But what does ‘Ministry of Magic’ do?’"
     q_block = _block(quoted_gap)
@@ -1907,20 +1914,27 @@ def test_match_fixed_handles_reflexive_and_object_slots_without_final_wildcard()
         assert notes[0].marker_end == expected_end, (original, text)
 
     negative_cases = (
-        ("He climbed onto the roof.", "to be onto something"),
-        ("He was onto the roof in seconds.", "to be onto something"),
-        ("She was onto it immediately.", "to be onto something"),
-        ("He braced himself.", "to brace oneself for"),
-        ("He allowed the boy to stay.", "to allow oneself"),
-        ("She talked the very tall old man into it.", "to talk sb into"),
-        ("He told the crowd quietly.", "to tell someone"),
-        ("She did the dishes.", "to do sth"),
-        ("He put him on the chair.", "to put someone off"),
+        ("He climbed onto the roof.", "to be onto something", False),
+        ("He was onto the roof in seconds.", "to be onto something", False),
+        ("She was onto it immediately.", "to be onto something", False),
+        ("He braced himself.", "to brace oneself for", True),
+        ("He allowed the boy to stay.", "to allow oneself", True),
+        ("She talked the very tall old man into it.", "to talk sb into", True),
+        ("He told the crowd quietly.", "to tell someone", False),
+        ("She did the dishes.", "to do sth", False),
+        ("He put him on the chair.", "to put someone off", False),
     )
-    for text, original in negative_cases:
+    from linguary.application.layout.notes import hint_grounded_in_text
+
+    for text, original, expected_grounded in negative_cases:
         assert _infinitive_end(text, original) is None, (original, text)
+        assert find_hint_marker_end(text, original) is None, (original, text)
+        assert hint_grounded_in_text(text, original) is expected_grounded, (original, text)
         notes = _hint_notes(text, GlossaryHint(original, "перевод"))
-        assert notes[0].marker_end is None, (original, text)
+        if expected_grounded:
+            assert len(notes) == 1 and notes[0].marker_end is None, (original, text)
+        else:
+            assert notes == (), (original, text)
 
 
 def test_note_quotes_translation_recognizes_guillemets_straight_and_curly_quotes() -> None:
@@ -2675,6 +2689,126 @@ def test_mr5_false_friend_tag_promoted_from_glossary_hint_body1_and_suppressed_i
     gram_notes = block_notes(gram_block, _result(gram_block, notes=non_ff_notes), None, ())
     assert len(gram_notes) == len(non_ff_notes)
     assert all("Ложный друг." not in note.labels for note in gram_notes)
+
+
+def test_hint_grounded_in_text_strict_stem_and_multiword_rules() -> None:
+    """MR P1: `hint_grounded_in_text` supports `_find_span` + strict all-content-word stems and rejects phantoms."""
+    from linguary.application.layout.notes import hint_grounded_in_text
+
+    # Exact, case/apostrophe, quoted, and infinitive/phrasal verb matches via `_find_span`.
+    assert hint_grounded_in_text("as he counted stitches", "stitches") is True
+    assert hint_grounded_in_text("as he counted stitches", "‘stitches’") is True
+    assert hint_grounded_in_text("A cup o’ tea.", "o'") is True
+    assert hint_grounded_in_text("‘I don’t know — don’ ask me.’", "don'") is True
+    assert hint_grounded_in_text("He flung the door open.", "to fling") is True
+    assert hint_grounded_in_text("It went off.", "to go off") is True
+    assert hint_grounded_in_text("He made it out in the fog.", "to make out") is True
+
+    # Strict stem fallback (singular/plural, irregular nouns, possessives, multi-word all-match).
+    assert hint_grounded_in_text("as he counted stitches", "stitch") is True
+    assert hint_grounded_in_text("Three sets of plain work robes", "robe") is True
+    assert hint_grounded_in_text("Three sets of plain work robes", "work robe") is True
+    assert hint_grounded_in_text("Sharp knives lay on the table.", "knife") is True
+    assert hint_grounded_in_text("Two mice ran away.", "mouse") is True
+    assert hint_grounded_in_text("The apothecary’s shop was dark.", "apothecaries") is True
+
+    # Multi-word strict `all` requirement (unlike `any` in `_hint_matches_glossary_texts`).
+    assert hint_grounded_in_text("He carried silver coins.", "silver stitches") is False
+    assert hint_grounded_in_text("Three sets of plain work robes", "dress robes") is False
+
+    # Real HP1 #62 phantom case + morphological/punctuation false positives + empty inputs.
+    assert hint_grounded_in_text("He was knitting a bright yellow circus tent.", "stitches") is False
+    assert hint_grounded_in_text("She went home.", "to go off") is False
+    assert hint_grounded_in_text("‘I don’t know.’", "don'") is False
+    assert hint_grounded_in_text("He was hoping for rain.", "to hop") is False
+    assert hint_grounded_in_text("She stared across the hall.", "to star") is False
+    assert hint_grounded_in_text("They scared the birds away.", "to scar") is False
+    assert hint_grounded_in_text("He taped the box shut.", "to tap") is False
+    assert hint_grounded_in_text("He actually knew the truth.", "act") is False
+    assert hint_grounded_in_text("She could hardly breathe.", "hard") is False
+    assert hint_grounded_in_text("", "stitches") is False
+    assert hint_grounded_in_text("as he counted stitches", "   ") is False
+
+
+def test_block_notes_drops_phantom_glossary_hints_but_preserves_anchored_and_stemmed() -> None:
+    """MR P1 render guard: phantom hints drop without unmarked footnote; explicit anchors and stems survive."""
+    knitting_block = _block("He was knitting a bright yellow circus tent.")
+    phantom = GlossaryHint("stitches", "петли")
+    grounded = GlossaryHint("knitting", "вязание")
+
+    # 1. TRANSLATE block: phantom `stitches` is dropped while grounded `knitting` remains.
+    tr_notes = block_notes(
+        knitting_block,
+        _result(
+            knitting_block,
+            treatment=BlockTreatment.TRANSLATE,
+            translation="Он вязал ярко-жёлтый цирковой шатёр.",
+            hints=(phantom, grounded),
+        ),
+        None,
+        (),
+    )
+    assert [n.term for n in tr_notes] == ["knitting"]
+
+    # 2. GLOSSARY_ONLY block with ONLY a phantom hint yields no notes (rendered cleanly without `<ol class="lg-notes">`).
+    gl_notes = block_notes(
+        knitting_block,
+        _result(
+            knitting_block,
+            treatment=BlockTreatment.GLOSSARY_ONLY,
+            hints=(phantom,),
+        ),
+        None,
+        (),
+    )
+    assert gl_notes == ()
+
+    # 3. Explicit `ContentPlan` anchor gives `span is not None` and preserves the hint even when `original` diverges.
+    anchor = _anchor(knitting_block, "knitting")
+    diff = _difficulty(knitting_block.id, (anchor,), "vocabulary", difficulty_id="d-knit")
+    plan = _plan(diff)
+    ev = ContentEvidence(
+        plan.sha256,
+        (
+            HelpEvidence(
+                diff.id,
+                diff.required_points[0].id,
+                "glossary_hint.translation",
+                knitting_block.id,
+                _hint_key("glossary_hint.translation", phantom, knitting_block.id),
+                phantom.translation,
+            ),
+        ),
+    )
+    anchored_notes = block_notes(
+        knitting_block,
+        _result(
+            knitting_block,
+            treatment=BlockTreatment.GLOSSARY_ONLY,
+            hints=(phantom,),
+            evidence=ev,
+        ),
+        plan,
+        (),
+    )
+    assert len(anchored_notes) == 1
+    assert anchored_notes[0].marker_end == anchor.end
+
+    # 4. Stem-grounded hint without exact span (`stitch` in `counted stitches`) survives with `marker_end=None`.
+    stitches_block = _block("as he counted stitches")
+    stem_notes = block_notes(
+        stitches_block,
+        _result(
+            stitches_block,
+            treatment=BlockTreatment.GLOSSARY_ONLY,
+            hints=(GlossaryHint("stitch", "петля"),),
+        ),
+        None,
+        (),
+    )
+    assert len(stem_notes) == 1
+    assert stem_notes[0].term == "stitch"
+    assert stem_notes[0].marker_end is None
 
 
 

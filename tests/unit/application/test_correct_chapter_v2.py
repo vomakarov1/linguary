@@ -1596,10 +1596,10 @@ async def test_correct_chapter_v2_counts_unchanged_blocks_and_skips_reload_in_re
     note_source_calls = 0
     orig_validate_note_sources = module.validate_note_sources
 
-    def spy_validate_note_sources(results_arg, texts_arg):
+    def spy_validate_note_sources(results_arg, texts_arg, **kwargs):
         nonlocal note_source_calls
         note_source_calls += 1
-        return orig_validate_note_sources(results_arg, texts_arg)
+        return orig_validate_note_sources(results_arg, texts_arg, **kwargs)
 
     monkeypatch.setattr(module, "correction_inputs", guarded_correction_inputs)
     monkeypatch.setattr(module, "validate_note_sources", spy_validate_note_sources)
@@ -4923,6 +4923,210 @@ def test_correct_chapter_v2_call_assigns_effective_review_model_for_review_stage
     _, review_ctx = handler._call(tx, inputs, task, payload, review_req, 1, kind="correction_review_request")
     assert review_ctx.assigned_model == "gpt-review"
     assert len(bound) == 2
+
+
+@pytest.mark.parametrize("has_v3_plan", [True, False], ids=["v3_content_plan", "legacy_no_content_plan"])
+def test_correct_chapter_candidates_rejects_ungrounded_glossary_hint_on_both_branches(
+    has_v3_plan: bool,
+) -> None:
+    """MR P1: both `has_v3_content_plan` and `not has_v3_content_plan` branches enforce `check_glossary_hints=True`."""
+    from linguary.application.correction_dto import (
+        CORRECTION_VERSIONS,
+        ChapterCorrectionResponse,
+        ChapterCorrectionV2Response,
+        CorrectedBlockResponse,
+        CorrectionIssue,
+        CorrectionSnapshot,
+        CurrentAbsenceEvidence,
+        ProposedBlockResponse,
+        UnchangedBlockResponse,
+    )
+    from linguary.application.llm_dto import GlossaryHintResponse
+    from linguary.application.retry_policy import ResultValidationError
+    from linguary.application.use_cases.correct_chapter import CorrectChapter
+    from linguary.domain import GlossaryHint
+    from linguary.domain.content_plan import ContentEvidence, ContentPlan
+
+    section = make_analysis_section(
+        texts=(
+            "He was knitting a bright yellow circus tent.",
+            "He muttered as he counted stitches.",
+        ),
+    )
+    doc = make_analysis_document((section,))
+    b1, b2 = section.blocks
+    tplan = TreatmentPlan.of_treatments(
+        section.id,
+        (
+            (b1.id, BlockTreatment.TRANSLATE),
+            (b2.id, BlockTreatment.GLOSSARY_ONLY),
+        ),
+    )
+    content_plan = (
+        ContentPlan(version=3, profile="content-plan-v3", difficulties=())
+        if has_v3_plan
+        else None
+    )
+    analysis = ChapterAnalysis.create(
+        id="an-p1",
+        section_id=section.id,
+        treatment_plan=tplan,
+        translation_instructions="",
+        chapter_summary="",
+        expected_block_ids=(b1.id, b2.id),
+        content_plan=content_plan,
+    )
+    ev = ContentEvidence(plan_sha256=content_plan.sha256, version=3) if content_plan else ()
+    prev1 = BlockProcessingResult(
+        block_id=b1.id,
+        treatment=BlockTreatment.TRANSLATE,
+        translated_text="Он вязал жёлтый шатёр.",
+        content_evidence=ev,
+    )
+    # Pre-existing unchanged sibling block may carry a legacy hint without breaking corrections of other blocks.
+    prev2 = BlockProcessingResult(
+        block_id=b2.id,
+        treatment=BlockTreatment.GLOSSARY_ONLY,
+        glossary_hints=(GlossaryHint("stitches", "петли"),),
+        content_evidence=ev,
+    )
+    snapshot = CorrectionSnapshot(
+        model="gpt-test",
+        route={"provider": "openai_compatible", "base_url": "https://example.test/v1", "proxy": "", "route_id": "r1"},
+        parameters={
+            "temperature": 0.0,
+            "max_output_tokens": 1000,
+            "timeout_seconds": 30,
+            "max_attempts": 1,
+            "max_unit_source_chars": 8000,
+            "input_price_per_mtok": 0,
+            "output_price_per_mtok": 0,
+        },
+        prompt="Correct.",
+        versions=CORRECTION_VERSIONS,
+    )
+    inputs = CorrectionInputs(
+        document=doc,
+        section=section,
+        analysis=analysis,
+        run=SimpleNamespace(id=str(uuid4()), glossary_snapshot=GlossarySnapshot()),
+        conditions=SimpleNamespace(id=str(uuid4()), payload={"schema_version": 1, "versions": {"validators": 3}}),
+        snapshot=snapshot,
+        blocks=section.blocks,
+        results={b1.id: prev1, b2.id: prev2},
+        bindings={b1.id: None, b2.id: None},
+    )
+    handler = CorrectChapter(
+        unit_of_work=None,
+        llm_client=None,
+        snapshot=snapshot,
+        validator=make_validator(),
+    )
+
+    # 1. Corrected block b1 introduces phantom hint `stitches` -> rejected with local `hint_source_missing`.
+    bad_response = ChapterCorrectionResponse(
+        blocks=(
+            CorrectedBlockResponse(
+                block_id=b1.id,
+                translated_text="Он вязал ярко-жёлтый цирковой шатёр.",
+                glossary_hints=(
+                    GlossaryHintResponse(
+                        original="stitches",
+                        translation="петли",
+                        note="Петли при вязании.",
+                    ),
+                ),
+                language_notes=(),
+            ),
+            UnchangedBlockResponse(block_id=b2.id),
+        )
+    )
+    with pytest.raises(ResultValidationError) as exc_info:
+        handler._candidates(SimpleNamespace(), inputs, bad_response, allocate_from_db=False)
+    assert exc_info.value.violation is not None
+    assert exc_info.value.violation.rule_code == "hint_source_missing"
+    assert exc_info.value.violation.scope == "local"
+    assert exc_info.value.violation.block_ids == (b1.id,)
+
+    # 2. v2 ProposedBlockResponse introducing phantom hint `stitches` -> rejected too!
+    bad_v2_response = ChapterCorrectionV2Response(
+        blocks=(
+            ProposedBlockResponse(
+                block_id=b1.id,
+                translated_text="Он вязал ярко-жёлтый цирковой шатёр.",
+                glossary_hints=(
+                    GlossaryHintResponse(
+                        original="stitches",
+                        translation="петли",
+                        note="Петли при вязании.",
+                    ),
+                ),
+                language_notes=(),
+                issues=(
+                    CorrectionIssue(
+                        field_path="glossary_hints",
+                        source_quote="knitting",
+                        current_evidence=CurrentAbsenceEvidence(
+                            field_path="glossary_hints",
+                            observed="empty_list",
+                            missing_meaning="подсказка к вязанию",
+                        ),
+                        problem="Неточность",
+                        minimal_fix_reason="Уточнить подсказку",
+                    ),
+                ),
+            ),
+            UnchangedBlockResponse(block_id=b2.id),
+        )
+    )
+    with pytest.raises(ResultValidationError) as v2_exc:
+        handler._candidates(SimpleNamespace(), inputs, bad_v2_response, allocate_from_db=False)
+    assert v2_exc.value.violation is not None
+    assert v2_exc.value.violation.rule_code == "hint_source_missing"
+    assert v2_exc.value.violation.scope == "local"
+    assert v2_exc.value.violation.block_ids == (b1.id,)
+
+    # 3. Corrected block b2 with stem-grounded hint `stitch` on `counted stitches` -> passes!
+    good_response = ChapterCorrectionResponse(
+        blocks=(
+            UnchangedBlockResponse(block_id=b1.id),
+            CorrectedBlockResponse(
+                block_id=b2.id,
+                translated_text=None,
+                glossary_hints=(
+                    GlossaryHintResponse(original="stitch", translation="петля"),
+                ),
+                language_notes=(),
+            ),
+        )
+    )
+    corrected = handler._candidates(SimpleNamespace(), inputs, good_response, allocate_from_db=False)
+    assert [h.original for h in corrected[1].glossary_hints] == ["stitch"]
+
+    # 4. Pre-existing unchanged sibling block from an old DB with a legacy phantom hint
+    #    must not block correcting a different block in the same batch.
+    legacy_prev2 = replace(prev2, glossary_hints=(GlossaryHint("cauldron", "котёл"),))
+    legacy_inputs = replace(inputs, results={b1.id: prev1, b2.id: legacy_prev2})
+    sibling_fix = ChapterCorrectionResponse(
+        blocks=(
+            CorrectedBlockResponse(
+                block_id=b1.id,
+                translated_text="Он вязал ярко-жёлтый цирковой шатёр.",
+                glossary_hints=(
+                    GlossaryHintResponse(
+                        original="knitting",
+                        translation="вязание",
+                        note="Процесс вязания спицами.",
+                    ),
+                ),
+                language_notes=(),
+            ),
+            UnchangedBlockResponse(block_id=b2.id),
+        )
+    )
+    kept = handler._candidates(SimpleNamespace(), legacy_inputs, sibling_fix, allocate_from_db=False)
+    assert [h.original for h in kept[0].glossary_hints] == ["knitting"]
+    assert kept[1] == legacy_prev2
 
 
 

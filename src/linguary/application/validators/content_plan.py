@@ -325,12 +325,29 @@ def validate_note_sources(
     *,
     blocks: Mapping[str, DocumentBlock] | None = None,
     check_translated_excerpt: bool = False,
+    check_glossary_hints: bool = False,
 ):
-    """Reject ungrounded or repeated notes before binding final v3 evidence."""
+    """Reject ungrounded or repeated notes (and optionally glossary hints) before binding v3 evidence."""
+    hint_grounded = None
+    if check_glossary_hints:
+        from linguary.application.layout.notes import hint_grounded_in_text
+
+        hint_grounded = hint_grounded_in_text
     for result in results:
         seen = set()
         block = None if blocks is None else blocks.get(result.block_id)
         source_text = source_texts[result.block_id]
+        if hint_grounded is not None:
+            for hint in result.glossary_hints:
+                if not hint_grounded(source_text, hint.original):
+                    hint_preview = hint.original.strip()[:80]
+                    raise _validation_error(
+                        f'словарная подсказка отсутствует в исходном блоке ({result.block_id}): '
+                        f'не найдена «{hint_preview}» — привязывай glossary_hints только к словам '
+                        'из исходного текста этого блока (не переноси слова из соседних блоков)',
+                        rule_code='hint_source_missing',
+                        block_ids=(result.block_id,),
+                    )
         for note in result.language_notes:
             if _original_excerpt_spans(source_text, note.original_excerpt) is None:
                 excerpt_preview = note.original_excerpt.strip()[:80]
