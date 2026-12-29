@@ -4274,11 +4274,11 @@ def test_late_chapter_core_a2_suppression_respects_rx5_translate_vs_glossary_onl
     for ch_num in range(1, 18):
         blks: list[DocumentBlock] = []
         if ch_num == 6:
-            tr_blk = _block("c6", 0, "The mirror seemed to mirror the mirror in the hall.")
+            tr_blk = _block("c6", 0, "The mirror seemed to mirror the mirror beside the goblet.")
             results[tr_blk.id] = BlockProcessingResult(
                 tr_blk.id,
                 BlockTreatment.TRANSLATE,
-                translated_text="Зеркало отражало зеркало в зале.",
+                translated_text="Зеркало отражало зеркало рядом с кубком.",
                 glossary_hints=(mirror_bare, mirror_verb, mirror_art, goblet_h),
             )
             blks.append(tr_blk)
@@ -4287,7 +4287,7 @@ def test_late_chapter_core_a2_suppression_respects_rx5_translate_vs_glossary_onl
             gl_new = _block(
                 "c7",
                 0,
-                "He had boils, had to duck, tried to jam the bolt, had to inch past, tore his jumper, and tried to manage.",
+                "He had boils, had to duck, tried to jam the bolt, had to inch past, tore his jumper, and tried to manage beside a goblet.",
             )
             results[gl_new.id] = BlockProcessingResult(
                 gl_new.id,

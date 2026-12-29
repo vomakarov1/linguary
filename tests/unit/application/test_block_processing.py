@@ -972,3 +972,144 @@ async def test_translation_call_passes_covering_glossary_from_run_snapshot() -> 
         note_ids=lambda: "ln-ch01-001",
     )
     assert result.results[0].warnings == ()
+
+
+@pytest.mark.asyncio
+async def test_translation_call_rejects_ungrounded_glossary_hint_from_sibling_block() -> None:
+    """MR P1: `TranslationCall` rejects `stitches` attached to knitting-only block #62 while `stitches` is in sibling #63."""
+    b62 = _doc_block("ch5", 0, "He was knitting a bright yellow circus tent.")
+    b63 = _doc_block("ch5", 1, "He muttered as he counted stitches.")
+    section = _doc_section("ch5", 0, "Chapter 5", (b62, b63))
+    document = _book_document((section,))
+    plan = TreatmentPlan.of_treatments(
+        section.id,
+        (
+            (b62.id, BlockTreatment.TRANSLATE),
+            (b63.id, BlockTreatment.GLOSSARY_ONLY),
+        ),
+    )
+    unit = TranslationUnit.of_blocks(id="u-stitches", blocks=(b62, b63), plan=plan)
+    content_plan = ContentPlan(version=3, profile="content-plan-v3")
+    analysis = ChapterAnalysis.create(
+        id="an-stitches",
+        section_id=section.id,
+        treatment_plan=plan,
+        translation_instructions="",
+        chapter_summary="",
+        expected_block_ids=(b62.id, b63.id),
+        content_plan=content_plan,
+    )
+
+    def _run(blocks_payload: list[dict]):
+        uow = _InMemoryNoteNumberingUow(document, {section.id: analysis}, _make_run(), run_binding=None)
+        root = RecoveryRoot(
+            id=str(uuid4()),
+            book_id=BOOK_ID,
+            conditions_id=uow._conditions.id,
+            root_key="rk-stitches",
+            manifest={
+                "schema_version": 1,
+                "ordered_blocks": [b62.id, b63.id],
+                "policy": {"max_calls": 3, "max_scope_calls": 3},
+                "active_run_id": "run-1",
+                "notes_policy": "grounded-notes-v1",
+            },
+            policy_version=CURRENT_TRANSLATION_POLICY,
+        )
+        scope = RecoveryScope(id=str(uuid4()), root_id=root.id, ordered_blocks=(b62.id, b63.id))
+        uow._roots[root.id] = root
+        uow._scopes[scope.id] = scope
+        ctx = ContextBuilder(content_plan_profile="content-plan-v3").for_translation_unit(
+            document=document,
+            section=section,
+            unit=unit,
+            analysis=analysis,
+            glossary=GlossarySnapshot(),
+            policy_version=CURRENT_TRANSLATION_POLICY,
+        )
+        ctx = replace(
+            ctx,
+            request=ctx.request.with_logging(book_id=BOOK_ID, stage=LLMCallStage.TRANSLATION_UNIT),
+        )
+
+        class _ReplyClient:
+            async def generate(self, request):
+                reply = FakeReply.of_payload(
+                    {
+                        "blocks": blocks_payload,
+                        "language_notes": [],
+                        "content_evidence": [],
+                    }
+                )
+                resp = await FakeLLMClient([reply]).generate(request)
+                return replace(resp, call_context=request.call_context)
+
+        call = TranslationCall(
+            unit_of_work=uow,  # type: ignore[arg-type]
+            llm_client=_ReplyClient(),  # type: ignore[arg-type]
+            retry_policy=RetryPolicy(max_attempts=1),
+            validator=make_validator(),
+            sleep=lambda _: None,  # type: ignore[arg-type]
+        )
+        return call.request(
+            ctx,
+            unit=unit,
+            target_language="ru",
+            note_ids=lambda: "ln-ch05-001",
+            recovery=(root.id, scope.id),
+            source_texts={b62.id: b62.text, b63.id: b63.text},
+        )
+
+    # 1. Phantom hint `stitches` attached to b62 (which only has `knitting`) -> local `hint_source_missing`.
+    with pytest.raises(RecoveryError) as exc_info:
+        await _run(
+            [
+                {
+                    "source_block_id": "b1",
+                    "treatment": "TRANSLATE",
+                    "translated_text": "Он вязал ярко-жёлтый цирковой шатёр.",
+                    "glossary_hints": [
+                        {
+                            "original": "stitches",
+                            "translation": "петли",
+                            "note": "Петли при вязании.",
+                        }
+                    ],
+                },
+                {
+                    "source_block_id": "b2",
+                    "treatment": "GLOSSARY_ONLY",
+                    "translated_text": None,
+                    "glossary_hints": [
+                        {"original": "muttered", "translation": "бормотал", "note": None}
+                    ],
+                },
+            ]
+        )
+    orig = exc_info.value.original_error
+    assert isinstance(orig, ResultValidationError)
+    assert orig.violation is not None
+    assert orig.violation.rule_code == "hint_source_missing"
+    assert orig.violation.scope == "local"
+    assert orig.violation.block_ids == (b62.id,)
+
+    # 2. Stem-grounded hint `stitch` attached to b63 (which has `stitches`) -> succeeds!
+    ok = await _run(
+        [
+            {
+                "source_block_id": "b1",
+                "treatment": "TRANSLATE",
+                "translated_text": "Он вязал ярко-жёлтый цирковой шатёр.",
+                "glossary_hints": [],
+            },
+            {
+                "source_block_id": "b2",
+                "treatment": "GLOSSARY_ONLY",
+                "translated_text": None,
+                "glossary_hints": [
+                    {"original": "stitch", "translation": "петля", "note": None}
+                ],
+            },
+        ]
+    )
+    assert [h.original for h in ok.results[1].glossary_hints] == ["stitch"]

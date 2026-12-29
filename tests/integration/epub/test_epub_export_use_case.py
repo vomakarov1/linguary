@@ -817,3 +817,77 @@ def test_structure_only_layout_without_help(
     assert "before_you_read" in request.layout.features.sections
     assert status_of(unit_of_work) == (BookStatus.IMPORTED, None)
 
+
+def test_export_legacy_db_with_phantom_glossary_hint_succeeds_and_omits_phantom_in_xhtml(
+    imported: str, unit_of_work: SqlAlchemyUnitOfWork, tmp_path: Path
+) -> None:
+    """MR P1: `export_book.py` keeps `check_glossary_hints=False` for old DBs and render cuts phantom `stitches`."""
+    import zipfile
+    from linguary.domain import GlossaryHint
+
+    make_ready(unit_of_work)
+    with unit_of_work.transaction() as transaction:
+        document = transaction.documents.get(BOOK_ID)
+        assert document is not None
+        section = document.ordered_sections[0]
+        blocks = textual_blocks(section)
+        target_block = blocks[0]
+        assert "stitches" not in target_block.text.casefold()
+        plan = ContentPlan(version=3, profile="content-plan-v3", difficulties=())
+        tplan = TreatmentPlan.of_treatments(
+            section.id,
+            tuple(
+                (
+                    b.id,
+                    BlockTreatment.GLOSSARY_ONLY if b.id == target_block.id else BlockTreatment.READ_AS_IS,
+                )
+                for b in blocks
+            ),
+        )
+        transaction.analyses.save(
+            BOOK_ID,
+            ChapterAnalysis.create(
+                id="an-legacy-phantom",
+                section_id=section.id,
+                treatment_plan=tplan,
+                translation_instructions="",
+                chapter_summary="",
+                expected_block_ids=tuple(b.id for b in blocks),
+                content_plan=plan,
+            ),
+        )
+        ev = ContentEvidence(plan_sha256=plan.sha256, version=3)
+        transaction.results.replace_results(
+            "run-1",
+            [
+                BlockProcessingResult(
+                    block_id=b.id,
+                    treatment=(
+                        BlockTreatment.GLOSSARY_ONLY
+                        if b.id == target_block.id
+                        else BlockTreatment.READ_AS_IS
+                    ),
+                    glossary_hints=(
+                        (GlossaryHint("stitches", "петли"),)
+                        if b.id == target_block.id
+                        else ()
+                    ),
+                    content_evidence=ev,
+                )
+                for b in blocks
+            ],
+        )
+
+    # Full export succeeds (no failure in `_validate_v3_bodies`) and produces valid EPUB without phantom gloss.
+    exported = export(unit_of_work)(command(tmp_path))
+    assert Path(exported.path).is_file()
+    with zipfile.ZipFile(exported.path) as archive:
+        xhtml_contents = "\n".join(
+            archive.read(name).decode("utf-8")
+            for name in archive.namelist()
+            if name.endswith(".xhtml")
+        )
+    assert "stitches" not in xhtml_contents
+    assert "петли" not in xhtml_contents
+    assert "lg-notes" not in xhtml_contents
+

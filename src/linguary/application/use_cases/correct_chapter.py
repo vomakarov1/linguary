@@ -1964,6 +1964,7 @@ class CorrectChapter:
             else 'v1'
         )
         candidates = []
+        corrected_candidates = []
         for block in response.blocks:
             previous = inputs.results[block.block_id]
             if isinstance(block, ProposedBlockResponse):
@@ -2105,6 +2106,7 @@ class CorrectChapter:
                         ),
                     )
             candidates.append(candidate)
+            corrected_candidates.append(candidate)
         has_v3_content_plan = (
             getattr(inputs, 'analysis', None) is not None
             and getattr(inputs.analysis, 'content_plan', None) is not None
@@ -2116,8 +2118,25 @@ class CorrectChapter:
             )(inputs.section)
             and not getattr(inputs.section, 'is_notes_only', False)
         )
+        corrected_ids = {candidate.block_id for candidate in corrected_candidates}
         if not has_v3_content_plan:
-            validate_note_sources(candidates, {b.id: b.text for b in inputs.section.ordered_blocks})
+            unchanged_candidates = tuple(
+                candidate for candidate in candidates if candidate.block_id not in corrected_ids
+            )
+            if unchanged_candidates:
+                validate_note_sources(unchanged_candidates, source_texts)
+            if corrected_candidates:
+                validate_note_sources(
+                    corrected_candidates,
+                    source_texts,
+                    check_glossary_hints=True,
+                )
+        elif any(candidate.glossary_hints for candidate in corrected_candidates):
+            validate_note_sources(
+                tuple(candidate for candidate in corrected_candidates if candidate.glossary_hints),
+                source_texts,
+                check_glossary_hints=True,
+            )
         merged = tuple(next((candidate for candidate in candidates if candidate.block_id == r.block_id), r)
                        for r in all_results)
         note_ids = [n.id for r in merged for n in r.language_notes]
