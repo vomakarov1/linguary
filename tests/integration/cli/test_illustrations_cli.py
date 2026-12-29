@@ -1062,3 +1062,420 @@ def test_mr4_cli_max_per_chapter_default_3_accepts_5_rejects_0_and_6(
         assert captured.out == ""
         assert json.loads(captured.err) == {"detail": {"reason_code": "invalid_request"}}
 
+
+def test_cli_illustrations_embed_end_to_end_from_exported_book_json_text_and_in_place(
+    tmp_path: Path, capsys: Any
+) -> None:
+    """MR E1a: End-to-end `ImportBook -> ExportBook -> linguary illustrations embed` via CanonicalDocument."""
+    import io
+    import os
+    import shutil
+    import stat
+    import subprocess
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    from PIL import Image
+
+    from linguary.adapters.epub import verify_exported_epub
+    from linguary.adapters.epub.images import ZIP_ENTRY_EXTERNAL_ATTR, is_stored_media_path
+    from linguary.application.use_cases.export_book import ExportBookCommand, ExportMode
+    from linguary.application.use_cases.import_book import ImportBookCommand
+    from linguary.application.use_cases.register_book import RegisterBookCommand
+
+    cfg, data_root = _write_config(tmp_path)
+    book_id = "book-embed-e2e"
+    fixture_epub = Path(__file__).resolve().parents[2] / "fixtures" / "epub" / "synthetic_story.epub"
+    assert fixture_epub.is_file()
+
+    exported_epub = tmp_path / "exported.epub"
+    app = build_application(
+        settings=AppSettings(
+            storage=StorageSettings(data_root=str(data_root)),
+            llm=LLMSettings(api_key="sk-test-secret-key"),
+        )
+    )
+    try:
+        app.register_book(
+            RegisterBookCommand(
+                book_id=book_id,
+                source_epub_path=str(fixture_epub),
+                title="Synthetic Story",
+                source_language="en",
+                target_language="ru",
+            )
+        )
+        app.import_book(
+            ImportBookCommand(
+                book_id=book_id,
+                source_epub_path=str(fixture_epub),
+                target_language="ru",
+            )
+        )
+        app.export_book(
+            ExportBookCommand(
+                book_id=book_id,
+                target_path=str(exported_epub),
+                mode=ExportMode.STRUCTURE_ONLY,
+            )
+        )
+        with app.unit_of_work.read_transaction() as tx:
+            doc = tx.documents.get(book_id)
+        assert doc is not None and doc.ordered_sections
+        story_section = next(
+            sec
+            for sec in doc.ordered_sections
+            if any(blk.type is BlockType.PARAGRAPH and blk.text.strip() for blk in sec.ordered_blocks)
+        )
+        para_blocks = [
+            blk
+            for blk in story_section.ordered_blocks
+            if blk.type is BlockType.PARAGRAPH and blk.text.strip()
+        ]
+        assert para_blocks
+        target_block = para_blocks[0]
+    finally:
+        asyncio.run(app.aclose())
+
+    ill_dir = tmp_path / "illustrations"
+    ill_dir.mkdir()
+    img_buf = io.BytesIO()
+    Image.new("RGB", (1024, 768), (110, 140, 175)).save(img_buf, format="PNG")
+    raw_png = img_buf.getvalue()
+    img_path = ill_dir / "scene_01.png"
+    img_path.write_bytes(raw_png)
+
+    manifest_path = ill_dir / "illustrations_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "book_id": book_id,
+                "generation_id": "gen-e2e",
+                "moments": [
+                    {
+                        "moment_id": "m-e2e-1",
+                        "section_id": story_section.id,
+                        "title_ru": "Сцена в истории",
+                        "caption_en": "A quiet opening moment",
+                        "insert_after_block_id": target_block.id,
+                        "image_path": str(img_path),
+                        "filename": "scene_01.png",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. --output + --style ink_watercolor + --json (under restrictive umask)
+    out_epub = tmp_path / "illustrated.epub"
+    prev_umask = os.umask(0o077)
+    try:
+        rc = main(
+            [
+                "--config",
+                str(cfg),
+                "illustrations",
+                "embed",
+                book_id,
+                "--epub",
+                str(exported_epub),
+                "--manifest",
+                str(manifest_path),
+                "--output",
+                str(out_epub),
+                "--style",
+                "ink_watercolor",
+                "--json",
+            ]
+        )
+    finally:
+        os.umask(prev_umask)
+    assert rc == 0
+    cap = capsys.readouterr()
+    assert cap.err == ""
+    payload = json.loads(cap.out)
+    assert payload["book_id"] == book_id
+    assert payload["epub_path"] == str(out_epub)
+    assert payload["style"] == "ink_watercolor"
+    assert payload["images_embedded"] == 1
+    assert payload["failed_embeds"] == []
+    assert payload["optimization_warnings"] == []
+    assert payload["css_updated"] is True
+    assert payload["embedded"][0]["media_type"] == "image/jpeg"
+    assert (payload["embedded"][0]["width"], payload["embedded"][0]["height"]) == (850, 638)
+
+    assert stat.S_IMODE(out_epub.stat().st_mode) == 0o644
+    with zipfile.ZipFile(out_epub, "r") as zf:
+        infos = zf.infolist()
+        assert infos[0].filename == "mimetype"
+        assert infos[0].compress_type == zipfile.ZIP_STORED
+        assert infos[0].extra == b""
+        assert infos[0].external_attr == ZIP_ENTRY_EXTERNAL_ATTR
+        for info in infos[1:]:
+            assert info.external_attr == ZIP_ENTRY_EXTERNAL_ATTR
+            expected_compress = (
+                zipfile.ZIP_STORED if is_stored_media_path(info.filename) else zipfile.ZIP_DEFLATED
+            )
+            assert info.compress_type == expected_compress
+
+        ch_path = payload["embedded"][0]["chapter_zip_path"]
+        ch_root = ET.fromstring(zf.read(ch_path))
+        xhtml_ns = "http://www.w3.org/1999/xhtml"
+        imgs = [el for el in ch_root.iter() if el.tag == f"{{{xhtml_ns}}}img"]
+        assert imgs
+        for img_el in imgs:
+            assert img_el.attrib.get("width")
+            assert img_el.attrib.get("height")
+        assert any(
+            el.attrib.get("width") == "850" and el.attrib.get("height") == "638" for el in imgs
+        )
+
+    assert verify_exported_epub(out_epub) == ()
+    epubcheck_bin = shutil.which("epubcheck")
+    if epubcheck_bin:
+        report = tmp_path / "e2e-epubcheck.json"
+        proc = subprocess.run(
+            [epubcheck_bin, str(out_epub), "--json", str(report)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0
+        checker = json.loads(report.read_text(encoding="utf-8")).get("checker", {})
+        assert int(checker.get("nFatal", 0) or 0) == 0
+        assert int(checker.get("nError", 0) or 0) == 0
+        assert int(checker.get("nWarning", 0) or 0) == 0
+
+    # 2. --no-optimize in human-readable text mode preserves raw PNG bytes
+    raw_out = tmp_path / "illustrated-raw.epub"
+    rc = main(
+        [
+            "--config",
+            str(cfg),
+            "illustrations",
+            "embed",
+            book_id,
+            "--epub",
+            str(exported_epub),
+            "--manifest",
+            str(manifest_path),
+            "--output",
+            str(raw_out),
+            "--no-optimize",
+        ]
+    )
+    assert rc == 0
+    text_out = capsys.readouterr().out
+    assert f"Book: {book_id}" in text_out
+    assert "Images embedded: 1" in text_out
+    assert "Failed embeds: 0" in text_out
+    with zipfile.ZipFile(raw_out, "r") as zf:
+        assert zf.read("OEBPS/images/scene_01.png") == raw_png
+
+    # 3. In-place atomic update (omitting --output)
+    inplace_copy = tmp_path / "inplace.epub"
+    inplace_copy.write_bytes(exported_epub.read_bytes())
+    rc = main(
+        [
+            "--config",
+            str(cfg),
+            "illustrations",
+            "embed",
+            book_id,
+            "--epub",
+            str(inplace_copy),
+            "--manifest",
+            str(manifest_path),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    inplace_payload = json.loads(capsys.readouterr().out)
+    assert inplace_payload["epub_path"] == str(inplace_copy)
+    assert inplace_payload["images_embedded"] == 1
+    assert stat.S_IMODE(inplace_copy.stat().st_mode) == 0o644
+    assert verify_exported_epub(inplace_copy) == ()
+
+
+def test_cli_illustrations_embed_warnings_and_safe_errors(
+    tmp_path: Path, capsys: Any
+) -> None:
+    """MR E1a: CLI emits explicit corrupt-image warnings and safe JSON/text errors without tracebacks."""
+    import zipfile
+
+    from linguary.application.use_cases.register_book import RegisterBookCommand
+
+    cfg, data_root = _write_config(tmp_path)
+    blk_id = _seed_cli_book(tmp_path, data_root, "book-embed-err")
+
+    # Build a minimal valid EPUB matching the seeded book's section ("Text/ch1.xhtml")
+    epub_path = tmp_path / "minimal.epub"
+    with zipfile.ZipFile(epub_path, "w") as zf:
+        zf.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        zf.writestr(
+            "META-INF/container.xml",
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0">'
+            '<rootfiles><rootfile full-path="OEBPS/content.opf" '
+            'media-type="application/oebps-package+xml"/></rootfiles></container>',
+        )
+        zf.writestr(
+            "OEBPS/content.opf",
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+            "<manifest>"
+            '<item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="css" href="linguary.css" media-type="text/css"/>'
+            "</manifest><spine><itemref idref=\"ch1\"/></spine></package>",
+        )
+        zf.writestr("OEBPS/linguary.css", "body {}\n")
+        zf.writestr(
+            "OEBPS/Text/ch1.xhtml",
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body><section>'
+            '<div class="lg-unit lg-end"><p class="lg-src">Alice stepped into the candlelit hall.</p></div>'
+            "</section></body></html>",
+        )
+
+    # 1. Corrupt PNG with valid magic bytes emits explicit warning in JSON + stderr while keeping JSON stdout clean
+    corrupt_png = tmp_path / "broken.png"
+    corrupt_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"corrupt-payload" * 4)
+    corrupt_manifest = tmp_path / "corrupt_manifest.json"
+    corrupt_manifest.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "moments": [
+                    {
+                        "moment_id": "m-bad-png",
+                        "section_id": "book-embed-err-sec-0",
+                        "title_ru": "Битая картинка",
+                        "insert_after_block_id": blk_id,
+                        "image_path": str(corrupt_png),
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    warn_out = tmp_path / "warn-out.epub"
+    rc = main(
+        [
+            "--config",
+            str(cfg),
+            "illustrations",
+            "embed",
+            "book-embed-err",
+            "--epub",
+            str(epub_path),
+            "--manifest",
+            str(corrupt_manifest),
+            "--output",
+            str(warn_out),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    cap = capsys.readouterr()
+    parsed = json.loads(cap.out)
+    assert parsed["images_embedded"] == 1
+    assert len(parsed["optimization_warnings"]) == 1
+    assert "m-bad-png (broken.png)" in parsed["optimization_warnings"][0]
+    assert "Warning:" in cap.err and "m-bad-png (broken.png)" in cap.err
+
+    # 2. Missing book -> exit 1, clean JSON error, no traceback, no API key leak
+    rc = main(
+        [
+            "--config",
+            str(cfg),
+            "illustrations",
+            "embed",
+            "missing-book",
+            "--epub",
+            str(epub_path),
+            "--manifest",
+            str(corrupt_manifest),
+            "--json",
+        ]
+    )
+    assert rc == 1
+    cap = capsys.readouterr()
+    assert cap.out == ""
+    err_payload = json.loads(cap.err)
+    assert err_payload["detail"]["reason_code"] == "error"
+    assert "Traceback" not in cap.err
+    assert "sk-test-secret-key" not in cap.err
+
+    # 3. Registered but unimported book (no sections) -> exit 1, clean JSON error
+    app = build_application(
+        settings=AppSettings(
+            storage=StorageSettings(data_root=str(data_root)),
+            llm=LLMSettings(api_key="sk-test-secret-key"),
+        )
+    )
+    try:
+        app.register_book(
+            RegisterBookCommand(
+                book_id="book-unimported",
+                source_epub_path=str(epub_path),
+                title="Unimported",
+                source_language="en",
+                target_language="ru",
+            )
+        )
+    finally:
+        asyncio.run(app.aclose())
+
+    rc = main(
+        [
+            "--config",
+            str(cfg),
+            "illustrations",
+            "embed",
+            "book-unimported",
+            "--epub",
+            str(epub_path),
+            "--manifest",
+            str(corrupt_manifest),
+            "--json",
+        ]
+    )
+    assert rc == 1
+    cap = capsys.readouterr()
+    assert cap.out == ""
+    assert json.loads(cap.err)["detail"]["reason_code"] == "error"
+
+    # 4. Invalid JSON manifest, missing manifest, bad --max-dimension, and empty --epub -> exit 1, no traceback
+    bad_json_manifest = tmp_path / "bad.json"
+    bad_json_manifest.write_text("{not-json", encoding="utf-8")
+    for argv in (
+        [
+            "--config", str(cfg), "illustrations", "embed", "book-embed-err",
+            "--epub", str(epub_path), "--manifest", str(bad_json_manifest), "--json",
+        ],
+        [
+            "--config", str(cfg), "illustrations", "embed", "book-embed-err",
+            "--epub", str(epub_path), "--manifest", str(tmp_path / "absent.json"), "--json",
+        ],
+        [
+            "--config", str(cfg), "illustrations", "embed", "book-embed-err",
+            "--epub", str(epub_path), "--manifest", str(corrupt_manifest),
+            "--max-dimension", "0", "--json",
+        ],
+        [
+            "--config", str(cfg), "illustrations", "embed", "book-embed-err",
+            "--epub", "", "--manifest", str(corrupt_manifest), "--json",
+        ],
+    ):
+        rc = main(argv)
+        assert rc == 1
+        cap = capsys.readouterr()
+        assert cap.out == ""
+        assert json.loads(cap.err)["detail"]["reason_code"] == "error"
+        assert "Traceback" not in cap.err
+
+

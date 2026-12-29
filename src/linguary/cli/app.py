@@ -46,6 +46,7 @@ from linguary.application.use_cases.approve_glossary import (
     GlossaryNoteCommand,
     StartProcessingCommand,
 )
+from linguary.application.use_cases.embed_illustrations import EmbedIllustrationsCommand
 from linguary.application.use_cases.export_book import ExportBookCommand, ExportMode
 from linguary.application.use_cases.pause_book import PauseBookCommand, ResumeBookCommand
 from linguary.application.use_cases.register_book import RegisterBookCommand
@@ -551,6 +552,54 @@ def _parser() -> argparse.ArgumentParser:
     ill_registry.add_argument("--limit", type=int, default=50)
     ill_registry.add_argument("--json", dest="json_output", action="store_true")
     ill_registry.set_defaults(handler=_illustrations_registry)
+
+    ill_embed = ill_actions.add_parser(
+        "embed",
+        parents=[common_parent],
+        help="embed generated illustrations from a manifest into an exported EPUB",
+    )
+    ill_embed.add_argument("book_id")
+    ill_embed.add_argument("--epub", required=True, help="input EPUB 3 file path")
+    ill_embed.add_argument(
+        "--manifest",
+        required=True,
+        help="path to illustrations_manifest.json",
+    )
+    ill_embed.add_argument(
+        "--output",
+        default=None,
+        help="optional output EPUB path (defaults to atomic in-place update of --epub)",
+    )
+    ill_embed.add_argument(
+        "--allowed-root",
+        default=None,
+        help="optional root directory restricting allowed image_path files (defaults to manifest parent)",
+    )
+    ill_embed.add_argument(
+        "--style",
+        choices=(ILLUSTRATION_STYLE_MONOCHROME_INK, ILLUSTRATION_STYLE_INK_WATERCOLOR),
+        default=None,
+        help="optional illustration style override",
+    )
+    ill_embed.add_argument(
+        "--max-dimension",
+        type=int,
+        default=None,
+        help="maximum image width/height in pixels before downscaling",
+    )
+    ill_embed.add_argument(
+        "--jpeg-quality",
+        type=int,
+        default=None,
+        help="JPEG quality 1..100 for optimized illustrations",
+    )
+    ill_embed.add_argument(
+        "--no-optimize",
+        action="store_true",
+        help="embed original image bytes without resizing or JPEG re-encoding",
+    )
+    ill_embed.add_argument("--json", dest="json_output", action="store_true")
+    ill_embed.set_defaults(handler=_illustrations_embed)
     return parser
 
 
@@ -1916,6 +1965,87 @@ def _illustrations_registry(args: argparse.Namespace) -> int:
             await application.aclose()
 
     return asyncio.run(execute())
+
+
+def _expand_cli_path(raw: str) -> str:
+    return str(Path(raw).expanduser()) if raw.strip() else raw
+
+
+def _illustrations_embed(args: argparse.Namespace) -> int:
+    application = _application(args)
+    try:
+        result = application.embed_illustrations(
+            EmbedIllustrationsCommand(
+                book_id=args.book_id,
+                epub_path=_expand_cli_path(args.epub),
+                manifest_path=_expand_cli_path(args.manifest),
+                output_path=(
+                    _expand_cli_path(args.output) if args.output is not None else None
+                ),
+                allowed_root=(
+                    _expand_cli_path(args.allowed_root)
+                    if args.allowed_root is not None
+                    else None
+                ),
+                style=args.style,
+                max_image_dimension=args.max_dimension,
+                jpeg_quality=args.jpeg_quality,
+                optimize_images=not args.no_optimize,
+            )
+        )
+        for warning in result.optimization_warnings:
+            print(f"Warning: {warning}", file=sys.stderr)
+        if args.json_output:
+            payload = {
+                "book_id": args.book_id,
+                "epub_path": result.epub_path,
+                "style": result.style,
+                "images_embedded": result.images_embedded,
+                "original_image_bytes": result.original_image_bytes,
+                "embedded_image_bytes": result.embedded_image_bytes,
+                "embedded": [
+                    {
+                        "moment_id": item.moment_id,
+                        "section_id": item.section_id,
+                        "chapter_zip_path": item.chapter_zip_path,
+                        "image_zip_path": item.image_zip_path,
+                        "manifest_id": item.manifest_id,
+                        "media_type": item.media_type,
+                        "match_strategy": item.match_strategy,
+                        "optimization_backend": item.optimization_backend,
+                        "original_bytes": item.original_bytes,
+                        "embedded_bytes": item.embedded_bytes,
+                        "width": item.width,
+                        "height": item.height,
+                    }
+                    for item in result.embedded
+                ],
+                "failed_embeds": [
+                    {
+                        "moment_id": item.moment_id,
+                        "section_id": item.section_id,
+                        "error": item.error,
+                    }
+                    for item in result.failed_embeds
+                ],
+                "optimization_warnings": list(result.optimization_warnings),
+                "css_updated": result.css_updated,
+            }
+            print(json.dumps(payload, ensure_ascii=False))
+            return 0
+        print(f"Book: {args.book_id}")
+        print(f"EPUB: {result.epub_path}")
+        print(f"Style: {result.style}")
+        print(f"Images embedded: {result.images_embedded}")
+        print(f"Failed embeds: {len(result.failed_embeds)}")
+        print(f"Original image bytes: {result.original_image_bytes}")
+        print(f"Embedded image bytes: {result.embedded_image_bytes}")
+        print(f"CSS updated: {result.css_updated}")
+        for failed in result.failed_embeds:
+            print(f"- Failed {failed.moment_id} ({failed.section_id}): {failed.error}")
+        return 0
+    finally:
+        asyncio.run(application.aclose())
 
 
 def _application(args: argparse.Namespace):

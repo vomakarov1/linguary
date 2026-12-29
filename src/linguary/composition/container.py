@@ -55,6 +55,7 @@ from linguary.adapters.epub import (
     EpubExportWriter,
     FilesystemEpubResourceStore,
 )
+from linguary.adapters.epub.illustrations import EpubIllustrationEmbedderAdapter
 from linguary.adapters.epub.pronunciation_notices import load_pronunciation_source_notices
 from linguary.adapters.llm import LoggingLLMClient, RateLimitedLLMClient
 from linguary.adapters.llm.logging import LoggedObserver, settings_secrets
@@ -92,6 +93,7 @@ from linguary.application.use_cases.approve_glossary import (
     StartProcessing,
     StartProcessingCommand,
 )
+from linguary.application.use_cases.embed_illustrations import EmbedIllustrations
 from linguary.application.use_cases.export_book import (
     ExportBook,
     ExportBookCommand,
@@ -193,6 +195,7 @@ class Application:
     quality_review: QualityReviewService
     illustrations: IllustrationService
     illustration_coordinator: IllustrationCoordinator
+    embed_illustrations: EmbedIllustrations
     _close_quality: Callable
     _close_illustrations: Callable
     _dispose: Callable[[], None]
@@ -533,6 +536,10 @@ def build_application(
         writer=EpubExportWriter(),
         validator=epubcheck,
     )
+    embed_illustrations = EmbedIllustrations(
+        unit_of_work=unit_of_work,
+        embedder=EpubIllustrationEmbedderAdapter(),
+    )
     analysis = RuntimeSequence(runtime_settings, "analysis", book_runtime=book_runtime)
     processing = RuntimeSequence(runtime_settings, "processing", book_runtime=book_runtime)
     regeneration = RuntimeSequence(runtime_settings, "regeneration", book_runtime=book_runtime)
@@ -718,6 +725,7 @@ def build_application(
         quality_review=quality_review,
         illustrations=illustrations,
         illustration_coordinator=illustration_coordinator,
+        embed_illustrations=embed_illustrations,
         _close_quality=quality_configured.aclose,
         _close_illustrations=illustration_runtime.aclose,
         _dispose=engine.dispose,

@@ -209,8 +209,143 @@ class EpubWriter(Protocol):
         """
 
 
+class EpubIllustrationEmbedError(DomainError):
+    """Generated illustrations cannot be embedded into the EPUB archive.
+
+    Raised when the archive, manifest, or embedding parameters violate structural,
+    security, or input contracts (for example, unreadable EPUB, path traversal,
+    invalid manifest JSON, or unsupported style).
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class IllustrationBlockMapping:
+    """Minimal block descriptor needed to anchor an illustration inside chapter XHTML."""
+
+    id: str
+    type: str
+    order: int
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class IllustrationSectionMapping:
+    """Section-to-XHTML mapping and ordered blocks for illustration embedding."""
+
+    section_id: str
+    source_resource_path: str
+    blocks: tuple[IllustrationBlockMapping, ...] = ()
+
+
+def illustration_sections_from_document(
+    document: CanonicalDocument,
+) -> dict[str, IllustrationSectionMapping]:
+    """Build clean section/block descriptors for illustration embedding from `CanonicalDocument`."""
+    return {
+        section.id: IllustrationSectionMapping(
+            section_id=section.id,
+            source_resource_path=section.source_resource_path,
+            blocks=tuple(
+                IllustrationBlockMapping(
+                    id=block.id,
+                    type=block.type.value,
+                    order=block.order,
+                    text=block.text,
+                )
+                for block in section.ordered_blocks
+            ),
+        )
+        for section in document.ordered_sections
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class EmbedIllustrationsRequest:
+    """Request to embed generated illustrations from a manifest into an EPUB archive."""
+
+    epub_path: str
+    manifest_path: str
+    sections: Mapping[str, IllustrationSectionMapping]
+    output_path: str | None = None
+    allowed_root: str | None = None
+    style: str | None = None
+    max_image_bytes: int | None = None
+    max_image_dimension: int | None = None
+    jpeg_quality: int | None = None
+    optimize_images: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.epub_path.strip():
+            raise EpubIllustrationEmbedError("путь к входному EPUB-файлу пуст")
+        if not self.manifest_path.strip():
+            raise EpubIllustrationEmbedError("путь к манифесту иллюстраций пуст")
+        if self.output_path is not None and not self.output_path.strip():
+            raise EpubIllustrationEmbedError("путь к итоговому EPUB-файлу пуст")
+        if self.allowed_root is not None and not self.allowed_root.strip():
+            raise EpubIllustrationEmbedError("путь к разрешённому каталогу изображений пуст")
+
+
+@dataclass(frozen=True, slots=True)
+class EmbeddedIllustration:
+    """One illustration successfully embedded into a chapter XHTML document."""
+
+    moment_id: str
+    section_id: str
+    chapter_zip_path: str
+    image_zip_path: str
+    manifest_id: str
+    media_type: str
+    match_strategy: str
+    optimization_backend: str
+    original_bytes: int
+    embedded_bytes: int
+    width: int | None = None
+    height: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FailedIllustrationEmbed:
+    """One manifest moment that could not be embedded."""
+
+    moment_id: str
+    section_id: str
+    error: str
+
+
+@dataclass(frozen=True, slots=True)
+class EmbedIllustrationsResult:
+    """Summary of embedding illustrations from a manifest into an EPUB archive."""
+
+    epub_path: str
+    style: str
+    images_embedded: int
+    original_image_bytes: int
+    embedded_image_bytes: int
+    embedded: tuple[EmbeddedIllustration, ...] = ()
+    failed_embeds: tuple[FailedIllustrationEmbed, ...] = ()
+    optimization_warnings: tuple[str, ...] = ()
+    css_updated: bool = False
+
+
+class EpubIllustrationEmbedder(Protocol):
+    """Embeds generated illustrations into an exported EPUB archive."""
+
+    def embed(self, request: EmbedIllustrationsRequest) -> EmbedIllustrationsResult:
+        """Embeds illustrations described by `request` into the target EPUB.
+
+        Raises `EpubIllustrationEmbedError` on fatal container, manifest, security,
+        or configuration failures. Per-moment image or section failures are isolated
+        in `EmbedIllustrationsResult.failed_embeds`.
+        """
+
+
 __all__ = [
+    "EmbedIllustrationsRequest",
+    "EmbedIllustrationsResult",
+    "EmbeddedIllustration",
     "EpubExportFatalError",
+    "EpubIllustrationEmbedError",
+    "EpubIllustrationEmbedder",
     "EpubImportFatalError",
     "EpubReadRequest",
     "EpubReader",
@@ -220,8 +355,12 @@ __all__ = [
     "ExportWarning",
     "ExportWarningKind",
     "ExportedBook",
+    "FailedIllustrationEmbed",
+    "IllustrationBlockMapping",
+    "IllustrationSectionMapping",
     "ImportedBook",
     "StoreResourcesRequest",
     "StoredResources",
+    "illustration_sections_from_document",
     "normalize_language_code",
 ]
