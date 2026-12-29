@@ -812,4 +812,94 @@ def test_mr5_for_ever_blanket_and_all_trivial_a1_text() -> None:
     assert is_all_trivial_a1_text("3. One pair of dragon-hide gloves.") is False
 
 
+def test_mr_p4_known_names_multiword_case_and_hyphen_boundaries() -> None:
+    """MR P4: all 3 `_is_known_name` sites enforce case/phrase matching and skip 3+-word common nouns."""
+    from linguary.application.a2_core_vocab import is_all_trivial_a1_text
+
+    shop_and_pub = (
+        "Madam Malkin\u2019s Robes for All Occasions",
+        "The Leaky Cauldron",
+        "Leaky Cauldron",
+    )
+
+    # 1. Lowercase common nouns are never masked by multiword or single known_names.
+    assert non_core_a2_words("1. Three sets of plain work robes (black)", known_names=shop_and_pub) == ("robes",)
+    assert non_core_a2_words("1 cauldron (pewter, standard size 2)", known_names=shop_and_pub) == ("cauldron", "pewter")
+    assert non_core_a2_words("The leaky cauldron broke.", known_names=shop_and_pub) == ("leaky", "cauldron")
+    assert non_core_a2_words("He met a skinjacker.", known_names=("Skinjacker",)) == ("skinjacker",)
+    assert non_core_a2_words("Skinjacker waited here.", known_names=("Skinjacker",)) == ()
+
+    # 2. Hyphenated branch (point 3): lowercase parts are not masked even if listed in known_names.
+    assert non_core_a2_words(
+        "A boy wore work-robes near the black-cauldron.",
+        known_names=shop_and_pub,
+    ) == ("work-robes", "black-cauldron")
+    assert non_core_a2_words(
+        "A boy wore work-robes near the pewter-cauldron.",
+        known_names=("Robes", "Cauldron"),
+    ) == ("work-robes", "pewter-cauldron")
+    assert non_core_a2_words("Harry-hunting was his sport.", known_names=("Harry",)) == ()
+    assert non_core_a2_words("A Mary-Jane-sized box sat there.", known_names=("Mary-Jane",)) == ()
+
+    # 3. Sentence-initial capitalized common nouns from >=3-word concepts are not masked.
+    assert non_core_a2_words(
+        "Robes were hanging on the racks.",
+        known_names=("Madam Malkin\u2019s Robes for All Occasions",),
+    ) == ("robes",)
+    assert non_core_a2_words(
+        "Occasions like this were rare.",
+        known_names=("Madam Malkin\u2019s Robes for All Occasions",),
+    ) == ("occasions",)
+    assert non_core_a2_words(
+        "Cauldrons sat on the shelf.",
+        known_names=("Leaky Cauldron",),
+    ) == ("cauldrons",)
+    assert non_core_a2_words(
+        "Cauldron sat on the fire.",
+        known_names=("The Leaky Cauldron",),
+    ) == ("cauldron",)
+
+    # 4. Full multiword phrase matches are still skipped (including leading-'the' stripped & possessive).
+    assert non_core_a2_words(
+        "Madam Malkin\u2019s Robes for All Occasions was busy.",
+        known_names=("Madam Malkin\u2019s Robes for All Occasions",),
+    ) == ()
+    assert non_core_a2_words(
+        "He went to Madam Malkin's Robes for All Occasions.",
+        known_names=("Madam Malkin\u2019s Robes for All Occasions",),
+    ) == ()
+    assert non_core_a2_words(
+        "The Leaky Cauldron was dark.",
+        known_names=("The Leaky Cauldron",),
+    ) == ()
+    assert non_core_a2_words(
+        "He walked into the Leaky Cauldron.",
+        known_names=("The Leaky Cauldron",),
+    ) == ()
+    assert non_core_a2_words(
+        "Leaky Cauldron was dark.",
+        known_names=("The Leaky Cauldron",),
+    ) == ()
+    assert non_core_a2_words(
+        "The Leaky Cauldron\u2019s door opened.",
+        known_names=("The Leaky Cauldron",),
+    ) == ()
+
+    # 5. is_all_trivial_a1_text (point 1) enforces the same case/phrase guards.
+    assert is_all_trivial_a1_text(
+        "He wore black robes.",
+        known_names=("Madam Malkin\u2019s Robes for All Occasions",),
+    ) is False
+    assert is_all_trivial_a1_text("He wore black robes.", known_names=("Robes",)) is False
+    assert is_all_trivial_a1_text(
+        "Robes are black.",
+        known_names=("Madam Malkin\u2019s Robes for All Occasions",),
+    ) is False
+    assert is_all_trivial_a1_text(
+        "We visited Madam Malkin\u2019s Robes for All Occasions.",
+        known_names=("Madam Malkin\u2019s Robes for All Occasions",),
+    ) is True
+
+
+
 

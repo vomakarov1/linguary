@@ -1246,11 +1246,14 @@ def is_trivial_a1_hint(original: str) -> bool:
 def _known_name_tokens(known_names: Sequence[str]) -> frozenset[str]:
     tokens: set[str] = set()
     for name in known_names:
-        for match in _TOKEN_RE.finditer(name):
-            raw = match.group(0)
-            norm = _normalize_token(raw)
-            if not norm:
-                continue
+        norms = [
+            norm
+            for match in _TOKEN_RE.finditer(name)
+            if (norm := _normalize_token(match.group(0)))
+        ]
+        if not norms or len(norms) >= 3:
+            continue
+        for norm in norms:
             tokens.add(norm)
             if norm.endswith("'s") and len(norm) > 2:
                 tokens.add(norm[:-2])
@@ -1262,6 +1265,88 @@ def _known_name_tokens(known_names: Sequence[str]) -> frozenset[str]:
                         if clean.endswith("'s") and len(clean) > 2:
                             tokens.add(clean[:-2])
     return frozenset(tokens)
+
+
+def _known_name_phrases(known_names: Sequence[str]) -> tuple[tuple[str, ...], ...]:
+    phrases: list[tuple[str, ...]] = []
+    seen: set[tuple[str, ...]] = set()
+    for name in known_names:
+        norms = tuple(
+            norm
+            for match in _TOKEN_RE.finditer(name)
+            if (norm := _normalize_token(match.group(0)))
+        )
+        if len(norms) < 2:
+            continue
+        if norms not in seen:
+            seen.add(norms)
+            phrases.append(norms)
+        if len(norms) >= 3 and norms[0] == "the":
+            stripped = norms[1:]
+            if stripped not in seen:
+                seen.add(stripped)
+                phrases.append(stripped)
+    return tuple(phrases)
+
+
+def _phrase_sep_allowed(text: str, left: re.Match[str], right: re.Match[str]) -> bool:
+    sep = text[left.end() : right.start()]
+    if not sep or "\n" in sep:
+        return False
+    stripped = sep.strip()
+    if not stripped:
+        return True
+    if stripped == ".":
+        left_norm = _normalize_token(left.group(0))
+        return left_norm in _TITLE_WORDS or len(left_norm) == 1
+    return False
+
+
+def _known_phrase_match_indices(
+    text: str,
+    matches: tuple[re.Match[str], ...],
+    known_phrases: tuple[tuple[str, ...], ...],
+) -> frozenset[int]:
+    if not matches or not known_phrases:
+        return frozenset()
+    raws = tuple(match.group(0) for match in matches)
+    norms = tuple(_normalize_token(raw) for raw in raws)
+    covered: set[int] = set()
+    total = len(matches)
+    for phrase in known_phrases:
+        plen = len(phrase)
+        if plen > total:
+            continue
+        for start in range(total - plen + 1):
+            matched = True
+            for offset, target in enumerate(phrase):
+                pos = start + offset
+                if offset > 0 and not _phrase_sep_allowed(text, matches[pos - 1], matches[pos]):
+                    matched = False
+                    break
+                tok_norm = norms[pos]
+                if tok_norm != target:
+                    is_last = offset == plen - 1
+                    if not (
+                        is_last
+                        and (
+                            (tok_norm.endswith("'s") and len(tok_norm) > 2 and tok_norm[:-2] == target)
+                            or (target.endswith("'s") and len(target) > 2 and target[:-2] == tok_norm)
+                        )
+                    ):
+                        matched = False
+                        break
+                raw = raws[pos]
+                if (
+                    target not in _TITLE_CASE_MINOR_WORDS
+                    and any(ch.isalpha() for ch in raw)
+                    and not raw[0].isupper()
+                ):
+                    matched = False
+                    break
+            if matched:
+                covered.update(range(start, start + plen))
+    return frozenset(covered)
 
 
 def _is_known_name(norm: str, known_tokens: frozenset[str]) -> bool:
@@ -1388,8 +1473,11 @@ def _is_title_case_phrase_token(
     sep = text[prev_match.end():matches[idx].start()]
     if not sep or not sep.isspace():
         return False
-    prev_norm = _normalize_token(prev_match.group(0))
-    if prev_norm in _TITLE_WORDS or _is_known_name(prev_norm, known_tokens):
+    prev_raw = prev_match.group(0)
+    prev_norm = _normalize_token(prev_raw)
+    if prev_norm in _TITLE_WORDS or (
+        prev_raw[0].isupper() and _is_known_name(prev_norm, known_tokens)
+    ):
         return False
     if _normalize_token(matches[seg_start].group(0)) in _TITLE_WORDS:
         return False
@@ -1432,9 +1520,15 @@ def is_all_trivial_a1_text(text: str, *, known_names: Sequence[str] = ()) -> boo
     if not matches:
         return False
     known_tokens = _known_name_tokens(known_names)
+    phrase_indices = _known_phrase_match_indices(text, matches, _known_name_phrases(known_names))
     for idx, match in enumerate(matches):
         raw, norm = match.group(0), _normalize_token(match.group(0))
-        if _is_trivial_token(raw, norm) or _is_known_name(norm, known_tokens) or norm in _A1_BASIC_CONTRACTIONS:
+        if (
+            _is_trivial_token(raw, norm)
+            or idx in phrase_indices
+            or (raw[0].isupper() and _is_known_name(norm, known_tokens))
+            or norm in _A1_BASIC_CONTRACTIONS
+        ):
             continue
         if (
             raw[0].isupper()
@@ -1466,12 +1560,13 @@ def non_core_a2_word_spans(
     seen: set[str] = set()
 
     matches = tuple(_TOKEN_RE.finditer(text))
+    phrase_indices = _known_phrase_match_indices(text, matches, _known_name_phrases(known_names))
     for idx, match in enumerate(matches):
         raw = match.group(0)
         norm = _normalize_token(raw)
         if _is_trivial_token(raw, norm):
             continue
-        if _is_known_name(norm, known_tokens):
+        if idx in phrase_indices or (raw[0].isupper() and _is_known_name(norm, known_tokens)):
             continue
         if raw[0].isupper() and not (len(raw) > 1 and raw.isupper()):
             if (
@@ -1495,7 +1590,7 @@ def non_core_a2_word_spans(
                 part_norm = _normalize_token(raw_part)
                 if _is_trivial_token(raw_part, part_norm):
                     continue
-                if _is_known_name(part_norm, known_tokens):
+                if raw_part and raw_part[0].isupper() and _is_known_name(part_norm, known_tokens):
                     continue
                 if not _is_core_normalized(part_norm):
                     all_parts_core = False
