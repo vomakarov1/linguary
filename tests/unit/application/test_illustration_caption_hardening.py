@@ -236,6 +236,308 @@ def test_caption_name_for_moment_chapter_local_antisp_and_transitions() -> None:
     ) == ("Vernon Dursley", "Vernon")
 
 
+def test_caption_name_for_moment_global_antisp_capitalized_descriptors_and_homonyms() -> None:
+    """Never bypass global _display_name_at_position, reject capitalized descriptors as proper names,
+    and match prior chapter mentions case-sensitively so homonyms & descriptive aliases do not spoil."""
+    blocks = [
+        _block("b-0", "He stacked dry wood in the dark hearth while the night was black.", 0, section_id="sec-4"),
+        _block("b-1", "A goblin, a nervous young man, a snowy owl, and a centaur waited near the door.", 1, section_id="sec-4"),
+        _block("b-2", "Hooded stranger stepped forward beside the tall boy and the pale young man.", 2, section_id="sec-4"),
+        _block("b-3", "Wood called out loudly as Black stepped into the light and Mr. Dursley frowned.", 3, section_id="sec-4"),
+        _block("b-4", "The tall boy and the dark stranger watched quietly beside the gate.", 4, section_id="sec-4"),
+    ]
+    order_by_id = {b.id: idx for idx, b in enumerate(blocks)}
+    pos_b2 = format_position_key(4, 2, len(blocks[2].text))
+    pos_b4 = format_position_key(4, 4, len(blocks[4].text))
+
+    # 1. Global anti-spoiler from alias_first_positions MUST NOT be bypassed by capitalized descriptors.
+    dumbledore_pre = {
+        "entity_id": "ent-albus",
+        "entity_kind": "person",
+        "canonical_name": "Albus Dumbledore",
+        "aliases": ["hooded stranger", "Hooded stranger"],
+        "alias_first_positions": {
+            "hooded stranger": format_position_key(4, 0, 0),
+            "Albus Dumbledore": format_position_key(4, 10, 0),
+        },
+    }
+    cap_albus, forb_albus = _caption_name_for_moment(
+        dumbledore_pre,
+        participant_name="Hooded stranger",
+        event_position_key=pos_b2,
+        section_blocks=blocks,
+        block_order_by_id=order_by_id,
+    )
+    assert cap_albus == "hooded stranger"
+    assert forb_albus == ("Albus Dumbledore", "Albus", "Dumbledore")
+
+    griphook_pre = {
+        "entity_id": "ent-grip",
+        "entity_kind": "person",
+        "canonical_name": "Griphook",
+        "aliases": ["the goblin", "Goblin"],
+        "alias_first_positions": {
+            "the goblin": format_position_key(4, 1, 0),
+            "Griphook": format_position_key(4, 10, 0),
+        },
+    }
+    cap_grip, forb_grip = _caption_name_for_moment(
+        griphook_pre,
+        participant_name="Goblin",
+        event_position_key=pos_b2,
+        section_blocks=blocks,
+        block_order_by_id=order_by_id,
+    )
+    assert cap_grip == "the goblin"
+    assert forb_grip == ("Griphook",)
+
+    # Even when alias_first_positions only recorded capitalized "Goblin" before "Griphook":
+    griphook_cap_only = {
+        **griphook_pre,
+        "aliases": ["Goblin"],
+        "alias_first_positions": {
+            "Goblin": format_position_key(4, 1, 0),
+            "Griphook": format_position_key(4, 10, 0),
+        },
+    }
+    cap_grip2, forb_grip2 = _caption_name_for_moment(
+        griphook_cap_only,
+        participant_name="Goblin",
+        event_position_key=pos_b2,
+        section_blocks=blocks,
+        block_order_by_id=order_by_id,
+    )
+    assert cap_grip2 == "Goblin"
+    assert forb_grip2 == ("Griphook",)
+
+    # Global anti-spoiler also holds for single-word capitalized descriptor duplicating a lowercase alias
+    # even when the word is not in the role table (e.g. "Centaur" + "the centaur" before "Firenze"):
+    firenze_pre = {
+        "entity_id": "ent-firenze-pre",
+        "entity_kind": "person",
+        "canonical_name": "Firenze",
+        "aliases": ["the centaur", "Centaur"],
+        "alias_first_positions": {
+            "the centaur": format_position_key(4, 1, 0),
+            "Centaur": format_position_key(4, 1, 5),
+            "Firenze": format_position_key(4, 10, 0),
+        },
+    }
+    cap_fir, forb_fir = _caption_name_for_moment(
+        firenze_pre,
+        participant_name="Centaur",
+        event_position_key=pos_b2,
+        section_blocks=blocks,
+        block_order_by_id=order_by_id,
+    )
+    assert cap_fir == "Centaur"
+    assert forb_fir == ("Firenze",)
+
+    # 2. In a later chapter (globally revealed in Ch 1, not yet named in Ch 5), capitalized descriptors
+    #    and arbitrary unknown descriptors MUST NOT trigger participant_has_proper.
+    later_albus = {
+        **dumbledore_pre,
+        "alias_first_positions": {
+            "Albus Dumbledore": format_position_key(0, 5, 0),
+            "Hooded stranger": format_position_key(4, 2, 0),
+        },
+    }
+    for desc in (
+        "Hooded stranger",
+        "Goblin",
+        "The Goblin",
+        "Barman",
+        "Shopkeeper",
+        "Old Shopkeeper",
+        "Snowy owl",
+        "Boy with a scar",
+        "Red-haired boy",
+        "Mysterious wanderer",
+    ):
+        cap_d, forb_d = _caption_name_for_moment(
+            later_albus,
+            participant_name=desc,
+            event_position_key=pos_b2,
+            section_blocks=blocks,
+            block_order_by_id=order_by_id,
+        )
+        assert cap_d == desc, desc
+        assert forb_d == ("Albus Dumbledore", "Albus", "Dumbledore"), desc
+
+    # Reverse: actual proper-name part of the entity (including ALL CAPS) reveals canonical_name.
+    for proper_part in ("Albus", "Dumbledore", "ALBUS"):
+        cap_p, forb_p = _caption_name_for_moment(
+            later_albus,
+            participant_name=proper_part,
+            event_position_key=pos_b2,
+            section_blocks=blocks,
+            block_order_by_id=order_by_id,
+        )
+        assert cap_p == "Albus Dumbledore" and forb_p == ()
+
+    # 3. Homonyms ("dry wood" vs Oliver Wood / Wood, "night was black" vs Sirius Black / Black):
+    #    lowercase common words in prior_text MUST NOT falsely reveal; capitalized / ALL CAPS MUST reveal.
+    oliver_ent = {
+        "entity_id": "ent-wood",
+        "entity_kind": "person",
+        "canonical_name": "Oliver Wood",
+        "aliases": ["Wood", "tall boy"],
+        "alias_first_positions": {
+            "Oliver Wood": format_position_key(0, 10, 0),
+            "tall boy": format_position_key(4, 2, 0),
+        },
+    }
+    cap_wood_pre, forb_wood_pre = _caption_name_for_moment(
+        oliver_ent,
+        participant_name="tall boy",
+        event_position_key=pos_b2,
+        section_blocks=blocks,
+        block_order_by_id=order_by_id,
+    )
+    assert cap_wood_pre == "tall boy"
+    assert forb_wood_pre == ("Oliver Wood", "Oliver", "Wood")
+
+    # After b-3 ("Wood called out loudly ..."): capitalized "Wood" reveals Oliver Wood!
+    cap_wood_post, forb_wood_post = _caption_name_for_moment(
+        oliver_ent,
+        participant_name="tall boy",
+        event_position_key=pos_b4,
+        section_blocks=blocks,
+        block_order_by_id=order_by_id,
+    )
+    assert cap_wood_post == "Oliver Wood"
+    assert forb_wood_post == ()
+
+    # Also verify ALL CAPS ("WOOD") reveals Oliver Wood, while cross-block "Oliver\nWood" does NOT.
+    caps_blocks = [
+        _block("c-0", "WOOD shouted across the pitch.", 0, section_id="sec-5"),
+        _block("c-1", "The tall boy caught the ball.", 1, section_id="sec-5"),
+    ]
+    cap_allcaps, forb_allcaps = _caption_name_for_moment(
+        oliver_ent,
+        participant_name="tall boy",
+        event_position_key=format_position_key(5, 1, len(caps_blocks[1].text)),
+        section_blocks=caps_blocks,
+        block_order_by_id={"c-0": 0, "c-1": 1},
+    )
+    assert cap_allcaps == "Oliver Wood" and forb_allcaps == ()
+
+    split_blocks = [
+        _block("s-0", "Someone spoke of Oliver", 0, section_id="sec-5"),
+        _block("s-1", "Wood crackled in the stove. The tall boy waited.", 1, section_id="sec-5"),
+    ]
+    oliver_full_only = {**oliver_ent, "aliases": ["tall boy"]}
+    cap_split, forb_split = _caption_name_for_moment(
+        oliver_full_only,
+        participant_name="tall boy",
+        event_position_key=format_position_key(5, 1, len(split_blocks[1].text)),
+        section_blocks=split_blocks,
+        block_order_by_id={"s-0": 0, "s-1": 1},
+    )
+    assert cap_split == "tall boy"
+    assert forb_split == ("Oliver Wood", "Oliver", "Wood")
+
+    # Sirius Black with lowercase "black" + "black dog" alias: "night was black" stays hidden; "Black" in b-3 reveals!
+    sirius_ent = {
+        "entity_id": "ent-sirius",
+        "entity_kind": "person",
+        "canonical_name": "Sirius Black",
+        "aliases": ["Black", "black dog", "dark stranger"],
+        "alias_first_positions": {
+            "Sirius Black": format_position_key(0, 1, 0),
+            "dark stranger": format_position_key(4, 2, 0),
+        },
+    }
+    assert _caption_name_for_moment(
+        sirius_ent,
+        participant_name="dark stranger",
+        event_position_key=pos_b2,
+        section_blocks=blocks,
+        block_order_by_id=order_by_id,
+    ) == ("dark stranger", ("Sirius Black", "Sirius", "Black"))
+    assert _caption_name_for_moment(
+        sirius_ent,
+        participant_name="dark stranger",
+        event_position_key=pos_b4,
+        section_blocks=blocks,
+        block_order_by_id=order_by_id,
+    ) == ("Sirius Black", ())
+
+    # Punctuated title ("Mr. Dursley" in b-3) matches canonical "Mr Dursley".
+    dursley_ent = {
+        "entity_id": "ent-vernon",
+        "entity_kind": "person",
+        "canonical_name": "Mr Dursley",
+        "aliases": ["the big man"],
+        "alias_first_positions": {"Mr Dursley": format_position_key(0, 0, 0)},
+    }
+    assert _caption_name_for_moment(
+        dursley_ent,
+        participant_name="the big man",
+        event_position_key=pos_b4,
+        section_blocks=blocks,
+        block_order_by_id=order_by_id,
+    ) == ("Mr Dursley", ())
+
+    # 4. Capitalized descriptive aliases in entity["aliases"] ("Goblin", "Nervous young man", "Snowy owl",
+    #    and lowercase-duplicated "Centaur" alongside "the centaur") MUST NOT trigger reveal on lowercase text in b-1!
+    for entity_spec, part_name, expected_forb in (
+        (
+            {
+                "entity_id": "ent-grip-later",
+                "entity_kind": "person",
+                "canonical_name": "Griphook",
+                "aliases": ["Goblin", "the goblin"],
+                "alias_first_positions": {"Griphook": format_position_key(0, 1, 0)},
+            },
+            "the goblin",
+            ("Griphook",),
+        ),
+        (
+            {
+                "entity_id": "ent-quirrell",
+                "entity_kind": "person",
+                "canonical_name": "Professor Quirrell",
+                "aliases": ["Nervous young man", "pale young man"],
+                "alias_first_positions": {"Professor Quirrell": format_position_key(0, 1, 0)},
+            },
+            "pale young man",
+            ("Professor Quirrell", "Quirrell"),
+        ),
+        (
+            {
+                "entity_id": "ent-hedwig",
+                "entity_kind": "person",
+                "canonical_name": "Hedwig",
+                "aliases": ["Snowy owl", "white owl"],
+                "alias_first_positions": {"Hedwig": format_position_key(0, 1, 0)},
+            },
+            "white owl",
+            ("Hedwig",),
+        ),
+        (
+            {
+                "entity_id": "ent-firenze",
+                "entity_kind": "person",
+                "canonical_name": "Firenze",
+                "aliases": ["Centaur", "the centaur"],
+                "alias_first_positions": {"Firenze": format_position_key(0, 1, 0)},
+            },
+            "the centaur",
+            ("Firenze",),
+        ),
+    ):
+        cap_r, forb_r = _caption_name_for_moment(
+            entity_spec,
+            participant_name=part_name,
+            event_position_key=pos_b2,
+            section_blocks=blocks,
+            block_order_by_id=order_by_id,
+        )
+        assert cap_r == part_name, entity_spec["canonical_name"]
+        assert forb_r == expected_forb, entity_spec["canonical_name"]
+
+
 def test_validate_caption_en_rules_ordering_and_boundaries() -> None:
     """Validate len>90 ordering, anti-spoiler boundaries, narrow Adj+ProperName calque, and 4..12 words."""
     # Order: len > 90 runs BEFORE word count (1 word of 91 chars must report "90").

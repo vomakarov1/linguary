@@ -384,6 +384,29 @@ _CAPTION_WORD_RE = re.compile(r"[^\W_]+(?:['’-][^\W_]+)*")
 _CAPTION_CLAUSE_SPLIT_RE = re.compile(r"[,;:!?()\u2014\u2013]")
 _CAPTION_ALPHA_TOKEN_RE = re.compile(r"[A-Za-z]+(?:['’-][A-Za-z]+)*")
 _CAPTION_POSSESSIVE_SUFFIX_RE = re.compile(r"['’]s$", re.IGNORECASE)
+_CASE_TOKEN_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
+_DOT_ABBREV_TITLES = frozenset(
+    {"mr", "mrs", "ms", "dr", "prof", "st", "sr", "jr", "capt", "rev", "gen", "col", "lt", "sgt"}
+)
+_GENERIC_SINGLE_WORD_ROLES = frozenset(
+    {
+        "goblin", "barman", "bartender", "innkeeper", "landlord", "shopkeeper",
+        "caretaker", "headmaster", "headmistress", "librarian", "teacher",
+        "student", "pupil", "prefect", "policeman", "constable", "coachman",
+        "conductor", "waiter", "waitress", "servant", "housekeeper", "watchman",
+        "sentry", "soldier", "guard", "driver", "sailor", "clerk", "secretary",
+        "assistant", "doctor", "nurse", "priest", "monk", "merchant", "customer",
+        "visitor", "guest", "passenger", "traveller", "traveler", "messenger",
+        "villager", "peasant", "beggar", "thief", "pirate", "ghost", "troll",
+        "elf", "dwarf", "dragon", "snake", "serpent", "toad", "frog", "rat",
+        "mouse", "spider", "horse", "pony", "bird", "creature", "beast",
+        "monster", "animal", "gentleman", "fellow", "chap", "bloke", "lad",
+        "lass", "neighbour", "neighbor", "cousin", "nephew", "niece",
+        "grandmother", "grandfather", "grandma", "grandpa", "twin", "friend",
+        "enemy", "companion", "owner", "manager", "boss", "chief", "leader",
+        "voice", "shadow",
+    }
+)
 
 
 def _parse_position_key(position_key: Any) -> tuple[int, int, int] | None:
@@ -411,7 +434,71 @@ def _is_descriptive_caption_name(name: str) -> bool:
     cleaned = " ".join(str(name or "").split()).strip()
     if not cleaned:
         return True
-    return _is_anonymous_person_descriptor(cleaned) or not _card_forbidden_names((cleaned,))
+    if _is_anonymous_person_descriptor(cleaned) or not _card_forbidden_names((cleaned,)):
+        return True
+    words = _CAPTION_WORD_RE.findall(cleaned)
+    if not words:
+        return True
+    if len(words) >= 2 and all(not w[0].isupper() for w in words[1:]):
+        return True
+    return all(
+        w.casefold() in _GENERIC_SINGLE_WORD_ROLES or not _card_forbidden_names((w,))
+        for w in words
+    )
+
+
+def _is_allowed_name_gap(gap: str, prev_word: str) -> bool:
+    if not gap or "\n" in gap or "\r" in gap:
+        return False
+    stripped = gap.strip(" \t")
+    if stripped in {"", "-", "'", "\u2019"}:
+        return True
+    return stripped == "." and (len(prev_word) == 1 or prev_word in _DOT_ABBREV_TITLES)
+
+
+def _contains_proper_name_case_sensitive(text: str, names: Sequence[str]) -> bool:
+    """Return True if any proper name in `names` appears in `text` respecting capitalization (incl. ALL CAPS)."""
+    if not text or not names:
+        return False
+    text_tokens = [
+        (m.group(0).casefold(), m.group(0)[0].isupper(), m.start(), m.end())
+        for m in _CASE_TOKEN_RE.finditer(text)
+    ]
+    if not text_tokens:
+        return False
+    text_len = len(text)
+    for raw_name in names:
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            continue
+        name_tokens = [
+            (tok.casefold(), tok[0].isupper())
+            for tok in _CASE_TOKEN_RE.findall(raw_name)
+        ]
+        n_len = len(name_tokens)
+        if n_len == 0 or n_len > len(text_tokens):
+            continue
+        for start_idx in range(len(text_tokens) - n_len + 1):
+            matched = True
+            for offset, (n_word, req_upper) in enumerate(name_tokens):
+                t_word, got_upper, t_start, _ = text_tokens[start_idx + offset]
+                if t_word != n_word or (req_upper and not got_upper):
+                    matched = False
+                    break
+                if offset > 0:
+                    prev_word, _, _, prev_end = text_tokens[start_idx + offset - 1]
+                    if not _is_allowed_name_gap(text[prev_end:t_start], prev_word):
+                        matched = False
+                        break
+            if not matched:
+                continue
+            first_start = text_tokens[start_idx][2]
+            last_end = text_tokens[start_idx + n_len - 1][3]
+            if first_start > 0 and (text[first_start - 1].isalnum() or text[first_start - 1] == "_"):
+                continue
+            if last_end < text_len and (text[last_end].isalnum() or text[last_end] == "_"):
+                continue
+            return True
+    return False
 
 
 def _dedupe_english_names(raw_names: Iterable[Any]) -> tuple[str, ...]:
@@ -432,14 +519,55 @@ def _dedupe_english_names(raw_names: Iterable[Any]) -> tuple[str, ...]:
 
 
 def _entity_proper_names(entity: Mapping[str, Any]) -> tuple[str, ...]:
-    """Return non-Cyrillic proper-name variants (canonical + aliases) excluding anonymous descriptors."""
+    """Return non-Cyrillic proper-name variants (canonical + aliases) excluding descriptive aliases."""
     raw: list[Any] = [entity.get("canonical_name")]
     aliases = entity.get("aliases", ())
     if isinstance(aliases, Iterable) and not isinstance(aliases, (str, bytes)):
         raw.extend(aliases)
-    return tuple(
-        name for name in _dedupe_english_names(raw) if not _is_descriptive_caption_name(name)
+
+    lower_descriptor_norms: set[str] = set()
+    lower_descriptor_tokens: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or has_cyrillic(item):
+            continue
+        cleaned = " ".join(item.split()).strip()
+        if not cleaned or not _is_descriptive_caption_name(cleaned):
+            continue
+        if norm := normalize_name_token(cleaned):
+            lower_descriptor_norms.add(norm)
+        for tok in _CASE_TOKEN_RE.findall(cleaned):
+            if tok[0].islower():
+                lower_descriptor_tokens.add(tok.casefold())
+
+    canonical_clean = " ".join(str(entity.get("canonical_name") or "").split()).strip()
+    canonical_norm = normalize_name_token(canonical_clean) if canonical_clean else ""
+    canonical_proper_tokens = (
+        {
+            tok.casefold()
+            for tok in _CASE_TOKEN_RE.findall(canonical_clean)
+            if tok[0].isupper() and _card_forbidden_names((tok,))
+        }
+        if canonical_clean and not _is_descriptive_caption_name(canonical_clean)
+        else set()
     )
+
+    out: list[str] = []
+    for name in _dedupe_english_names(raw):
+        if _is_descriptive_caption_name(name):
+            continue
+        norm = normalize_name_token(name)
+        if norm != canonical_norm:
+            if norm in lower_descriptor_norms:
+                continue
+            words = _CASE_TOKEN_RE.findall(name)
+            if (
+                len(words) == 1
+                and words[0].casefold() in lower_descriptor_tokens
+                and words[0].casefold() not in canonical_proper_tokens
+            ):
+                continue
+        out.append(name)
+    return tuple(out)
 
 
 def _expand_forbidden_caption_names(proper_names: Sequence[str]) -> tuple[str, ...]:
@@ -529,17 +657,45 @@ def _caption_name_for_moment(
                 return candidate, ()
         return None, ()
 
+    forbidden = _expand_forbidden_caption_names(proper_names)
+    base_display_is_descriptive = (
+        _is_descriptive_caption_name(base_display)
+        or not _contains_proper_name_case_sensitive(base_display, forbidden)
+    )
+
+    # Never bypass global anti-spoiler from _display_name_at_position when alias_first_positions is present.
+    raw_positions = entity.get("alias_first_positions")
+    if (
+        isinstance(raw_positions, Mapping)
+        and raw_positions
+        and event_position_key
+        and base_display_is_descriptive
+    ):
+        descriptive_base = (
+            base_display
+            if base_display and not has_cyrillic(base_display)
+            else (
+                participant_clean
+                if participant_clean and not has_cyrillic(participant_clean)
+                else None
+            )
+        )
+        return descriptive_base, forbidden
+
     participant_has_proper = bool(
         participant_clean
         and not has_cyrillic(participant_clean)
         and not _is_descriptive_caption_name(participant_clean)
+        and _contains_proper_name_case_sensitive(participant_clean, forbidden)
     )
     mentioned_in_chapter = False
     if not participant_has_proper:
         prior_text = _chapter_text_before_position(
             section_blocks, block_order_by_id, event_position_key
         )
-        mentioned_in_chapter = bool(prior_text and _contains_entity_name(prior_text, proper_names))
+        mentioned_in_chapter = bool(
+            prior_text and _contains_proper_name_case_sensitive(prior_text, proper_names)
+        )
 
     if participant_has_proper or mentioned_in_chapter:
         for candidate in (base_display, canonical, participant_clean, proper_names[0]):
@@ -547,6 +703,7 @@ def _caption_name_for_moment(
                 candidate
                 and not has_cyrillic(candidate)
                 and not _is_descriptive_caption_name(candidate)
+                and _contains_proper_name_case_sensitive(candidate, forbidden)
             ):
                 return candidate, ()
         return (base_display if base_display and not has_cyrillic(base_display) else None), ()
@@ -556,13 +713,11 @@ def _caption_name_for_moment(
         if participant_clean and not has_cyrillic(participant_clean)
         else (
             base_display
-            if base_display
-            and not has_cyrillic(base_display)
-            and _is_descriptive_caption_name(base_display)
+            if base_display and not has_cyrillic(base_display) and base_display_is_descriptive
             else None
         )
     )
-    return descriptive_caption, _expand_forbidden_caption_names(proper_names)
+    return descriptive_caption, forbidden
 
 
 def _find_forbidden_caption_name(
