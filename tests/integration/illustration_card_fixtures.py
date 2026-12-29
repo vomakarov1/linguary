@@ -348,6 +348,9 @@ def seed_v2_mcgonagall_fixture(
                 ),
             ),
         )
+        chosen_prefix = (
+            chosen_label.split(": ", 1)[1] if ": " in chosen_label else chosen_label
+        )
         plan = ChapterIllustrationPlan(
             section_id=section_id,
             generation_id=generation_id,
@@ -361,7 +364,7 @@ def seed_v2_mcgonagall_fixture(
                     event_ru="Персонаж появляется в кадре",
                     prompt_en=(
                         f"Monochrome black-and-white ink illustration. "
-                        f"Visual details: Subject 1: {chosen_anchor}"
+                        f"Visual details: Subject 1 ({chosen_prefix}): {chosen_anchor}"
                     ),
                     insert_after_block_id=block_id,
                     anchors=(

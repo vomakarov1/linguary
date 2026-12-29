@@ -569,3 +569,348 @@ def test_mr9b_separate_hair_and_beard_facts_preserve_both_while_clear_and_update
     )
     assert cleared_then_hair.parts == (hair_2,)
     assert "beard" not in cleared_then_hair.visual_anchor_en and "No hair" not in cleared_then_hair.visual_anchor_en
+
+
+def test_mr1_rules_versions_and_indelible_permanent_traits_cross_age_and_jump_barriers() -> None:
+    from linguary.domain.illustration_appearance import (
+        APPEARANCE_RULES_VERSION,
+        FORM_KEY_RULES_VERSION,
+        LEGACY_HUMAN_FORM_KEY,
+        TIME_JUMP_FORM_KEY,
+        build_form_key,
+    )
+
+    assert APPEARANCE_RULES_VERSION == 4
+    assert FORM_KEY_RULES_VERSION == 2
+
+    fk_infant = build_form_key("human", "baby", "infant")
+    fk_child = build_form_key("human", "boy", "child")
+    fk_adult = build_form_key("human", "woman", "adult")
+    fk_cat = build_form_key("nonhuman", "tabby cat", None)
+
+    child_frame = VisualPart(("silhouette",), "Slender boy frame", "design_assumption", (), "Силуэт")
+    child_invented_hair = VisualPart(("hair",), "Muted brown hair", "design_assumption", (), "Волосы")
+    child_invented_face = VisualPart(("face",), "Plain boyish face", "design_assumption", (), "Лицо")
+    child_card = CharacterCard(
+        FormEvidence(fk_child, "human", "child", "03", form_class_en="boy"),
+        (child_frame, child_invented_hair, child_invented_face),
+    )
+
+    scar = VisualPart(("mark",), "Lightning-shaped scar on forehead", "source_fact", ("f-scar",), temporal_scope="permanent")
+    black_hair = VisualPart(("hair",), "Tuft of jet-black hair", "source_fact", ("f-hair",), temporal_scope="permanent")
+    green_eyes = VisualPart(("face",), "Bright green eyes", "source_fact", ("f-eyes",), temporal_scope="permanent")
+    swaddle = VisualPart(("upper", "lower"), "Wrapped in blankets", "source_fact", ("f-swaddle",), temporal_scope="permanent")
+    baby_pigtails = VisualPart(("hair",), "Blonde pigtails", "source_fact", ("f-pigtails",), temporal_scope="permanent")
+    baby_curls = VisualPart(("hair",), "Short curls", "source_fact", ("f-curls",), temporal_scope="permanent")
+    baby_long_hair = VisualPart(("hair",), "Long golden hair", "source_fact", ("f-long-gold",), temporal_scope="permanent")
+    baby_sil = VisualPart(("silhouette",), "Tiny infant body", "source_fact", ("f-sil",), temporal_scope="permanent")
+    baby_acc = VisualPart(("accessory",), "Silver rattle", "source_fact", ("f-acc",), temporal_scope="permanent")
+    baby_hat = VisualPart(("headwear",), "Knitted bonnet", "source_fact", ("f-hat",), temporal_scope="permanent")
+    baby_surf = VisualPart(("surface",), "Rosy infant skin", "source_fact", ("f-surf",), temporal_scope="permanent")
+    sc_mark = VisualPart(("mark",), "Fresh bruise on temple", "source_fact", ("f-sc-mark",), temporal_scope="state_change")
+    ep_mark = VisualPart(("mark",), "Smudge of soot", "source_fact", ("f-ep-mark",), temporal_scope="episodic")
+
+    # 1. Across time_jump + age_barrier + infant != child + different form_key:
+    #    scar and jet-black hair transfer and suppress invented "Muted brown hair", while clothing,
+    #    infant hairstyles, silhouette, accessory, headwear, surface, and non-permanent marks stay blocked.
+    forms_harry = (
+        FormEvidence(fk_infant, "human", "infant", "01", form_class_en="baby"),
+        FormEvidence(TIME_JUMP_FORM_KEY, None, None, "02", form_class_en="time jump"),
+        FormEvidence(fk_child, "human", "child", "03", form_class_en="boy"),
+    )
+    ch1_facts = [
+        ("01", fk_infant, swaddle),
+        ("01", fk_infant, baby_sil),
+        ("01", fk_infant, baby_acc),
+        ("01", fk_infant, baby_hat),
+        ("01", fk_infant, baby_surf),
+        ("01", fk_infant, black_hair),
+        ("01", fk_infant, scar),
+        ("015", fk_infant, baby_pigtails),
+        ("016", fk_infant, baby_curls),
+        ("0165", fk_infant, baby_long_hair),
+        ("017", fk_infant, sc_mark),
+        ("018", fk_infant, ep_mark),
+    ]
+    before_block_17 = resolve_character_appearance(forms_harry, (child_card,), ch1_facts, event_position="03")
+    assert before_block_17.form_key == fk_child
+    assert before_block_17.form_label == "human: boy, child"
+    assert before_block_17.parts == (child_frame, black_hair, child_invented_face, scar)
+    assert "Muted brown hair" not in before_block_17.visual_anchor_en
+    assert "Wrapped in blankets" not in before_block_17.visual_anchor_en
+    assert "pigtails" not in before_block_17.visual_anchor_en
+    assert "Long golden hair" not in before_block_17.visual_anchor_en
+    assert "bruise" not in before_block_17.visual_anchor_en
+
+    # Infant hair with explicit length ("Long golden hair") alone does NOT cross time_jump.
+    long_hair_only = resolve_character_appearance(
+        forms_harry, (child_card,), [("01", fk_infant, baby_long_hair)], event_position="03",
+    )
+    assert long_hair_only.parts == (child_frame, child_invented_hair, child_invented_face)
+    assert "Long golden hair" not in long_hair_only.visual_anchor_en
+
+    # Eye color transfers across age_barrier alone (without jump_barrier) and suppresses invented face assumption.
+    direct_age_forms = (
+        FormEvidence(fk_infant, "human", "infant", "01", form_class_en="baby"),
+        FormEvidence(fk_child, "human", "child", "03", form_class_en="boy"),
+    )
+    with_eyes = resolve_character_appearance(
+        direct_age_forms,
+        (child_card,),
+        [("01", fk_infant, black_hair), ("01", fk_infant, green_eyes), ("01", fk_infant, scar)],
+        event_position="03",
+    )
+    assert with_eyes.parts == (child_frame, black_hair, green_eyes, scar)
+    assert "Plain boyish face" not in with_eyes.visual_anchor_en
+
+    # Across jump_barrier with unknown post-jump age (no child card yet): scar + black hair still transfer.
+    jump_unknown_age = (
+        FormEvidence(fk_infant, "human", "infant", "01", form_class_en="baby"),
+        FormEvidence(TIME_JUMP_FORM_KEY, None, None, "02", form_class_en="time jump"),
+        FormEvidence(LEGACY_HUMAN_FORM_KEY, "human", None, "03", form_class_en="person"),
+    )
+    res_unknown_age = resolve_character_appearance(
+        jump_unknown_age, (), [("01", fk_infant, swaddle), ("01", fk_infant, black_hair), ("01", fk_infant, scar)],
+        event_position="03",
+    )
+    assert res_unknown_age.parts == (black_hair, scar)
+
+    # Clear or replacement in the new era stops the pre-barrier trait.
+    clear_scar = VisualPart(("mark",), "No scar", "source_fact", ("f-clear-scar",), temporal_scope="state_change", operation="clear")
+    dyed_hair = VisualPart(("hair",), "Silver hair", "source_fact", ("f-silver",), temporal_scope="permanent")
+    overridden = resolve_character_appearance(
+        forms_harry,
+        (child_card,),
+        [("01", fk_infant, black_hair), ("01", fk_infant, scar), ("03", fk_child, clear_scar), ("03", fk_child, dyed_hair)],
+        event_position="03",
+    )
+    assert overridden.parts == (child_frame, dyed_hair, child_invented_face)
+
+    # 2. Nonhuman -> human: feline permanent mark, eyes, and fur NEVER leak into human form!
+    cat_mark = VisualPart(("mark",), "Square markings around eyes", "source_fact", ("f-cat-mark",), temporal_scope="permanent")
+    cat_eyes = VisualPart(("face",), "Green eyes", "source_fact", ("f-cat-eyes",), temporal_scope="permanent")
+    cat_fur = VisualPart(("hair",), "Black fur", "source_fact", ("f-cat-fur",), temporal_scope="permanent")
+    human_bun = VisualPart(("hair",), "Tight dark bun", "source_fact", ("f-bun",), temporal_scope="permanent")
+    cat_to_human = resolve_character_appearance(
+        (
+            FormEvidence(fk_cat, "nonhuman", None, "01", form_class_en="tabby cat"),
+            FormEvidence(fk_adult, "human", "adult", "02", form_class_en="woman"),
+        ),
+        (),
+        [
+            ("00", None, cat_mark),
+            ("01", fk_cat, cat_mark),
+            ("01", None, cat_eyes),
+            ("01", fk_cat, cat_fur),
+            ("02", fk_adult, human_bun),
+        ],
+        event_position="02",
+    )
+    assert cat_to_human.parts == (human_bun,)
+
+    # Same-sentence human-era fact preceding the first infant form proof still transfers cleanly.
+    same_sentence_infant = resolve_character_appearance(
+        forms_harry,
+        (child_card,),
+        [("005", fk_infant, scar), ("005", fk_infant, black_hair)],
+        event_position="03",
+    )
+    assert same_sentence_infant.parts == (child_frame, black_hair, child_invented_face, scar)
+
+    # 3. Pre-barrier clear on mark/hair/face (both state_change and permanent) blocks older indelible traits
+    #    from resurrecting after time_jump/age_barrier WITHOUT suppressing new-era card design_assumptions,
+    #    while a later pre-barrier set after clear still transfers cleanly.
+    clear_mark_sc = VisualPart(("mark",), "No scar", "source_fact", ("f-cm-sc",), temporal_scope="state_change", operation="clear")
+    clear_hair_perm = VisualPart(("hair",), "No hair", "source_fact", ("f-ch-p",), temporal_scope="permanent", operation="clear")
+    clear_hair_sc = VisualPart(("hair",), "No hair", "source_fact", ("f-ch-sc",), temporal_scope="state_change", operation="clear")
+    clear_face_sc = VisualPart(("face",), "No eyes", "source_fact", ("f-cf-sc",), temporal_scope="state_change", operation="clear")
+    new_scar = VisualPart(("mark",), "Faint chin scar", "source_fact", ("f-scar-2",), temporal_scope="permanent")
+
+    pre_cleared_jump = resolve_character_appearance(
+        forms_harry,
+        (child_card,),
+        [
+            ("01", fk_infant, scar),
+            ("01", fk_infant, black_hair),
+            ("01", fk_infant, green_eyes),
+            ("015", fk_infant, clear_mark_sc),
+            ("015", fk_infant, clear_hair_perm),
+            ("015", fk_infant, clear_face_sc),
+        ],
+        event_position="03",
+    )
+    assert pre_cleared_jump.parts == (child_frame, child_invented_hair, child_invented_face)
+
+    pre_cleared_hair_sc = resolve_character_appearance(
+        direct_age_forms,
+        (child_card,),
+        [("01", fk_infant, black_hair), ("015", fk_infant, clear_hair_sc)],
+        event_position="03",
+    )
+    assert pre_cleared_hair_sc.parts == (child_frame, child_invented_hair, child_invented_face)
+
+    set_after_pre_clear = resolve_character_appearance(
+        forms_harry,
+        (child_card,),
+        [("01", fk_infant, scar), ("015", fk_infant, clear_mark_sc), ("018", fk_infant, new_scar)],
+        event_position="03",
+    )
+    assert set_after_pre_clear.parts == (child_frame, child_invented_hair, child_invented_face, new_scar)
+
+    # Nonhuman clear never blocks an earlier human scar across eras.
+    human_cat_child = (
+        FormEvidence(fk_infant, "human", "infant", "01", form_class_en="baby"),
+        FormEvidence(fk_cat, "nonhuman", None, "015", form_class_en="tabby cat"),
+        FormEvidence(TIME_JUMP_FORM_KEY, None, None, "02", form_class_en="time jump"),
+        FormEvidence(fk_child, "human", "child", "03", form_class_en="boy"),
+    )
+    cat_clear_ignored = resolve_character_appearance(
+        human_cat_child,
+        (child_card,),
+        [("01", fk_infant, scar), ("015", fk_cat, clear_mark_sc)],
+        event_position="03",
+    )
+    assert cat_clear_ignored.parts == (child_frame, child_invented_hair, child_invented_face, scar)
+
+    # Human -> cat (currently nonhuman): human permanent mark/hair NEVER leak into cat form.
+    human_to_cat = resolve_character_appearance(
+        (
+            FormEvidence(fk_adult, "human", "adult", "01", form_class_en="woman"),
+            FormEvidence(fk_cat, "nonhuman", None, "02", form_class_en="tabby cat"),
+        ),
+        (),
+        [("01", fk_adult, scar), ("01", fk_adult, black_hair), ("02", fk_cat, cat_mark)],
+        event_position="02",
+    )
+    assert human_to_cat.parts == (cat_mark,)
+
+
+def test_mr1_permanent_slot_facets_merge_non_conflicting_details_and_preserve_state_change_override() -> None:
+    from linguary.domain.illustration_appearance import build_form_key
+
+    fk_child = build_form_key("human", "boy", "child")
+    boy = FormEvidence(fk_child, "human", "child", "01", form_class_en="boy")
+
+    # Card stores source_fact parts without temporal_scope (mirrors DESIGN registry loading).
+    card_hair = VisualPart(("hair",), "Black hair", "source_fact", ("f-hair",))
+    card_face = VisualPart(("face",), "Thin face", "source_fact", ("f-face",))
+    card_build = VisualPart(("silhouette",), "Small and skinny", "source_fact", ("f-build",))
+    card = CharacterCard(boy, (card_build, card_hair, card_face))
+
+    f_build = VisualPart(("silhouette",), "Small and skinny", "source_fact", ("f-build",), temporal_scope="permanent")
+    f_knees = VisualPart(("silhouette",), "Knobbly knees", "source_fact", ("f-knees",), temporal_scope="permanent")
+    f_hair = VisualPart(("hair",), "Black hair", "source_fact", ("f-hair",), temporal_scope="permanent")
+    f_fringe = VisualPart(("hair",), "Thick fringe hiding forehead", "source_fact", ("f-fringe",), temporal_scope="permanent")
+    f_face = VisualPart(("face",), "Thin face", "source_fact", ("f-face",), temporal_scope="permanent")
+    f_eyes = VisualPart(("face",), "Bright green eyes", "source_fact", ("f-eyes",), temporal_scope="permanent")
+
+    merged = resolve_character_appearance(
+        (boy,),
+        (card,),
+        [
+            ("01", fk_child, f_build),
+            ("02", fk_child, f_knees),
+            ("01", fk_child, f_hair),
+            ("02", fk_child, f_fringe),
+            ("01", fk_child, f_face),
+            ("02", fk_child, f_eyes),
+        ],
+        event_position="02",
+    )
+    assert merged.parts == (card_build, f_knees, card_hair, f_fringe, card_face, f_eyes)
+    assert merged.visual_anchor_en == (
+        "Small and skinny, Knobbly knees, Black hair, Thick fringe hiding forehead, Thin face, Bright green eyes."
+    )
+
+    # Order-independent deterministic facet sorting (reverse chronological arrival yields identical order).
+    merged_rev = resolve_character_appearance(
+        (boy,),
+        (),
+        [
+            ("01", fk_child, f_knees),
+            ("02", fk_child, f_build),
+            ("01", fk_child, f_fringe),
+            ("02", fk_child, f_hair),
+            ("01", fk_child, f_eyes),
+            ("02", fk_child, f_face),
+        ],
+        event_position="02",
+    )
+    assert merged_rev.parts == (f_build, f_knees, f_hair, f_fringe, f_face, f_eyes)
+
+    # Same-facet permanent updates replace instead of duplicating (bounded at 2-3 facets per slot).
+    f_nose = VisualPart(("face",), "Pointed nose", "source_fact", ("f-nose",), temporal_scope="permanent")
+    f_untidy = VisualPart(("hair",), "Untidy jet-black hair", "source_fact", ("f-untidy",), temporal_scope="permanent")
+    f_beard = VisualPart(("hair",), "Long silver beard", "source_fact", ("f-beard",), temporal_scope="permanent")
+    bounded = resolve_character_appearance(
+        (boy,),
+        (),
+        [
+            ("01", fk_child, f_face),
+            ("02", fk_child, f_nose),
+            ("02", fk_child, f_eyes),
+            ("01", fk_child, f_hair),
+            ("02", fk_child, f_untidy),
+            ("02", fk_child, f_fringe),
+            ("02", fk_child, f_beard),
+        ],
+        event_position="02",
+    )
+    assert bounded.parts == (f_untidy, f_fringe, f_beard, f_nose, f_eyes)
+
+    # state_change / episodic / clear override the entire faceted slot (no cross-merging with permanent).
+    sc_hair = VisualPart(("hair",), "Trimmed white hair", "source_fact", ("f-sc-hair",), temporal_scope="state_change")
+    sc_face = VisualPart(("face",), "Flushed cheeks", "source_fact", ("f-sc-face",), temporal_scope="state_change")
+    ep_sil = VisualPart(("silhouette",), "Hunched crouch", "source_fact", ("f-ep-sil",), temporal_scope="episodic")
+    overridden = resolve_character_appearance(
+        (boy,),
+        (),
+        [
+            ("01", fk_child, f_build),
+            ("01", fk_child, f_knees),
+            ("01", fk_child, f_hair),
+            ("01", fk_child, f_fringe),
+            ("01", fk_child, f_beard),
+            ("01", fk_child, f_face),
+            ("01", fk_child, f_eyes),
+            ("02", fk_child, sc_hair),
+            ("02", fk_child, sc_face),
+            ("02", fk_child, ep_sil),
+        ],
+        event_position="02",
+    )
+    assert overridden.parts == (ep_sil, sc_hair, f_beard, sc_face)
+
+    # Permanent fact arriving AFTER a state_change also does not merge with the older state_change.
+    after_sc = resolve_character_appearance(
+        (boy,),
+        (),
+        [("01", fk_child, sc_face), ("02", fk_child, f_eyes)],
+        event_position="02",
+    )
+    assert after_sc.parts == (f_eyes,)
+
+    # Hair absence (`Completely bald`, `Shaved head`) replaces head hair without merging with color/style,
+    # while still preserving facial hair; conflicting lengths (`Long blonde hair` -> `Short cropped hair` / `Buzzcut`) replace cleanly.
+    bald = VisualPart(("hair",), "Completely bald", "source_fact", ("f-bald",), temporal_scope="permanent")
+    shaved = VisualPart(("hair",), "Shaved head", "source_fact", ("f-shaved",), temporal_scope="permanent")
+    long_blonde = VisualPart(("hair",), "Long blonde hair", "source_fact", ("f-long-blonde",), temporal_scope="permanent")
+    short_cropped = VisualPart(("hair",), "Short cropped hair", "source_fact", ("f-short-crop",), temporal_scope="permanent")
+    buzzcut = VisualPart(("hair",), "Buzzcut", "source_fact", ("f-buzz",), temporal_scope="permanent")
+
+    bald_res = resolve_character_appearance(
+        (boy,), (), [("01", fk_child, f_hair), ("01", fk_child, f_beard), ("02", fk_child, bald)], event_position="02",
+    )
+    assert bald_res.parts == (bald, f_beard)
+    shaved_res = resolve_character_appearance(
+        (boy,), (), [("01", fk_child, f_hair), ("01", fk_child, f_fringe), ("02", fk_child, shaved)], event_position="02",
+    )
+    assert shaved_res.parts == (shaved,)
+    cropped_res = resolve_character_appearance(
+        (boy,), (), [("01", fk_child, long_blonde), ("02", fk_child, short_cropped)], event_position="02",
+    )
+    assert cropped_res.parts == (short_cropped,)
+    buzz_res = resolve_character_appearance(
+        (boy,), (), [("01", fk_child, long_blonde), ("02", fk_child, buzzcut)], event_position="02",
+    )
+    assert buzz_res.parts == (buzzcut,)

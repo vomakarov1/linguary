@@ -130,6 +130,8 @@ _CLAUSE_STOPWORDS = frozenset(
         "like",
     }
 )
+_FORM_LABEL_FAMILY_PREFIX_RE = re.compile(r"^(?:human|nonhuman)\s*:\s*", re.IGNORECASE)
+_EMPTY_FORM_PREFIXES = frozenset({"human", "nonhuman", "person"})
 
 
 def has_cyrillic(text: str) -> bool:
@@ -574,6 +576,28 @@ class ChapterIllustrationPlan:
         )
 
 
+def _verbatim_form_prefix(form_label: Any, *, style_profile: str) -> str | None:
+    if not isinstance(form_label, str):
+        return None
+    cleaned = " ".join(form_label.split()).strip()
+    if not cleaned:
+        return None
+    cleaned = _FORM_LABEL_FAMILY_PREFIX_RE.sub("", cleaned).strip(" ,;:")
+    if not cleaned or has_cyrillic(cleaned):
+        return None
+    if style_profile == ILLUSTRATION_STYLE_MONOCHROME_INK:
+        cleaned = monochrome_fact_description(cleaned).strip(" ,;:")
+        cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
+        cleaned = re.sub(r"\s+,", ",", cleaned).strip(" ,;:")
+        if not cleaned or find_monochrome_color_word(
+            cleaned, allowed_names=(), strict_palette=False,
+        ):
+            return None
+    if cleaned.casefold() in _EMPTY_FORM_PREFIXES:
+        return None
+    return cleaned
+
+
 def compose_monochrome_prompt(
     scene_composition_en: str,
     appearances: Sequence[IllustrationAppearance | Mapping[str, Any]],
@@ -602,16 +626,20 @@ def compose_monochrome_prompt(
         if isinstance(item, IllustrationAppearance):
             raw_name = item.name_en if item.name_en is not None else item.name_ru
             desc_en = item.description_en
+            raw_form_label = item.form_label
         else:
             raw_name = item.get("name_en") or item.get("name_ru", "")
             desc_en = str(item.get("description_en", "")).strip()
+            raw_form_label = item.get("form_label")
         name = str(raw_name).strip()
         if verbatim_appearances:
             if not desc_en.strip():
                 raise IllustrationValidationError(
                     IllustrationReasonCode.MODEL_OUTPUT_INVALID, "пустое обязательное описание",
                 )
-            appearance_lines.append(f"Subject {index}: {desc_en}")
+            form_prefix = _verbatim_form_prefix(raw_form_label, style_profile=style_profile)
+            subject_label = f"Subject {index} ({form_prefix})" if form_prefix else f"Subject {index}"
+            appearance_lines.append(f"{subject_label}: {desc_en}")
             continue
         desc_clean = " ".join(desc_en.split()).strip()
         if not desc_clean:

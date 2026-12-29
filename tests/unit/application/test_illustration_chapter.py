@@ -1792,8 +1792,19 @@ def test_compute_chapter_fingerprint_uses_v2_kind() -> None:
         max_per_chapter=3,
         appearance_rules_version=3,
     )
+    fp_app_v4 = compute_chapter_fingerprint(
+        entry,
+        registry_sha256="d" * 64,
+        policy_payload={"policy_version": 2},
+        model_prompts="gpt-5-mini",
+        route_id="route-1",
+        style="monochrome_ink",
+        max_per_chapter=3,
+        appearance_rules_version=4,
+    )
     assert fp_app_v2 != fp_app_legacy
     assert fp_app_v2 != fp_app_v3
+    assert fp_app_v3 != fp_app_v4
 
 
 def test_resolve_entity_name_prefers_canonical_over_alias_and_preserves_ambiguous() -> None:
@@ -3745,9 +3756,9 @@ async def test_v2_chapter_grounds_participants_and_renders_their_resolved_parts(
         ]
     assert all(plan is not None for plan in plans)
     first, second, cat, returned = [plan["moments"][0]["prompt_en"] for plan in plans if plan is not None]
-    assert "Subject 1: Even facial contours, Wide hat. Subject 2: Broad silhouette." in first
+    assert "Subject 1 (woman, adult): Even facial contours, Wide hat. Subject 2 (man, adult): Broad silhouette." in first
     assert "Jagged scar" not in first
-    assert "Subject 1: Even facial contours, checked coat, Jagged scar. Subject 2: Broad silhouette." in second
+    assert "Subject 1 (woman, adult): Even facial contours, checked coat, Jagged scar. Subject 2 (man, adult): Broad silhouette." in second
     assert "No hat" not in second
     assert "Wide hat" not in second
     assert "Small feline silhouette." in cat and "Even facial contours" not in cat and "Jagged scar" not in cat
@@ -4669,7 +4680,7 @@ async def test_mr3_adjacent_scenes_two_characters_clothing_lifecycle_and_isolati
 
     # (a) Before putting clothing on (sec-0): legacy invented tunic/shoes excluded, confirmed traits kept, Maya has empty clothing slot!
     m0 = _fact_test_moment(harness, "sec-0")
-    assert "Subject 1: Slender boy silhouette, Round glasses. Subject 2: Tall girl silhouette, Long dark braid." in m0["prompt_en"]
+    assert "Subject 1 (human, adult): Slender boy silhouette, Round glasses. Subject 2 (human, adult): Tall girl silhouette, Long dark braid." in m0["prompt_en"]
     assert "Plain dark tunic" not in m0["prompt_en"]
     assert "Worn brown shoes" not in m0["prompt_en"]
     assert "Black school robe" not in m0["prompt_en"]
@@ -4678,14 +4689,14 @@ async def test_mr3_adjacent_scenes_two_characters_clothing_lifecycle_and_isolati
 
     # (b) In the putting-on scene (sec-1): Leo gets confirmed robe + boots; Maya gets episodic nightgown + legacy hood (same scene).
     m1 = _fact_test_moment(harness, "sec-1")
-    assert "Subject 1: Slender boy silhouette, Black school robe, Heavy leather boots, Round glasses." in m1["prompt_en"]
-    assert "Subject 2: Tall girl silhouette, Long dark braid, Striped nightgown, Legacy wool hood." in m1["prompt_en"]
+    assert "Subject 1 (human, adult): Slender boy silhouette, Black school robe, Heavy leather boots, Round glasses." in m1["prompt_en"]
+    assert "Subject 2 (human, adult): Tall girl silhouette, Long dark braid, Striped nightgown, Legacy wool hood." in m1["prompt_en"]
 
     # (c) In the NEXT scene (sec-2): Leo's confirmed state_change robe + boots PERSIST;
     # Maya's episodic nightgown AND legacy unconfirmed hood DISAPPEAR, leaving an empty clothing slot with zero bleed from Leo!
     m2 = _fact_test_moment(harness, "sec-2")
-    assert "Subject 1: Slender boy silhouette, Black school robe, Heavy leather boots, Round glasses." in m2["prompt_en"]
-    assert "Subject 2: Tall girl silhouette, Long dark braid." in m2["prompt_en"]
+    assert "Subject 1 (human, adult): Slender boy silhouette, Black school robe, Heavy leather boots, Round glasses." in m2["prompt_en"]
+    assert "Subject 2 (human, adult): Tall girl silhouette, Long dark braid." in m2["prompt_en"]
     assert "Striped nightgown" not in m2["prompt_en"]
     assert "Legacy wool hood" not in m2["prompt_en"]
     # Verify per-subject isolation in character_descriptions too.
@@ -4696,10 +4707,10 @@ async def test_mr3_adjacent_scenes_two_characters_clothing_lifecycle_and_isolati
 
     # (d) After replacement & removal (sec-3): Leo's robe is atomically replaced by coat and boots are removed!
     m3 = _fact_test_moment(harness, "sec-3")
-    assert "Subject 1: Slender boy silhouette, Grey travelling coat, Round glasses." in m3["prompt_en"]
+    assert "Subject 1 (human, adult): Slender boy silhouette, Grey travelling coat, Round glasses." in m3["prompt_en"]
     assert "Black school robe" not in m3["prompt_en"]
     assert "Heavy leather boots" not in m3["prompt_en"]
-    assert "Subject 2: Tall girl silhouette, Long dark braid." in m3["prompt_en"]
+    assert "Subject 2 (human, adult): Tall girl silhouette, Long dark braid." in m3["prompt_en"]
 
 
 async def test_mr3_accepted_card_keeps_confirmed_clothing_drops_invented_and_rebuilds_stale_chapter_cache(
@@ -4761,7 +4772,7 @@ async def test_mr3_accepted_card_keeps_confirmed_clothing_drops_invented_and_reb
     assert prompt_calls == 1
 
     m0 = _fact_test_moment(harness, "sec-0")
-    assert "Subject 1: Tall upright posture, Tight dark bun, Wool travelling cloak." in m0["prompt_en"]
+    assert "Subject 1 (human, adult): Tall upright posture, Tight dark bun, Wool travelling cloak." in m0["prompt_en"]
     assert "Plain dark skirt" not in m0["prompt_en"]
     assert "Worn leather boots" not in m0["prompt_en"]
     assert "Выдуманная юбка" not in m0["assumptions_ru"]
@@ -5256,4 +5267,438 @@ async def test_mr9b_permanent_traits_survive_props_generic_mentions_and_allow_co
     assert "Long silver hair" in mb["prompt_en"]
     assert "Long silver beard" in mb["prompt_en"]
     assert "Half-moon spectacles" in mb["prompt_en"]
+
+
+def test_mr1_compose_monochrome_prompt_emits_safe_form_prefix_for_appearances_and_mappings() -> None:
+    """MR 1: verbatim compose_monochrome_prompt emits form_label prefix for both IllustrationAppearance and Mapping,
+    strips technical family prefixes, drops empty/generic/Cyrillic prefixes, and sanitizes monochrome colors."""
+    old_man = IllustrationAppearance(
+        entity_id="ent-old",
+        name_ru="старик",
+        description_ru="старик",
+        description_en="Tiny, very short stature, Violet cloak.",
+        form_label="human: old man, adult",
+    )
+    generic_person = {"entity_id": "ent-p", "description_en": "Dark coat.", "form_label": "human: person"}
+    generic_human = {"entity_id": "ent-h", "description_en": "Pale face.", "form_label": "human"}
+    generic_nonhuman = {"entity_id": "ent-nh", "description_en": "Glossy wings.", "form_label": "nonhuman"}
+    cyrillic_label = {"entity_id": "ent-cyr", "description_en": "Wool shawl.", "form_label": "human: старик, adult"}
+    brown_owl = {"entity_id": "ent-owl", "description_en": "Feathered wings.", "form_label": "nonhuman: brown owl"}
+
+    wc_prompt = compose_monochrome_prompt(
+        "Subject 1 bows beside Subject 2.",
+        [old_man, brown_owl],
+        "ink_watercolor",
+        verbatim_appearances=True,
+    )
+    assert "Subject 1 (old man, adult): Tiny, very short stature, Violet cloak." in wc_prompt
+    assert "Subject 2 (brown owl): Feathered wings." in wc_prompt
+
+    mono_prompt = compose_monochrome_prompt(
+        "Subject 1 stands quietly.",
+        [generic_person, generic_human, generic_nonhuman, cyrillic_label, brown_owl],
+        "monochrome_ink",
+        verbatim_appearances=True,
+    )
+    assert "Subject 1: Dark coat." in mono_prompt
+    assert "Subject 2: Pale face." in mono_prompt
+    assert "Subject 3: Glossy wings." in mono_prompt
+    assert "Subject 4: Wool shawl." in mono_prompt
+    assert "Subject 5 (owl): Feathered wings." in mono_prompt
+    assert "brown" not in mono_prompt.casefold()
+
+
+async def test_mr1_single_mention_form_label_monochrome_sanitization_and_prompt_cache_recompose(
+    tmp_path: Path,
+) -> None:
+    """MR 1: one-off tiny old man without DESIGN card gets `(old man, adult)`, monochrome chromatic forms
+    (`brown owl`/`green snake`) pass validate_moment, leaked entity names/Cyrillic are stripped,
+    cached pre-MR1 PROMPT recomposes `prompt_en` with 0 extra PROMPT calls, and empty parts stay unresolved."""
+    from sqlalchemy import update
+    from linguary.adapters.db.illustration_models import IllustrationScopeRow
+    from linguary.application.illustrations import revoke_active_in_transaction
+    from linguary.domain.book_conditions import thaw
+    from linguary.domain.illustration_appearance import TIME_JUMP_FORM_KEY, build_form_key
+
+    # 1. Tiny old man (mention_count=1, NO DESIGN card) in ink_watercolor + warm PROMPT cache recomposition.
+    sec_old = [("sec-0", "Chapter 1", 0, [("b-0", "A tiny old man in a violet cloak bowed politely on the street.")])]
+    old_ent, _ = _anchored_character_items(_entity_item("ent-old", "tiny old man"), sec_old)
+    fk_adult = build_form_key("human", "old man", "adult")
+    old_ent_pay = {
+        **old_ent.raw_payload(),
+        "forms": [{
+            "form_key": fk_adult, "family": "human", "age_band": "adult",
+            "form_class_en": "old man", "known_at_position_key": format_position_key(0, 0, 12),
+        }],
+    }
+    old_ent = replace(old_ent, payload=old_ent_pay, payload_sha256=canonical_sha(old_ent_pay))
+
+    def _p_fact(fid: str, eid: str, slot: str, desc_en: str, *, sec: int = 0, pos: int = 1, fk: str = fk_adult) -> RegistryItem:
+        base = _anchored_fact_item(
+            _fact_item(fid, eid, section_order=sec, char_start=pos, temporal_scope="permanent", desc_ru="Черта", desc_en=desc_en),
+            slot,
+        )
+        pay = {**base.raw_payload(), "form_key": fk, "extract_rules_version": 3}
+        return replace(base, payload=pay, payload_sha256=canonical_sha(pay))
+
+    prompt_calls = 0
+
+    def _old_handler(req: LLMRequest[Any], _n: int) -> Any:
+        nonlocal prompt_calls
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            return _chapter_candidates_v2(
+                req, _chapter_event_v2(data["blocks"][0], action="A tiny old man", participants=("tiny old man",)),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=(cid,),
+                selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Ключевой кадр"),),
+            )
+        assert req.kind is LLMResponseKind.ILLUSTRATION_PROMPT
+        prompt_calls += 1
+        return _chapter_prompt_v2(req, "Subject 1 bows politely on the quiet street", caption_en="An old man bows on the street")
+
+    harness = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=sec_old,
+        registry_items_spec=[
+            old_ent,  # intentionally NO DESIGN card!
+            _p_fact("f-stature", "ent-old", "silhouette", "Tiny, very short stature", pos=2),
+            _p_fact("f-cloak", "ent-old", "upper", "Violet cloak", pos=10),
+        ],
+        handler=_old_handler,
+        style="ink_watercolor",
+        book_id="book-mr1-old-man",
+    )
+    await _drain_chapter_tasks(harness)
+    assert prompt_calls == 1
+    m0 = _fact_test_moment(harness, "sec-0")
+    assert "Subject 1 (old man, adult): Tiny, very short stature, Violet cloak." in m0["prompt_en"]
+
+    # Simulate pre-MR1 cached CHAPTER (v3 fingerprint) + pre-MR1 cached PROMPT (same scene_composition_en,
+    # OLD prompt_en without `(old man, adult)`). Gen 2 MUST miss CHAPTER cache, REUSE cached PROMPT (0 new LLM calls),
+    # and deterministically recompose `prompt_en` with `(old man, adult)`!
+    with harness.uow.read_transaction() as tx:
+        ch1_scope = tx.illustrations.list_scopes(harness.generation_id, stage=IllustrationScopeStage.CHAPTER, section_id="sec-0")[0]
+        p1_scope = tx.illustrations.list_scopes(harness.generation_id, stage=IllustrationScopeStage.PROMPT, section_id="sec-0")[0]
+        reg_items, _ = tx.illustrations.query_registry_items(harness.generation_id)
+        gen1 = tx.illustrations.get_generation(harness.book_id, harness.generation_id)
+        assert ch1_scope.payload is not None and p1_scope.payload is not None and gen1 is not None and gen1.registry_sha256 is not None
+        stale_prompt_payload = {
+            **thaw(p1_scope.payload),
+            "prompt_en": p1_scope.payload["prompt_en"].replace("Subject 1 (old man, adult):", "Subject 1:"),
+        }
+        assert "Subject 1 (old man, adult):" not in stale_prompt_payload["prompt_en"]
+    with harness.uow._session_factory() as session:
+        session.execute(
+            update(IllustrationScopeRow)
+            .where(IllustrationScopeRow.id == ch1_scope.id)
+            .values(input_sha256="0" * 64)
+        )
+        session.execute(
+            update(IllustrationScopeRow)
+            .where(IllustrationScopeRow.id == p1_scope.id)
+            .values(payload_json=stale_prompt_payload, output_sha256=canonical_sha(stale_prompt_payload))
+        )
+        session.commit()
+
+    with harness.uow.transaction() as tx:
+        head = tx.illustrations.get_head(harness.book_id)
+        snap = harness.source.snapshot(tx, harness.book_id)
+        assert head.settings_id is not None and snap.source_sha256 is not None and snap.manifest is not None and snap.manifest_sha256 is not None
+        revoke_active_in_transaction(tx, harness.book_id, reason_code="force_new")
+        gen2, _ = tx.illustrations.create_or_get_generation(
+            harness.book_id, settings_id=head.settings_id, request_key="req-mr1-prompt-recompose",
+            source_sha256=snap.source_sha256, source_authority=snap.source_authority or {},
+            requested_sections=snap.content_section_ids,
+        )
+        gen2 = tx.illustrations.seal_manifest(harness.book_id, gen2.id, manifest=snap.manifest, manifest_sha256=snap.manifest_sha256)
+        tx.illustrations.upsert_registry_items(gen2.id, [replace(item, generation_id=gen2.id) for item in reg_items])
+        gen2 = tx.illustrations.seal_registry(harness.book_id, gen2.id, registry_sha256=gen1.registry_sha256)
+        gen2 = tx.illustrations.update_generation_state(harness.book_id, gen2.id, state=IllustrationGenerationState.QUEUED, reason_code=None)
+        harness.generation_id = gen2.id
+        harness.chapter.plan_chapter_scopes(tx, gen2, snap)
+    await _drain_chapter_tasks(harness)
+
+    assert prompt_calls == 1  # cached PROMPT reused without an extra LLM call!
+    m0_rebuilt = _fact_test_moment(harness, "sec-0")
+    assert "Subject 1 (old man, adult): Tiny, very short stature, Violet cloak." in m0_rebuilt["prompt_en"]
+    with harness.uow.read_transaction() as tx:
+        p2_scope = tx.illustrations.list_scopes(harness.generation_id, stage=IllustrationScopeStage.PROMPT, section_id="sec-0")[0]
+        assert p2_scope.summary.get("reused_from_scope_id") == p1_scope.id
+        assert p2_scope.summary["characters"][0]["form_label"] == "human: old man, adult"
+
+    # When description_en actually changes in Gen 3, PROMPT.input_sha256 changes and runs a fresh PROMPT call.
+    with harness.uow.transaction() as tx:
+        head = tx.illustrations.get_head(harness.book_id)
+        snap = harness.source.snapshot(tx, harness.book_id)
+        assert head.settings_id is not None and snap.source_sha256 is not None and snap.manifest is not None and snap.manifest_sha256 is not None
+        revoke_active_in_transaction(tx, harness.book_id, reason_code="force_new_desc")
+        gen3, _ = tx.illustrations.create_or_get_generation(
+            harness.book_id, settings_id=head.settings_id, request_key="req-mr1-desc-changed",
+            source_sha256=snap.source_sha256, source_authority=snap.source_authority or {},
+            requested_sections=snap.content_section_ids,
+        )
+        gen3 = tx.illustrations.seal_manifest(harness.book_id, gen3.id, manifest=snap.manifest, manifest_sha256=snap.manifest_sha256)
+        updated_items = [
+            replace(item, generation_id=gen3.id)
+            for item in (*reg_items, _p_fact("f-hat", "ent-old", "headwear", "Pointed hat", pos=11))
+        ]
+        tx.illustrations.upsert_registry_items(gen3.id, updated_items)
+        gen3 = tx.illustrations.seal_registry(harness.book_id, gen3.id, registry_sha256=canonical_sha([i.payload_sha256 for i in updated_items]))
+        gen3 = tx.illustrations.update_generation_state(harness.book_id, gen3.id, state=IllustrationGenerationState.QUEUED, reason_code=None)
+        harness.generation_id = gen3.id
+        harness.chapter.plan_chapter_scopes(tx, gen3, snap)
+    await _drain_chapter_tasks(harness)
+    assert prompt_calls == 2
+    assert "Subject 1 (old man, adult): Tiny, very short stature, Violet cloak, Pointed hat." in _fact_test_moment(harness, "sec-0")["prompt_en"]
+
+    # 2. Monochrome chromatic forms (`brown owl`, `green snake`) + leaked proper name / Cyrillic in form_class_en.
+    sec_mono = [("sec-0", "Chapter 1", 0, [("b-0", "A brown owl perched near a green snake as Harry watched.")])]
+    fk_owl = build_form_key("nonhuman", "brown owl", None)
+    fk_snake = build_form_key("nonhuman", "green snake", None)
+    fk_boy = build_form_key("human", "boy", "child")
+    owl_ent, _ = _anchored_character_items(_entity_item("ent-owl", "brown owl"), sec_mono)
+    snake_ent, _ = _anchored_character_items(_entity_item("ent-snake", "green snake"), sec_mono)
+    harry_ent, _ = _anchored_character_items(_entity_item("ent-harry", "Harry"), sec_mono)
+    owl_pay = {**owl_ent.raw_payload(), "forms": [{"form_key": fk_owl, "family": "nonhuman", "age_band": None, "form_class_en": "brown owl", "known_at_position_key": format_position_key(0, 0, 10)}]}
+    snake_pay = {**snake_ent.raw_payload(), "forms": [{"form_key": fk_snake, "family": "nonhuman", "age_band": None, "form_class_en": "green snake", "known_at_position_key": format_position_key(0, 0, 35)}]}
+    harry_pay = {**harry_ent.raw_payload(), "forms": [{"form_key": fk_boy, "family": "human", "age_band": "child", "form_class_en": "Harry boy", "known_at_position_key": format_position_key(0, 0, 44)}]}
+    owl_ent = replace(owl_ent, payload=owl_pay, payload_sha256=canonical_sha(owl_pay))
+    snake_ent = replace(snake_ent, payload=snake_pay, payload_sha256=canonical_sha(snake_pay))
+    harry_ent = replace(harry_ent, payload=harry_pay, payload_sha256=canonical_sha(harry_pay))
+
+    def _mono_handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            return _chapter_candidates_v2(
+                req,
+                _chapter_event_v2(
+                    data["blocks"][0],
+                    action="A brown owl perched near a green snake as Harry watched",
+                    participants=("brown owl", "green snake", "Harry"),
+                ),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=(cid,),
+                selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Ключевой кадр"),),
+            )
+        return _chapter_prompt_v2(
+            req,
+            "Subject 1 perches beside Subject 2 as Subject 3 watches",
+            caption_en="An owl perches near a snake",
+        )
+
+    harness_mono = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=sec_mono,
+        registry_items_spec=[
+            owl_ent, snake_ent, harry_ent,
+            _p_fact("f-owl", "ent-owl", "surface", "Speckled brown feathers", pos=2, fk=fk_owl),
+            _p_fact("f-snake", "ent-snake", "surface", "Coiled green scales", pos=20, fk=fk_snake),
+            _p_fact("f-harry", "ent-harry", "hair", "Black hair", pos=40, fk=fk_boy),
+        ],
+        handler=_mono_handler,
+        style="monochrome_ink",
+        book_id="book-mr1-mono-forms",
+    )
+    await _drain_chapter_tasks(harness_mono)
+    m_mono = _fact_test_moment(harness_mono, "sec-0")
+    assert "Subject 1 (owl): Speckled feathers." in m_mono["prompt_en"]
+    assert "Subject 2 (snake): Coiled scales." in m_mono["prompt_en"]
+    assert "Subject 3 (human, child): Black hair." in m_mono["prompt_en"]
+    assert "Harry" not in m_mono["prompt_en"]
+    assert "brown" not in m_mono["prompt_en"].casefold()
+    assert "green" not in m_mono["prompt_en"].casefold()
+
+    # 2b. Anonymous creatures/roles outside any hardcoded list (`a large tawny owl`, `old fisherman`)
+    #     preserve their form_label, while color surnames (`Mr Brown`, `Sirius Black`) stay protected.
+    sec_anon = [
+        (
+            "sec-0",
+            "Chapter 1",
+            0,
+            [("b-0", "A large tawny owl swooped past an old fisherman and Mr Brown.")],
+        )
+    ]
+    fk_tawny = build_form_key("nonhuman", "tawny owl", None)
+    fk_fisher = build_form_key("human", "old fisherman", "adult")
+    fk_brown = build_form_key("human", "man", "adult")
+    tawny_ent, _ = _anchored_character_items(_entity_item("ent-tawny", "a large tawny owl", aliases=["a large tawny owl", "the tawny owl"]), sec_anon, evidence_names=("A large tawny owl",))
+    fisher_ent, _ = _anchored_character_items(_entity_item("ent-fisher", "old fisherman", aliases=["an old fisherman", "old fisherman"]), sec_anon, evidence_names=("old fisherman",))
+    brown_ent, _ = _anchored_character_items(_entity_item("ent-brown", "Mr Brown", aliases=["Mr Brown"]), sec_anon, evidence_names=("Mr Brown",))
+    tawny_pay = {**tawny_ent.raw_payload(), "forms": [{"form_key": fk_tawny, "family": "nonhuman", "age_band": None, "form_class_en": "tawny owl", "known_at_position_key": format_position_key(0, 0, 17)}]}
+    fisher_pay = {**fisher_ent.raw_payload(), "forms": [{"form_key": fk_fisher, "family": "human", "age_band": "adult", "form_class_en": "old fisherman", "known_at_position_key": format_position_key(0, 0, 47)}]}
+    brown_pay = {**brown_ent.raw_payload(), "forms": [{"form_key": fk_brown, "family": "human", "age_band": "adult", "form_class_en": "Brown man", "known_at_position_key": format_position_key(0, 0, 60)}]}
+    tawny_ent = replace(tawny_ent, payload=tawny_pay, payload_sha256=canonical_sha(tawny_pay))
+    fisher_ent = replace(fisher_ent, payload=fisher_pay, payload_sha256=canonical_sha(fisher_pay))
+    brown_ent = replace(brown_ent, payload=brown_pay, payload_sha256=canonical_sha(brown_pay))
+
+    def _anon_handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            return _chapter_candidates_v2(
+                req,
+                _chapter_event_v2(
+                    data["blocks"][0],
+                    action="A large tawny owl swooped past an old fisherman and Mr Brown",
+                    participants=("A large tawny owl", "old fisherman", "Mr Brown"),
+                ),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=(cid,),
+                selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Ключевой кадр"),),
+            )
+        return _chapter_prompt_v2(
+            req,
+            "Subject 1 swoops past Subject 2 and Subject 3",
+            caption_en="A tawny owl swoops past two men",
+        )
+
+    harness_anon = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=sec_anon,
+        registry_items_spec=[
+            tawny_ent, fisher_ent, brown_ent,
+            _p_fact("f-tawny", "ent-tawny", "surface", "Wide speckled wings", pos=2, fk=fk_tawny),
+            _p_fact("f-fisher", "ent-fisher", "upper", "Weathered wool sweater", pos=35, fk=fk_fisher),
+            _p_fact("f-brown", "ent-brown", "upper", "Dark wool overcoat", pos=50, fk=fk_brown),
+        ],
+        handler=_anon_handler,
+        style="ink_watercolor",
+        book_id="book-mr1-anon-and-color-surname",
+    )
+    await _drain_chapter_tasks(harness_anon)
+    m_anon = _fact_test_moment(harness_anon, "sec-0")
+    assert "Subject 1 (tawny owl): Wide speckled wings." in m_anon["prompt_en"]
+    assert "Subject 2 (old fisherman, adult): Weathered wool sweater." in m_anon["prompt_en"]
+    assert "Subject 3 (human, adult): Dark wool overcoat." in m_anon["prompt_en"]
+    assert "Brown man" not in m_anon["prompt_en"]
+
+    # 3. Empty resolved parts after time_jump (only infant swaddle) MUST stay APPEARANCE_UNRESOLVED
+    #    (no unconditional fallback to form_label).
+    sec_empty = [
+        ("sec-0", "Ch 1", 0, [("b-0", "Alice slept in blankets.")]),
+        ("sec-1", "Ch 2", 1, [("b-1", "Alice stood by the window.")]),
+    ]
+    fk_inf = build_form_key("human", "baby", "infant")
+    fk_leg = build_form_key("human", "human", None)
+    empty_ent, _ = _anchored_character_items(_entity_item("ent-alice", "Alice"), sec_empty)
+    empty_pay = {
+        **empty_ent.raw_payload(),
+        "forms": [
+            {"form_key": fk_inf, "family": "human", "age_band": "infant", "form_class_en": "baby", "known_at_position_key": format_position_key(0, 0, 5)},
+            {"form_key": TIME_JUMP_FORM_KEY, "family": None, "age_band": None, "form_class_en": "time jump", "known_at_position_key": format_position_key(1, 0, 0)},
+            {"form_key": fk_leg, "family": "human", "age_band": None, "form_class_en": "girl", "known_at_position_key": format_position_key(1, 0, 5)},
+        ],
+    }
+    empty_ent = replace(empty_ent, payload=empty_pay, payload_sha256=canonical_sha(empty_pay))
+    harness_empty = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=sec_empty,
+        registry_items_spec=[
+            empty_ent,
+            _p_fact("f-swaddle", "ent-alice", "upper", "Wrapped in blankets", sec=0, pos=5, fk=fk_inf),
+        ],
+        handler=_fact_test_handler("Alice"),
+        book_id="book-mr1-empty-parts",
+    )
+    await _drain_chapter_tasks(harness_empty)
+    with harness_empty.uow.read_transaction() as tx:
+        ch1 = tx.illustrations.list_scopes(harness_empty.generation_id, stage=IllustrationScopeStage.CHAPTER, section_id="sec-1")[0]
+        assert ch1.state is IllustrationScopeState.FAILED
+        assert ch1.reason_code == IllustrationReasonCode.APPEARANCE_UNRESOLVED.value
+
+
+async def test_mr1_chapter_pipeline_harry_post_jump_indelible_traits_and_slot_facets(
+    tmp_path: Path,
+) -> None:
+    """MR 1: end-to-end chapter rendering transfers permanent scar + jet-black hair across time_jump/age_barrier
+    before block 17, suppresses invented child-card hair, and keeps non-conflicting hair/face/silhouette facets."""
+    from linguary.domain.illustration_appearance import TIME_JUMP_FORM_KEY, build_form_key
+
+    fk_inf = build_form_key("human", "baby", "infant")
+    fk_child = build_form_key("human", "boy", "child")
+    sections = [
+        ("sec-0", "Ch 1", 0, [("b-0", "Alice slept in blankets with jet-black hair and a lightning scar.")]),
+        ("sec-1", "Ch 2", 1, [("b-1", "Alice woke up inside the small cupboard.")]),
+        ("sec-2", "Ch 3", 2, [("b-2", "Alice stepped into the sunlit kitchen.")]),
+    ]
+    leo_ent, leo_base_card = _anchored_character_items(_entity_item("ent-alice", "Alice"), sections)
+    leo_ent_pay = {
+        **leo_ent.raw_payload(),
+        "forms": [
+            {"form_key": fk_inf, "family": "human", "age_band": "infant", "form_class_en": "baby", "known_at_position_key": format_position_key(0, 0, 5)},
+            {"form_key": TIME_JUMP_FORM_KEY, "family": None, "age_band": None, "form_class_en": "time jump", "known_at_position_key": format_position_key(1, 0, 0)},
+            {"form_key": fk_child, "family": "human", "age_band": "child", "form_class_en": "boy", "known_at_position_key": format_position_key(1, 0, 5)},
+        ],
+    }
+    leo_card_pay = {
+        **leo_base_card.raw_payload(),
+        "form_key": fk_child,
+        "age_band": "child",
+        "form_class_en": "boy",
+        "design_cutoff_position_key": format_position_key(1, 0, 5),
+        "visual_anchor_en": "Slender boy frame, Muted brown hair.",
+        "parts": [
+            {"slots": ["silhouette"], "description_en": "Slender boy frame", "origin": "design_assumption", "fact_ids": [], "assumption_ru": "Силуэт"},
+            {"slots": ["hair"], "description_en": "Muted brown hair", "origin": "design_assumption", "fact_ids": [], "assumption_ru": "Выдуманные волосы"},
+        ],
+    }
+    leo_ent = replace(leo_ent, payload=leo_ent_pay, payload_sha256=canonical_sha(leo_ent_pay))
+    leo_card = replace(
+        leo_base_card,
+        item_key=f"card:ent-alice:{fk_child}",
+        position_key=format_position_key(1, 0, 5),
+        payload=leo_card_pay,
+        payload_sha256=canonical_sha(leo_card_pay),
+    )
+
+    def _f(fid: str, sec: int, pos: int, slot: str, desc_en: str, fk: str) -> RegistryItem:
+        base = _anchored_fact_item(
+            _fact_item(fid, "ent-alice", section_order=sec, char_start=pos, temporal_scope="permanent", desc_ru="Черта", desc_en=desc_en),
+            slot,
+        )
+        pay = {**base.raw_payload(), "form_key": fk, "extract_rules_version": 3}
+        return replace(base, payload=pay, payload_sha256=canonical_sha(pay))
+
+    harness = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=sections,
+        registry_items_spec=[
+            leo_ent, leo_card,
+            _f("f-swaddle", 0, 1, "upper", "Wrapped in blankets", fk_inf),
+            _f("f-ch1-hair", 0, 2, "hair", "Jet-black hair", fk_inf),
+            _f("f-ch1-scar", 0, 3, "mark", "Lightning-shaped scar on forehead", fk_inf),
+            # Ch. 3 adds fringe, thin face, bright green eyes, small skinny build + knobbly knees:
+            _f("f-ch2-fringe", 2, 1, "hair", "Thick fringe hiding forehead", fk_child),
+            _f("f-ch2-face", 2, 2, "face", "Thin face", fk_child),
+            _f("f-ch2-eyes", 2, 3, "face", "Bright green eyes", fk_child),
+            _f("f-ch2-build", 2, 4, "silhouette", "Small and skinny", fk_child),
+            _f("f-ch2-knees", 2, 5, "silhouette", "Knobbly knees", fk_child),
+        ],
+        handler=_fact_test_handler("Alice"),
+        style="ink_watercolor",
+        book_id="book-mr1-harry-jump",
+    )
+    await _drain_chapter_tasks(harness)
+    early_m = _fact_test_moment(harness, "sec-1")
+    late_m = _fact_test_moment(harness, "sec-2")
+
+    # Early Ch. 2 (before description): scar + jet-black hair transferred, muted brown hair suppressed!
+    assert "Subject 1 (boy, child): Slender boy frame, Jet-black hair, Lightning-shaped scar on forehead." in early_m["prompt_en"]
+    assert "Muted brown hair" not in early_m["prompt_en"]
+    assert "Wrapped in blankets" not in early_m["prompt_en"]
+
+    # Later chapter: permanent facets merge across silhouette, hair (jet-black + fringe), face (thin face + green eyes), plus scar!
+    assert (
+        "Subject 1 (boy, child): Small and skinny, Knobbly knees, Jet-black hair, "
+        "Thick fringe hiding forehead, Thin face, Bright green eyes, Lightning-shaped scar on forehead."
+    ) in late_m["prompt_en"]
 

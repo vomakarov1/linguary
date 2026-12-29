@@ -33,6 +33,9 @@ from linguary.application.illustration_dto import (
     IllustrationPromptV2Response,
 )
 from linguary.application.illustration_reference import (
+    _card_forbidden_names,
+    _contains_entity_name,
+    _is_anonymous_person_descriptor,
     choose_canonical_name,
     display_name_at_position as _display_name_at_position,
     resolve_appearance_with_design_fallback,
@@ -506,9 +509,67 @@ def _can_reuse_render_scope_payload(
         and policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
     ):
         comp = reusable.payload.get("scene_composition_en")
-        if isinstance(comp, str) and find_disallowed_appearance_in_composition(comp) is not None:
+        if not isinstance(comp, str) or not comp.strip():
+            return False
+        if find_disallowed_appearance_in_composition(comp) is not None:
             return False
     return True
+
+
+def _recompose_anchored_prompt_payload(
+    payload: Mapping[str, Any],
+    characters: Sequence[IllustrationAppearance | Mapping[str, Any]],
+    style: str,
+) -> tuple[dict[str, Any], str]:
+    rebuilt = thaw(payload)
+    composition = rebuilt.get("scene_composition_en")
+    if isinstance(composition, str) and composition.strip():
+        rebuilt["prompt_en"] = compose_monochrome_prompt(
+            composition, characters, style, verbatim_appearances=True,
+        )
+    return rebuilt, canonical_sha(rebuilt)
+
+
+def _form_class_forbidden_names(entity: Mapping[str, Any]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    names = _entity_names(entity)
+    participant = entity.get("participant_name")
+    if isinstance(participant, str) and (clean := participant.strip()) and clean not in names:
+        names.append(clean)
+    proper_names = [n for n in names if not _is_anonymous_person_descriptor(n)]
+    cap_tokens = tuple(
+        sorted(
+            {
+                tok
+                for name in proper_names
+                for tok in re.findall(r"[^\W\d_]+", name)
+                if len(tok) >= 3 and tok[0].isupper() and _card_forbidden_names((tok,))
+            }
+        )
+    )
+    return _card_forbidden_names(proper_names), cap_tokens
+
+
+def _sanitize_form_class_en(
+    raw_form_class: Any,
+    forbidden: tuple[tuple[str, ...], tuple[str, ...]],
+    *,
+    is_monochrome: bool,
+) -> str | None:
+    if not isinstance(raw_form_class, str):
+        return None
+    cleaned = " ".join(raw_form_class.split()).strip()
+    forbidden_names, cap_tokens = forbidden
+    if not cleaned or has_cyrillic(cleaned):
+        return None
+    if forbidden_names and _contains_entity_name(cleaned, forbidden_names):
+        return None
+    if any(re.search(rf"(?<!\w){re.escape(tok)}(?!\w)", cleaned) for tok in cap_tokens):
+        return None
+    if is_monochrome:
+        cleaned = monochrome_fact_description(cleaned).strip()
+        if not cleaned or find_monochrome_color_word(cleaned, allowed_names=(), strict_palette=False):
+            return None
+    return cleaned
 
 
 def _resolve_anchored_appearance(
@@ -524,13 +585,16 @@ def _resolve_anchored_appearance(
     entity_id = str(entity["entity_id"])
     position = card.event_position_key
     is_monochrome = style == ILLUSTRATION_STYLE_MONOCHROME_INK
+    forbidden_names = _form_class_forbidden_names(entity)
     forms = [
         FormEvidence(
             f["form_key"],
             f["family"],
             f["age_band"],
             f["known_at_position_key"],
-            form_class_en=f.get("form_class_en"),
+            form_class_en=_sanitize_form_class_en(
+                f.get("form_class_en"), forbidden_names, is_monochrome=is_monochrome,
+            ),
         )
         for f in entity["forms"]
     ]
@@ -541,7 +605,9 @@ def _resolve_anchored_appearance(
                 p["family"],
                 p["age_band"],
                 p["design_cutoff_position_key"],
-                form_class_en=p.get("form_class_en"),
+                form_class_en=_sanitize_form_class_en(
+                    p.get("form_class_en"), forbidden_names, is_monochrome=is_monochrome,
+                ),
             ),
             tuple(VisualPart(
                 tuple(part["slots"]), part["description_en"], part["origin"],
@@ -1002,6 +1068,13 @@ def _build_prompt_scope_spec(
         "request_input": request_input,
     }
     if reusable is not None and reusable.payload is not None and reusable.output_sha256 is not None:
+        reused_payload, reused_sha = (
+            _recompose_anchored_prompt_payload(
+                reusable.payload, summary["characters"], revision.settings.style,
+            )
+            if anchored
+            else (reusable.payload, reusable.output_sha256)
+        )
         return IllustrationScopeSpec(
             stage=IllustrationScopeStage.PROMPT,
             scope_key=scope_key,
@@ -1011,8 +1084,8 @@ def _build_prompt_scope_spec(
             section_title=section_title,
             summary={**summary, "reused_from_scope_id": reusable.id},
             state=IllustrationScopeState.ACCEPTED,
-            payload=reusable.payload,
-            output_sha256=reusable.output_sha256,
+            payload=reused_payload,
+            output_sha256=reused_sha,
         )
     return IllustrationScopeSpec(
         stage=IllustrationScopeStage.PROMPT,
@@ -2491,9 +2564,12 @@ class IllustrationChapter:
                 if reusable is None and not allow_new_dispatch:
                     return None, IllustrationReasonCode.CALL_LIMIT_EXHAUSTED.value
                 if reusable is not None and reusable.payload is not None and reusable.output_sha256 is not None:
+                    reused_payload, reused_sha = _recompose_anchored_prompt_payload(
+                        reusable.payload, draft.summary.get("characters", ()), revision.settings.style,
+                    )
                     draft = replace(
-                        draft, state=IllustrationScopeState.ACCEPTED, payload=reusable.payload,
-                        output_sha256=reusable.output_sha256,
+                        draft, state=IllustrationScopeState.ACCEPTED, payload=reused_payload,
+                        output_sha256=reused_sha,
                         summary={**draft.summary, "reused_from_scope_id": reusable.id},
                     )
                 existing_p = tx.illustrations.upsert_scopes(generation.id, [draft])[0]
@@ -2582,11 +2658,11 @@ class IllustrationChapter:
         validated_moments = [
             self._build_validated_moment(
                 card=card,
-                prompt_en=str((existing_p.payload or {})["prompt_en"]),
+                prompt_en=str(_recompose_anchored_prompt_payload(
+                    existing_p.payload or {}, final_chars, revision.settings.style,
+                )[0]["prompt_en"]),
                 caption_en=str((existing_p.payload or {}).get("caption_en") or ""),
-                final_chars=tuple(
-                    IllustrationAppearance.from_dict(c) for c in existing_p.summary.get("characters", ())
-                ),
+                final_chars=final_chars,
                 final_locs=(),
                 snapshot=snapshot,
                 section=section,
@@ -2595,6 +2671,7 @@ class IllustrationChapter:
                 style_profile=revision.settings.style,
             )
             for card, existing_p in active_entries
+            for final_chars in (tuple(IllustrationAppearance.from_dict(c) for c in existing_p.summary.get("characters", ())),)
         ]
         plan = ChapterIllustrationPlan(
             section_id=section_id, generation_id=generation.id, style=revision.settings.style,
@@ -2832,12 +2909,24 @@ class IllustrationChapter:
                         )
                     ):
                         assert reusable.payload is not None and reusable.output_sha256 is not None
+                        reused_payload, reused_sha = (
+                            _recompose_anchored_prompt_payload(
+                                reusable.payload,
+                                scope.summary.get("characters", ()),
+                                revision.settings.style,
+                            )
+                            if (
+                                scope.stage is IllustrationScopeStage.PROMPT
+                                and revision.settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+                            )
+                            else (reusable.payload, reusable.output_sha256)
+                        )
                         tx.illustrations.accept_scope(
                             scope.id,
                             attempt_id=None,
                             expected_input_sha256=scope.input_sha256,
-                            payload=reusable.payload,
-                            output_sha256=reusable.output_sha256,
+                            payload=reused_payload,
+                            output_sha256=reused_sha,
                             summary={**thaw(scope.summary), "reused_from_scope_id": reusable.id},
                         )
                         if self._advance_chapter_rendering(

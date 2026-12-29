@@ -1333,7 +1333,7 @@ async def test_wp4_end_to_end_state_change_locations_anchored_participants_and_p
 
     assert [c.name_ru for c in moment.character_descriptions] == ["Professor McGonagall"]
     assert "A quiet stretch of Privet Drive." in moment.prompt_en
-    assert "Subject 1: Angular facial contours, Wool cloak." in moment.prompt_en
+    assert "Subject 1 (woman, adult): Angular facial contours, Wool cloak." in moment.prompt_en
     assert "Harry" not in moment.prompt_en
     assert "scar" not in moment.prompt_en.casefold()
     assert "Small feline silhouette" not in moment.prompt_en
@@ -3945,8 +3945,8 @@ async def test_mr3_end_to_end_two_characters_adjacent_scenes_clothing_and_reuse(
     ch1 = svc.get(book_id, section_id="sec-1").selected_chapter
     assert ch0 is not None and ch0.state == "ready"
     assert ch1 is not None and ch1.state == "ready"
-    assert "Subject 1: Slender boy frame, Black school robe. Subject 2: Tall girl frame, Striped pyjamas." in ch0.moments[0].prompt_en
-    assert "Subject 1: Slender boy frame, Black school robe. Subject 2: Tall girl frame." in ch1.moments[0].prompt_en
+    assert "Subject 1 (boy, child): Slender boy frame, Black school robe. Subject 2 (girl, child): Tall girl frame, Striped pyjamas." in ch0.moments[0].prompt_en
+    assert "Subject 1 (boy, child): Slender boy frame, Black school robe. Subject 2 (girl, child): Tall girl frame." in ch1.moments[0].prompt_en
     assert "Striped pyjamas" not in ch1.moments[0].prompt_en
     assert "Subject 2 in black robes" not in ch1.moments[0].prompt_en
     assert design_calls == 2
@@ -4279,7 +4279,7 @@ async def test_mr9a_chapter_cache_invalidation_prompt_reuse_and_active_retry_con
     assert retried_view.state == "ready"
     assert retried_view.selected_chapter is not None
     retried_moment = retried_view.selected_chapter.moments[0]
-    assert "Subject 1: No hat." in retried_moment.prompt_en
+    assert "Subject 1 (woman, adult): No hat." in retried_moment.prompt_en
     assert retried_moment.character_descriptions[0].description_en == "No hat."
 
     # Starting a new generation afterwards misses the legacy retried CHAPTER cache and produces a clean MR9A plan!

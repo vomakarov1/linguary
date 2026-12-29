@@ -3194,7 +3194,7 @@ async def test_v2_reference_counts_text_occurrences_and_designs_anonymous_forms(
         chapter_scope, = tx.illustrations.list_scopes(generation_id, stage=IllustrationScopeStage.CHAPTER)
         assert chapter_scope.state is IllustrationScopeState.ACCEPTED and chapter_scope.payload is not None
         moment, = chapter_scope.payload["moments"]
-        assert "Subject 1: Small feline silhouette." in moment["prompt_en"]
+        assert "Subject 1 (cat): Small feline silhouette." in moment["prompt_en"]
         assert "Even facial contours" not in moment["prompt_en"] and "Pale hair" not in moment["prompt_en"]
 
 

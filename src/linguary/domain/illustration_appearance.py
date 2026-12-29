@@ -17,7 +17,7 @@ type AgeBand = Literal["infant", "child", "adolescent", "adult"]
 type TemporalScope = Literal["permanent", "state_change", "episodic"]
 type FactOperation = Literal["set", "clear"]
 
-APPEARANCE_RULES_VERSION = 3
+APPEARANCE_RULES_VERSION = 4
 FORM_KEY_RULES_VERSION = 2
 VISUAL_SLOT_ORDER = (
     "silhouette", "hair", "face", "upper", "lower", "footwear",
@@ -31,11 +31,67 @@ _FACIAL_HAIR_RE = re.compile(
 )
 _EXPLICIT_HEAD_HAIR_RE = re.compile(
     r"\b(?:hair|haired|locks|curls|bun|ponytail|bangs|fringe|bald|balding|mane|tresses|"
-    r"ringlets|plait|plaits|dreadlocks|pigtail|pigtails|bob|waves|afro|buzzcut)\b",
+    r"ringlets|plait|plaits|dreadlocks|pigtail|pigtails|bob|waves|afro|buzzcut|"
+    r"chignon|topknot|updo|quiff|cowlick|mohawk|parting)\b",
     re.IGNORECASE,
 )
 _BRAID_RE = re.compile(r"\b(?:braid|braids)\b", re.IGNORECASE)
 _FACIAL_HAIR_PHRASE_RE = re.compile(r"\bfacial\s+hair\b", re.IGNORECASE)
+_HAIR_COLOR_RE = re.compile(
+    r"\b(?:black|jet-black|dark|brown|chestnut|auburn|ginger|red|reddish|blonde?|fair|golden|gold|"
+    r"yellow|white|silver|gr[ae]y|sandy|mousy|tawny|ash|pale|platinum|copper|flaxen|raven|snowy|grizzled|salt-and-pepper)\b",
+    re.IGNORECASE,
+)
+_HAIR_TEXTURE_RE = re.compile(
+    r"\b(?:unruly|untidy|messy|wild|spiky|curly|wavy|straight|bushy|thick|thin|fine|coarse|sleek|"
+    r"smooth|shaggy|tousled|tangled|matted|fluffy|frizzy|wispy|silky|greasy|lank|oily|glossy|kinky)\b",
+    re.IGNORECASE,
+)
+_HAIR_STYLE_RE = re.compile(
+    r"\b(?:fringe|bangs|bun|ponytail|pigtails?|braids?|plaits?|dreadlocks|bob|afro|buzzcut|ringlets|"
+    r"cropped|trimmed|parted|parting|swept|combed|slicked|chignon|topknot|updo|quiff|cowlick|mohawk|"
+    r"long|short|crew\s+cut|bowl\s+cut|shoulder-length|waist-length|chin-length)\b",
+    re.IGNORECASE,
+)
+_HAIR_ABSENCE_RE = re.compile(r"\b(?:bald|balding|shaved)\b", re.IGNORECASE)
+_HAIR_CURLS_NOUN_RE = re.compile(r"\bcurls\b", re.IGNORECASE)
+_FACE_EYES_RE = re.compile(r"\b(?:eyes?|eyed|eyebrows?|brows|eyelashes?|eyelids?|gaze|pupils?|irises?|iris)\b", re.IGNORECASE)
+_EYE_WORD_RE = re.compile(r"\b(?:eyes?|eyed)\b", re.IGNORECASE)
+_EYE_COLOR_RE = re.compile(
+    r"\b(?:green|emerald|blue|azure|brown|hazel|amber|gr[ae]y|black|dark|pale|violet|golden|yellow|red|steely|chestnut|honey|copper|silver)\b",
+    re.IGNORECASE,
+)
+_TRANSIENT_EYE_STATE_RE = re.compile(r"\b(?:rimmed|bloodshot|teary|tearful|watery|swollen|puffy|squinting|narrowed|widened)\b", re.IGNORECASE)
+_FACE_FEATURES_RE = re.compile(
+    r"\b(?:face|faced|cheeks?|cheekbones?|noses?|nostrils?|chin|jaw|jawline|mouth|lips?|teeth|tooth|"
+    r"smile|grin|forehead|temples?|wrinkles?|wrinkled|lined|complexion|skin|pallor|ruddy|flushed|"
+    r"freckles?|freckled|dimples?|ears?|features?|visage|countenance|profile|snout|beak|muzzle)\b",
+    re.IGNORECASE,
+)
+_SILHOUETTE_BUILD_RE = re.compile(
+    r"\b(?:tall|short|tiny|small|little|big|large|huge|giant|gigantic|enormous|massive|colossal|thin|"
+    r"skinny|slender|slim|lean|slight|wiry|gaunt|lanky|scrawny|frail|bony|fat|plump|chubby|stout|"
+    r"rotund|portly|round|beefy|burly|stocky|heavy|heavyset|hefty|bulky|sturdy|muscular|athletic|"
+    r"petite|diminutive|stature|build|built|frame|figure|silhouette|posture|proportions?|height|size|"
+    r"overweight|underweight|compact|upright)\b",
+    re.IGNORECASE,
+)
+_SILHOUETTE_DETAIL_RE = re.compile(
+    r"\b(?:knees?|neck|shoulders?|arms?|hands?|fingers?|legs?|feet|foot|waist|chest|belly|stomach|"
+    r"back|hunch|hunched|stoop|stooped|spine|hips?|wrists?|ankles?|elbows?|tail|wings?|claws?|paws?|horns?|limbs?|knuckles?)\b",
+    re.IGNORECASE,
+)
+_ALL_FACETS_BY_SLOT: dict[VisualSlot, frozenset[str]] = {
+    "hair": frozenset({"head_color", "head_style", "facial"}),
+    "face": frozenset({"face_features", "face_eyes"}),
+    "silhouette": frozenset({"silhouette_build", "silhouette_detail"}),
+}
+_INDELIBLE_SLOTS: frozenset[VisualSlot] = frozenset({"mark", "hair", "face"})
+_FACET_SORT_ORDER = {
+    "silhouette_build": 0, "silhouette_detail": 1,
+    "head_color": 0, "head_style": 1, "facial": 2,
+    "face_features": 0, "face_eyes": 1,
+}
 
 
 def build_form_key(family: FormFamily | None, form_class_en: str, age_band: AgeBand | None = None) -> str:
@@ -53,14 +109,170 @@ _HUMAN_ERA_FORM_KEYS: frozenset[str] = frozenset(
 )
 
 
-def _hair_facets(part: VisualPart) -> frozenset[str]:
-    if part.operation == "clear":
-        return frozenset({"head", "facial"})
-    text = part.description_en
+def _hair_coarse_facets(text: str) -> frozenset[str]:
     has_facial = bool(_FACIAL_HAIR_RE.search(text))
     cleaned = _FACIAL_HAIR_PHRASE_RE.sub(" ", text)
-    has_head = bool(_EXPLICIT_HEAD_HAIR_RE.search(cleaned)) or (not has_facial and bool(_BRAID_RE.search(cleaned)))
+    has_head = bool(_EXPLICIT_HEAD_HAIR_RE.search(cleaned)) or (
+        not has_facial and bool(_BRAID_RE.search(cleaned) or _HAIR_ABSENCE_RE.search(cleaned))
+    )
     return frozenset({"facial"}) if has_facial and not has_head else (frozenset({"head"}) if has_head and not has_facial else frozenset({"head", "facial"}))
+
+
+def _slot_facets(
+    slot: VisualSlot,
+    part: VisualPart,
+    *,
+    temporal_scope: TemporalScope | None,
+    operation: FactOperation,
+) -> frozenset[str]:
+    all_facets = _ALL_FACETS_BY_SLOT[slot]
+    if operation == "clear":
+        return all_facets
+    text = part.description_en
+    if slot == "hair":
+        coarse = _hair_coarse_facets(text)
+        if coarse == frozenset({"facial"}):
+            return frozenset({"facial"})
+        if coarse != frozenset({"head"}):
+            return all_facets
+        if temporal_scope != "permanent" or _HAIR_ABSENCE_RE.search(text):
+            return frozenset({"head_color", "head_style"})
+        has_color, has_texture, has_style = (
+            bool(_HAIR_COLOR_RE.search(text)),
+            bool(_HAIR_TEXTURE_RE.search(text)),
+            bool(_HAIR_STYLE_RE.search(text)),
+        )
+        if has_style and not has_color:
+            return frozenset({"head_style"})
+        if (has_color or has_texture) and not has_style:
+            return frozenset({"head_color"})
+        return frozenset({"head_color", "head_style"})
+    if temporal_scope != "permanent":
+        return all_facets
+    if slot == "face":
+        has_eyes, has_features = bool(_FACE_EYES_RE.search(text)), bool(_FACE_FEATURES_RE.search(text))
+        return frozenset({"face_eyes"}) if has_eyes and not has_features else (frozenset({"face_features"}) if has_features and not has_eyes else all_facets)
+    if slot == "silhouette":
+        has_build, has_detail = bool(_SILHOUETTE_BUILD_RE.search(text)), bool(_SILHOUETTE_DETAIL_RE.search(text))
+        return frozenset({"silhouette_detail"}) if has_detail and not has_build else (frozenset({"silhouette_build"}) if has_build and not has_detail else all_facets)
+    return all_facets
+
+
+def _is_human_source_fact(
+    current: FormEvidence,
+    positions: Sequence[str],
+    by_position: dict[str, FormEvidence | None],
+    position: str,
+    form_key: str | None,
+) -> bool:
+    if current.family != "human":
+        return False
+    index = bisect_right(positions, position) - 1
+    if index < 0:
+        return form_key in _HUMAN_ERA_FORM_KEYS
+    previous = by_position[positions[index]]
+    if previous is None or previous.family != "human":
+        return False
+    return form_key is None or form_key == previous.form_key or form_key in _HUMAN_ERA_FORM_KEYS
+
+
+def _is_indelible_human_fact(
+    current: FormEvidence,
+    positions: Sequence[str],
+    by_position: dict[str, FormEvidence | None],
+    position: str,
+    form_key: str | None,
+    part: VisualPart,
+    *,
+    temporal_scope: TemporalScope | None,
+    operation: FactOperation,
+) -> bool:
+    if temporal_scope != "permanent" or operation != "set":
+        return False
+    if not _is_human_source_fact(current, positions, by_position, position, form_key):
+        return False
+    if part.slots == ("mark",):
+        return True
+    text = part.description_en
+    if part.slots == ("hair",):
+        return (
+            not _FACIAL_HAIR_RE.search(text)
+            and not _HAIR_ABSENCE_RE.search(text)
+            and bool(_HAIR_COLOR_RE.search(text))
+            and not _HAIR_STYLE_RE.search(text)
+            and not _HAIR_CURLS_NOUN_RE.search(text)
+        )
+    if part.slots == ("face",):
+        return (
+            bool(_EYE_WORD_RE.search(text))
+            and bool(_EYE_COLOR_RE.search(text))
+            and not _TRANSIENT_EYE_STATE_RE.search(text)
+            and not _FACE_FEATURES_RE.search(text)
+        )
+    return False
+
+
+def _fact_matches_current_era(
+    current: FormEvidence,
+    positions: Sequence[str],
+    by_position: dict[str, FormEvidence | None],
+    jump_positions: set[str],
+    position: str,
+    form_key: str | None,
+    *,
+    temporal_scope: TemporalScope | None,
+    current_jump_barrier: str | None,
+    current_age_barrier: str | None,
+    form_boundary: str | None,
+) -> bool:
+    if (current_jump_barrier is not None and position < current_jump_barrier) or (
+        temporal_scope in {"state_change", "episodic"}
+        and form_boundary is not None
+        and position < form_boundary
+    ):
+        return False
+    index = bisect_right(positions, position) - 1
+    prev_pos = positions[max(0, index)]
+    previous = by_position[prev_pos]
+    post_jump_fact = (
+        current_jump_barrier is not None
+        and position >= current_jump_barrier
+        and prev_pos in jump_positions
+        and (form_key is None or form_key == current.form_key)
+    )
+    explicit_era = post_jump_fact or (
+        form_key is not None
+        and form_key == current.form_key
+        and current.family == "human"
+        and form_key in _HUMAN_ERA_FORM_KEYS
+        and form_key != LEGACY_HUMAN_FORM_KEY
+    )
+    if explicit_era:
+        return True
+    if (current_age_barrier is not None and position < current_age_barrier) or (
+        form_key is None
+        and form_boundary is not None
+        and position < form_boundary
+        and (index < 0 or previous is None)
+    ):
+        return False
+    if previous is None or not previous.compatible_with(current):
+        return False
+    if form_key is not None and form_key != current.form_key and not (
+        current.family == "human" and (
+            form_key in {previous.form_key, LEGACY_HUMAN_FORM_KEY}
+            or (current.age_band is not None and form_key == build_form_key("human", "human", current.age_band))
+        )
+    ):
+        return False
+    return True
+
+
+def _part_facet_sort_key(part: VisualPart) -> int:
+    if len(part.slots) != 1 or part.slots[0] not in _ALL_FACETS_BY_SLOT:
+        return 0
+    facets = _slot_facets(part.slots[0], part, temporal_scope="permanent", operation=part.operation)
+    return min((_FACET_SORT_ORDER.get(f, 0) for f in facets), default=0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,64 +437,54 @@ def resolve_character_appearance(
     card_facts = {part.fact_ids: part for part in card.parts if part.fact_ids} if card else {}
 
     occupied: set[VisualSlot] = set()
-    hair_facets: set[str] = set()
+    slot_facets: dict[VisualSlot, set[str]] = {}
+    pre_barrier_cleared: set[VisualSlot] = set()
     resolved: list[VisualPart] = []
     for position, form_key, part in sorted(facts, key=lambda fact: (fact[0], fact[2].fact_ids), reverse=True):
         if position > event_position:
             continue
         effective = card_facts.get(part.fact_ids, part) if part.operation != "clear" else part
-        is_hair = part.slots == ("hair",)
-        facets = _hair_facets(effective) if is_hair else frozenset()
-        if is_hair:
-            if hair_facets >= facets if part.operation == "clear" else bool(hair_facets & facets):
+        faceted_slot = part.slots[0] if len(part.slots) == 1 and part.slots[0] in _ALL_FACETS_BY_SLOT else None
+        facets = (
+            _slot_facets(faceted_slot, effective, temporal_scope=part.temporal_scope, operation=part.operation)
+            if faceted_slot is not None
+            else frozenset()
+        )
+        if faceted_slot is not None:
+            used_facets = slot_facets.get(faceted_slot, set())
+            if used_facets >= facets if part.operation == "clear" else bool(used_facets & facets):
                 continue
         elif occupied.issuperset(part.slots) if part.operation == "clear" else bool(occupied.intersection(part.slots)):
             continue
         if current is None or current.family is None:
             if form_key is not None or (positions and position < positions[-1]):
                 continue
-        else:
-            if (current_jump_barrier is not None and position < current_jump_barrier) or (
-                part.temporal_scope in {"state_change", "episodic"}
-                and form_boundary is not None
-                and position < form_boundary
+        elif not _fact_matches_current_era(
+            current, positions, by_position, jump_positions, position, form_key,
+            temporal_scope=part.temporal_scope,
+            current_jump_barrier=current_jump_barrier,
+            current_age_barrier=current_age_barrier,
+            form_boundary=form_boundary,
+        ):
+            if part.operation == "clear":
+                if (
+                    part.temporal_scope != "episodic"
+                    and _is_human_source_fact(current, positions, by_position, position, form_key)
+                ):
+                    pre_barrier_cleared.update(_INDELIBLE_SLOTS.intersection(part.slots))
+                continue
+            if pre_barrier_cleared.intersection(part.slots) or not _is_indelible_human_fact(
+                current, positions, by_position, position, form_key, effective,
+                temporal_scope=part.temporal_scope, operation=part.operation,
             ):
                 continue
-            index = bisect_right(positions, position) - 1
-            prev_pos = positions[max(0, index)]
-            previous = by_position[prev_pos]
-            post_jump_fact = (
-                current_jump_barrier is not None
-                and position >= current_jump_barrier
-                and prev_pos in jump_positions
-                and (form_key is None or form_key == current.form_key)
-            )
-            explicit_era = post_jump_fact or (
-                form_key is not None
-                and form_key == current.form_key
-                and current.family == "human"
-                and form_key in _HUMAN_ERA_FORM_KEYS
-                and form_key != LEGACY_HUMAN_FORM_KEY
-            )
-            if not explicit_era:
-                if (current_age_barrier is not None and position < current_age_barrier) or (
-                    form_key is None
-                    and form_boundary is not None
-                    and position < form_boundary
-                    and (index < 0 or previous is None)
-                ):
-                    continue
-                if previous is None or not previous.compatible_with(current):
-                    continue
-                if form_key is not None and form_key != current.form_key and not (
-                    current.family == "human" and (
-                        form_key in {previous.form_key, LEGACY_HUMAN_FORM_KEY}
-                        or (current.age_band is not None and form_key == build_form_key("human", "human", current.age_band))
-                    )
-                ):
-                    continue
         occupied.update(part.slots)
-        hair_facets.update(facets)
+        if faceted_slot is not None:
+            slot_facets.setdefault(faceted_slot, set()).update(facets)
+        else:
+            for slot in part.slots:
+                if slot in _ALL_FACETS_BY_SLOT:
+                    slot_facets.setdefault(slot, set()).update(_ALL_FACETS_BY_SLOT[slot])
         if part.operation != "clear":
             resolved.append(effective)
 
@@ -295,7 +497,7 @@ def resolve_character_appearance(
         )
     resolved.sort(key=lambda part: (
         min(VISUAL_SLOT_ORDER.index(slot) for slot in part.slots),
-        1 if part.slots == ("hair",) and _hair_facets(part) == frozenset({"facial"}) else 0,
+        _part_facet_sort_key(part),
     ))
     chosen_form = (
         card.form
