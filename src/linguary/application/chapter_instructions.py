@@ -111,17 +111,13 @@ _ABBREV_DOT_RE = re.compile(
 _PERSONAL_PRONOUNS = frozenset(
     {"он", "она", "оно", "они", "его", "её", "их", "ему", "ей", "им", "he", "she", "it", "they", "him", "her"}
 )
-_NON_NOUN_BEFORE_PERSON = frozenset(
-    {
-        "сюда", "туда", "здесь", "там", "тут", "потом", "затем", "сначала", "всегда", "обычно",
-        "где", "когда", "если", "что", "как", "чтобы", "но", "и", "а", "или", "не", "ни",
-        "для", "у", "о", "об", "про", "к", "ко", "с", "со", "в", "во", "на", "от", "до",
-        "по", "из", "за", "под", "над", "при", "без", "через", "между", "рядом", "около",
-        "персонаж", "персонажа", "персонажу", "герой", "героя", "герою", "героиня", "героини",
-        "имя", "имени", "фамилия", "фамилии", "обращение", "обращения",
-        "перевод", "переводе", "текст", "тексте", "глава", "главе", "речь", "речи",
-        "диалог", "диалоге", "диалогах", "книга", "книге", "книгах", "сцена", "сцене",
-    }
+_PERSON_ROLE_WORDS = frozenset(
+    {"персонаж", "персонажа", "герой", "героя", "героиня", "героини", "имя", "имени", "фамилия", "обращение", "род"}
+)
+_NON_NOUN_ENDINGS = (
+    "ться", "ть", "ти", "чь", "ай", "яй", "уй", "йте", "ите",
+    "ал", "ала", "али", "ил", "ила", "или", "ел", "ела", "ели",
+    "ет", "ит", "ут", "ют", "ат", "ят", "но", "да", "де", "ля",
 )
 _GLOSS_QUOTE_PREFIX_RE = re.compile(
     r"\b(?:в\s+значении|означает|то\s+есть|т\.\s*е\.)\s+$", re.IGNORECASE
@@ -141,6 +137,7 @@ _PERSON_MODIFIER_STEMS = (
     "сэр", "леди", "лорд", "тёт", "тет", "дяд", "господ", "госпож",
 )
 _TO_PRONOUNS = frozenset({"ним", "ней", "ними", "нему", "себе", "собой", "него", "неё"})
+_ARROW_RHS_PRONOUNS = _TO_PRONOUNS | frozenset({"ему", "ей", "им"})
 _ANAPHOR_SUBJECTS = frozenset({"он", "она", "они"})
 _UNIVERSAL_WORDS = frozenset(
     {"все", "всех", "всем", "всеми", "любой", "любым", "любыми", "каждый", "каждым", "каждому"}
@@ -383,14 +380,14 @@ def _contradicts(
             if _clause_mentions_decision(clause_words, d, all_decisions=decisions, own_entry=own_entry)
         ]
         if mentioned:
-            topic = active = mentioned
-        elif topic and _POSSESSIVE_CLAUSE_START_RE.match(clause) is None:
-            active = topic
-        else:
-            continue
+            topic = mentioned
         clause_genders = _genders(clause)
-        quoted = tuple(next(g for g in m.groups() if g is not None) for m in _QUOTED.finditer(clause))
-        for decision in active:
+        gender_targets = (
+            mentioned
+            if mentioned
+            else (topic if topic and _POSSESSIVE_CLAUSE_START_RE.match(clause) is None else [])
+        )
+        for decision in gender_targets:
             if (
                 decision.genders
                 and clause_genders
@@ -398,6 +395,10 @@ def _contradicts(
                 and not _gender_targets_common_noun(clause, decision)
             ):
                 return True
+        if not mentioned:
+            continue
+        quoted = tuple(next(g for g in m.groups() if g is not None) for m in _QUOTED.finditer(clause))
+        for decision in mentioned:
             if _contradicts_case(clause, decision):
                 return True
             if any(_other_translation(t, decision, clause=clause, own_entry=own_entry) for t in quoted):
@@ -457,30 +458,38 @@ def _gender_targets_common_noun(clause: str, decision: _Decision) -> bool:
         return False
     if _COMMON_NOUN_META_RE.search(clause) is not None:
         return True
-    tokens = list(_WORD.finditer(clause))
+    cleaned = _ITEM_MARKER.sub("", clause).strip()
+    tokens = list(_WORD.finditer(cleaned))
     folded = [m.group(0).casefold().replace("’", "'") for m in tokens]
-    for m_start in sorted({s for s, _ in _mention_token_ranges(folded, decision.mentions)}):
-        idx = m_start - 1
-        while idx >= 0 and (_is_title_form(folded[idx]) or folded[idx] in {"у", "для", "рядом", "с", "около"}):
-            idx -= 1
-        if idx >= 0 and not (idx > 0 and folded[idx - 1] in {"в", "во", "на", "по", "при"}):
-            pw = folded[idx]
+    # Narrow unquoted possessor form: `<SingleNoun> [у] <Person> [—–:] <gender>` (e.g. "2. Кот миссис Фигг — мужской род.").
+    gender_match = _GENDER.search(cleaned)
+    if tokens and gender_match is not None:
+        ranges = _mention_token_ranges(folded, decision.mentions)
+        for m_start, m_end in ranges:
+            lead = folded[:m_start]
+            while lead and (_is_title_form(lead[-1]) or lead[-1] == "у"):
+                lead.pop()
+            if len(lead) != 1:
+                continue
+            head = lead[0]
+            between = cleaned[tokens[m_end - 1].end() : gender_match.start()].strip()
             if (
-                len(pw) >= 3
-                and not pw.isdigit()
-                and pw not in _NON_NOUN_BEFORE_PERSON
-                and not _is_title_form(pw)
-                and (not tokens[idx].group(0)[:1].isupper() or (idx == 0 and not any(_same_word(pw, w) for m in decision.mentions for w in m)))
+                len(head) >= 3
+                and head not in _PERSON_ROLE_WORDS
+                and head not in _NON_TARGET_WORDS
+                and head not in _PERSONAL_PRONOUNS
+                and not _is_title_form(head)
+                and not head.endswith(_NON_NOUN_ENDINGS)
+                and not head.endswith("и")
+                and not any(_same_word(head, w) for m in decision.mentions for w in m)
+                and between in {"—", "–", ":", "-"}
             ):
                 return True
-    m_spans = _decision_mention_spans(clause, decision)
-    person_is_topic = bool(
-        m_spans and _GENDER.search(clause) is not None
-        and not _WORD.findall(clause[: m_spans[0][0]].lstrip("0123456789.) -•*–—"))
-    )
-    if person_is_topic:
+    # Quoted lexical item (e.g. «owl», «сова»), excluding pronouns/gender terms and bare-topic person clauses.
+    m_spans = _decision_mention_spans(cleaned, decision)
+    if m_spans and gender_match is not None and not _WORD.findall(cleaned[: m_spans[0][0]]):
         return False
-    for match in _QUOTED.finditer(clause):
+    for match in _QUOTED.finditer(cleaned):
         quoted = next(g for g in match.groups() if g is not None).strip()
         q_words = _words(quoted)
         raw_words = _WORD.findall(quoted)
@@ -598,17 +607,21 @@ def _is_title_form(word: str) -> bool:
 
 
 def _extract_side_entities(
-    text: str, *, prev_targets: frozenset[str] = frozenset()
+    text: str,
+    *,
+    prev_targets: frozenset[str] = frozenset(),
+    allow_dative_pronouns: bool = False,
 ) -> tuple[frozenset[str], bool, bool]:
     """Return `(target_stems, is_universal, has_owner_pronoun)` for an arrow side or `к ней` prefix."""
     stems: set[str] = set()
     is_universal = has_owner_pronoun = has_anaphor = False
+    owner_pronouns = _ARROW_RHS_PRONOUNS if allow_dative_pronouns else _TO_PRONOUNS
     for match in _WORD.finditer(text):
         raw = match.group(0)
         folded = raw.casefold().replace("’", "'")
         if folded in _UNIVERSAL_WORDS:
             is_universal = True
-        elif folded in _TO_PRONOUNS:
+        elif folded in owner_pronouns:
             has_owner_pronoun = True
         elif folded in _ANAPHOR_SUBJECTS:
             has_anaphor = True
@@ -721,7 +734,9 @@ def _parse_address_rules(
             if arrow := _split_arrow_sides(subclause):
                 lhs, rhs, is_bi = arrow
                 l_stems, l_univ, _ = _extract_side_entities(lhs, prev_targets=prev_targets)
-                r_stems, r_univ, r_pron = _extract_side_entities(rhs, prev_targets=prev_targets)
+                r_stems, r_univ, r_pron = _extract_side_entities(
+                    rhs, prev_targets=prev_targets, allow_dative_pronouns=True
+                )
                 l_own = bool(owner_mentions and any(_contains(_words(lhs), m) for m in owner_mentions))
                 r_own = bool(owner_mentions and any(_contains(_words(rhs), m) for m in owner_mentions)) or r_pron
                 if is_bi:
@@ -788,7 +803,9 @@ def _contradicts_address(
                 explicit = [d for d in decisions if _clause_mentions_decision(_words(lhs), d, all_decisions=decisions, own_entry=own_entry)]
                 addressees = [d for d in decisions if _clause_mentions_decision(_words(rhs), d, all_decisions=decisions, own_entry=own_entry)]
                 extra_spk, l_univ, _ = _extract_side_entities(lhs)
-                prep_stems, r_univ, has_to_pron = _extract_side_entities(rhs)
+                prep_stems, r_univ, has_to_pron = _extract_side_entities(
+                    rhs, allow_dative_pronouns=True
+                )
                 has_anaphor_subject = bool(set(_words(lhs)) & _ANAPHOR_SUBJECTS)
                 is_universal = l_univ or r_univ
             else:
@@ -818,10 +835,12 @@ def _contradicts_address(
             elif has_anaphor_subject and has_to_pron and prev_addressees:
                 speakers = prev_addressees
                 previous = inherited or previous
-            elif inherited and not extra_spk and not (has_anaphor_subject and has_to_pron):
+            elif inherited and not extra_spk and not has_to_pron:
                 speakers = inherited
             else:
                 speakers = ()
+                if has_to_pron and inherited:
+                    previous = inherited
             if addressees:
                 prev_addressees = tuple(addressees)
             if not forms:

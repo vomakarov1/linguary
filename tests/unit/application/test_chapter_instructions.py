@@ -823,8 +823,12 @@ def test_gender_clause_inheritance_to_owner_scoping_and_case_parentheses_regress
         note="Женский род.",
     )
 
-    # 1) Person gender conflicts with pronouns / "книги" / "переводе" must still be dropped.
+    # 1) Person gender conflicts with verbs/adverbs/pronouns/"книги"/"переводе" must still be dropped.
     for bad_gender in (
+        "- Сохранять Рен Колдер в мужском роде.",
+        "- Переводить Рен Колдер в мужском роде.",
+        "2. Всегда сохранять Рен Колдер в мужском роде.",
+        "2. Последовательно описывать Рен в мужском роде.",
         "2. Рен Колдер — мужской род (и в местоимениях тоже).",
         "2. Рен Колдер — мужской род во всех книгах.",
         "2. Рен Колдер — сохранять мужской род (переводить «он»).",
@@ -833,11 +837,29 @@ def test_gender_clause_inheritance_to_owner_scoping_and_case_parentheses_regress
     ):
         assert kept(f"1. Тон.\n{bad_gender}", WREN) == "1. Тон.", f"missed: {bad_gender}"
 
-    # Multi-clause possessive common-noun gender stays kept.
-    possessive_ok = "- Миссис Фигг — женский род; её кот — мужской род."
-    assert kept(possessive_ok, figg) == possessive_ok
+    # Numbered and bulleted common-noun gender items stay kept.
+    for good_gender in (
+        "2. Кот миссис Фигг — мужской род.",
+        "3. Сова Гарри — женский род.",
+        "- Миссис Фигг — женский род; её кот — мужской род.",
+    ):
+        assert kept(good_gender, harry, figg) == good_gender
 
-    # 2) Subject inheritance across `;` inside a single item catches address conflict.
+    # 2) Topic inheritance does NOT leak into unrelated case directives or `к нему` addressee clauses.
+    case_after_hero = "- Гарри Поттер — главный герой. Нарицательные термины писать со строчной буквы."
+    assert kept(case_after_hero, harry) == case_after_hero
+
+    hagrid_ty = GlossarySnapshotEntry(
+        source_text="Hagrid",
+        translation="Хагрид",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Обращение на «ты».",
+    )
+    hagrid_to_him = "- Хагрид — лесничий; в диалогах к нему обращаются на «вы»."
+    assert kept(hagrid_to_him, hagrid_ty) == hagrid_to_him
+
+    # Subject inheritance across `;` inside a single item still catches real speaker conflicts.
     assert (
         kept(
             "1. Тон.\n- Хагрид: просторечная речь; к Гарри обращается на «ты».",
@@ -846,6 +868,18 @@ def test_gender_clause_inheritance_to_owner_scoping_and_case_parentheses_regress
         )
         == "1. Тон."
     )
+
+    # Arrow RHS dative pronouns (`ему`/`ей`/`им`) parse as scoped `to_owner` rules.
+    hagrid_arrow_dative = GlossarySnapshotEntry(
+        source_text="Hagrid",
+        translation="Хагрид",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Гарри → ему: «вы».",
+    )
+    assert kept("- Хагрид к незнакомцам на «ты».", hagrid_arrow_dative, harry) == "- Хагрид к незнакомцам на «ты»."
+    assert kept("1. Тон.\n- Гарри обращается к Хагриду на «ты».", hagrid_arrow_dative, harry) == "1. Тон."
+    assert kept("1. Тон.\n- Гарри → Хагрид: «ты».", hagrid_arrow_dative, harry) == "1. Тон."
 
     # 3) to_owner scoping: lowercase group, anaphora, universal "Все", and sentence-initial adverb "Сначала".
     malkin_kids = GlossarySnapshotEntry(
