@@ -1074,6 +1074,19 @@ class IllustrationContext:
                 ]
                 if cleaned_blocks:
                     v2_prompt_payload["local_context_blocks"] = cleaned_blocks
+            raw_forbidden_captions = input_payload.get("forbidden_caption_names")
+            if isinstance(raw_forbidden_captions, Sequence) and not isinstance(
+                raw_forbidden_captions, (str, bytes)
+            ):
+                cleaned_forbidden = list(
+                    dict.fromkeys(
+                        cleaned
+                        for item in raw_forbidden_captions
+                        if isinstance(item, str) and (cleaned := item.strip())
+                    )
+                )
+                if cleaned_forbidden:
+                    v2_prompt_payload["forbidden_caption_names"] = cleaned_forbidden
             input_payload = v2_prompt_payload
         wire_payload, _, canonical_to_alias = encode_wire_id_aliases(stage, input_payload)
         instructions = (

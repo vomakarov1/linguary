@@ -358,6 +358,65 @@ _ENV_SPLIT_RE = re.compile(r"(?<=[.!?…;])\s+")
 _DEFAULT_ZERO_UNRESOLVED_RU = (
     "Не удалось однозначно определить образы ключевых участников для выбранных моментов главы."
 )
+_CAPTION_MIN_WORDS = 4
+_CAPTION_MAX_WORDS = 12
+_CAPTION_BARE_STATE_ADJECTIVES = frozenset(
+    {
+        "surprised",
+        "shocked",
+        "sleeping",
+        "angry",
+        "scared",
+        "frightened",
+        "worried",
+        "confused",
+        "amazed",
+        "exhausted",
+        "smiling",
+        "laughing",
+        "crying",
+    }
+)
+_CAPTION_DETERMINERS = frozenset(
+    {"a", "an", "the", "his", "her", "their", "my", "our", "your"}
+)
+_CAPTION_WORD_RE = re.compile(r"[^\W_]+(?:['’-][^\W_]+)*")
+_CAPTION_CLAUSE_SPLIT_RE = re.compile(r"[,;:!?()\u2014\u2013]")
+_CAPTION_ALPHA_TOKEN_RE = re.compile(r"[A-Za-z]+(?:['’-][A-Za-z]+)*")
+_CAPTION_POSSESSIVE_SUFFIX_RE = re.compile(r"['’]s$", re.IGNORECASE)
+_CASE_TOKEN_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
+_DOT_ABBREV_TITLES = frozenset(
+    {"mr", "mrs", "ms", "dr", "prof", "st", "sr", "jr", "capt", "rev", "gen", "col", "lt", "sgt"}
+)
+_GENERIC_SINGLE_WORD_ROLES = frozenset(
+    {
+        "goblin", "barman", "bartender", "innkeeper", "landlord", "shopkeeper",
+        "caretaker", "headmaster", "headmistress", "librarian", "teacher",
+        "student", "pupil", "prefect", "policeman", "constable", "coachman",
+        "conductor", "waiter", "waitress", "servant", "housekeeper", "watchman",
+        "sentry", "soldier", "guard", "driver", "sailor", "clerk", "secretary",
+        "assistant", "doctor", "nurse", "priest", "monk", "merchant", "customer",
+        "visitor", "guest", "passenger", "traveller", "traveler", "messenger",
+        "villager", "peasant", "beggar", "thief", "pirate", "ghost", "troll",
+        "elf", "dwarf", "dragon", "snake", "serpent", "toad", "frog", "rat",
+        "mouse", "spider", "horse", "pony", "bird", "creature", "beast",
+        "monster", "animal", "gentleman", "fellow", "chap", "bloke", "lad",
+        "lass", "neighbour", "neighbor", "cousin", "nephew", "niece",
+        "grandmother", "grandfather", "grandma", "grandpa", "twin", "friend",
+        "enemy", "companion", "owner", "manager", "boss", "chief", "leader",
+        "voice", "shadow",
+    }
+)
+
+
+def _parse_position_key(position_key: Any) -> tuple[int, int, int] | None:
+    """Parse canonical `SSSSSS:BBBBBB:CCCCCCCC` position key into `(section, block, char)`."""
+    if not isinstance(position_key, str) or not position_key:
+        return None
+    parts = position_key.split(":")
+    if len(parts) != 3 or not all(p.isascii() and p.isdigit() for p in parts):
+        return None
+    return int(parts[0]), int(parts[1]), int(parts[2])
 
 
 def _parse_section_order(position_key: Any) -> int | None:
@@ -368,6 +427,429 @@ def _parse_section_order(position_key: Any) -> int | None:
     if not (sec_part.isascii() and sec_part.isdigit()):
         return None
     return int(sec_part)
+
+
+def _is_descriptive_caption_name(name: str) -> bool:
+    """Return True if `name` is an anonymous/generic descriptor without a proper name."""
+    cleaned = " ".join(str(name or "").split()).strip()
+    if not cleaned:
+        return True
+    if _is_anonymous_person_descriptor(cleaned) or not _card_forbidden_names((cleaned,)):
+        return True
+    words = _CAPTION_WORD_RE.findall(cleaned)
+    if not words:
+        return True
+    if len(words) >= 2 and all(not w[0].isupper() for w in words[1:]):
+        return True
+    return all(
+        w.casefold() in _GENERIC_SINGLE_WORD_ROLES or not _card_forbidden_names((w,))
+        for w in words
+    )
+
+
+def _is_allowed_name_gap(gap: str, prev_word: str) -> bool:
+    if not gap or "\n" in gap or "\r" in gap:
+        return False
+    stripped = gap.strip(" \t")
+    if stripped in {"", "-", "'", "\u2019"}:
+        return True
+    return stripped == "." and (len(prev_word) == 1 or prev_word in _DOT_ABBREV_TITLES)
+
+
+def _contains_proper_name_case_sensitive(text: str, names: Sequence[str]) -> bool:
+    """Return True if any proper name in `names` appears in `text` respecting capitalization (incl. ALL CAPS)."""
+    if not text or not names:
+        return False
+    text_tokens = [
+        (m.group(0).casefold(), m.group(0)[0].isupper(), m.start(), m.end())
+        for m in _CASE_TOKEN_RE.finditer(text)
+    ]
+    if not text_tokens:
+        return False
+    text_len = len(text)
+    for raw_name in names:
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            continue
+        name_tokens = [
+            (tok.casefold(), tok[0].isupper())
+            for tok in _CASE_TOKEN_RE.findall(raw_name)
+        ]
+        n_len = len(name_tokens)
+        if n_len == 0 or n_len > len(text_tokens):
+            continue
+        for start_idx in range(len(text_tokens) - n_len + 1):
+            matched = True
+            for offset, (n_word, req_upper) in enumerate(name_tokens):
+                t_word, got_upper, t_start, _ = text_tokens[start_idx + offset]
+                if t_word != n_word or (req_upper and not got_upper):
+                    matched = False
+                    break
+                if offset > 0:
+                    prev_word, _, _, prev_end = text_tokens[start_idx + offset - 1]
+                    if not _is_allowed_name_gap(text[prev_end:t_start], prev_word):
+                        matched = False
+                        break
+            if not matched:
+                continue
+            first_start = text_tokens[start_idx][2]
+            last_end = text_tokens[start_idx + n_len - 1][3]
+            if first_start > 0 and (text[first_start - 1].isalnum() or text[first_start - 1] == "_"):
+                continue
+            if last_end < text_len and (text[last_end].isalnum() or text[last_end] == "_"):
+                continue
+            return True
+    return False
+
+
+def _dedupe_english_names(raw_names: Iterable[Any]) -> tuple[str, ...]:
+    """Return deduplicated non-empty, non-Cyrillic names preserving first-seen order."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in raw_names:
+        if not isinstance(raw, str):
+            continue
+        cleaned = " ".join(raw.split()).strip()
+        if not cleaned or has_cyrillic(cleaned):
+            continue
+        key = normalize_name_token(cleaned)
+        if key and key not in seen:
+            seen.add(key)
+            out.append(cleaned)
+    return tuple(out)
+
+
+def _entity_proper_names(entity: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return non-Cyrillic proper-name variants (canonical + aliases) excluding descriptive aliases."""
+    raw: list[Any] = [entity.get("canonical_name")]
+    aliases = entity.get("aliases", ())
+    if isinstance(aliases, Iterable) and not isinstance(aliases, (str, bytes)):
+        raw.extend(aliases)
+
+    lower_descriptor_norms: set[str] = set()
+    lower_descriptor_tokens: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or has_cyrillic(item):
+            continue
+        cleaned = " ".join(item.split()).strip()
+        if not cleaned or not _is_descriptive_caption_name(cleaned):
+            continue
+        if norm := normalize_name_token(cleaned):
+            lower_descriptor_norms.add(norm)
+        for tok in _CASE_TOKEN_RE.findall(cleaned):
+            if tok[0].islower():
+                lower_descriptor_tokens.add(tok.casefold())
+
+    canonical_clean = " ".join(str(entity.get("canonical_name") or "").split()).strip()
+    canonical_norm = normalize_name_token(canonical_clean) if canonical_clean else ""
+    canonical_proper_tokens = (
+        {
+            tok.casefold()
+            for tok in _CASE_TOKEN_RE.findall(canonical_clean)
+            if tok[0].isupper() and _card_forbidden_names((tok,))
+        }
+        if canonical_clean and not _is_descriptive_caption_name(canonical_clean)
+        else set()
+    )
+
+    out: list[str] = []
+    for name in _dedupe_english_names(raw):
+        if _is_descriptive_caption_name(name):
+            continue
+        norm = normalize_name_token(name)
+        if norm != canonical_norm:
+            if norm in lower_descriptor_norms:
+                continue
+            words = _CASE_TOKEN_RE.findall(name)
+            if (
+                len(words) == 1
+                and words[0].casefold() in lower_descriptor_tokens
+                and words[0].casefold() not in canonical_proper_tokens
+            ):
+                continue
+        out.append(name)
+    return tuple(out)
+
+
+def _expand_forbidden_caption_names(proper_names: Sequence[str]) -> tuple[str, ...]:
+    """Expand proper names into full names plus distinctive capitalized name parts (excluding titles)."""
+    candidates: list[str] = []
+    for name in proper_names:
+        candidates.append(name)
+        tokens = re.findall(r"[^\W\d_]+(?:['’-][^\W\d_]+)*", name)
+        non_title_tokens = [tok for tok in tokens if _card_forbidden_names((tok,))]
+        if len(non_title_tokens) == 1:
+            candidates.append(non_title_tokens[0])
+        candidates.extend(
+            tok for tok in non_title_tokens if len(tok) >= 3 and tok[0].isupper()
+        )
+    return tuple(
+        name for name in _dedupe_english_names(candidates) if _card_forbidden_names((name,))
+    )
+
+
+def _dedupe_forbidden_caption_names(
+    names: Sequence[str],
+    *,
+    allowed_caption_names: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """Deduplicate forbidden caption names and omit bare parts overlapping an allowed proper caption_name."""
+    allowed_proper = [
+        name
+        for name in _dedupe_english_names(allowed_caption_names)
+        if not _is_descriptive_caption_name(name)
+    ]
+    return tuple(
+        name
+        for name in _dedupe_english_names(names)
+        if not allowed_proper
+        or not any(_contains_entity_name(allowed, (name,)) for allowed in allowed_proper)
+    )
+
+
+def _chapter_text_before_position(
+    section_blocks: Sequence[Any],
+    block_order_by_id: Mapping[str, int],
+    event_position_key: str,
+) -> str:
+    """Return chapter source text strictly preceding `event_position_key` within the current section."""
+    parsed = _parse_position_key(event_position_key)
+    if parsed is None or not section_blocks:
+        return ""
+    _, event_block_idx, event_char_offset = parsed
+    chunks: list[str] = []
+    for blk in section_blocks:
+        blk_idx = block_order_by_id.get(blk.id)
+        if blk_idx is None or blk_idx > event_block_idx:
+            continue
+        if blk_idx < event_block_idx:
+            text = source_text_for_model(blk).strip()
+            if text:
+                chunks.append(text)
+        elif event_char_offset > 0:
+            visible, origins = _analysis_visible_origins(blk)
+            prefix = "".join(
+                ch
+                for ch, orig in zip(visible, origins, strict=True)
+                if orig < event_char_offset
+            ).strip()
+            if prefix:
+                chunks.append(prefix)
+    return "\n".join(chunks)
+
+
+def _caption_name_for_moment(
+    entity: Mapping[str, Any],
+    *,
+    participant_name: str,
+    event_position_key: str,
+    section_blocks: Sequence[Any],
+    block_order_by_id: Mapping[str, int],
+) -> tuple[str | None, tuple[str, ...]]:
+    """Select chapter-local anti-spoiler `(caption_name, forbidden_caption_names)` for a participant."""
+    participant_clean = " ".join(str(participant_name or "").split()).strip()
+    canonical = " ".join(str(entity.get("canonical_name") or "").split()).strip()
+    base_display = " ".join(_display_name_at_position(entity, event_position_key).split()).strip()
+    proper_names = _entity_proper_names(entity)
+
+    if not proper_names:
+        for candidate in (base_display, participant_clean):
+            if candidate and not has_cyrillic(candidate):
+                return candidate, ()
+        return None, ()
+
+    forbidden = _expand_forbidden_caption_names(proper_names)
+    base_display_is_descriptive = (
+        _is_descriptive_caption_name(base_display)
+        or not _contains_proper_name_case_sensitive(base_display, forbidden)
+    )
+
+    # Never bypass global anti-spoiler from _display_name_at_position when alias_first_positions is present.
+    raw_positions = entity.get("alias_first_positions")
+    if (
+        isinstance(raw_positions, Mapping)
+        and raw_positions
+        and event_position_key
+        and base_display_is_descriptive
+    ):
+        descriptive_base = (
+            base_display
+            if base_display and not has_cyrillic(base_display)
+            else (
+                participant_clean
+                if participant_clean and not has_cyrillic(participant_clean)
+                else None
+            )
+        )
+        return descriptive_base, forbidden
+
+    participant_has_proper = bool(
+        participant_clean
+        and not has_cyrillic(participant_clean)
+        and not _is_descriptive_caption_name(participant_clean)
+        and _contains_proper_name_case_sensitive(participant_clean, forbidden)
+    )
+    mentioned_in_chapter = False
+    if not participant_has_proper:
+        prior_text = _chapter_text_before_position(
+            section_blocks, block_order_by_id, event_position_key
+        )
+        mentioned_in_chapter = bool(
+            prior_text and _contains_proper_name_case_sensitive(prior_text, proper_names)
+        )
+
+    if participant_has_proper or mentioned_in_chapter:
+        for candidate in (base_display, canonical, participant_clean, proper_names[0]):
+            if (
+                candidate
+                and not has_cyrillic(candidate)
+                and not _is_descriptive_caption_name(candidate)
+                and _contains_proper_name_case_sensitive(candidate, forbidden)
+            ):
+                return candidate, ()
+        return (base_display if base_display and not has_cyrillic(base_display) else None), ()
+
+    descriptive_caption = (
+        participant_clean
+        if participant_clean and not has_cyrillic(participant_clean)
+        else (
+            base_display
+            if base_display and not has_cyrillic(base_display) and base_display_is_descriptive
+            else None
+        )
+    )
+    return descriptive_caption, forbidden
+
+
+def _find_forbidden_caption_name(
+    caption_en: str, forbidden_caption_names: Sequence[str]
+) -> str | None:
+    """Return the first forbidden name matched by word boundaries (case-insensitive) in `caption_en`."""
+    for fname in forbidden_caption_names:
+        if isinstance(fname, str) and (cleaned := fname.strip()) and _contains_entity_name(caption_en, (cleaned,)):
+            return cleaned
+    return None
+
+
+def _find_bare_state_adj_proper_name(
+    caption_en: str, participant_proper_names: Sequence[str]
+) -> str | None:
+    """Detect Russian calque `<state_adj/participle> <ProperName>` without a preceding determiner."""
+    proper_tokens: set[str] = set()
+    canonical_pairs: set[tuple[str, str]] = set()
+    for raw_name in participant_proper_names:
+        cleaned_name = " ".join(str(raw_name).split()).strip()
+        if not cleaned_name or has_cyrillic(cleaned_name) or _is_descriptive_caption_name(cleaned_name):
+            continue
+        name_words = _CAPTION_ALPHA_TOKEN_RE.findall(cleaned_name)
+        for idx, tok in enumerate(name_words):
+            base = _CAPTION_POSSESSIVE_SUFFIX_RE.sub("", tok)
+            if base and base[0].isupper() and _card_forbidden_names((base,)):
+                proper_tokens.add(base.casefold())
+            if idx + 1 < len(name_words):
+                nxt_base = _CAPTION_POSSESSIVE_SUFFIX_RE.sub("", name_words[idx + 1])
+                if base and nxt_base:
+                    canonical_pairs.add((base.casefold(), nxt_base.casefold()))
+    if not proper_tokens:
+        return None
+
+    for clause in _CAPTION_CLAUSE_SPLIT_RE.split(caption_en):
+        tokens = _CAPTION_ALPHA_TOKEN_RE.findall(clause)
+        for idx in range(len(tokens) - 1):
+            cur = tokens[idx]
+            cur_lower = cur.casefold()
+            if cur_lower not in _CAPTION_BARE_STATE_ADJECTIVES:
+                continue
+            nxt = tokens[idx + 1]
+            nxt_base = _CAPTION_POSSESSIVE_SUFFIX_RE.sub("", nxt)
+            if not nxt_base or not nxt_base[0].isupper():
+                continue
+            nxt_lower = nxt_base.casefold()
+            if nxt_lower not in proper_tokens or (cur_lower, nxt_lower) in canonical_pairs:
+                continue
+            prev_lower = tokens[idx - 1].casefold() if idx > 0 else None
+            if prev_lower not in _CAPTION_DETERMINERS:
+                return f"{cur} {nxt}"
+    return None
+
+
+def _validate_caption_en(
+    caption_en: str,
+    *,
+    forbidden_caption_names: Sequence[str] = (),
+    participant_proper_names: Sequence[str] = (),
+) -> str | None:
+    """Validate `caption_en` (empty/Cyrillic/len<=90/no-dot/anti-spoiler/no-calque/4..12 words)."""
+    cleaned = " ".join(caption_en.split()).strip()
+    if not cleaned:
+        return (
+            "поле caption_en не должно быть пустым "
+            "(нужна короткая подпись из 5–8 простых английских слов без точки в конце)"
+        )
+    if has_cyrillic(cleaned):
+        return "в поле caption_en обнаружена кириллица; пиши подпись строго на английском языке"
+    if len(cleaned) > 90:
+        return (
+            f"поле caption_en превышает 90 символов ({len(cleaned)}); "
+            "сократи до 5–8 простых слов"
+        )
+    if cleaned.endswith("."):
+        return "поле caption_en не должно заканчиваться точкой"
+    matched_forbidden = _find_forbidden_caption_name(cleaned, forbidden_caption_names)
+    if matched_forbidden is not None:
+        return (
+            f"в поле caption_en нельзя раскрывать имя «{matched_forbidden}» до его упоминания в главе; "
+            "используй переданный caption_name"
+        )
+    matched_calque = _find_bare_state_adj_proper_name(cleaned, participant_proper_names)
+    if matched_calque is not None:
+        return (
+            f"в поле caption_en избегай кальки «{matched_calque}» без артикля; "
+            "используй артикль или перестрой фразу через действие"
+        )
+    word_count = len(_CAPTION_WORD_RE.findall(cleaned))
+    if word_count < _CAPTION_MIN_WORDS or word_count > _CAPTION_MAX_WORDS:
+        return (
+            f"поле caption_en должно содержать от {_CAPTION_MIN_WORDS} до {_CAPTION_MAX_WORDS} слов "
+            f"(сейчас {word_count}); напиши короткую естественную подпись"
+        )
+    return None
+
+
+def _summary_forbidden_caption_names(summary: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """Extract deduplicated `forbidden_caption_names` from a PROMPT scope summary or its `request_input`."""
+    if not isinstance(summary, Mapping):
+        return ()
+    req_in = summary.get("request_input")
+    raw_items: list[Any] = []
+    for src in (summary.get("forbidden_caption_names"), req_in.get("forbidden_caption_names") if isinstance(req_in, Mapping) else None):
+        if isinstance(src, Sequence) and not isinstance(src, (str, bytes)):
+            raw_items.extend(src)
+    return _dedupe_english_names(raw_items)
+
+
+def _summary_caption_participant_names(summary: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """Extract non-Cyrillic participant / `caption_name` strings from a PROMPT scope summary."""
+    if not isinstance(summary, Mapping):
+        return ()
+    raw_names: list[Any] = []
+    raw_cap_names = summary.get("caption_names")
+    if isinstance(raw_cap_names, Mapping):
+        raw_names.extend(raw_cap_names.values())
+    elif isinstance(raw_cap_names, Sequence) and not isinstance(raw_cap_names, (str, bytes)):
+        raw_names.extend(raw_cap_names)
+    req_in = summary.get("request_input")
+    for container, keys in (
+        (req_in.get("characters") if isinstance(req_in, Mapping) else None, ("caption_name", "name_en")),
+        (summary.get("characters"), ("caption_name", "name_en", "name_ru")),
+    ):
+        if isinstance(container, Sequence) and not isinstance(container, (str, bytes)):
+            for ch in container:
+                if isinstance(ch, Mapping):
+                    raw_names.extend(ch.get(k) for k in keys)
+    raw_ent_names = summary.get("entity_names")
+    if isinstance(raw_ent_names, Sequence) and not isinstance(raw_ent_names, (str, bytes)):
+        raw_names.extend(raw_ent_names)
+    return _dedupe_english_names(raw_names)
 
 
 def _default_id() -> str:
@@ -1050,6 +1532,8 @@ def _can_reuse_render_scope_payload(
     stage: IllustrationScopeStage,
     policy: IllustrationPolicy,
     reusable: IllustrationScope,
+    *,
+    target_summary: Mapping[str, Any] | None = None,
 ) -> bool:
     if reusable.payload is None or reusable.output_sha256 is None:
         return False
@@ -1061,6 +1545,21 @@ def _can_reuse_render_scope_payload(
         if not isinstance(comp, str) or not comp.strip():
             return False
         if find_disallowed_appearance_in_composition(comp) is not None:
+            return False
+        if "caption_en" not in reusable.payload:
+            return target_summary is None
+        raw_caption = reusable.payload.get("caption_en")
+        if not isinstance(raw_caption, str):
+            return False
+        summary_for_check = target_summary if target_summary is not None else reusable.summary
+        if (
+            _validate_caption_en(
+                raw_caption,
+                forbidden_caption_names=_summary_forbidden_caption_names(summary_for_check),
+                participant_proper_names=_summary_caption_participant_names(summary_for_check),
+            )
+            is not None
+        ):
             return False
     return True
 
@@ -1539,6 +2038,7 @@ def _build_prompt_scope_spec(
     local_context_blocks: Sequence[str] | None = None,
     glossary_terms_ru: Mapping[str, str] | None = None,
     caption_names: Mapping[str, str] | None = None,
+    forbidden_caption_names: Sequence[str] = (),
     source_variant: str | None = None,
     revision: IllustrationSettingsRevision,
     route_id: str,
@@ -1547,6 +2047,12 @@ def _build_prompt_scope_spec(
     policy = revision.settings.policy
     anchored = policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
     thawed_design_traits = [thaw(t) for t in available_design_traits]
+    cleaned_forbidden_captions = list(
+        _dedupe_forbidden_caption_names(
+            forbidden_caption_names,
+            allowed_caption_names=tuple(caption_names.values()) if caption_names else (),
+        )
+    )
     request_characters = (
         [
             {
@@ -1583,14 +2089,17 @@ def _build_prompt_scope_spec(
         request_input["source_variant"] = cleaned_variant
     if not locations and scene_location_ru and scene_location_ru.strip():
         request_input["scene_location_ru"] = scene_location_ru.strip()[:240]
-    if scene_summary and scene_summary.strip():
-        request_input["scene_summary"] = scene_summary.strip()[:400]
-    if prior_environment_context and prior_environment_context.strip():
-        bounded_prior_env = _truncate_utf8_bytes(
-            prior_environment_context, _MAX_PRIOR_ENVIRONMENT_CONTEXT_BYTES
-        )
-        if bounded_prior_env:
-            request_input["prior_environment_context"] = bounded_prior_env
+    if cleaned_forbidden_captions:
+        request_input["forbidden_caption_names"] = cleaned_forbidden_captions
+    else:
+        if scene_summary and scene_summary.strip():
+            request_input["scene_summary"] = scene_summary.strip()[:400]
+        if prior_environment_context and prior_environment_context.strip():
+            bounded_prior_env = _truncate_utf8_bytes(
+                prior_environment_context, _MAX_PRIOR_ENVIRONMENT_CONTEXT_BYTES
+            )
+            if bounded_prior_env:
+                request_input["prior_environment_context"] = bounded_prior_env
     raw_quotes = (
         [a.quote for a in moment_card.anchors if a.quote and a.quote.strip()]
         if anchor_quotes is None
@@ -1648,6 +2157,16 @@ def _build_prompt_scope_spec(
         "entity_names": list(
             dict.fromkeys(str(n).strip() for n in entity_names if n is not None and str(n).strip())
         ),
+        **(
+            {"caption_names": dict(caption_names)}
+            if caption_names
+            else {}
+        ),
+        **(
+            {"forbidden_caption_names": cleaned_forbidden_captions}
+            if cleaned_forbidden_captions
+            else {}
+        ),
         "ordered_block_ids": [a.block_id for a in moment_card.anchors],
         "request_input": request_input,
     }
@@ -1683,8 +2202,15 @@ def _build_prompt_scope_spec(
     )
 
 
-def _chapter_payload_has_anchored_parts(payload: Mapping[str, Any]) -> bool:
-    """Return True if every depicted character in cached anchored moments carries `parts`."""
+def _chapter_payload_has_anchored_parts(
+    payload: Mapping[str, Any],
+    *,
+    entities_by_id: Mapping[str, Mapping[str, Any]] | None = None,
+    section_blocks: Sequence[Any] = (),
+    block_order_by_id: Mapping[str, int] | None = None,
+    section_order: int | None = None,
+) -> bool:
+    """Return True if cached anchored moments carry valid `parts` and valid `caption_en`."""
     raw_moments = payload.get("moments")
     if not isinstance(raw_moments, (list, tuple)):
         return True
@@ -1692,25 +2218,85 @@ def _chapter_payload_has_anchored_parts(payload: Mapping[str, Any]) -> bool:
         if not isinstance(moment, Mapping):
             continue
         raw_chars = moment.get("character_descriptions")
-        if not isinstance(raw_chars, (list, tuple)):
-            continue
-        for char in raw_chars:
-            if isinstance(char, Mapping):
-                parts = char.get("parts")
-                if not isinstance(parts, (list, tuple)) or not parts:
-                    return False
-                if any(
-                    isinstance(part, Mapping)
-                    and (
-                        not str(part.get("description_en") or "").strip()
-                        or (
-                            part.get("origin") == "design_assumption"
-                            and BASIC_CLOTHING_SLOTS.intersection(part.get("slots") or ())
+        if isinstance(raw_chars, (list, tuple)):
+            for char in raw_chars:
+                if isinstance(char, Mapping):
+                    parts = char.get("parts")
+                    if not isinstance(parts, (list, tuple)) or not parts:
+                        return False
+                    if any(
+                        isinstance(part, Mapping)
+                        and (
+                            not str(part.get("description_en") or "").strip()
+                            or (
+                                part.get("origin") == "design_assumption"
+                                and BASIC_CLOTHING_SLOTS.intersection(part.get("slots") or ())
+                            )
                         )
-                    )
-                    for part in parts
-                ):
-                    return False
+                        for part in parts
+                    ):
+                        return False
+        raw_caption = moment.get("caption_en")
+        if not isinstance(raw_caption, str):
+            return False
+        participant_names: list[str] = []
+        raw_forbidden: list[str] = []
+        allowed_captions: list[str] = []
+        event_pos: str | None = None
+        if (
+            entities_by_id
+            and section_blocks
+            and block_order_by_id is not None
+            and section_order is not None
+        ):
+            raw_anchors = moment.get("anchors")
+            if isinstance(raw_anchors, (list, tuple)):
+                anchor_positions = [
+                    format_position_key(section_order, block_order_by_id[bid], int(a["end"]))
+                    for a in raw_anchors
+                    if isinstance(a, Mapping)
+                    and isinstance(bid := a.get("block_id"), str)
+                    and bid in block_order_by_id
+                    and isinstance(a.get("end"), int)
+                ]
+                if anchor_positions:
+                    event_pos = max(anchor_positions)
+        if isinstance(raw_chars, (list, tuple)):
+            for char in raw_chars:
+                if not isinstance(char, Mapping):
+                    continue
+                for key in ("caption_name", "name_en", "name_ru"):
+                    if isinstance(val := char.get(key), str) and val.strip() and not has_cyrillic(val):
+                        participant_names.append(val.strip())
+                eid = str(char.get("entity_id") or "")
+                ent = entities_by_id.get(eid) if entities_by_id else None
+                if ent is not None:
+                    participant_names.extend(_entity_proper_names(ent))
+                    if event_pos is not None and block_order_by_id is not None:
+                        cap_name, ent_forbidden = _caption_name_for_moment(
+                            ent,
+                            participant_name=str(char.get("name_en") or ""),
+                            event_position_key=event_pos,
+                            section_blocks=section_blocks,
+                            block_order_by_id=block_order_by_id,
+                        )
+                        if cap_name:
+                            allowed_captions.append(cap_name)
+                            participant_names.append(cap_name)
+                        raw_forbidden.extend(ent_forbidden)
+        forbidden = _dedupe_forbidden_caption_names(
+            raw_forbidden,
+            allowed_caption_names=tuple(allowed_captions),
+        )
+        if (
+            _validate_caption_en(
+                raw_caption,
+                forbidden_caption_names=forbidden,
+                participant_proper_names=participant_names,
+            )
+            is not None
+        ):
+            return False
     return True
 
 
@@ -1793,6 +2379,8 @@ class IllustrationChapter:
         chapter_specs: list[IllustrationScopeSpec] = []
         reused_mirrors: list[tuple[str, str, Mapping[str, Any], str]] = []
         to_plan_sections: list[str] = []
+        entities_by_id: dict[str, Mapping[str, Any]] | None = None
+        sections_by_id: dict[str, Any] | None = None
 
         for entry in snapshot.entries:
             if entry.section_id in existing_chapters:
@@ -1874,12 +2462,43 @@ class IllustrationChapter:
                 stage=IllustrationScopeStage.CHAPTER,
                 input_sha256=chapter_fp,
             )
-            if (
+            reusable_valid = (
                 reusable is not None
                 and reusable.payload is not None
                 and reusable.output_sha256 is not None
-                and (not anchored or _chapter_payload_has_anchored_parts(reusable.payload))
-            ):
+            )
+            if reusable_valid and anchored:
+                assert reusable is not None and reusable.payload is not None
+                if entities_by_id is None:
+                    entities_by_id = {
+                        str(item.raw_payload().get("entity_id") or item.item_key): item.raw_payload()
+                        for item in _load_all_registry_items(
+                            tx, generation.id, kind=IllustrationRegistryKind.ENTITY
+                        )
+                    }
+                if sections_by_id is None:
+                    doc = tx.documents.get(generation.book_id)
+                    sections_by_id = (
+                        {sec.id: sec for sec in doc.ordered_sections}
+                        if doc is not None
+                        else {}
+                    )
+                sec_obj = sections_by_id.get(entry.section_id)
+                sec_blocks = textual_blocks(sec_obj) if sec_obj is not None else ()
+                blk_order = {b.id: idx for idx, b in enumerate(sec_blocks)}
+                reusable_valid = _chapter_payload_has_anchored_parts(
+                    reusable.payload,
+                    entities_by_id=entities_by_id,
+                    section_blocks=sec_blocks,
+                    block_order_by_id=blk_order,
+                    section_order=entry.order,
+                )
+            if reusable_valid:
+                assert (
+                    reusable is not None
+                    and reusable.payload is not None
+                    and reusable.output_sha256 is not None
+                )
                 chapter_specs.append(
                     IllustrationScopeSpec(
                         stage=IllustrationScopeStage.CHAPTER,
@@ -3119,12 +3738,25 @@ class IllustrationChapter:
 
                 scene_loc_ru, scene_summary = _resolve_scene_context(entry, section_id, card.scene_id)
                 anchor_quotes = [a.quote for a in card.anchors if a.quote and a.quote.strip()][:3]
-                caption_names = {
-                    str(ent["entity_id"]): cap_name
-                    for ent in participants.values()
-                    if (cap_name := _display_name_at_position(ent, card.event_position_key).strip())
-                    and not has_cyrillic(cap_name)
-                }
+                caption_names: dict[str, str] = {}
+                raw_forbidden_captions: list[str] = []
+                for ent in participants.values():
+                    cap_name, ent_forbidden = _caption_name_for_moment(
+                        ent,
+                        participant_name=str(ent.get("participant_name") or ""),
+                        event_position_key=card.event_position_key,
+                        section_blocks=section_blocks,
+                        block_order_by_id=block_order_by_id,
+                    )
+                    if cap_name:
+                        caption_names[str(ent["entity_id"])] = cap_name
+                    raw_forbidden_captions.extend(ent_forbidden)
+                forbidden_caption_names = _dedupe_forbidden_caption_names(
+                    raw_forbidden_captions,
+                    allowed_caption_names=tuple(caption_names.values()),
+                )
+                if forbidden_caption_names:
+                    scene_summary = None
 
                 def _build_and_measure(
                     ctx_blocks: Sequence[str],
@@ -3141,6 +3773,7 @@ class IllustrationChapter:
                         anchor_quotes=anchor_quotes,
                         local_context_blocks=ctx_blocks,
                         caption_names=caption_names,
+                        forbidden_caption_names=forbidden_caption_names,
                         source_variant=source_variant,
                         revision=revision, route_id=route_id,
                     )
@@ -3170,15 +3803,19 @@ class IllustrationChapter:
                     if a.block_id in block_order_by_id
                 ]
                 action_block_idx = max(indexed_action_blocks) if indexed_action_blocks else None
-                prior_env_ctx = _resolve_prior_environment_context(
-                    snapshot,
-                    entry,
-                    section_id,
-                    card.scene_id,
-                    local_context_blocks=ctx_candidates[0],
-                    section_blocks=section_blocks,
-                    block_order_by_id=block_order_by_id,
-                    action_block_idx=action_block_idx,
+                prior_env_ctx = (
+                    None
+                    if forbidden_caption_names
+                    else _resolve_prior_environment_context(
+                        snapshot,
+                        entry,
+                        section_id,
+                        card.scene_id,
+                        local_context_blocks=ctx_candidates[0],
+                        section_blocks=section_blocks,
+                        block_order_by_id=block_order_by_id,
+                        action_block_idx=action_block_idx,
+                    )
                 )
                 budget_candidates: list[tuple[tuple[str, ...], str | None]] = []
                 if prior_env_ctx is not None:
@@ -3201,7 +3838,10 @@ class IllustrationChapter:
                     generation.book_id, stage=IllustrationScopeStage.PROMPT, input_sha256=draft.input_sha256
                 )
                 if reusable is not None and not _can_reuse_render_scope_payload(
-                    IllustrationScopeStage.PROMPT, policy, reusable
+                    IllustrationScopeStage.PROMPT,
+                    policy,
+                    reusable,
+                    target_summary=draft.summary,
                 ):
                     reusable = None
                 if reusable is None and not allow_new_dispatch:
@@ -3567,7 +4207,10 @@ class IllustrationChapter:
                     if (
                         reusable is not None
                         and _can_reuse_render_scope_payload(
-                            scope.stage, revision.settings.policy, reusable
+                            scope.stage,
+                            revision.settings.policy,
+                            reusable,
+                            target_summary=scope.summary,
                         )
                     ):
                         assert reusable.payload is not None and reusable.output_sha256 is not None
@@ -4107,32 +4750,13 @@ class IllustrationChapter:
                             ),
                         )
                 caption_en = " ".join(payload.caption_en.split()).strip()
-                if not caption_en:
-                    return _ValidationOutcome(
-                        ok=False,
-                        repair_reason=(
-                            "поле caption_en не должно быть пустым "
-                            "(нужна короткая подпись из 5–8 простых английских слов без точки в конце)"
-                        ),
-                    )
-                if has_cyrillic(caption_en):
-                    return _ValidationOutcome(
-                        ok=False,
-                        repair_reason="в поле caption_en обнаружена кириллица; пиши подпись строго на английском языке",
-                    )
-                if len(caption_en) > 90:
-                    return _ValidationOutcome(
-                        ok=False,
-                        repair_reason=(
-                            f"поле caption_en превышает 90 символов ({len(caption_en)}); "
-                            "сократи до 5–8 простых слов"
-                        ),
-                    )
-                if caption_en.endswith("."):
-                    return _ValidationOutcome(
-                        ok=False,
-                        repair_reason="поле caption_en не должно заканчиваться точкой",
-                    )
+                caption_err = _validate_caption_en(
+                    caption_en,
+                    forbidden_caption_names=_summary_forbidden_caption_names(scope.summary),
+                    participant_proper_names=_summary_caption_participant_names(scope.summary),
+                )
+                if caption_err is not None:
+                    return _ValidationOutcome(ok=False, repair_reason=caption_err)
                 return _ValidationOutcome(ok=True, payload={
                     "schema_version": 2,
                     "moment_id": scope.summary["moment_id"],
