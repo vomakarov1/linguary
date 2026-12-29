@@ -77,6 +77,7 @@ from linguary.domain import (
 )
 from linguary.domain.book_conditions import thaw
 from linguary.domain.content_plan import canonical_sha
+from linguary.domain.illustration_appearance import BASIC_CLOTHING_SLOTS
 from linguary.domain.illustrations import (
     ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
     ILLUSTRATION_POLICY_VERSION,
@@ -211,7 +212,8 @@ _BLOCKING_STOPWORDS = frozenset(
 _VISUAL_SLOT_ORDER: tuple[VisualSlot, ...] = (
     "silhouette", "hair", "face", "upper", "lower", "footwear", "headwear", "accessory", "mark", "surface",
 )
-_DESIGN_CARD_RULES_VERSION = 2
+_EXTRACT_RULES_VERSION = 2
+_DESIGN_CARD_RULES_VERSION = 3
 _VALID_VISUAL_SLOTS: Mapping[str, VisualSlot] = {slot: slot for slot in _VISUAL_SLOT_ORDER}
 _CARD_NEUTRAL_COLOR_TOKENS = frozenset({"black", "white", "grey", "gray", "silver"})
 _CARD_EXTRA_GENERIC_TOKENS = frozenset(
@@ -1178,11 +1180,12 @@ def _build_extract_scope_spec(
     request_input = {
         "units": [thaw(u) for u in units],
     }
+    anchored = revision.settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
     input_sha256 = canonical_sha(
         {
             "stage": IllustrationScopeStage.EXTRACT.value,
-            **({"contract_version": 2}
-               if revision.settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY else {}),
+            **({"contract_version": 2, "extract_rules_version": _EXTRACT_RULES_VERSION}
+               if anchored else {}),
             "request_input": request_input,
             "model_reference": revision.settings.model_for_stage(IllustrationScopeStage.EXTRACT),
             "route_id": route_id,
@@ -1200,6 +1203,7 @@ def _build_extract_scope_spec(
         "request_input": request_input,
         "book_id": book_id,
         "conditions_id": conditions_id,
+        **({"extract_rules_version": _EXTRACT_RULES_VERSION} if anchored else {}),
     }
     if reusable is not None and reusable.payload is not None and reusable.output_sha256 is not None:
         return IllustrationScopeSpec(
@@ -1798,7 +1802,9 @@ class IllustrationReference:
                 stage=IllustrationScopeStage.EXTRACT,
                 input_sha256=draft.input_sha256,
             )
-            if reusable is not None:
+            if reusable is not None and self._can_reuse_scope_payload(
+                IllustrationScopeStage.EXTRACT, draft.summary, reusable
+            ):
                 draft = _build_extract_scope_spec(
                     scope_key=f"extract:p{page_idx:04d}",
                     units=page_units,
@@ -2635,6 +2641,7 @@ class IllustrationReference:
                 resolved_facts[-1].update(
                     slots=list(f.slots), operation=f.operation, known_at_position_key=res.known_at_position_key,
                     form_key=forms_by_mention_id.get(f.subject_mention_id, {}).get("form_key"),
+                    extract_rules_version=_EXTRACT_RULES_VERSION,
                 )
 
         return _ValidationResult(
@@ -2692,6 +2699,12 @@ class IllustrationReference:
         )
 
     def _can_reuse_scope_payload(self, stage: IllustrationScopeStage, target: Mapping[str, Any], reusable: IllustrationScope) -> bool:
+        if stage is IllustrationScopeStage.EXTRACT and target.get("extract_rules_version") is not None:
+            return (
+                reusable.payload is not None
+                and target.get("extract_rules_version") == _EXTRACT_RULES_VERSION
+                and reusable.summary.get("extract_rules_version") == _EXTRACT_RULES_VERSION
+            )
         req = target.get("request_input")
         if stage is not IllustrationScopeStage.DESIGN or not (isinstance(req, Mapping) and req.get("form_key")):
             return True
@@ -2781,6 +2794,11 @@ class IllustrationReference:
             if part.origin == "design_assumption":
                 if part.fact_ids or not isinstance(part.assumption_ru, str) or not part.assumption_ru.strip() or len(part.assumption_ru) > 600:
                     return _ValidationResult(ok=False, repair_reason="для допущения требуется пояснение без ссылок на факты")
+                if BASIC_CLOTHING_SLOTS.intersection(part.slots):
+                    return _ValidationResult(
+                        ok=False,
+                        repair_reason="допущение запрещено в слотах одежды upper, lower, footwear; используй только подтверждённый source_fact или оставь слот пустым",
+                    )
                 if reserved_slots.intersection(part.slots):
                     return _ValidationResult(ok=False, repair_reason="допущение занимает слот подтверждённого факта")
             elif part.origin == "source_fact":
@@ -3665,6 +3683,8 @@ class IllustrationReference:
                     schema_version=2, slots=f["slots"], operation=f["operation"], form_key=f["form_key"],
                     known_at_position_key=f["known_at_position_key"],
                 )
+                if type(f.get("extract_rules_version")) is int:
+                    fact_payload["extract_rules_version"] = f["extract_rules_version"]
             facts_by_entity[eid].append(fact_payload)
             fact_items.append(
                 RegistryItem(

@@ -816,11 +816,11 @@ def test_v2_character_anchors_end_to_end_forms_override_unresolved_participant_b
                 else:
                     parts.append(
                         IllustrationVisualPartDTO(
-                            ("upper", "lower"),
-                            "plain dark wool robe",
+                            ("silhouette",),
+                            "tall upright posture",
                             "design_assumption",
                             (),
-                            "Выбрана строгая тёмная мантия по умолчанию",
+                            "Выбрана строгая осанка по умолчанию",
                         )
                     )
                 return LLMResponse(
@@ -1077,22 +1077,22 @@ def test_v2_character_anchors_end_to_end_forms_override_unresolved_participant_b
         cat_moment = ch1.moments[0]
         hum_before = ch2.moments[0]
         hum_after = ch3.moments[0]
-        # AC-007: cat prompt has cat traits only, never human bun/robe.
+        # AC-007: cat prompt has cat traits only, never human bun/posture.
         assert "square markings around eyes" in cat_moment.prompt_en
         assert "striped tabby coat" in cat_moment.prompt_en
         assert "tight dark bun" not in cat_moment.prompt_en
-        assert "plain dark wool robe" not in cat_moment.prompt_en
+        assert "tall upright posture" not in cat_moment.prompt_en
         cat_char = cat_moment.character_descriptions[0]
         assert cat_char.form_key == cat_card.form_key
         assert cat_char.form_label == "nonhuman: tabby cat"
 
-        # AC-003 & AC-005: human prompt 1 includes verbatim fact + assumption; prompt 2 repeats unchanged
-        # fact verbatim while applicable cloak fact overrides the incompatible robe assumption (AC-004)!
+        # AC-003 & AC-005: human prompt 1 includes verbatim fact + non-clothing assumption (empty clothing slot);
+        # prompt 2 repeats unchanged traits verbatim while confirmed cloak fact adds clothing from source_fact!
         assert "hair drawn into a tight dark bun" in hum_before.prompt_en
-        assert "plain dark wool robe" in hum_before.prompt_en
+        assert "tall upright posture" in hum_before.prompt_en
         assert "hair drawn into a tight dark bun" in hum_after.prompt_en
+        assert "tall upright posture" in hum_after.prompt_en
         assert "heavy tartan travelling cloak" in hum_after.prompt_en
-        assert "plain dark wool robe" not in hum_after.prompt_en
         hum_before_char = hum_before.character_descriptions[0]
         assert hum_before_char.form_label == human_card.form_label
         assert any(
@@ -1107,8 +1107,12 @@ def test_v2_character_anchors_end_to_end_forms_override_unresolved_participant_b
         assert hum_after_char.form_key == human_card.form_key
         assert hum_after_char.form_label == human_card.form_label
         assert hum_after_char.visual_anchor_en == hum_after_char.description_en
-        assert all(p.origin == "source_fact" and p.sources for p in hum_after_char.parts)
-        assert all(p.origin != "design_assumption" for p in hum_after_char.parts)
+        cloak_parts = [p for p in hum_after_char.parts if set(p.slots) == {"upper", "lower"}]
+        assert len(cloak_parts) == 1 and cloak_parts[0].origin == "source_fact" and cloak_parts[0].sources
+        assert all(
+            p.origin != "design_assumption" or not ({"upper", "lower", "footwear"} & set(p.slots))
+            for p in hum_after_char.parts
+        )
         assert any(
             src.source_block_id == f"{book_id}:b2"
             and src.quote is not None

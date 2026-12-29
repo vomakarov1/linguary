@@ -5070,3 +5070,276 @@ def test_mr2_before_after_measurement_on_fixed_multi_chapter_fixture_with_real_s
         assert sum(1 for c in clusters if main_gt in {truth[k] for k in c}) == 1
 
 
+def test_mr3_validate_card_forbids_design_assumption_basic_clothing_and_allows_source_fact(
+    tmp_path: Path,
+) -> None:
+    """MR 3: new cards reject design_assumption in upper/lower/footwear while allowing confirmed source_fact clothing."""
+    from dataclasses import replace
+    from datetime import UTC, datetime
+
+    from linguary.domain.illustrations import IllustrationScope
+
+    harness = _seed_book_with_narrative(
+        tmp_path,
+        sections_blocks=[("sec-0", "Chapter 1", [("b0", "A quiet hall.")])],
+        handler=lambda _req: None,
+        policy=IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY),
+    )
+    ref = IllustrationReference(harness.uow, source=harness.source, runtime=harness.runtime)
+    now = datetime.now(UTC)
+    scope = IllustrationScope(
+        id="scope-mr3-card", generation_id="gen-1", parent_scope_id=None,
+        stage=IllustrationScopeStage.DESIGN, scope_key="card:ent-1:fk-child",
+        section_id=None, section_order=None, section_title=None, task_id=None,
+        input_sha256="sha-in", state=IllustrationScopeState.RUNNING, reason_code=None,
+        attempt_id=None, output_sha256=None, payload=None, created_at=now, updated_at=now,
+        summary={
+            "entity_id": "ent-1",
+            "entity_names": ["Leo"],
+            "style": "ink_watercolor",
+            "card_rules_version": 3,
+            "design_cutoff_position_key": "000001:000010:00000050",
+            "fact_aliases": {"f1": "extract:p0000::f-uniform", "f2": "extract:p0000::f-boots"},
+            "request_input": {
+                "form_key": "fk-child", "family": "human", "form_class_en": "boy",
+                "age_band": "child", "style": "ink_watercolor",
+                "facts": [
+                    {"fact_id": "f1", "slots": ["upper", "lower"], "operation": "set", "description_en": "Dark green uniform cloak"},
+                    {"fact_id": "f2", "slots": ["footwear"], "operation": "set", "description_en": "Sturdy brown leather boots"},
+                ],
+            },
+        },
+    )
+    # 1. Confirmed source_fact clothing on upper+lower and footwear is accepted alongside non-clothing assumption.
+    ok_confirmed = ref._validate_card(
+        scope,
+        IllustrationDesignV2Response(
+            "fk-child",
+            (
+                IllustrationVisualPartDTO(("silhouette",), "Slender boy frame", "design_assumption", (), "Силуэт мальчика"),
+                IllustrationVisualPartDTO(("upper", "lower"), "Dark green uniform cloak", "source_fact", ("f1",), None),
+                IllustrationVisualPartDTO(("footwear",), "Sturdy brown leather boots", "source_fact", ("f2",), None),
+            ),
+        ),
+    )
+    assert ok_confirmed.ok and ok_confirmed.payload is not None
+
+    # 2. Without clothing facts, empty clothing slots are valid, while design_assumption in upper/lower/footwear is rejected.
+    no_cloth_scope = replace(
+        scope,
+        summary={
+            **scope.summary,
+            "fact_aliases": {},
+            "request_input": {**scope.summary["request_input"], "facts": []},
+        },
+    )
+    ok_empty_clothing = ref._validate_card(
+        no_cloth_scope,
+        IllustrationDesignV2Response(
+            "fk-child",
+            (
+                IllustrationVisualPartDTO(("silhouette",), "Slender boy frame", "design_assumption", (), "Силуэт мальчика"),
+                IllustrationVisualPartDTO(("headwear",), "Simple wool cap", "design_assumption", (), "Шапка"),
+            ),
+        ),
+    )
+    assert ok_empty_clothing.ok
+
+    for bad_slots, bad_desc in (
+        (("upper",), "Plain dark shirt"),
+        (("lower",), "Plain grey trousers"),
+        (("upper", "lower"), "Plain dark wool robe"),
+        (("footwear",), "Worn leather boots"),
+    ):
+        res = ref._validate_card(
+            no_cloth_scope,
+            IllustrationDesignV2Response(
+                "fk-child",
+                (
+                    IllustrationVisualPartDTO(("silhouette",), "Slender boy frame", "design_assumption", (), "Силуэт"),
+                    IllustrationVisualPartDTO(bad_slots, bad_desc, "design_assumption", (), "Одежда по умолчанию"),
+                ),
+            ),
+        )
+        assert not res.ok
+        assert "upper, lower, footwear" in res.repair_reason
+
+    # 3. Persisted legacy card dict containing design_assumption in upper/lower is also rejected by _validate_card.
+    legacy_card_dict = {
+        "schema_version": 2,
+        "entity_id": "ent-1",
+        "form_key": "fk-child",
+        "family": "human",
+        "age_band": "child",
+        "form_class_en": "boy",
+        "design_cutoff_position_key": "000001:000010:00000050",
+        "parts": [
+            {"slots": ["silhouette"], "description_en": "Slender boy frame", "origin": "design_assumption", "fact_ids": [], "assumption_ru": "Силуэт"},
+            {"slots": ["upper", "lower"], "description_en": "Plain dark wool robe", "origin": "design_assumption", "fact_ids": [], "assumption_ru": "Мантия"},
+        ],
+        "visual_anchor_en": "Slender boy frame, Plain dark wool robe.",
+    }
+    assert not ref._validate_card(no_cloth_scope, legacy_card_dict).ok
+
+
+async def test_mr3_extract_and_design_rules_version_fingerprints_and_reuse(tmp_path: Path) -> None:
+    """MR 3: v2 EXTRACT stamps extract_rules_version=2, DESIGN stamps card_rules_version=3, warm reuses both, stale pre-MR3 cache is skipped."""
+    from collections import defaultdict
+    from uuid import uuid4
+
+    from linguary.application.illustration_reference import (
+        _DESIGN_CARD_RULES_VERSION,
+        _EXTRACT_RULES_VERSION,
+    )
+    from linguary.application.illustrations import revoke_active_in_transaction
+    from linguary.domain.book_conditions import thaw
+    from linguary.domain.illustrations import IllustrationScopeSpec
+
+    text = "Leo pulled on a black school robe. Leo stepped into the corridor."
+    calls: dict[LLMResponseKind, int] = defaultdict(int)
+
+    def _ev(excerpt: str, occ: int = 1) -> TextEvidenceDTO:
+        return TextEvidenceDTO("b-0", text, excerpt, occ)
+
+    def _handler(req: LLMRequest[Any], _attempt: int) -> Any:
+        calls[req.kind] += 1
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            return IllustrationExtractV2Response(
+                mentions=(
+                    IllustrationMentionV2DTO(
+                        "m1", "Leo", "person", None, _ev("Leo", 1),
+                        IllustrationFormEvidenceDTO("human", "boy", "child", _ev("Leo", 1)),
+                    ),
+                    IllustrationMentionV2DTO("m2", "Leo", "person", None, _ev("Leo", 2), None),
+                ),
+                facts=(
+                    IllustrationFactV2DTO(
+                        "f1", "m1", "state_change", "Чёрная школьная мантия", "Black school robe",
+                        ("upper", "lower"), "set", _ev("black school robe"),
+                    ),
+                ),
+                covered_source_unit_ids=tuple(u["source_unit_id"] for u in data["units"]),
+                complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return IllustrationAliasResponse(
+                decisions=tuple(IllustrationAliasDecisionDTO(p["pair_id"], "same_entity", ()) for p in data["pairs"])
+            )
+        assert req.kind is LLMResponseKind.ILLUSTRATION_DESIGN
+        # First attempt returns forbidden upper+lower design_assumption -> rejected; repair returns silhouette only!
+        if not req.repair_turns:
+            return IllustrationDesignV2Response(
+                data["form_key"],
+                (
+                    IllustrationVisualPartDTO(("silhouette",), "Slender boy frame", "design_assumption", (), "Силуэт"),
+                    IllustrationVisualPartDTO(("upper", "lower"), "Plain tunic", "design_assumption", (), "Одежда"),
+                ),
+            )
+        return IllustrationDesignV2Response(
+            data["form_key"],
+            (IllustrationVisualPartDTO(("silhouette",), "Slender boy frame", "design_assumption", (), "Силуэт"),),
+        )
+
+    harness = _seed_book_with_narrative(
+        tmp_path,
+        sections_blocks=[("sec-0", "Chapter 1", [("b-0", text)])],
+        handler=_handler,
+        policy=IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY),
+        book_id="book-mr3-ref-reuse",
+    )
+    ref, gen1_id = _create_and_plan(harness)
+    await _drain_ref_tasks(harness, ref)
+
+    assert calls[LLMResponseKind.ILLUSTRATION_EXTRACT] == 1
+    assert calls[LLMResponseKind.ILLUSTRATION_DESIGN] == 2  # rejected invented clothing, accepted silhouette on repair!
+
+    with harness.uow.read_transaction() as tx:
+        ext1 = tx.illustrations.list_scopes(gen1_id, stage=IllustrationScopeStage.EXTRACT)[0]
+        des1 = tx.illustrations.list_scopes(gen1_id, stage=IllustrationScopeStage.DESIGN)[0]
+        assert ext1.summary.get("extract_rules_version") == _EXTRACT_RULES_VERSION
+        assert des1.summary.get("card_rules_version") == _DESIGN_CARD_RULES_VERSION
+        facts1, _ = tx.illustrations.query_registry_items(gen1_id, kind=IllustrationRegistryKind.FACT)
+        assert len(facts1) == 1
+        assert facts1[0].raw_payload().get("extract_rules_version") == _EXTRACT_RULES_VERSION
+        cards1, _ = tx.illustrations.query_registry_items(gen1_id, kind=IllustrationRegistryKind.DESIGN)
+        assert len(cards1) == 1
+        assert all(not ({"upper", "lower", "footwear"} & set(p["slots"])) for p in cards1[0].raw_payload()["parts"])
+
+    # Warm Gen 2 reuses BOTH EXTRACT and DESIGN with 0 new LLM calls!
+    with harness.uow.transaction() as tx:
+        head = tx.illustrations.get_head(harness.book_id)
+        snap = harness.source.snapshot(tx, harness.book_id)
+        assert head.settings_id is not None and snap.source_sha256 is not None and snap.manifest is not None and snap.manifest_sha256 is not None
+        revoke_active_in_transaction(tx, harness.book_id, reason_code="force_new")
+        gen2, _ = tx.illustrations.create_or_get_generation(
+            harness.book_id,
+            settings_id=head.settings_id,
+            request_key="req-mr3-warm",
+            source_sha256=snap.source_sha256,
+            source_authority=snap.source_authority or {},
+            requested_sections=snap.content_section_ids,
+        )
+        gen2 = tx.illustrations.seal_manifest(
+            harness.book_id, gen2.id, manifest=snap.manifest, manifest_sha256=snap.manifest_sha256,
+        )
+        ref.plan_scopes(tx, gen2, snap)
+    await _drain_ref_tasks(harness, ref)
+
+    assert calls[LLMResponseKind.ILLUSTRATION_EXTRACT] == 1  # reused!
+    assert calls[LLMResponseKind.ILLUSTRATION_DESIGN] == 2  # reused!
+    with harness.uow.read_transaction() as tx:
+        ext2 = tx.illustrations.list_scopes(gen2.id, stage=IllustrationScopeStage.EXTRACT)[0]
+        des2 = tx.illustrations.list_scopes(gen2.id, stage=IllustrationScopeStage.DESIGN)[0]
+        assert ext2.summary.get("reused_from_scope_id") == ext1.id
+        assert des2.summary.get("reused_from_scope_id") == des1.id
+        facts2, _ = tx.illustrations.query_registry_items(gen2.id, kind=IllustrationRegistryKind.FACT)
+        assert facts2[0].raw_payload().get("extract_rules_version") == _EXTRACT_RULES_VERSION
+
+    # Legacy pre-MR3 EXTRACT payload (without extract_rules_version) MUST NOT fabricate extract_rules_version in FACT items.
+    with harness.uow.transaction() as tx:
+        head = tx.illustrations.get_head(harness.book_id)
+        snap = harness.source.snapshot(tx, harness.book_id)
+        assert head.settings_id is not None and snap.source_sha256 is not None and snap.manifest is not None and snap.manifest_sha256 is not None
+        revoke_active_in_transaction(tx, harness.book_id, reason_code="legacy_check")
+        gen3, _ = tx.illustrations.create_or_get_generation(
+            harness.book_id,
+            settings_id=head.settings_id,
+            request_key="req-mr3-legacy-payload",
+            source_sha256=snap.source_sha256,
+            source_authority=snap.source_authority or {},
+            requested_sections=snap.content_section_ids,
+        )
+        gen3 = tx.illustrations.seal_manifest(
+            harness.book_id, gen3.id, manifest=snap.manifest, manifest_sha256=snap.manifest_sha256,
+        )
+        legacy_payload = thaw(ext1.payload)
+        for fact in legacy_payload["facts"]:
+            fact.pop("extract_rules_version", None)
+        legacy_summary = {k: v for k, v in thaw(ext1.summary).items() if k != "extract_rules_version"}
+        tx.illustrations.upsert_scopes(
+            gen3.id,
+            [
+                IllustrationScopeSpec(
+                    stage=IllustrationScopeStage.EXTRACT,
+                    scope_key=ext1.scope_key,
+                    input_sha256="1" * 64,
+                    section_id=ext1.section_id,
+                    summary=legacy_summary,
+                    state=IllustrationScopeState.ACCEPTED,
+                    payload=legacy_payload,
+                    output_sha256=canonical_sha(legacy_payload),
+                )
+            ],
+        )
+        rev = tx.illustrations.get_settings(harness.book_id, gen3.settings_id)
+        assert rev is not None
+        ref._advance_reference_pipeline(tx, gen3, rev, snap, id_factory=lambda: str(uuid4()))
+    await _drain_ref_tasks(harness, ref)
+    with harness.uow.read_transaction() as tx:
+        facts3, _ = tx.illustrations.query_registry_items(gen3.id, kind=IllustrationRegistryKind.FACT)
+        assert len(facts3) == 1
+        assert "extract_rules_version" not in facts3[0].raw_payload()
+
+
+

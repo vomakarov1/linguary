@@ -11,12 +11,13 @@ type VisualSlot = Literal[
 ]
 type FormFamily = Literal["human", "nonhuman"]
 type AgeBand = Literal["infant", "child", "adolescent", "adult"]
+type TemporalScope = Literal["permanent", "state_change", "episodic"]
 
 VISUAL_SLOT_ORDER = (
     "silhouette", "hair", "face", "upper", "lower", "footwear",
     "headwear", "accessory", "mark", "surface",
 )
-_GARMENT_SLOTS: frozenset[VisualSlot] = frozenset({"upper", "lower"})
+BASIC_CLOTHING_SLOTS: frozenset[VisualSlot] = frozenset({"upper", "lower", "footwear"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +27,7 @@ class VisualPart:
     origin: Literal["source_fact", "design_assumption"]
     fact_ids: tuple[str, ...] = ()
     assumption_ru: str | None = None
+    temporal_scope: TemporalScope | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,7 +139,6 @@ def resolve_character_appearance(
 
     occupied: set[VisualSlot] = set()
     resolved: list[VisualPart] = []
-    has_local_garment_fact = False
     for position, form_key, part in sorted(facts, key=lambda fact: (fact[0], fact[2].fact_ids), reverse=True):
         if position > event_position or occupied.intersection(part.slots):
             continue
@@ -145,6 +146,12 @@ def resolve_character_appearance(
             if form_key is not None or (positions and position < positions[-1]):
                 continue
         else:
+            if (
+                part.temporal_scope in {"state_change", "episodic"}
+                and form_boundary is not None
+                and position < form_boundary
+            ):
+                continue
             index = bisect_right(positions, position) - 1
             previous = by_position[positions[max(0, index)]]
             if (
@@ -162,14 +169,10 @@ def resolve_character_appearance(
                     or previous is None or not previous.compatible_with(current)):
                 continue
         occupied.update(part.slots)
-        if _GARMENT_SLOTS.intersection(part.slots) and part.fact_ids not in card_facts:
-            has_local_garment_fact = True
         resolved.append(card_facts.get(part.fact_ids, part))
 
     if card is not None:
-        suppressed_design_slots = set(occupied)
-        if has_local_garment_fact:
-            suppressed_design_slots.update(_GARMENT_SLOTS)
+        suppressed_design_slots = occupied | BASIC_CLOTHING_SLOTS
         resolved.extend(
             part for part in card.parts
             if part.origin == "design_assumption"
