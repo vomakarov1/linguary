@@ -23,7 +23,8 @@ ILLUSTRATION_CHARACTER_ANCHORS_POLICY = "illustration-character-anchors-v2"
 ILLUSTRATION_POLICY_VERSION = ILLUSTRATION_CHARACTER_ANCHORS_POLICY
 ILLUSTRATION_MODEL_MAX_LENGTH = 200
 ILLUSTRATION_MIN_PER_CHAPTER = 1
-ILLUSTRATION_MAX_PER_CHAPTER = 3
+ILLUSTRATION_DEFAULT_PER_CHAPTER = 3
+ILLUSTRATION_MAX_PER_CHAPTER = 5
 TIMELESS_POSITION_KEY = "000000:000000:00000000"
 _MAX_POSITION_ORDER = 999_999
 _MAX_POSITION_CHAR = 99_999_999
@@ -351,7 +352,7 @@ class IllustrationSettings:
     """User-configurable settings for a book's illustration channel."""
 
     enabled: bool = False
-    max_per_chapter: int = ILLUSTRATION_MAX_PER_CHAPTER
+    max_per_chapter: int = ILLUSTRATION_DEFAULT_PER_CHAPTER
     style: str = ILLUSTRATION_STYLE_MONOCHROME_INK
     model_reference: str | None = None
     model_prompts: str | None = None
@@ -375,7 +376,7 @@ class IllustrationSettings:
         ):
             raise IllustrationValidationError(
                 IllustrationReasonCode.INVALID_REQUEST,
-                "лимит иллюстраций на главу должен быть целым числом от 1 до 3",
+                f"лимит иллюстраций на главу должен быть целым числом от {ILLUSTRATION_MIN_PER_CHAPTER} до {ILLUSTRATION_MAX_PER_CHAPTER}",
             )
         if not isinstance(self.style, str) or self.style not in ILLUSTRATION_SUPPORTED_STYLES:
             raise IllustrationValidationError(
@@ -451,7 +452,7 @@ class IllustrationSettings:
         }
         return cls(
             enabled=payload.get("enabled", False),
-            max_per_chapter=payload.get("max_per_chapter", ILLUSTRATION_MAX_PER_CHAPTER),
+            max_per_chapter=payload.get("max_per_chapter", ILLUSTRATION_DEFAULT_PER_CHAPTER),
             style=payload.get("style", ILLUSTRATION_STYLE_MONOCHROME_INK),
             model_reference=payload.get("model_reference"),
             model_prompts=payload.get("model_prompts"),
@@ -760,6 +761,7 @@ __all__ = [
     "DEFAULT_ILLUSTRATION_SETTINGS",
     "DETERMINISTIC_NON_RETRYABLE_REASONS",
     "ILLUSTRATION_CHARACTER_ANCHORS_POLICY",
+    "ILLUSTRATION_DEFAULT_PER_CHAPTER",
     "ILLUSTRATION_MAX_PER_CHAPTER",
     "ILLUSTRATION_MIN_PER_CHAPTER",
     "ILLUSTRATION_MODEL_MAX_LENGTH",

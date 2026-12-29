@@ -33,6 +33,9 @@ from linguary.composition.view_schemas import (
 )
 from linguary.domain.illustrations import (
     DEFAULT_ILLUSTRATION_POLICY,
+    ILLUSTRATION_DEFAULT_PER_CHAPTER,
+    ILLUSTRATION_MAX_PER_CHAPTER,
+    ILLUSTRATION_MIN_PER_CHAPTER,
     ILLUSTRATION_STAGE_MODEL_FIELDS,
     ILLUSTRATION_STYLE_MONOCHROME_INK,
     ILLUSTRATION_SUPPORTED_STYLES,
@@ -343,9 +346,13 @@ def parse_settings_json(raw: Any) -> ParsedSettingsInput:
     if type(enabled) is not bool:
         raise _invalid("поле enabled должно быть логическим")
     max_per_chapter = (
-        _strict_int(raw["max_per_chapter"], min_value=1, max_value=3)
+        _strict_int(
+            raw["max_per_chapter"],
+            min_value=ILLUSTRATION_MIN_PER_CHAPTER,
+            max_value=ILLUSTRATION_MAX_PER_CHAPTER,
+        )
         if "max_per_chapter" in raw
-        else 3
+        else ILLUSTRATION_DEFAULT_PER_CHAPTER
     )
     style = (
         _parse_style(raw["style"])
@@ -391,9 +398,14 @@ def parse_settings_form(multi_items: Sequence[tuple[str, Any]]) -> ParsedSetting
     expected_revision = _strict_int(raw["expected_revision"], min_value=0, from_str=True)
     enabled = _parse_form_bool(raw.get("enabled"), default=False)
     max_per_chapter = (
-        _strict_int(raw["max_per_chapter"], min_value=1, max_value=3, from_str=True)
+        _strict_int(
+            raw["max_per_chapter"],
+            min_value=ILLUSTRATION_MIN_PER_CHAPTER,
+            max_value=ILLUSTRATION_MAX_PER_CHAPTER,
+            from_str=True,
+        )
         if "max_per_chapter" in raw and raw["max_per_chapter"].strip() != ""
-        else 3
+        else ILLUSTRATION_DEFAULT_PER_CHAPTER
     )
     style = _parse_style(raw.get("style"), allow_empty_default=True)
     model_reference = normalize_model_name(raw.get("model_reference"))

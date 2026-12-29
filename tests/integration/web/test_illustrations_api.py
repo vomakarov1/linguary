@@ -2317,3 +2317,87 @@ def test_api_v2_cards_provenance_v1_no_backfill_and_resilience(
         assert corrupt_item["parts"][0]["sources"][0]["end"] is None
     finally:
         asyncio.run(app.aclose())
+
+
+def test_mr4_settings_api_default_3_accepts_4_and_5_rejects_0_and_6(
+    application: Application, client: TestClient
+) -> None:
+    """MR 4: JSON & form settings API default max_per_chapter=3, accept 1..5, reject 0 and 6 with 422."""
+    _seed_book(application)
+
+    # 1. Omitting max_per_chapter in JSON defaults to 3 (not 5).
+    r_def = client.post(
+        "/books/book-1/illustrations/settings",
+        json={
+            "expected_revision": 0,
+            "enabled": True,
+            "model_reference": "openai/gpt-5-mini",
+            "model_prompts": "openai/gpt-5",
+        },
+    )
+    assert r_def.status_code == 200
+    assert r_def.json()["settings"]["max_per_chapter"] == 3
+
+    # 2. JSON accepts 4 and 5.
+    r_five = client.post(
+        "/books/book-1/illustrations/settings",
+        json={
+            "expected_revision": 1,
+            "enabled": True,
+            "max_per_chapter": 5,
+            "model_reference": "openai/gpt-5-mini",
+            "model_prompts": "openai/gpt-5",
+        },
+    )
+    assert r_five.status_code == 200
+    assert r_five.json()["settings"]["max_per_chapter"] == 5
+
+    # 3. Form accepts 4 and defaults empty max_per_chapter to 3.
+    r_form4 = client.post(
+        "/books/book-1/illustrations/settings",
+        data={
+            "expected_revision": "2",
+            "enabled": "true",
+            "max_per_chapter": "4",
+            "model_reference": "openai/gpt-5-mini",
+            "model_prompts": "openai/gpt-5",
+        },
+        headers={"Accept": "application/json"},
+    )
+    assert r_form4.status_code == 200
+    assert r_form4.json()["settings"]["max_per_chapter"] == 4
+
+    r_form_def = client.post(
+        "/books/book-1/illustrations/settings",
+        data={
+            "expected_revision": "3",
+            "enabled": "true",
+            "max_per_chapter": "",
+            "model_reference": "openai/gpt-5-mini",
+            "model_prompts": "openai/gpt-5",
+        },
+        headers={"Accept": "application/json"},
+    )
+    assert r_form_def.status_code == 200
+    assert r_form_def.json()["settings"]["max_per_chapter"] == 3
+
+    # 4. Out-of-range values 0 and 6 are rejected with 422 in both JSON and form.
+    for bad in (0, 6):
+        r_bad_json = client.post(
+            "/books/book-1/illustrations/settings",
+            json={
+                "expected_revision": 4,
+                "enabled": False,
+                "max_per_chapter": bad,
+            },
+        )
+        assert r_bad_json.status_code == 422
+        assert r_bad_json.json() == {"detail": {"reason_code": "invalid_request"}}
+
+        r_bad_form = client.post(
+            "/books/book-1/illustrations/settings",
+            data={"expected_revision": "4", "max_per_chapter": str(bad)},
+            headers={"Accept": "application/json"},
+        )
+        assert r_bad_form.status_code == 422
+        assert r_bad_form.json() == {"detail": {"reason_code": "invalid_request"}}

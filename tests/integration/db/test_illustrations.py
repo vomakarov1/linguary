@@ -844,3 +844,42 @@ def test_metadata_matches_migration(engine: Engine) -> None:
         context = MigrationContext.configure(conn)
         differences = compare_metadata(context, Base.metadata)
     assert differences == []
+
+
+def test_mr4_max_per_chapter_default_vs_limit_and_legacy_payload_compat(
+    unit_of_work: SqlAlchemyUnitOfWork,
+) -> None:
+    """MR 4: default stays 3 (including legacy payloads without max_per_chapter), limit is 1..5, error uses constants."""
+    from linguary.domain.illustrations import (
+        ILLUSTRATION_DEFAULT_PER_CHAPTER,
+        ILLUSTRATION_MAX_PER_CHAPTER,
+        ILLUSTRATION_MIN_PER_CHAPTER,
+        IllustrationValidationError,
+    )
+
+    assert ILLUSTRATION_MIN_PER_CHAPTER == 1
+    assert ILLUSTRATION_DEFAULT_PER_CHAPTER == 3
+    assert ILLUSTRATION_MAX_PER_CHAPTER == 5
+    assert IllustrationSettings().max_per_chapter == 3
+    # Legacy DB payload omitting `max_per_chapter` MUST deserialize as 3, not 5.
+    assert IllustrationSettings.from_payload({"enabled": False}).max_per_chapter == 3
+
+    for valid in (1, 2, 3, 4, 5):
+        s = _enabled_settings(max_per_chapter=valid)
+        assert s.max_per_chapter == valid
+        assert IllustrationSettings.from_payload(s.to_payload()).max_per_chapter == valid
+
+    for bad in (0, 6, -1):
+        with pytest.raises(IllustrationValidationError) as err:
+            _enabled_settings(max_per_chapter=bad)
+        assert err.value.reason_code == IllustrationReasonCode.INVALID_REQUEST
+        assert "от 1 до 5" in str(err.value)
+
+    _seed_book(unit_of_work, "book-mr4-db")
+    with unit_of_work.transaction() as tx:
+        rev = tx.illustrations.save_settings(
+            "book-mr4-db", expected_revision=0, settings=_enabled_settings(max_per_chapter=5)
+        )
+        assert rev.settings.max_per_chapter == 5
+        loaded = tx.illustrations.get_settings("book-mr4-db", rev.id)
+        assert loaded is not None and loaded.settings.max_per_chapter == 5

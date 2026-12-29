@@ -176,9 +176,9 @@
     </div>
 
     <div class="settings-field">
-      <label for="ill-max-per-chapter">Максимум промтов на главу (1–3)</label>
+      <label for="ill-max-per-chapter">Максимум промтов на главу (1–5)</label>
       <select id="ill-max-per-chapter" name="max_per_chapter">
-        {% for limit_opt in (1, 2, 3) %}
+        {% for limit_opt in (1, 2, 3, 4, 5) %}
         <option value="{{ limit_opt }}" {% if data.settings.max_per_chapter == limit_opt %}selected{% endif %}>{{ limit_opt }}</option>
         {% endfor %}
       </select>

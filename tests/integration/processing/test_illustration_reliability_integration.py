@@ -1330,6 +1330,7 @@ async def test_wp4_end_to_end_state_change_locations_anchored_participants_and_p
     assert prompt_input["participants"] == {
         "Subject 1": {
             "source_name": "Professor McGonagall",
+            "caption_name": "Professor McGonagall",
             "appearance_en": "Angular facial contours, Wool cloak.",
         }
     }
@@ -4643,6 +4644,7 @@ async def test_mr25_e2e_anchor_hint_aggregation_and_nonhuman_form_consolidation_
     design_forms_seen: list[tuple[str, str | None]] = []
     extract_calls = 0
 
+
     def _ev(blk: Mapping[str, Any], excerpt: str, occ: int = 1) -> TextEvidenceDTO:
         return TextEvidenceDTO(str(blk["block_id"]), str(blk["text"]), excerpt, occ)
 
@@ -4816,6 +4818,7 @@ async def test_mr3_batch_design_e2e_split_retry_partial_cache_and_chapter_prompt
     design_calls: list[tuple[int, int]] = []
     fail_marcus_once = {"flag": True}
 
+
     def _ev(blk: Mapping[str, Any], excerpt: str, occ: int = 1) -> TextEvidenceDTO:
         return TextEvidenceDTO(str(blk["block_id"]), str(blk["text"]), excerpt, occ)
 
@@ -4939,6 +4942,431 @@ async def test_mr3_batch_design_e2e_split_retry_partial_cache_and_chapter_prompt
     with uow.read_transaction() as tx:
         gen2 = tx.illustrations.get_generation(book_id, gen2_id)
         assert gen2 is not None and gen2.registry_sha256 == gen1.registry_sha256
+
+
+async def test_mr1_to_mr4_combined_end_to_end_scenario(tmp_path: Path) -> None:
+    """PLAN Scenario 1 (MR 1-4): 2-chapter book (long 60-block ch0 + short 6-block ch1) with 10-year jump,
+    tabby cat -> cat -> Professor McGonagall, one-off tiny old man, brown owl in monochrome_ink,
+    batch DESIGN v3 -> SPLIT -> retry, max_per_chapter=5, unified effective_min_block_gap,
+    source_variant='uk', caption_name, lead-in insert_after shift, and legacy from_payload() == 3."""
+    assert IllustrationSettings.from_payload({"enabled": False}).max_per_chapter == 3
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    db = tmp_path / "mr1_4.db"
+    apply_migrations(db)
+    engine = create_database_engine(db)
+    uow = SqlAlchemyUnitOfWork.for_engine(engine)
+    Diagnostics(uow, policy=DiagnosticsPolicy())
+
+    book_id = "book-mr1-4"
+    sec0_special = {
+        0: "A tabby cat sat stiffly on the brick wall as a brown owl swooped overhead.",
+        3: "The cat sprang down and became Professor McGonagall, a stern woman in a wool cloak.",
+        6: "A tiny old man in a violet cloak bowed politely on the quiet lane.",
+        15: "Baby Leo slept with black hair and a lightning scar on his forehead.",
+        25: "Professor McGonagall paused beside the iron street lamp.",
+        35: "The brown owl perched quietly above the garden gate.",
+        45: "Professor McGonagall stood beneath the tall arch and whispered:",
+        46: "'Wait until dawn,' she said softly.",
+        47: "Professor McGonagall turned swiftly toward the shadow.",
+        55: "Leo stirred softly in the quiet lane.",
+    }
+    sec0_blocks = tuple(
+        DocumentBlock(
+            id=f"sec0-b{i}",
+            section_id="sec-0",
+            type=BlockType.PARAGRAPH,
+            order=i,
+            text=sec0_special.get(i, f"Calm narration paragraph {i} along the quiet stone lane."),
+            source_reference=SourceReference("Text/ch1.xhtml", f"p[{i}]"),
+            support_status=SupportStatus.SUPPORTED,
+        )
+        for i in range(60)
+    )
+    sec1_texts = (
+        "Ten years later, Leo stood in the doorway as a boy with a thick fringe.",
+        "Leo studied the sealed letter by the window.",
+        "The boy walked quietly down the narrow hall.",
+        "Professor McGonagall greeted Leo near the stairs.",
+        "Leo stepped out onto the stone porch.",
+        "Professor McGonagall watched Leo cross the yard.",
+    )
+    sec1_blocks = tuple(
+        DocumentBlock(
+            id=f"sec1-b{i}",
+            section_id="sec-1",
+            type=BlockType.PARAGRAPH,
+            order=i,
+            text=txt,
+            source_reference=SourceReference("Text/ch2.xhtml", f"p[{i}]"),
+            support_status=SupportStatus.SUPPORTED,
+        )
+        for i, txt in enumerate(sec1_texts)
+    )
+    doc = CanonicalDocument(
+        id=book_id,
+        metadata=BookMetadata(title="Combined MR1-4 Novel"),
+        source_language="en",
+        target_language="ru",
+        sections=(
+            DocumentSection("sec-0", book_id, "Chapter 1", 0, "Text/ch1.xhtml", sec0_blocks),
+            DocumentSection("sec-1", book_id, "Chapter 2", 1, "Text/ch2.xhtml", sec1_blocks),
+        ),
+    )
+    epub_file = tmp_path / "mr1_4.epub"
+    epub_file.write_bytes(b"fake-mr1-4-epub")
+    book = BookRecord(
+        id=book_id,
+        metadata=doc.metadata,
+        source_language="en",
+        target_language="ru",
+        status=BookStatus.GLOSSARY_REVIEW,
+        source_epub_path=str(epub_file),
+        created_at=datetime(2026, 12, 29, tzinfo=UTC),
+    )
+    app_settings = AppSettings(
+        llm=LLMSettings(
+            provider="openai_compatible", base_url="https://api.openai.com/v1",
+            model="gpt-5-mini", api_key="test-key", max_output_tokens=16384, staged_analysis=True,
+        ),
+        checks=CheckSettings(sequential_analysis=False),
+        reading=ReadingSettings(reader_level="b1", name_translation_strategy="sound"),
+        storage=StorageSettings(data_root=str(tmp_path / "data")),
+    )
+    conditions_id = str(uuid4())
+    cond_payload = conditions_payload(book, app_settings, revision=1, profile="content-plan-v3")
+    cond_payload["source_sha256"] = "a" * 64
+    cond_payload["pronunciation_help_enabled"] = True
+    cond_payload["pronunciation_variant"] = "uk"
+    cond_payload["pronunciation_versions"] = {"selection_policy": 1, "form_rules": 1, "source": "en_UK"}
+    ctx_builder = ContextBuilder(
+        content_plan_profile="content-plan-v3",
+        name_translation_policy=NameTranslationPolicy(version=1, strategy=NameTranslationStrategy.SOUND),
+        reader_level="b1",
+    )
+    model_deps = _pass_model_dependencies(cond_payload)
+    max_frag = narrative_max_fragment_blocks_for(cond_payload["llm_parameters"])
+    prompts_ver = int(cond_payload["versions"]["prompts"])
+
+    with uow.transaction() as tx:
+        tx.books.add(book)
+        tx.documents.save(doc)
+        tx.work.add_conditions(BookConditions(conditions_id, book_id, 1, cond_payload, datetime(2026, 12, 29, tzinfo=UTC)))
+        sec0_scene_parts = (
+            ("tabby cat", "Professor McGonagall", "brown owl", "tiny old man"),
+            ("Leo",),
+            ("Professor McGonagall",),
+            ("brown owl",),
+            ("Professor McGonagall",),
+            ("Leo",),
+        )
+        narr0 = NarrativeAnalysisResponse(
+            translation_instructions="Сохраняй стиль.",
+            chapter_summary="A quiet night unfolds across the stone lane.",
+            scenes=tuple(
+                QuotedSceneResponse(
+                    start_block_id=f"sec0-b{s * 10}", end_block_id=f"sec0-b{s * 10 + 9}",
+                    summary=f"Сцена {s}", location="Переулок",
+                    participants=sec0_scene_parts[s],
+                )
+                for s in range(6)
+            ),
+        )
+        narr1 = NarrativeAnalysisResponse(
+            translation_instructions="Сохраняй стиль.",
+            chapter_summary="Ten years later Leo wakes in the doorway.",
+            scenes=(
+                QuotedSceneResponse(
+                    start_block_id="sec1-b0", end_block_id="sec1-b2",
+                    summary="Сцена 0 гл. 2", location="Дом", participants=("Leo",),
+                ),
+                QuotedSceneResponse(
+                    start_block_id="sec1-b3", end_block_id="sec1-b5",
+                    summary="Сцена 1 гл. 2", location="Двор", participants=("Professor McGonagall", "Leo"),
+                ),
+            ),
+        )
+        for sec, narr in ((doc.ordered_sections[0], narr0), (doc.ordered_sections[1], narr1)):
+            enc = encode_pass(narr)
+            enc["input_suggestions"] = []
+            enc["input_context"] = {
+                "schema_version": 1, "sequential_analysis": False, "parallel_batch": False,
+                "seed_active": False, "user_decisions": [], "nonbinding_suggestions": [],
+                "prompts_version": prompts_ver,
+            }
+            in_sha = ctx_builder.narrative_input_sha256(
+                doc, sec, (), (), (), model_dependencies=model_deps, max_fragment_blocks=max_frag,
+            )
+            tx.analyses.save_pass(
+                AnalysisPassResult(
+                    id=f"pass-{sec.id}",
+                    book_id=book_id,
+                    section_id=sec.id,
+                    pass_kind=AnalysisPassKind.NARRATIVE,
+                    scope_key="",
+                    input_sha256=in_sha,
+                    output_sha256=canonical_sha(enc),
+                    conditions_id=conditions_id,
+                    attempt_id=None,
+                    payload=enc,
+                )
+            )
+
+    design_calls: list[tuple[int, int]] = []
+    prompt_inputs_seen: list[dict[str, Any]] = []
+    fail_single_design_once = {"flag": True}
+
+    from linguary.application.illustration_validation import monochrome_fact_description
+    from linguary.domain.illustrations import IllustrationRegistryKind
+
+    def _ev(blk: Mapping[str, Any], excerpt: str, occ: int = 1) -> TextEvidenceDTO:
+        return TextEvidenceDTO(str(blk["block_id"]), str(blk["text"]), excerpt, occ)
+
+    def _fact(fid: str, mid: str, slot: Any, desc_en: str, blk: Mapping[str, Any], excerpt: str) -> IllustrationFactV2DTO:
+        return IllustrationFactV2DTO(fid, mid, "permanent", "Черта", desc_en, (slot,), "set", _ev(blk, excerpt))
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            mentions: list[IllustrationMentionV2DTO] = []
+            facts: list[IllustrationFactV2DTO] = []
+            for u in data["units"]:
+                for blk in u["blocks"]:
+                    bid = str(blk["block_id"])
+                    if bid == "sec0-b0":
+                        mentions.extend([
+                            IllustrationMentionV2DTO("m-tcat", "tabby cat", "person", None, _ev(blk, "tabby cat"),
+                                                     IllustrationFormEvidenceDTO("nonhuman", "tabby cat", None, _ev(blk, "tabby cat"))),
+                            IllustrationMentionV2DTO("m-owl0", "brown owl", "person", None, _ev(blk, "brown owl"),
+                                                     IllustrationFormEvidenceDTO("nonhuman", "brown owl", None, _ev(blk, "brown owl"))),
+                        ])
+                        facts.append(_fact("f-owl0", "m-owl0", "surface", "Speckled brown feathers", blk, "brown owl"))
+                    elif bid == "sec0-b3":
+                        mentions.extend([
+                            IllustrationMentionV2DTO("m-cat", "cat", "person", "tabby cat", _ev(blk, "cat"),
+                                                     IllustrationFormEvidenceDTO("nonhuman", "cat", None, _ev(blk, "cat"))),
+                            IllustrationMentionV2DTO("m-mc0", "Professor McGonagall", "person", "cat", _ev(blk, "Professor McGonagall"),
+                                                     IllustrationFormEvidenceDTO("human", "woman", "adult", _ev(blk, "a stern woman"))),
+                        ])
+                        facts.append(_fact("f-mc-cloak", "m-mc0", "upper", "Dark wool cloak", blk, "wool cloak"))
+                    elif bid == "sec0-b6":
+                        mentions.append(
+                            IllustrationMentionV2DTO("m-old", "tiny old man", "person", None, _ev(blk, "tiny old man"),
+                                                     IllustrationFormEvidenceDTO("human", "old man", "adult", _ev(blk, "tiny old man")))
+                        )
+                        facts.extend([
+                            _fact("f-old-st", "m-old", "silhouette", "Tiny stature", blk, "tiny old man"),
+                            _fact("f-old-cl", "m-old", "upper", "Dark heavy cloak", blk, "violet cloak"),
+                        ])
+                    elif bid == "sec0-b15":
+                        mentions.append(
+                            IllustrationMentionV2DTO("m-leo0", "Leo", "person", None, _ev(blk, "Leo"),
+                                                     IllustrationFormEvidenceDTO("human", "baby", "infant", _ev(blk, "Baby Leo")))
+                        )
+                        facts.extend([
+                            _fact("f-leo-hair", "m-leo0", "hair", "Black hair", blk, "black hair"),
+                            _fact("f-leo-scar", "m-leo0", "mark", "Lightning scar on forehead", blk, "lightning scar"),
+                        ])
+                    elif bid == "sec0-b25":
+                        mentions.append(IllustrationMentionV2DTO("m-mc25", "Professor McGonagall", "person", None, _ev(blk, "Professor McGonagall"), None))
+                    elif bid == "sec0-b35":
+                        mentions.append(IllustrationMentionV2DTO("m-owl35", "brown owl", "person", None, _ev(blk, "brown owl"), None))
+                    elif bid == "sec0-b45":
+                        mentions.append(IllustrationMentionV2DTO("m-mc45", "Professor McGonagall", "person", None, _ev(blk, "Professor McGonagall"), None))
+                    elif bid == "sec0-b47":
+                        mentions.append(IllustrationMentionV2DTO("m-mc47", "Professor McGonagall", "person", None, _ev(blk, "Professor McGonagall"), None))
+                    elif bid == "sec0-b55":
+                        mentions.append(IllustrationMentionV2DTO("m-leo55", "Leo", "person", None, _ev(blk, "Leo"), None))
+                    elif bid == "sec1-b0":
+                        mentions.extend([
+                            IllustrationMentionV2DTO("m-jump", "Leo", "person", None, _ev(blk, "Leo"),
+                                                     IllustrationFormEvidenceDTO(None, "time jump", None, _ev(blk, "Ten years later"))),
+                            IllustrationMentionV2DTO("m-leo1", "Leo", "person", None, _ev(blk, "Leo"),
+                                                     IllustrationFormEvidenceDTO("human", "boy", "child", _ev(blk, "a boy"))),
+                        ])
+                        facts.append(_fact("f-leo-fringe", "m-leo1", "hair", "Thick fringe", blk, "thick fringe"))
+                    elif bid == "sec1-b2":
+                        mentions.append(IllustrationMentionV2DTO("m-boy", "The boy", "person", "Leo", _ev(blk, "The boy"), None))
+                    elif bid == "sec1-b3":
+                        mentions.extend([
+                            IllustrationMentionV2DTO("m-mc-s1", "Professor McGonagall", "person", None, _ev(blk, "Professor McGonagall"), None),
+                            IllustrationMentionV2DTO("m-leo-s1", "Leo", "person", None, _ev(blk, "Leo"), None),
+                        ])
+            return IllustrationExtractV2Response(
+                mentions=tuple(mentions), facts=tuple(facts),
+                covered_source_unit_ids=tuple(u["source_unit_id"] for u in data["units"]), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            mc_names = {"tabby cat", "cat", "Professor McGonagall"}
+            leo_names = {"Leo", "The boy"}
+            decisions = []
+            for p in data["pairs"]:
+                ln, rn = p["left"]["name"], p["right"]["name"]
+                same = (ln == rn) or ({ln, rn} <= mc_names) or ({ln, rn} <= leo_names)
+                decisions.append(IllustrationAliasDecisionDTO(p["pair_id"], "same_entity" if same else "different", ()))
+            return IllustrationAliasResponse(decisions=tuple(decisions))
+        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
+            if "cards" in data:
+                design_calls.append((req.contract_version, len(data["cards"])))
+                # Force batch rejection via cross-card name leak -> triggers SPLIT down to single v2 leaves!
+                return IllustrationDesignBatchV2Response(tuple(
+                    IllustrationDesignBatchItemDTO(
+                        c["card_id"], c["form_key"],
+                        (IllustrationVisualPartDTO(("silhouette",), "Standing beside Leo", "design_assumption", (), "Силуэт"),),
+                    )
+                    for c in data["cards"]
+                ))
+            design_calls.append((req.contract_version, 1))
+            if data["form_class_en"] == "boy" and fail_single_design_once["flag"]:
+                return IllustrationDesignV2Response(
+                    data["form_key"],
+                    (IllustrationVisualPartDTO(("upper",), "Invented coat", "design_assumption", (), "Пальто"),),
+                )
+            parts: list[IllustrationVisualPartDTO] = []
+            used_slots: set[str] = set()
+            for f in data.get("facts", ()):
+                f_slots = tuple(f["slots"])
+                if used_slots.intersection(f_slots):
+                    continue
+                used_slots.update(f_slots)
+                parts.append(
+                    IllustrationVisualPartDTO(
+                        f_slots, monochrome_fact_description(str(f["description_en"])), "source_fact", (str(f["fact_id"]),), None,
+                    )
+                )
+            if "silhouette" not in used_slots:
+                parts.append(
+                    IllustrationVisualPartDTO(
+                        ("silhouette",), f"Clean {data['family']} silhouette", "design_assumption", (), "Силуэт",
+                    )
+                )
+            return IllustrationDesignV2Response(data["form_key"], tuple(parts))
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            events: list[IllustrationCandidateEventV2DTO] = []
+            specs = {
+                "sec0-b0": ("A tabby cat sat stiffly", ("tabby cat", "brown owl")),
+                "sec0-b6": ("A tiny old man in a violet cloak bowed", ("tiny old man",)),
+                "sec0-b25": ("Professor McGonagall paused beside the iron street lamp", ("Professor McGonagall",)),
+                "sec0-b35": ("The brown owl perched quietly", ("brown owl",)),
+                "sec0-b45": ("Professor McGonagall stood beneath the tall arch", ("Professor McGonagall",)),
+                "sec0-b47": ("Professor McGonagall turned swiftly", ("Professor McGonagall",)),
+                "sec0-b55": ("Leo stirred softly", ("Leo",)),
+                "sec1-b0": ("Leo stood in the doorway", ("Leo",)),
+                "sec1-b2": ("The boy walked quietly", ("The boy",)),
+                "sec1-b3": ("Professor McGonagall greeted Leo", ("Professor McGonagall", "Leo")),
+            }
+            for blk in data["blocks"]:
+                bid = str(blk["block_id"])
+                if bid in specs:
+                    act, parts = specs[bid]
+                    events.append(IllustrationCandidateEventV2DTO(
+                        event_id=f"ev-{bid}", title_ru=f"Событие {bid}", event_ru=f"Действие в {bid}.",
+                        significance_ru=f"Значимость {bid}", event_kind=f"kind-{bid}",
+                        action=_ev(blk, act), participants=tuple(_ev(blk, p) for p in parts),
+                        location_names=(), insert_after_block_id=bid,
+                    ))
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"], events=tuple(events),
+                zero_reason_ru=None if events else "Тихо.",
+                covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            # Prefer picking b6 (old man), b35 (owl), b45 (lead-in), b47 (too close to b45 -> gap 3 drops it!), b0, b25, b55
+            chosen = [c["candidate_id"] for c in data["candidates"][: data["group_cap"]]]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=tuple(chosen),
+                selection_reasons_ru=tuple(IllustrationSelectionReasonDTO(cid, "Ключевой кадр") for cid in chosen),
+            )
+        assert req.kind is LLMResponseKind.ILLUSTRATION_PROMPT
+        prompt_inputs_seen.append(data)
+        subjects = " and ".join(data["participants"].keys())
+        return IllustrationPromptV2Response(
+            f"{subjects} appear in the quiet stone lane", "Clear foreground and background",
+            "Stone lane with iron lamps", "Medium shot", "Soft moonlight",
+            caption_en="Characters meet along the stone lane",
+        )
+
+    from linguary.application.retry_policy import RetryPolicy
+
+    source = IllustrationSource(language_detector=Py3LangidDetector(), source_digest_fn=lambda _: "a" * 64)
+    runtime = _LoggedStubRuntime(uow, _handler)
+    async def _noop_sleep(_: float) -> None:
+        return None
+    policy = IllustrationPolicy(max_repair_turns=0, max_calls_per_scope_activation=1)
+    ch = IllustrationChapter(uow, source=source, runtime=runtime, sleep_fn=_noop_sleep, retry_policy=RetryPolicy(max_attempts=1))
+    ref = IllustrationReference(
+        uow, source=source, runtime=runtime, sleep_fn=_noop_sleep,
+        retry_policy=RetryPolicy(max_attempts=1), plan_chapter_scopes=ch.plan_chapter_scopes,
+    )
+    coord = IllustrationCoordinator(
+        uow, source=source, plan_reference_scopes=ref.plan_scopes, plan_chapter_scopes=ch.plan_chapter_scopes,
+    )
+    svc = IllustrationService(
+        uow,
+        provider_ready_fn=runtime.is_provider_ready,
+        default_model_fn=runtime.default_model,
+        source_snapshot_fn=source.snapshot,
+        reconcile_in_tx_fn=coord.reconcile_in_transaction,
+    )
+
+    rev = svc.save_settings(
+        book_id,
+        expected_revision=0,
+        settings=IllustrationSettings(
+            enabled=True, max_per_chapter=5, style="monochrome_ink",
+            model_reference="gpt-5-mini", model_prompts="gpt-5-mini", policy=policy,
+        ),
+    )
+    v1 = await svc.prepare(book_id, expected_revision=rev.revision)
+    gen_id = v1.active_generation_id
+    assert gen_id is not None
+    await _drain(uow, book_id, ref, ch)
+
+    # (a) Batch DESIGN v3 split into v2 singletons without deadlock; failed singleton is retryable!
+    assert any(ver == 3 and cnt >= 2 for ver, cnt in design_calls)
+    assert any(ver == 2 and cnt == 1 for ver, cnt in design_calls)
+    failed_view = svc.get(book_id)
+    assert failed_view.state == "failed" and "retry" in failed_view.allowed_actions
+
+    fail_single_design_once["flag"] = False
+    await svc.retry(book_id, expected_revision=rev.revision, expected_generation_id=gen_id)
+    await _drain(uow, book_id, ref, ch)
+
+    ready_view0 = svc.get(book_id, section_id="sec-0")
+    ready_view1 = svc.get(book_id, section_id="sec-1")
+    assert ready_view0.state == "ready"
+    assert ready_view0.selected_chapter is not None and ready_view1.selected_chapter is not None
+    ch0_moments = ready_view0.selected_chapter.moments
+    ch1_moments = ready_view1.selected_chapter.moments
+
+    # (a) Sealed DESIGN RegistryItems all use standard schema_version=2, and tabby cat + cat consolidated to 1 nonhuman form!
+    with uow.read_transaction() as tx:
+        cards, total_cards = tx.illustrations.query_registry_items(gen_id, kind=IllustrationRegistryKind.DESIGN)
+        assert total_cards >= 2 and all(c.raw_payload()["schema_version"] == 2 for c in cards)
+        mc_nonhuman_cards = [c for c in cards if c.raw_payload().get("family") == "nonhuman" and "cat" in str(c.raw_payload().get("form_class_en", ""))]
+        assert len(mc_nonhuman_cards) == 1
+
+    # (b) One-off tiny old man has `(old man, adult)`, brown owl passes monochrome_ink (`(owl)`, no "brown"),
+    #     Leo after 10-year jump keeps Lightning scar AND merges Black hair + Thick fringe!
+    old_man_m = next(m for m in ch0_moments if "old man" in m.prompt_en)
+    assert "(old man, adult): Tiny stature, Dark heavy cloak." in old_man_m.prompt_en
+    owl_m = next(m for m in ch0_moments if "(owl)" in m.prompt_en)
+    assert "Speckled feathers" in owl_m.prompt_en and "brown" not in owl_m.prompt_en.casefold()
+    leo_after_jump = next(m for m in ch1_moments if "Lightning scar" in m.prompt_en)
+    assert "Black hair" in leo_after_jump.prompt_en and "Thick fringe" in leo_after_jump.prompt_en
+
+    # (c) Long ch0 selects 5 moments with unified effective_min_block_gap(60, 5)==3 (sec0-b45 shifted to sec0-b46);
+    #     short ch1 (6 blocks, 2 scenes) caps at <= 2 moments; PROMPT received source_variant="uk" & caption_name!
+    assert len(ch0_moments) == 5
+    ch0_orders = [int(m.insert_after_block_id.split("-b", 1)[1]) for m in ch0_moments]
+    assert all(ch0_orders[i + 1] - ch0_orders[i] >= 3 for i in range(len(ch0_orders) - 1))
+    assert "sec0-b46" in [m.insert_after_block_id for m in ch0_moments]
+    assert len(ch1_moments) == 2
+    assert all(p.get("source_variant") == "uk" for p in prompt_inputs_seen)
+    # In sec1-b2 ("The boy"), source_name is "The boy" while caption_name resolves to "Leo"!
+    boy_prompt = next(p for p in prompt_inputs_seen if "The boy walked quietly" in p["action_evidence"][0])
+    assert boy_prompt["participants"]["Subject 1"]["source_name"] == "The boy"
+    assert boy_prompt["participants"]["Subject 1"]["caption_name"] == "Leo"
 
 
 

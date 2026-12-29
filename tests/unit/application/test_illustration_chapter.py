@@ -4358,7 +4358,13 @@ async def test_v2_prompt_local_context_blocks_and_wire_budget_degradation(
             stage=IllustrationScopeStage.PROMPT,
             input_payload={
                 "anchor_quotes": ["Mara sat quietly on the stone wall"],
-                "characters": [{"name_en": "Mara", "description_en": padded_desc.strip()}],
+                "characters": [
+                    {
+                        "name_en": "Mara",
+                        "caption_name": "Mara",
+                        "description_en": padded_desc.strip(),
+                    }
+                ],
                 "style": "monochrome_ink",
                 "event_ru": "Событие в сцене.",
                 "scene_location_ru": "Зал",
@@ -5701,4 +5707,481 @@ async def test_mr1_chapter_pipeline_harry_post_jump_indelible_traits_and_slot_fa
         "Subject 1 (boy, child): Small and skinny, Knobbly knees, Jet-black hair, "
         "Thick fringe hiding forehead, Thin face, Bright green eyes, Lightning-shaped scar on forehead."
     ) in late_m["prompt_en"]
+
+
+async def test_mr4_source_variant_caption_name_prompt_instructions_and_cache_invalidation(
+    tmp_path: Path,
+) -> None:
+    """MR 4: source_variant (conditions + language fallback), spoiler-free caption_name vs source_name,
+    PROMPT.input_sha256 sensitivity, and book-neutral PROMPT rules for elongated creatures & caption_en."""
+    from linguary.application.prompts.illustrations import _V2_STAGE_INSTRUCTIONS
+    from linguary.domain.book_conditions import BookConditions, thaw
+
+    # 1. PROMPT v2 instructions contain elongated-creature silhouette & caption_en rules and remain book-neutral.
+    prompt_instr = _V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.PROMPT]
+    assert "вытянутых существ" in prompt_instr and "головы к хвосту" in prompt_instr
+    assert "caption_name" in prompt_instr and "source_variant" in prompt_instr
+    assert "action_en, staging_en и setting_en запрещены" in prompt_instr
+    for forbidden in ("Dursley", "Petunia", "Potter", "Privet Drive", "McGonagall", "Dumbledore", "Hagrid", "Гарри", "Хогвартс", "Дурсль"):
+        assert forbidden not in prompt_instr
+
+    # 2. End-to-end PROMPT receives source_variant="uk" from BookConditions and distinct spoiler-free caption_name
+    #    (while keeping source_name unchanged and NOT leaking caption_name into prompt_en!).
+    b0 = "A hooded stranger walked down the stone lane."
+    b1 = "Albus bowed quietly beside the iron gate."
+    b2 = "The hooded stranger lifted a brass lantern on the pavement."
+    sections = [("sec-0", "Chapter 1", 0, [("b-0", b0), ("b-1", b1), ("b-2", b2)])]
+
+    p0 = format_position_key(0, 0, len("A hooded stranger"))
+    p2_start = len("The ")
+    p2_end = p2_start + len("hooded stranger")
+    p2 = format_position_key(0, 2, p2_end)
+    albus_pay = {
+        "schema_version": 2,
+        "entity_id": "ent-albus",
+        "entity_kind": "person",
+        "canonical_name": "Albus",
+        "aliases": ["hooded stranger"],
+        "alias_first_positions": {
+            "hooded stranger": format_position_key(0, 0, 2),
+            "Albus": format_position_key(0, 1, 0),
+        },
+        "occurrences": [
+            {"occurrence_key": canonical_sha(("b-0", 2, len("A hooded stranger"), "person")), "block_id": "b-0", "char_start": 2, "char_end": len("A hooded stranger")},
+            {"occurrence_key": canonical_sha(("b-1", 0, len("Albus"), "person")), "block_id": "b-1", "char_start": 0, "char_end": len("Albus")},
+            {"occurrence_key": canonical_sha(("b-2", p2_start, p2_end, "person")), "block_id": "b-2", "char_start": p2_start, "char_end": p2_end},
+        ],
+        "forms": [{"form_key": "human:adult", "family": "human", "age_band": "adult", "form_class_en": "old man", "known_at_position_key": p0}],
+        "section_orders": [0],
+        "mention_count": 3,
+        "first_position_key": format_position_key(0, 0, 2),
+    }
+    albus_ent = RegistryItem(
+        "placeholder", IllustrationRegistryKind.ENTITY, "ent-albus", "ent-albus",
+        TIMELESS_POSITION_KEY, False, canonical_sha(albus_pay), albus_pay,
+    )
+    albus_card_pay = {
+        "schema_version": 2, "entity_id": "ent-albus", "form_key": "human:adult",
+        "family": "human", "age_band": "adult", "form_class_en": "old man",
+        "design_cutoff_position_key": p0, "visual_anchor_en": "Tall slender frame.",
+        "parts": [{"slots": ["silhouette"], "description_en": "Tall slender frame", "origin": "design_assumption", "fact_ids": [], "assumption_ru": "Силуэт"}],
+    }
+    albus_card = RegistryItem(
+        "placeholder", IllustrationRegistryKind.DESIGN, "card:ent-albus:human:adult", "ent-albus",
+        p0, False, canonical_sha(albus_card_pay), albus_card_pay,
+    )
+
+    seen_prompts: list[dict[str, Any]] = []
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            b_early, b_late = data["blocks"][0], data["blocks"][2]
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"],
+                events=(
+                    IllustrationCandidateEventV2DTO(
+                        "ev-early", "Ранний эпизод", "Незнакомец идёт по переулку.", "Начало сцены.", "entry",
+                        TextEvidenceDTO(b_early["block_id"], b_early["text"], "A hooded stranger walked", 1),
+                        (TextEvidenceDTO(b_early["block_id"], b_early["text"], "hooded stranger", 1),),
+                        (), b_early["block_id"],
+                    ),
+                    IllustrationCandidateEventV2DTO(
+                        "ev-late", "Поздний эпизод", "Незнакомец поднимает фонарь.", "Кульминация сцены.", "action",
+                        TextEvidenceDTO(b_late["block_id"], b_late["text"], "The hooded stranger lifted a brass lantern", 1),
+                        (TextEvidenceDTO(b_late["block_id"], b_late["text"], "hooded stranger", 1),),
+                        (), b_late["block_id"],
+                    ),
+                ),
+                zero_reason_ru=None,
+                covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]),
+                complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cids = tuple(c["candidate_id"] for c in data["candidates"])
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=cids,
+                selection_reasons_ru=tuple(IllustrationSelectionReasonDTO(cid, "Ключевой кадр") for cid in cids),
+            )
+        seen_prompts.append(data)
+        return _chapter_prompt_v2(req, "Subject 1 stands on the stone pavement", caption_en="Albus lifts a brass lantern on the pavement")
+
+    harness = _seed_book_with_registry(
+        tmp_path, sections_spec=sections, registry_items_spec=[albus_ent, albus_card],
+        handler=_handler, book_id="book-mr4-variant-cap",
+    )
+    # Set pronunciation_variant="uk" in the book's active BookConditions (same conditions_id so snapshot matches).
+    from sqlalchemy import update
+    from linguary.adapters.db.models import BookConditionsRow
+
+    with harness.uow._session_factory() as session:
+        row = session.get(BookConditionsRow, "33333333-3333-4333-8333-333333333333")
+        assert row is not None
+        uk_payload = {
+            **row.payload_json,
+            "pronunciation_help_enabled": True,
+            "pronunciation_variant": "uk",
+            "pronunciation_versions": {"selection_policy": 1, "form_rules": 1, "source": "en_UK"},
+        }
+        session.execute(
+            update(BookConditionsRow)
+            .where(BookConditionsRow.id == row.id)
+            .values(payload_json=uk_payload)
+        )
+        session.commit()
+    await _drain_chapter_tasks(harness)
+
+    by_action = {p["action_evidence"][0]: p for p in seen_prompts}
+    early_p = by_action["A hooded stranger walked"]
+    late_p = by_action["The hooded stranger lifted a brass lantern"]
+    # Before introduction: caption_name is spoiler-free ("hooded stranger"), no leak of "Albus".
+    assert early_p["source_variant"] == "uk"
+    assert early_p["participants"]["Subject 1"]["source_name"] == "hooded stranger"
+    assert early_p["participants"]["Subject 1"]["caption_name"] == "hooded stranger"
+    assert "Albus" not in json.dumps(early_p)
+    # After introduction: source_name stays surface mention ("hooded stranger"), caption_name is "Albus".
+    assert late_p["source_variant"] == "uk"
+    assert late_p["participants"]["Subject 1"]["source_name"] == "hooded stranger"
+    assert late_p["participants"]["Subject 1"]["caption_name"] == "Albus"
+    # caption_name MUST NOT leak into prompt_en (only appears in caption_en).
+    with harness.uow.read_transaction() as tx:
+        ch = tx.illustrations.list_scopes(harness.generation_id, stage=IllustrationScopeStage.CHAPTER, section_id="sec-0")[0]
+        assert ch.payload is not None
+        late_moment = ch.payload["moments"][1]
+        assert "Albus" not in late_moment["prompt_en"]
+        assert "Albus" in late_moment["caption_en"]
+
+    # 3. Fallback to detect_english_variant(document.source_language) when pronunciation_variant is None,
+    #    and PROMPT.input_sha256 changes with source_variant / caption_name.
+    from linguary.application.illustration_chapter import _build_prompt_scope_spec, _resolve_source_variant
+
+    with harness.uow.transaction() as tx:
+        cond = tx.work.latest_conditions(harness.book_id)
+        assert cond is not None
+        no_pron_payload = {
+            k: v for k, v in thaw(cond.payload).items()
+            if k not in {"pronunciation_help_enabled", "pronunciation_variant", "pronunciation_versions"}
+        }
+        tx.work.add_conditions(
+            BookConditions(
+                id="55555555-5555-4555-8555-555555555555",
+                book_id=harness.book_id,
+                revision=3,
+                payload=no_pron_payload,
+                created_at=datetime(2026, 11, 3, tzinfo=UTC),
+            )
+        )
+        assert _resolve_source_variant(tx, harness.book_id, replace(harness.document, source_language="en-US")) == "us"
+        assert _resolve_source_variant(tx, harness.book_id, replace(harness.document, source_language="en-GB")) == "uk"
+        assert _resolve_source_variant(tx, harness.book_id, replace(harness.document, source_language="en")) is None
+        rev = tx.illustrations.get_head(harness.book_id).settings_revision
+        assert rev is not None
+
+    dummy_card = SelectedMomentCard(
+        "c1", "sec-0", "sec-0:scene:0", "T", "E", "S", "R", "action", p2,
+        (), "b-2", ("hooded stranger",), (), "b-0", "b-2",
+    )
+    app_char = IllustrationAppearance("ent-albus", "Альбус", "Альбус", "Tall slender frame.", name_en="hooded stranger")
+    s_none = _build_prompt_scope_spec(
+        section_id="sec-0", section_order=0, section_title="Ch 1", scope_key="p:1", moment_card=dummy_card,
+        characters=[app_char], locations=(), allowed_fact_ids=(), allowed_design_keys=(),
+        anchor_quotes=["The hooded stranger lifted a brass lantern"], revision=rev, route_id="r1",
+    )
+    s_cap = _build_prompt_scope_spec(
+        section_id="sec-0", section_order=0, section_title="Ch 1", scope_key="p:1", moment_card=dummy_card,
+        characters=[app_char], locations=(), allowed_fact_ids=(), allowed_design_keys=(),
+        anchor_quotes=["The hooded stranger lifted a brass lantern"],
+        caption_names={"ent-albus": "Albus"}, revision=rev, route_id="r1",
+    )
+    s_uk = _build_prompt_scope_spec(
+        section_id="sec-0", section_order=0, section_title="Ch 1", scope_key="p:1", moment_card=dummy_card,
+        characters=[app_char], locations=(), allowed_fact_ids=(), allowed_design_keys=(),
+        anchor_quotes=["The hooded stranger lifted a brass lantern"],
+        caption_names={"ent-albus": "Albus"}, source_variant="uk", revision=rev, route_id="r1",
+    )
+    s_us = _build_prompt_scope_spec(
+        section_id="sec-0", section_order=0, section_title="Ch 1", scope_key="p:1", moment_card=dummy_card,
+        characters=[app_char], locations=(), allowed_fact_ids=(), allowed_design_keys=(),
+        anchor_quotes=["The hooded stranger lifted a brass lantern"],
+        caption_names={"ent-albus": "Albus"}, source_variant="us", revision=rev, route_id="r1",
+    )
+    assert len({s_none.input_sha256, s_cap.input_sha256, s_uk.input_sha256, s_us.input_sha256}) == 4
+
+
+def test_mr4_insert_after_dialogue_lead_in_adjustment_and_gap_safety() -> None:
+    """MR 4: dialogue lead-in shifts stay strictly within [last_evidence_pos, scene_end_pos],
+    skip consecutive lead-ins, ignore completed dialogue tags, and preserve gap / avoid collisions."""
+    from linguary.application.illustration_chapter import _adjust_insert_after_block_id
+    from linguary.application.illustration_validation import resolve_insert_after_block_id
+
+    blocks = (
+        ("b-0", "Alice entered the quiet stone hall."),
+        ("b-1", "She stopped by the doorway and whispered:"),
+        ("b-2", "'Can anyone hear me?'"),
+        ("b-3", "Bob leaned closer and asked softly."),
+        ("b-4", "Clara stepped forward and added:"),
+        ("b-5", '"We should leave at once."'),
+        ("b-6", '"Go away," Bob said.'),
+        ("b-7", '"Never!" Clara shouted.'),
+        ("b-8", "Alice read the final note:"),
+        ("b-9", '"Meet at dawn."'),
+    )
+    sec = DocumentSection(
+        id="sec-0",
+        document_id="doc-ins",
+        order=0,
+        title="Chapter 1",
+        source_resource_path="Text/ch1.xhtml",
+        blocks=tuple(
+            DocumentBlock(
+                id=bid, section_id="sec-0", type=BlockType.PARAGRAPH, order=idx, text=txt,
+                source_reference=SourceReference("Text/ch1.xhtml", f"p[{idx}]"), support_status=SupportStatus.SUPPORTED,
+            )
+            for idx, (bid, txt) in enumerate(blocks)
+        ),
+    )
+
+    def _anchor(bid: str, quote: str) -> tuple[SourceAnchor, ...]:
+        txt = dict(blocks)[bid]
+        start = txt.index(quote)
+        return (SourceAnchor(block_id=bid, start=start, end=start + len(quote), quote=quote),)
+
+    # (a) cand_pos > last_evidence_pos on ":" shifts UP to b-0 (not below last_evidence_pos=0).
+    a0 = _anchor("b-0", "Alice entered")
+    adj_up = _adjust_insert_after_block_id("b-1", anchors=a0, scene_end_block_id="b-5", section=sec)
+    assert adj_up == "b-0"
+    assert resolve_insert_after_block_id(adj_up, anchors=a0, scene_end_block_id="b-5", section=sec) == "b-0"
+
+    # (a2) Consecutive lead-ins: b-4 (":") and b-3 (speech verb before normal? wait: make b-3 before speech or ":").
+    # Test with consecutive colons: b-3="Bob said:", b-4="Clara added:", b-2="Normal." -> skips b-3, lands on b-2!
+    sec_consec = replace(
+        sec,
+        blocks=tuple(
+            replace(b, text="Bob turned and said:") if b.id == "b-3" else b
+            for b in sec.blocks
+        ),
+    )
+    a2 = _anchor("b-2", "'Can anyone hear me?'")
+    assert _adjust_insert_after_block_id("b-4", anchors=a2, scene_end_block_id="b-5", section=sec_consec) == "b-2"
+
+    # (b) cand_pos == last_evidence_pos on ":" with cand_pos + 1 <= scene_end_pos shifts DOWN by 1 (after reply b-2).
+    a1 = _anchor("b-1", "She stopped")
+    adj_down = _adjust_insert_after_block_id("b-1", anchors=a1, scene_end_block_id="b-5", section=sec)
+    assert adj_down == "b-2"
+    assert resolve_insert_after_block_id(adj_down, anchors=a1, scene_end_block_id="b-5", section=sec) == "b-2"
+
+    # (b2) Speech verb ending in "." immediately before direct speech shifts DOWN by 1.
+    sec_verb = replace(
+        sec,
+        blocks=tuple(
+            replace(b, text='"Come here," she answered.') if b.id == "b-4" else b
+            for b in sec.blocks
+        ),
+    )
+    a3 = _anchor("b-3", "Bob leaned closer")
+    assert _adjust_insert_after_block_id("b-3", anchors=a3, scene_end_block_id="b-5", section=sec_verb) == "b-4"
+
+    # (c) cand_pos == last_evidence_pos == scene_end_pos MUST NOT cross scene_end_pos!
+    a8 = _anchor("b-8", "Alice read")
+    assert _adjust_insert_after_block_id("b-8", anchors=a8, scene_end_block_id="b-8", section=sec) == "b-8"
+
+    # (d) Completed dialogue turns (including titles with dots and multi-sentence single-quoted lines)
+    #     are NOT treated as lead-ins, while genuine lead-ins with titles / plural possessives ARE shifted.
+    from linguary.application.illustration_chapter import _is_dialogue_lead_in_block
+
+    a6 = _anchor("b-6", "Bob said")
+    assert _adjust_insert_after_block_id("b-6", anchors=a6, scene_end_block_id="b-9", section=sec) == "b-6"
+
+    def _pair_blocks(lead: str, reply: str = "‘Listen closely.’") -> tuple[DocumentBlock, DocumentBlock]:
+        return (
+            DocumentBlock("p-0", "sec-0", BlockType.PARAGRAPH, 0, lead, SourceReference("Text/ch1.xhtml", "p[0]"), SupportStatus.SUPPORTED),
+            DocumentBlock("p-1", "sec-0", BlockType.PARAGRAPH, 1, reply, SourceReference("Text/ch1.xhtml", "p[1]"), SupportStatus.SUPPORTED),
+        )
+
+    for completed_turn in (
+        '"Go away," Mr. Dursley said.',
+        '"Wait," Mrs. Dursley whispered.',
+        '"Come in," Dr. Watson asked.',
+        '‘Go away,’ Mr. Dursley said.',
+        '‘Oh no! What now?’ Harry asked.',
+        '‘Go away! Don’t come back,’ Bob said.',
+        '‘Go away! Don’t come back’, Bob said.',
+        '‘Wait... what?’ Harry asked.',
+        "'Oh no! What now?' Harry asked.",
+        '"Yes," J. K. Smith replied.',
+    ):
+        assert _is_dialogue_lead_in_block(_pair_blocks(completed_turn), 0) is False, completed_turn
+
+    for genuine_lead_in in (
+        "The Dursleys’ neighbour whispered.",
+        "The Dursleys' neighbour whispered.",
+        "Mr. Dursley whispered.",
+        "Alice didn’t hesitate. Dr. Watson spoke softly.",
+    ):
+        assert _is_dialogue_lead_in_block(_pair_blocks(genuine_lead_in), 0) is True, genuine_lead_in
+
+    # (e) Collision & min_block_gap protection: never shifts into occupied position or breaks min_block_gap!
+    assert _adjust_insert_after_block_id(
+        "b-1", anchors=a1, scene_end_block_id="b-5", section=sec, occupied_positions={2}, min_block_gap=0,
+    ) == "b-1"
+    assert _adjust_insert_after_block_id(
+        "b-1", anchors=a1, scene_end_block_id="b-5", section=sec, occupied_positions={3}, min_block_gap=2,
+    ) == "b-1"
+    assert _adjust_insert_after_block_id(
+        "b-1", anchors=a1, scene_end_block_id="b-5", section=sec, occupied_positions={5}, min_block_gap=2,
+    ) == "b-2"
+
+
+async def test_mr4_anchored_rendering_uses_effective_min_block_gap_and_adjusts_insert_after(
+    tmp_path: Path,
+) -> None:
+    """MR 4: _advance_anchored_chapter_rendering enforces effective_min_block_gap on shortlist fallback
+    and shifts dialogue lead-in insert_after_block_id strictly inside [last_evidence_pos, scene_end_pos]."""
+    from linguary.application.illustration_selection import effective_min_block_gap
+    from linguary.domain.book_conditions import thaw
+
+    # 60 blocks across 6 scenes with max_per_chapter=5 -> target_cap=5, effective_min_block_gap(60, 5)=3!
+    blocks_spec = [
+        (f"b-{i}", f"Alice walked past pillar {i} and whispered:" if i == 5 else (f"'Look at pillar {i}!' Bob cried." if i == 6 else f"Alice walked past pillar {i} quietly."))
+        for i in range(60)
+    ]
+    sections_spec = [("sec-0", "Long Chapter", 0, blocks_spec)]
+    alice_ent, alice_card = _anchored_character_items(_entity_item("ent-alice", "Alice"), sections_spec)
+    # Give Alice a resolvable appearance, while leaving "Ghost" unresolvable so winner at b-20 fails and promotes from shortlist!
+    fail_b20 = {"done": False}
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            events = []
+            for blk in data["blocks"]:
+                idx = int(str(blk["block_id"]).split("-", 1)[1])
+                if idx in {5, 10, 20, 12, 30}:
+                    events.append(
+                        IllustrationCandidateEventV2DTO(
+                            f"ev-{idx}", f"Эпизод {idx}", f"Алиса проходит мимо колонны {idx}.",
+                            f"Значимость {idx}.", f"kind-{idx}",
+                            TextEvidenceDTO(blk["block_id"], blk["text"], f"Alice walked past pillar {idx}", 1),
+                            (TextEvidenceDTO(blk["block_id"], blk["text"], "Alice", 1),),
+                            (), blk["block_id"],
+                        )
+                    )
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"],
+                events=tuple(events),
+                zero_reason_ru=None if events else "Пусто",
+                covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]),
+                complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            # Deterministic: pick winners at b-5, b-10, b-20 by event_position_key ordering (positions 5, 10, 20).
+            # Shortlist receives b-12 (dist 2 < gap 3 from b-10!) and b-30 (dist >= 3).
+            ordered = sorted(data["candidates"], key=lambda c: c["event_position_key"])
+            pick = [ordered[0]["candidate_id"], ordered[1]["candidate_id"], ordered[3]["candidate_id"]]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=tuple(pick),
+                selection_reasons_ru=tuple(IllustrationSelectionReasonDTO(cid, "Кадр") for cid in pick),
+            )
+        assert req.kind is LLMResponseKind.ILLUSTRATION_PROMPT
+        if "pillar 20" in data["action_evidence"][0] and not fail_b20["done"]:
+            # Return invalid Cyrillic across repairs so b-20 fails PROMPT and triggers shortlist promotion!
+            return IllustrationPromptV2Response("Кириллица", "Кириллица", "Кириллица", "Кириллица", "Кириллица", caption_en="Bad")
+        return _chapter_prompt_v2(req, "Subject 1 walks along the stone pillars", caption_en="Alice walks past the stone pillars")
+
+    harness = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=sections_spec,
+        registry_items_spec=[alice_ent, alice_card],
+        handler=_handler,
+        max_per_chapter=5,
+        policy=IllustrationPolicy(max_repair_turns=0, max_calls_per_scope_activation=1),
+        book_id="book-mr4-ch-gap-and-shift",
+    )
+    # Give sec-0 6 scenes (10 blocks each) in NARRATIVE so effective_chapter_illustration_cap(5, 60, 6) == 5 and gap == 3!
+    assert effective_min_block_gap(60, 5) == 3
+    with harness.uow.transaction() as tx:
+        sec0 = harness.document.ordered_sections[0]
+        cond = tx.work.latest_conditions(harness.book_id)
+        assert cond is not None
+        cond_payload = thaw(cond.payload)
+        ctx_builder = ContextBuilder(
+            content_plan_profile="content-plan-v3",
+            name_translation_policy=NameTranslationPolicy(version=1, strategy=NameTranslationStrategy.SOUND),
+            reader_level="b1",
+        )
+        narrative = NarrativeAnalysisResponse(
+            translation_instructions="Сохранять ритм.",
+            chapter_summary="Alice walks past sixty stone pillars.",
+            glossary_candidates=(),
+            context_facts=(),
+            scenes=tuple(
+                QuotedSceneResponse(
+                    start_block_id=f"b-{s * 10}",
+                    end_block_id=f"b-{s * 10 + 9}",
+                    summary=f"Сцена {s}.",
+                    location="Зал",
+                    participants=("Alice",),
+                    visual_facts=(),
+                    visual_assumptions=(),
+                    continues_previous_scene=False,
+                )
+                for s in range(6)
+            ),
+        )
+        encoded = encode_pass(narrative)
+        encoded["input_suggestions"] = []
+        encoded["input_context"] = {
+            "schema_version": 1, "sequential_analysis": False, "parallel_batch": False,
+            "seed_active": False, "user_decisions": [], "nonbinding_suggestions": [],
+            "prompts_version": int(cond_payload["versions"]["prompts"]),
+        }
+        in_sha = ctx_builder.narrative_input_sha256(
+            harness.document, sec0, (), (), (),
+            model_dependencies=_pass_model_dependencies(cond_payload),
+            max_fragment_blocks=narrative_max_fragment_blocks_for(cond_payload["llm_parameters"]),
+        )
+        tx.analyses.save_pass(
+            AnalysisPassResult(
+                id="pass-sec-0",
+                book_id=harness.book_id,
+                section_id="sec-0",
+                pass_kind=AnalysisPassKind.NARRATIVE,
+                scope_key="",
+                input_sha256=in_sha,
+                output_sha256=canonical_sha(encoded),
+                conditions_id=cond.id,
+                attempt_id=None,
+                payload=encoded,
+            )
+        )
+        # Re-seal manifest + start fresh generation on the 6-scene snapshot.
+        from linguary.application.illustrations import revoke_active_in_transaction
+        head = tx.illustrations.get_head(harness.book_id)
+        snap = harness.source.snapshot(tx, harness.book_id)
+        reg_items, _ = tx.illustrations.query_registry_items(harness.generation_id)
+        old_gen = tx.illustrations.get_generation(harness.book_id, harness.generation_id)
+        assert head.settings_id is not None and snap.source_sha256 is not None and snap.manifest is not None and snap.manifest_sha256 is not None and old_gen is not None and old_gen.registry_sha256 is not None
+        revoke_active_in_transaction(tx, harness.book_id, reason_code="force_new")
+        gen2, _ = tx.illustrations.create_or_get_generation(
+            harness.book_id, settings_id=head.settings_id, request_key="req-mr4-6scenes",
+            source_sha256=snap.source_sha256, source_authority=snap.source_authority or {},
+            requested_sections=snap.content_section_ids,
+        )
+        gen2 = tx.illustrations.seal_manifest(harness.book_id, gen2.id, manifest=snap.manifest, manifest_sha256=snap.manifest_sha256)
+        tx.illustrations.upsert_registry_items(gen2.id, [replace(it, generation_id=gen2.id) for it in reg_items])
+        gen2 = tx.illustrations.seal_registry(harness.book_id, gen2.id, registry_sha256=old_gen.registry_sha256)
+        gen2 = tx.illustrations.update_generation_state(harness.book_id, gen2.id, state=IllustrationGenerationState.QUEUED, reason_code=None)
+        harness.generation_id = gen2.id
+        harness.chapter.plan_chapter_scopes(tx, gen2, snap)
+
+    await _drain_chapter_tasks(harness)
+
+    with harness.uow.read_transaction() as tx:
+        ch = tx.illustrations.list_scopes(harness.generation_id, stage=IllustrationScopeStage.CHAPTER, section_id="sec-0")[0]
+        assert ch.state is IllustrationScopeState.ACCEPTED and ch.payload is not None
+        moments = ch.payload["moments"]
+        assert len(moments) == 3
+        # b-5 ended with ":" before direct speech b-6 -> shifted DOWN to b-6!
+        # b-20 failed -> shortlist b-12 (|12-10|=2 < gap 3) SKIPPED, b-30 PROMOTED!
+        assert [m["insert_after_block_id"] for m in moments] == ["b-6", "b-10", "b-30"]
 
