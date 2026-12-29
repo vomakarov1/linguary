@@ -1772,12 +1772,116 @@ def prior_glossed_lemmas_from_analyses(
     return frozenset(lemmas)
 
 
+DEFAULT_MAX_PRIOR_SPEECH_MARKERS = 40
+
+
+def book_false_friends_from_analyses(
+    document: CanonicalDocument,
+    all_analyses: Sequence[ChapterAnalysis],
+) -> tuple[tuple[str, str], ...]:
+    """Deterministically collect `(anchor_lemma, description)` pairs from all book `false_friend` difficulties (1..N)."""
+    is_non_story = getattr(
+        document,
+        "is_non_story_section",
+        getattr(document, "is_front_matter", lambda _s: False),
+    )
+    ordered_sections = getattr(document, "ordered_sections", document.sections)
+    story_section_ids = [
+        other.id
+        for other in ordered_sections
+        if not is_non_story(other)
+        and not getattr(other, "is_notes_only", False)
+    ]
+    if not story_section_ids:
+        return ()
+    analyses_by_section = {chapter.section_id: chapter for chapter in all_analyses}
+    pairs: list[tuple[str, str]] = []
+    seen_lemmas: set[str] = set()
+    for section_id in story_section_ids:
+        chapter = analyses_by_section.get(section_id)
+        if chapter is None or chapter.content_plan is None:
+            continue
+        for difficulty in chapter.content_plan.difficulties:
+            if difficulty.kind != "false_friend" or not difficulty.anchors:
+                continue
+            raw_quote = difficulty.anchors[0].quote.strip() or next(
+                (anchor.quote.strip() for anchor in difficulty.anchors if anchor.quote.strip()),
+                "",
+            )
+            lemma = vocabulary_dedup_key(raw_quote)
+            if not lemma or lemma in seen_lemmas:
+                continue
+            description = "; ".join(
+                dict.fromkeys(
+                    " ".join(point.description.split())
+                    for point in difficulty.required_points
+                    if point.description.strip()
+                )
+            )
+            if not description:
+                continue
+            seen_lemmas.add(lemma)
+            pairs.append((lemma, description))
+    return tuple(pairs)
+
+
+def prior_speech_markers_from_analyses(
+    document: CanonicalDocument,
+    section: DocumentSection,
+    all_analyses: Sequence[ChapterAnalysis],
+    *,
+    max_markers: int = DEFAULT_MAX_PRIOR_SPEECH_MARKERS,
+) -> tuple[str, ...]:
+    """Deterministically collect already-explained `speech_style` markers from earlier story chapters (1..current-1)."""
+    is_non_story = getattr(
+        document,
+        "is_non_story_section",
+        getattr(document, "is_front_matter", lambda _s: False),
+    )
+    ordered_sections = getattr(document, "ordered_sections", document.sections)
+    prior_section_ids = [
+        other.id
+        for other in ordered_sections
+        if other.order < section.order
+        and not is_non_story(other)
+        and not getattr(other, "is_notes_only", False)
+    ]
+    if not prior_section_ids:
+        return ()
+    analyses_by_section = {chapter.section_id: chapter for chapter in all_analyses}
+    markers: list[str] = []
+    seen: set[str] = set()
+    for section_id in prior_section_ids:
+        chapter = analyses_by_section.get(section_id)
+        if chapter is None or chapter.content_plan is None:
+            continue
+        for difficulty in chapter.content_plan.difficulties:
+            if difficulty.kind != "speech_style":
+                continue
+            for anchor in difficulty.anchors:
+                compact = " ".join(anchor.quote.split()).strip()
+                if not compact:
+                    continue
+                if len(compact) > 80:
+                    compact = compact[:77].rstrip() + "..."
+                norm = compact.replace("’", "'").replace("‘", "'").casefold()
+                if norm in seen:
+                    continue
+                seen.add(norm)
+                markers.append(compact)
+                if max_markers > 0 and len(markers) >= max_markers:
+                    return tuple(markers)
+    return tuple(markers)
+
+
 __all__ = [
+    "DEFAULT_MAX_PRIOR_SPEECH_MARKERS",
     "PRIOR_GLOSSED_DIFFICULTY_KINDS",
     "BlockProcessingError",
     "Sleep",
     "TranslationCall",
     "TranslationCallResult",
+    "book_false_friends_from_analyses",
     "book_record",
     "chapter_number",
     "complete_processing",
@@ -1785,6 +1889,7 @@ __all__ = [
     "note_id_factory",
     "note_numbering_from_binding",
     "prior_glossed_lemmas_from_analyses",
+    "prior_speech_markers_from_analyses",
     "run_note_numbering",
     "total_usage",
 ]

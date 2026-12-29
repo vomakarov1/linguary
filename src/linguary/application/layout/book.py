@@ -20,6 +20,7 @@ from linguary.application.explained_expressions import expression_words
 from linguary.application.layout.ipa_reference import IpaSymbol, ipa_key
 from linguary.application.layout.legend import LayoutFeatures, legend_lines
 from linguary.application.layout.notes import (
+    _NOT_A_VERB_AFTER_TO,
     LayoutNote,
     _body,
     _evidences,
@@ -622,6 +623,42 @@ _GRAMMAR_PATTERN_RULES: tuple[tuple[str, re.Pattern[str], int, int], ...] = (
         3,
         _GRAMMAR_MIN_CHAPTER_GAP,
     ),
+    (
+        "tag_question",
+        re.compile(
+            r"\b(?:tag\s+questions?|question\s+tags?)\b"
+            r"|разделительн\w*\s+вопрос"
+            r"|вопрос\w*(?:\s+с\s+[«\"']?хвостик\w*[»\"']?|-хвостик\w*)"
+            r"|[«\"']?хвостик\w*[»\"']?\s+вопрос"
+            r"|,\s*(?:is|are|was|were|do|does|did|have|has|had|will|would|can|could|should|shall|must|may|might)(?:n't|\s+not)?\s+(?:i|you|he|she|it|we|they|there|yeh)\s*\?",
+            re.IGNORECASE,
+        ),
+        2,
+        _GRAMMAR_MIN_CHAPTER_GAP,
+    ),
+    (
+        "causative_make",
+        re.compile(
+            r"\bcausative\s+make\b"
+            r"|каузатив\w*[^.!?]{0,45}\b(?:make|made)\b"
+            r"|\b(?:make|makes|made|making)\b[^.!?]{0,45}каузатив"
+            r"|\b(?:make|makes|made|making)\s+(?:someone|somebody|sb|smb)\s+do\b"
+            r"|\b(?:make|makes|made|making)\s*\+\s*(?:someone|somebody|sb|smb|obj(?:ect)?|сущ|мест|дополн|кого)"
+            r"|\b(?:make|makes|made|making)\b[^.!?]{0,65}(?:без\s+(?:частицы\s+)?[«\"'‘]?to[»\"'’]?|bare\s+infinitive|гол\w*\s+инфинитив)"
+            r"|(?:без\s+(?:частицы\s+)?[«\"'‘]?to[»\"'’]?|bare\s+infinitive|гол\w*\s+инфинитив)[^.!?]{0,65}\b(?:make|makes|made|making)\b"
+            r"|\b(?:make|makes|made|making)\s+(?:me|you|him|her|it|us|them)\s+(?!(?:a|an|the|of|to|for|in|on|at|up|out)\b)[a-z]{2,}\b[^.!?]{0,65}(?:застав\w*|вынужд\w*)",
+            re.IGNORECASE,
+        ),
+        1,
+        _GRAMMAR_MIN_CHAPTER_GAP,
+    ),
+)
+
+_DIALECT_DECODING_NOTE_RE = re.compile(
+    r"(?:[«\"'‘“]['’]?[a-z][a-z'’-]{0,24}[»\"'’”]\s*(?:→|->|=>|=)\s*[«\"'‘“][a-z][a-z\s'’-]{1,30}[»\"'’”]"
+    r"|\b[a-z]+'[a-z]{1,4}\s*(?:→|->|=>)\s*[a-z]+(?:\s+[a-z']+){1,3}\b"
+    r"|\b(?:shouldn'ta|wouldn'ta|couldn'ta|mighta|musta|oughta)\b)",
+    re.IGNORECASE,
 )
 
 
@@ -631,8 +668,11 @@ class _HintSeen:
     last_shown_block: int
     last_shown_chapter: int
     last_counted_block: int
+    last_counted_chapter: int = 0
     reintroductions: int = 0
     seen_translations: dict[str, int] = field(default_factory=dict)
+    seen_pos_formats: dict[str, int] = field(default_factory=dict)
+    seen_single_word_ru_pos: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True, slots=True)
@@ -3770,6 +3810,22 @@ def _transfer_chapter_ipa_to_first_glossary_hints(
                 del glossary_selected_by_block[block_id]
 
 
+def _pure_gloss_pos_format(original: str) -> str | None:
+    """POS-shape bucket for pure-gloss synonym dedup (`to <verb>` vs single-word non-`to`)."""
+    words = expression_words(original)
+    if len(words) == 2 and words[0] == "to" and words[1] not in _NOT_A_VERB_AFTER_TO:
+        return "to_verb"
+    if len(words) == 1 and words[0] != "to":
+        return "single_word"
+    return None
+
+
+def _all_single_word_ru_senses(tr_senses: frozenset[str]) -> bool:
+    return bool(tr_senses) and all(
+        len(_RU_WORD_RE.findall(sense)) <= 1 for sense in tr_senses
+    )
+
+
 def _deduplicate_glossary_hints(
     block: DocumentBlock,
     result: BlockProcessingResult,
@@ -3872,6 +3928,8 @@ def _deduplicate_glossary_hints(
             continue
         tr_senses = _normalized_translation_senses(hint.translation, hint.original)
         is_pure = is_pure_translation_gloss_hint(hint, result.block_id, evidences, known, dropped_difficulty_ids)
+        pos_format = _pure_gloss_pos_format(hint.original)
+        has_single_word_ru = _all_single_word_ru_senses(tr_senses)
         state = history.get(key)
         if chapter_num > 0 and grammar_history is not None:
             folded_key = _fold_uk_us_vocab_key(hint.original) or key
@@ -3912,7 +3970,12 @@ def _deduplicate_glossary_hints(
                 last_shown_block=block_seq,
                 last_shown_chapter=chapter_num,
                 last_counted_block=block_seq,
+                last_counted_chapter=chapter_num,
                 seen_translations={s: chapter_num for s in tr_senses},
+                seen_pos_formats=({pos_format: chapter_num} if pos_format is not None else {}),
+                seen_single_word_ru_pos=(
+                    {pos_format} if pos_format is not None and has_single_word_ru else set()
+                ),
             )
             continue
         matched_chs = [
@@ -3923,12 +3986,31 @@ def _deduplicate_glossary_hints(
                 for s in tr_senses
             )
         ]
-        if tr_senses and state.seen_translations and not matched_chs:
+        same_pos_pure_synonym = (
+            is_pure
+            and not matched_chs
+            and pos_format is not None
+            and pos_format in state.seen_pos_formats
+            and (
+                pos_format == "to_verb"
+                or (has_single_word_ru and pos_format in state.seen_single_word_ru_pos)
+            )
+        )
+        if tr_senses and state.seen_translations and not matched_chs and not same_pos_pure_synonym:
             state.seen_translations.update({s: chapter_num for s in tr_senses})
+            if pos_format is not None:
+                state.seen_pos_formats[pos_format] = chapter_num
+                if has_single_word_ru:
+                    state.seen_single_word_ru_pos.add(pos_format)
             state.last_shown_block = state.last_counted_block = block_seq
-            state.last_shown_chapter = chapter_num
+            state.last_shown_chapter = state.last_counted_chapter = chapter_num
             continue
-        matched_ch = max(matched_chs) if matched_chs else state.last_shown_chapter
+        if matched_chs:
+            matched_ch = max(matched_chs)
+        elif same_pos_pure_synonym and pos_format is not None:
+            matched_ch = state.seen_pos_formats[pos_format]
+        else:
+            matched_ch = state.last_shown_chapter
         if (
             (chapter_num - state.last_shown_chapter) > _HINT_REINTRODUCE_CHAPTER_GAP
             and state.reintroductions < _HINT_MAX_REINTRODUCTIONS
@@ -3937,9 +4019,13 @@ def _deduplicate_glossary_hints(
             state.count = 3
             state.reintroductions += 1
             state.last_shown_block = block_seq
-            state.last_shown_chapter = chapter_num
+            state.last_shown_chapter = state.last_counted_chapter = chapter_num
             state.last_counted_block = block_seq
             state.seen_translations.update({s: chapter_num for s in tr_senses})
+            if pos_format is not None:
+                state.seen_pos_formats[pos_format] = chapter_num
+                if has_single_word_ru:
+                    state.seen_single_word_ru_pos.add(pos_format)
             continue
         window_anchor = state.last_shown_block if hint_glossary_only else state.last_counted_block
         if (
@@ -3947,6 +4033,13 @@ def _deduplicate_glossary_hints(
             or (is_pure and chapter_num > 0 and 0 <= (chapter_num - matched_ch) <= _PURE_GLOSS_REPEAT_CHAPTER_WINDOW)
             or (block_seq - window_anchor) <= _HINT_LOCAL_WINDOW_BLOCKS
         ):
+            if same_pos_pure_synonym and (
+                (block_seq - state.last_counted_block) > _HINT_LOCAL_WINDOW_BLOCKS
+                or (chapter_num > 0 and chapter_num > state.last_counted_chapter)
+            ):
+                state.count += 1
+                state.last_counted_block = block_seq
+                state.last_counted_chapter = chapter_num
             suppressed.add(index)
             if hint_glossary_only:
                 glossary_only_rescue_by_bucket.setdefault(bucket, []).append(
@@ -3963,10 +4056,21 @@ def _deduplicate_glossary_hints(
         # 2nd or 3rd occurrence outside the 20-block local window.
         state.count += 1
         state.last_counted_block = block_seq
-        if hint_glossary_only:
+        state.last_counted_chapter = chapter_num
+        if same_pos_pure_synonym:
+            suppressed.add(index)
+            if hint_glossary_only:
+                glossary_only_rescue_by_bucket.setdefault(bucket, []).append(
+                    (1 if only_dropped else 0, state.count, index, key)
+                )
+        elif hint_glossary_only:
             if not tr_senses or bool(matched_chs):
                 stripped.add(index)
             state.seen_translations.update({s: chapter_num for s in tr_senses})
+            if pos_format is not None:
+                state.seen_pos_formats[pos_format] = chapter_num
+                if has_single_word_ru:
+                    state.seen_single_word_ru_pos.add(pos_format)
             state.last_shown_block = block_seq
             state.last_shown_chapter = chapter_num
         else:
@@ -3991,6 +4095,8 @@ def _deduplicate_glossary_hints(
         rescue_senses = _normalized_translation_senses(
             rescued_hint.translation, rescued_hint.original
         )
+        rescue_pos = _pure_gloss_pos_format(rescued_hint.original)
+        rescue_single_ru = _all_single_word_ru_senses(rescue_senses)
         state = history.get(rescue_key)
         if (
             state is None
@@ -4004,8 +4110,12 @@ def _deduplicate_glossary_hints(
             stripped.add(rescue_index)
         if state is not None:
             state.seen_translations.update({s: chapter_num for s in rescue_senses})
+            if rescue_pos is not None:
+                state.seen_pos_formats[rescue_pos] = chapter_num
+                if rescue_single_ru:
+                    state.seen_single_word_ru_pos.add(rescue_pos)
             state.last_shown_block = block_seq
-            state.last_shown_chapter = chapter_num
+            state.last_shown_chapter = state.last_counted_chapter = chapter_num
             state.last_counted_block = block_seq
         else:
             history[rescue_key] = _HintSeen(
@@ -4013,15 +4123,23 @@ def _deduplicate_glossary_hints(
                 last_shown_block=block_seq,
                 last_shown_chapter=chapter_num,
                 last_counted_block=block_seq,
+                last_counted_chapter=chapter_num,
                 seen_translations={s: chapter_num for s in rescue_senses},
+                seen_pos_formats=({rescue_pos: chapter_num} if rescue_pos is not None else {}),
+                seen_single_word_ru_pos=(
+                    {rescue_pos} if rescue_pos is not None and rescue_single_ru else set()
+                ),
             )
     return frozenset(suppressed), frozenset(stripped)
 
 
 def _grammar_note_rule(note: LanguageNote) -> tuple[str, int, int] | None:
-    """Classify a `LanguageNote` into one of the 11 closed grammar keys, if matched."""
+    """Classify a `LanguageNote` into one of the 12 closed grammar keys, if matched."""
     haystack = f"{note.original_excerpt or ''} {note.note}".translate(_SPEECH_STYLE_APOSTROPHES)
+    dialect_decoding = _DIALECT_DECODING_NOTE_RE.search(haystack) is not None
     for key, pattern, cap, min_gap in _GRAMMAR_PATTERN_RULES:
+        if key == "modal_perfect" and dialect_decoding:
+            continue
         if pattern.search(haystack) is not None:
             return key, cap, min_gap
     return None
@@ -4308,15 +4426,21 @@ def _deduplicate_grammar_notes(
         allow_sense_shift = False
         note_sense_stems: frozenset[str] = frozenset()
         note_verb_words: frozenset[str] = frozenset()
+        linked_kinds = _linked_note_kinds(
+            note, evidences, known, dropped_difficulty_ids
+        )
+        is_protected = bool(linked_kinds & _PROTECTED_TERM_DEDUP_KINDS)
         matched = _grammar_note_rule(note)
+        if (
+            matched is not None
+            and matched[0] == "modal_perfect"
+            and "speech_style" in linked_kinds
+        ):
+            matched = None
         if matched is not None:
             key, cap, min_gap = matched
         else:
-            linked_kinds = _linked_note_kinds(
-                note, evidences, known, dropped_difficulty_ids
-            )
             is_cultural = "cultural_reference" in linked_kinds
-            is_protected = bool(linked_kinds & _PROTECTED_TERM_DEDUP_KINDS)
             is_false_friend = "false_friend" in linked_kinds and not is_protected
             is_lexical_linked = (
                 bool(linked_kinds)

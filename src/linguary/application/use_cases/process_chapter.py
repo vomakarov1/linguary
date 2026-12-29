@@ -42,10 +42,12 @@ from linguary.application.block_processing import (
     BlockProcessingError,
     Sleep,
     TranslationCall,
+    book_false_friends_from_analyses,
     complete_processing,
     note_chapter_number,
     note_id_factory,
     prior_glossed_lemmas_from_analyses,
+    prior_speech_markers_from_analyses,
     run_note_numbering,
     total_usage,
 )
@@ -152,6 +154,8 @@ class _ChapterWork:
     pronunciation_help_enabled: bool = False
     note_numbering: str = "reading-order"
     prior_glossed_lemmas: frozenset[str] = field(default_factory=frozenset)
+    book_false_friends: tuple[tuple[str, str], ...] = ()
+    prior_speech_markers: tuple[str, ...] = ()
 
     @property
     def target_language(self) -> str:
@@ -433,6 +437,8 @@ class ProcessChapter:
             recovery_child=recovery_child,
             policy_version=root.policy_version,
             previously_glossed_lemmas=getattr(work, "prior_glossed_lemmas", ()),
+            book_false_friends=getattr(work, "book_false_friends", ()),
+            prior_speech_markers=getattr(work, "prior_speech_markers", ()),
         )
         context = replace(
             context,
@@ -676,6 +682,12 @@ class ProcessChapter:
             prior_glossed_lemmas = prior_glossed_lemmas_from_analyses(
                 document, section, all_analyses
             )
+            book_false_friends = book_false_friends_from_analyses(
+                document, all_analyses
+            )
+            prior_speech_markers = prior_speech_markers_from_analyses(
+                document, section, all_analyses
+            )
         section_block_ids = {block.id for block in section.ordered_blocks}
         return _ChapterWork(
             document=document,
@@ -699,6 +711,8 @@ class ProcessChapter:
             pronunciation_help_enabled=pronunciation_help_enabled,
             note_numbering=note_numbering,
             prior_glossed_lemmas=prior_glossed_lemmas,
+            book_false_friends=book_false_friends,
+            prior_speech_markers=prior_speech_markers,
         )
 
 

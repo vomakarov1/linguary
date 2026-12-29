@@ -3615,7 +3615,7 @@ def _collect_explained_topics(
                     if anchor.quote.strip()
                 )
             )
-            if difficulty.kind == "grammar":
+            if difficulty.kind in {"grammar", "false_friend", "speech_style"}:
                 descriptions = "; ".join(
                     dict.fromkeys(
                         " ".join(point.description.split())
@@ -3623,15 +3623,18 @@ def _collect_explained_topics(
                         if point.description.strip()
                     )
                 )
-                if len(descriptions) > 120:
-                    descriptions = descriptions[:117].rstrip() + "..."
-                quote_label = ", ".join(quotes[:3])
+                max_desc_len = 160 if difficulty.kind == "false_friend" else 120
+                if len(descriptions) > max_desc_len:
+                    descriptions = descriptions[: max_desc_len - 3].rstrip() + "..."
+                quote_limit = 5 if difficulty.kind == "speech_style" else 3
+                quote_label = ", ".join(quotes[:quote_limit])
+                prefix = difficulty.kind
                 if quote_label and descriptions:
-                    add(f"grammar: {quote_label} — {descriptions}")
+                    add(f"{prefix}: {quote_label} — {descriptions}")
                 elif quote_label:
-                    add(f"grammar: {quote_label}")
+                    add(f"{prefix}: {quote_label}")
                 elif descriptions:
-                    add(f"grammar: {descriptions}")
+                    add(f"{prefix}: {descriptions}")
             else:
                 for quote in quotes:
                     add(quote if len(quote) <= 80 else quote[:77].rstrip() + "...")
@@ -3688,10 +3691,14 @@ def _prior_explained_topics(
         return ()
 
     grammar_topics = [
-        topic for topic in all_topics if topic.casefold().startswith("grammar:")
+        topic
+        for topic in all_topics
+        if topic.casefold().startswith(("grammar:", "false_friend:", "speech_style:"))
     ]
     lexical_topics = [
-        topic for topic in all_topics if not topic.casefold().startswith("grammar:")
+        topic
+        for topic in all_topics
+        if not topic.casefold().startswith(("grammar:", "false_friend:", "speech_style:"))
     ]
     recent_grammar = list(reversed(grammar_topics[-_MAX_PRIOR_GRAMMAR_TOPICS:]))
 
@@ -3773,9 +3780,22 @@ def _prior_chapter_topics(
     all_topics = _collect_explained_topics(ordered_prior)
     if max_topics <= 0 or len(all_topics) <= max_topics:
         return all_topics
-    kept_by_chapter: list[list[str]] = []
+    priority_prefixes = ("false_friend:", "speech_style:")
+    priority_cap = min(max_topics, max(1, max_topics // 3))
+    priority_topics: list[str] = []
     seen: set[str] = set()
-    remaining = max_topics
+    for topic in all_topics:
+        if len(priority_topics) >= priority_cap:
+            break
+        if not topic.casefold().startswith(priority_prefixes):
+            continue
+        key = topic.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        priority_topics.append(topic)
+    kept_by_chapter: list[list[str]] = []
+    remaining = max_topics - len(priority_topics)
     for analysis in reversed(ordered_prior):
         if remaining <= 0:
             break
@@ -3792,7 +3812,10 @@ def _prior_chapter_topics(
         if chosen:
             kept_by_chapter.append(chosen)
     kept_by_chapter.reverse()
-    return tuple(topic for chapter_topics in kept_by_chapter for topic in chapter_topics)
+    return (
+        *priority_topics,
+        *(topic for chapter_topics in kept_by_chapter for topic in chapter_topics),
+    )
 
 
 def _prior_glossed_lemmas(
