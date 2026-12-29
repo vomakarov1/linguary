@@ -56,6 +56,8 @@ from linguary.domain import (
     ProcessingRun,
     ProcessingRunStatus,
     ProcessingTask,
+    ResultWarning,
+    ResultWarningKind,
     TaskIdentity,
     TaskStatus,
     TaskType,
@@ -709,6 +711,39 @@ class SqlAlchemyBlockResultRepository:
             )
             or 0
         )
+
+    def list_warnings_for_run(
+        self, run_id: str
+    ) -> tuple[tuple[str, ResultWarning], ...]:
+        """List `(block_id, ResultWarning)` pairs from `result_warnings` only."""
+        return tuple(
+            (
+                row.block_id,
+                ResultWarning(
+                    kind=ResultWarningKind(row.kind),
+                    message=row.message,
+                ),
+            )
+            for row in self._run_warnings(run_id)
+        )
+
+    def pronunciation_summary_for_run(self, run_id: str) -> tuple[int, int]:
+        """Count stored pronunciation hints and blocks with hints without full result loads."""
+        length_expr = func.json_array_length(
+            BlockResultRow.pronunciation_assistances_json
+        )
+        total, blocks_with_ipa = self._session.execute(
+            select(
+                func.coalesce(func.sum(length_expr), 0),
+                func.count(),
+            ).where(
+                BlockResultRow.run_id == run_id,
+                BlockResultRow.pronunciation_assistances_json.is_not(None),
+                func.json_type(BlockResultRow.pronunciation_assistances_json) == "array",
+                length_expr > 0,
+            )
+        ).one()
+        return int(total or 0), int(blocks_with_ipa or 0)
 
     def allocate_note_ids(
         self, run_id: str, chapter_number: int, count: int
