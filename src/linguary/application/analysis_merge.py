@@ -5571,21 +5571,29 @@ _A2_NONSTANDARD_SPEECH_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_A2_STATE_CHANGE_INTENSIFIER = (
+    r"(?:(?:completely|totally|quite|dead|stone|suddenly|all|deathly|utterly)\s+)?"
+)
 _A2_STATE_CHANGE_IDIOM_RE = re.compile(
-    r"\b(?:"
-    r"(?:go|goes|went|going|gone)\s+(?:red|pale|white|purple|pink|green|blue|gray|grey|"
-    r"dark|black|blank|numb|silent|quiet|still|stiff|rigid|cold|limp|weak|crazy|mad|"
-    r"wild|insane|blind|deaf|wrong|bad|sour|stale|missing|dead)"
-    r"|(?:turn|turns|turned|turning)\s+(?:red|pale|white|purple|pink|green|blue|gray|grey|"
-    r"crimson|scarlet|cold|sour|nasty|violent|fierce)"
-    r"|(?:grow|grows|grew|growing|grown)\s+(?:pale|dark|cold|quiet|silent|still|uneasy|"
-    r"nervous|tense|angry|fierce|weak|tired|faint|impatient|suspicious|restless)"
-    r"|(?:fall|falls|fell|falling|fallen)\s+(?:silent|quiet|still|asleep|ill|sick|short|flat|apart|prey)"
-    r"|(?:make|makes|made|making)\s+(?:me|him|her|us|them|you|it|everyone|everybody|"
-    r"anyone|someone|[a-z]+(?:\s+[a-z]+){0,2})\s+(?:uneasy|nervous|anxious|uncomfortable|"
-    r"sick|dizzy|furious|mad|angry|crazy|insane|jealous|suspicious|miserable|helpless|"
-    r"speechless|breathless|shiver|shudder|flinch|cringe|wince|tremble)"
-    r")\b",
+    rf"\b(?:"
+    rf"(?:go|goes|went|going|gone)\s+{_A2_STATE_CHANGE_INTENSIFIER}"
+    rf"(?:red|pale|white|purple|pink|green|blue|gray|grey|"
+    rf"dark|black|blank|numb|silent|quiet|still|stiff|rigid|cold|limp|weak|crazy|mad|"
+    rf"wild|insane|blind|deaf|wrong|bad|sour|stale|missing|dead)"
+    rf"|(?:turn|turns|turned|turning)\s+{_A2_STATE_CHANGE_INTENSIFIER}"
+    rf"(?:red|pale|white|purple|pink|green|blue|gray|grey|"
+    rf"crimson|scarlet|cold|sour|nasty|violent|fierce)"
+    rf"|(?:grow|grows|grew|growing|grown)\s+{_A2_STATE_CHANGE_INTENSIFIER}"
+    rf"(?:pale|dark|cold|quiet|silent|still|uneasy|"
+    rf"nervous|tense|angry|fierce|weak|tired|faint|impatient|suspicious|restless)"
+    rf"|(?:fall|falls|fell|falling|fallen)\s+{_A2_STATE_CHANGE_INTENSIFIER}"
+    rf"(?:silent|quiet|still|asleep|ill|sick|short|flat|apart|prey)"
+    rf"|(?:make|makes|made|making)\s+(?:me|him|her|us|them|you|it|everyone|everybody|"
+    rf"anyone|someone|[a-z]+(?:\s+[a-z]+){{0,2}})\s+{_A2_STATE_CHANGE_INTENSIFIER}"
+    rf"(?:uneasy|nervous|anxious|uncomfortable|"
+    rf"sick|dizzy|furious|mad|angry|crazy|insane|jealous|suspicious|miserable|helpless|"
+    rf"speechless|breathless|shiver|shudder|flinch|cringe|wince|tremble)"
+    rf")\b",
     re.IGNORECASE,
 )
 _A2_IT_IS_TIME_RE = re.compile(
@@ -5630,9 +5638,16 @@ _A2_PAST_PERFECT_EXCLUDED_ED = _A2_NON_PARTICIPLE_ED | frozenset({
     "tired", "frightened", "worried", "broken", "closed", "fixed", "locked",
     "crowded", "mixed", "torn",
 })
+_A2_PAST_PERFECT_ADVERBS = (
+    r"not|never|already|just|always|ever|still|"
+    r"suddenly|quickly|slowly|quietly|completely|totally|entirely|"
+    r"barely|hardly|nearly|merely|almost|finally|recently|simply|"
+    r"clearly|certainly|probably|actually|really|scarcely|definitely|"
+    r"silently|secretly|accidentally|immediately|gradually"
+)
 _A2_PAST_PERFECT_RE = re.compile(
-    r"(?P<aux>\bhad|\bhadn['’]t|(?<=[A-Za-z])['’]d)"
-    r"(?P<adverbs>(?:\s+(?:not|never|already|just|always|ever|still)){0,2})"
+    rf"(?P<aux>\bhad|\bhadn['’]t|(?<=[A-Za-z])['’]d)"
+    rf"(?P<adverbs>(?:\s+(?:{_A2_PAST_PERFECT_ADVERBS})){{0,2}})"
     r"\s+(?P<participle>"
     r"been|had|gone|seen|done|made|taken|given|come|found|told|heard|left|"
     r"kept|got|gotten|known|felt|thought|brought|caught|written|spoken|"
@@ -5641,6 +5656,148 @@ _A2_PAST_PERFECT_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_A2_ABSOLUTE_PARTICIPLE_RE = re.compile(
+    r",\s+(?P<poss>his|her|its|their|my|your|our)"
+    r"(?P<mid>\s+[a-z]+(?:[-'’][a-z]+)*(?:(?:,\s+|\s+)[a-z]+(?:[-'’][a-z]+)*){0,3}?)"
+    r"\s+(?P<participle>[a-z]{2,}ing)\b",
+    re.IGNORECASE,
+)
+_A2_ABSOLUTE_MID_TOKEN_RE = re.compile(r"[a-z]+(?:[-'’][a-z]+)*", re.IGNORECASE)
+_A2_ABSOLUTE_NON_PARTICIPLE_ING = _A2_REMEMBER_NON_GERUND_ING | frozenset({
+    "meeting", "feeling", "meaning", "training", "painting", "drawing",
+    "breathing", "hearing", "greeting", "cooking", "beginning", "ending",
+    "reading", "writing", "opening", "warning", "living",
+    "building", "shopping", "dining",
+})
+_A2_ABSOLUTE_AFTER_FINITE_RE = re.compile(
+    r"^\s+(?:began|ended|started|had|hadn['’]t|was|wasn['’]t|were|weren['’]t|"
+    r"is|isn['’]t|are|aren['’]t|faded|stopped|grew|came|went|seemed)\b",
+    re.IGNORECASE,
+)
+_A2_ABSOLUTE_INTRO_LEAD_WORDS = frozenset({
+    "in", "on", "at", "after", "before", "during", "by", "for", "from", "to",
+    "into", "onto", "through", "under", "over", "near", "inside", "outside",
+    "behind", "beside", "between", "beyond", "around", "across", "along",
+    "against", "without", "with", "of", "until", "till", "since", "above",
+    "below", "beneath", "about", "within", "throughout", "despite", "except",
+    "upon", "toward", "towards",
+    "when", "while", "if", "although", "though", "because", "unless", "as",
+    "once", "whenever", "wherever", "whereas",
+    "oh", "ah", "yes", "yeah", "no", "well", "please", "sorry", "hey",
+    "wait", "look", "listen",
+})
+_A2_ABSOLUTE_INTRO_PHRASES = (
+    frozenset({
+        ("all", "at", "once"),
+        ("just", "then"),
+        ("right", "then"),
+        ("right", "now"),
+        ("even", "then"),
+        ("even", "now"),
+        ("even", "so"),
+        ("once", "again"),
+        ("once", "more"),
+        ("a", "moment", "later"),
+        ("a", "minute", "later"),
+        ("a", "second", "later"),
+        ("no", "doubt"),
+        ("not", "surprisingly"),
+    })
+    | frozenset(
+        (det, unit)
+        for det in ("one", "next", "that", "this", "last", "every")
+        for unit in ("day", "morning", "afternoon", "evening", "night", "week")
+    )
+    | frozenset(
+        ("the", "next", unit)
+        for unit in ("day", "morning", "afternoon", "evening", "night", "week")
+    )
+)
+_A2_ABSOLUTE_MID_DISALLOWED = frozenset({
+    # Auxiliaries, modals, and negated contractions
+    "am", "is", "are", "was", "were", "be", "been", "being",
+    "have", "has", "had", "having", "do", "does", "did",
+    "will", "would", "shall", "should", "can", "could", "may", "might", "must", "ought",
+    "isn't", "aren't", "wasn't", "weren't", "hasn't", "haven't", "hadn't",
+    "don't", "doesn't", "didn't", "won't", "wouldn't", "can't", "couldn't",
+    "shouldn't", "mightn't", "mustn't",
+    # Common finite, copular, aspectual, and reporting verbs
+    "start", "starts", "started", "begin", "begins", "began", "stop", "stops", "stopped",
+    "keep", "keeps", "kept", "continue", "continues", "continued", "finish", "finishes", "finished",
+    "go", "goes", "went", "come", "comes", "came", "sit", "sits", "sat",
+    "stand", "stands", "stood", "lie", "lies", "lay",
+    "seem", "seems", "seemed", "appear", "appears", "appeared",
+    "look", "looks", "looked", "feel", "feels", "felt",
+    "grow", "grows", "grew", "become", "becomes", "became",
+    "remain", "remains", "remained", "stay", "stays", "stayed",
+    "get", "gets", "got", "make", "makes", "made", "let", "lets",
+    "see", "sees", "saw", "hear", "hears", "heard", "watch", "watches", "watched",
+    "like", "likes", "liked", "love", "loves", "loved", "hate", "hates", "hated",
+    "want", "wants", "wanted", "need", "needs", "needed", "try", "tries", "tried",
+    "enjoy", "enjoys", "enjoyed", "remember", "remembers", "remembered",
+    "say", "says", "said", "tell", "tells", "told", "ask", "asks", "asked",
+    "know", "knows", "knew", "think", "thinks", "thought",
+    "find", "finds", "found", "take", "takes", "took", "give", "gives", "gave",
+    "run", "runs", "ran", "walk", "walks", "walked", "turn", "turns", "turned",
+    "fall", "falls", "fell", "spend", "spends", "spent", "fade", "fades", "faded",
+    "end", "ends", "ended", "leave", "leaves", "left", "hold", "holds", "held",
+    "live", "lives", "lived", "work", "works", "worked", "play", "plays", "played",
+    "sleep", "sleeps", "slept", "eat", "eats", "ate", "drink", "drinks", "drank",
+    "read", "reads", "write", "writes", "wrote", "speak", "speaks", "spoke",
+    "cry", "cries", "cried", "laugh", "laughs", "laughed", "smile", "smiles", "smiled",
+    "nod", "nods", "nodded", "shake", "shakes", "shook", "stare", "stares", "stared",
+    "shout", "shouts", "shouted", "yell", "yells", "yelled",
+    "whisper", "whispers", "whispered", "mutter", "mutters", "muttered",
+    "call", "calls", "called", "reply", "replies", "replied", "answer", "answers", "answered",
+    # Articles, conjunctions, determiners, pronouns, negation, prepositions
+    "a", "an", "the",
+    "and", "or", "but", "nor", "yet", "so", "for",
+    "that", "which", "who", "whom", "whose", "what", "when", "while", "where",
+    "if", "because", "although", "though", "since", "until", "till", "unless", "as", "than", "whether",
+    "this", "these", "those", "his", "her", "its", "their", "my", "your", "our",
+    "i", "you", "he", "she", "it", "we", "they", "me", "him", "us", "them",
+    "there", "here", "not", "never",
+    "in", "on", "at", "to", "of", "with", "from", "by", "into", "onto",
+    "about", "over", "under", "through", "after", "before", "without",
+})
+_A2_STATIVE_BE = (
+    r"(?:\b(?:am|is|are|was|were|isn['’]t|aren['’]t|wasn['’]t|weren['’]t)"
+    r"|\bi['’]m"
+    r"|\b(?:he|she|it|who|that|what)['’]s"
+    r"|\b(?:you|we|they|who)['’]re)\b"
+)
+_A2_STATIVE_ADV = (
+    r"(?:\s+(?:not|never|really|actually|already|still|just|always|also|"
+    r"almost|quite|hardly|barely|clearly|even|now)){0,2}"
+)
+_A2_STATIVE_OBJ_EXCLUDED = (
+    r"(?!and\b|or\b|but\b|nor\b|yet\b|so\b|because\b|although\b|though\b|if\b|"
+    r"when\b|while\b|since\b|until\b|unless\b|as\b|than\b|for\b|"
+    r"to\b|about\b|with\b|in\b|on\b|at\b|of\b|from\b|by\b|into\b|onto\b|"
+    r"over\b|under\b|through\b|after\b|before\b|without\b|toward\b|towards\b|"
+    r"against\b|around\b|between\b|among\b|like\b|near\b|beside\b|behind\b|"
+    r"beyond\b|within\b|upon\b|too\b|also\b|indeed\b|enough\b|today\b|"
+    r"now\b|here\b|there\b|always\b|again\b|"
+    r"is\b|are\b|was\b|were\b|be\b|been\b|has\b|have\b|had\b|"
+    r"do\b|does\b|did\b|will\b|would\b|can\b|could\b|should\b|may\b|might\b|must\b)"
+)
+_A2_STATIVE_CONTINUOUS_RE = re.compile(
+    rf"(?:"
+    rf"{_A2_STATIVE_BE}{_A2_STATIVE_ADV}\s+"
+    rf"(?:"
+    rf"(?:liking|hating|knowing|needing|believing|preferring)\b"
+    rf"|(?:loving|understanding)\b(?=\s+{_A2_STATIVE_OBJ_EXCLUDED}[a-z])"
+    rf"|wanting\b(?=\s+(?:to\s+[a-z]|{_A2_STATIVE_OBJ_EXCLUDED}[a-z]))"
+    rf")"
+    rf"|(?<=[A-Za-z])['’]s{_A2_STATIVE_ADV}\s+"
+    rf"(?:"
+    rf"(?:hating|needing|believing|preferring)\b"
+    rf"|liking\b(?=\s+{_A2_STATIVE_OBJ_EXCLUDED}[a-z])"
+    rf")"
+    rf")",
+    re.IGNORECASE,
+)
+_A2_PLEASE_NOTE_THAT_RE = re.compile(r"\bplease\s+note\s+that\b", re.IGNORECASE)
 _A2_ALL_CAPS_HEADLINE_RE = re.compile(
     r"(?<![A-Za-z])[A-Z]{2,}(?:[-'][A-Z]{2,})*"
     r"(?:(?:\s*[:—–-]\s*|\s+)[A-Z]{2,}(?:[-'][A-Z]{2,})*){2,}(?![A-Za-z])"
@@ -5753,6 +5910,86 @@ def _a2_question_tag_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _unclosed_quote_floor(text: str, limit: int) -> int:
+    floor = 0
+    for q_start, q_end in dialogue_quote_spans(text):
+        if q_start < limit < q_end:
+            floor = max(floor, q_start + 1)
+    if floor > 0:
+        inner = text[floor:limit]
+        for inner_start, inner_end in dialogue_quote_spans(inner):
+            if inner_end == len(inner) and inner and inner[-1] not in '’”»"':
+                floor = max(floor, floor + inner_start + 1)
+    open_single: int | None = None
+    length = len(text)
+    for idx in range(floor, limit):
+        if text[idx] != "'":
+            continue
+        prev_alnum = idx > 0 and text[idx - 1].isalnum()
+        next_alnum = idx + 1 < length and text[idx + 1].isalnum()
+        if prev_alnum and next_alnum:
+            continue
+        if open_single is None:
+            if not prev_alnum and next_alnum:
+                if (
+                    text[idx + 1 : idx + 3].casefold() == "em"
+                    and (idx + 3 == length or not text[idx + 3].isalnum())
+                ):
+                    continue
+                open_single = idx
+        elif not next_alnum:
+            open_single = None
+    if open_single is not None:
+        floor = max(floor, open_single + 1)
+    return floor
+
+
+def _is_absolute_clause_fragment(fragment: str) -> bool:
+    words = expression_words(fragment)
+    if len(words) < 2:
+        return False
+    if words[0] in _A2_ABSOLUTE_INTRO_LEAD_WORDS:
+        return False
+    if words in _A2_ABSOLUTE_INTRO_PHRASES:
+        return False
+    return True
+
+
+def _has_full_clause_before_comma(text: str, comma_pos: int) -> bool:
+    quote_floor = _unclosed_quote_floor(text, comma_pos)
+    clause_start = quote_floor
+    for index in range(comma_pos - 1, quote_floor - 1, -1):
+        if text[index] in ".!?…;:—–" and not _abbreviation_period(text, index):
+            clause_start = index + 1
+            break
+    before = text[clause_start:comma_pos].strip()
+    if not before:
+        return False
+    if "," not in before:
+        return _is_absolute_clause_fragment(before)
+    return any(_is_absolute_clause_fragment(part) for part in before.split(","))
+
+
+def _a2_absolute_participle_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for match in _A2_ABSOLUTE_PARTICIPLE_RE.finditer(text):
+        participle = match.group("participle").casefold()
+        if len(participle) < 5 or participle in _A2_ABSOLUTE_NON_PARTICIPLE_ING:
+            continue
+        if not _has_full_clause_before_comma(text, match.start()):
+            continue
+        mid_tokens = tuple(
+            tok.translate(_QUOTE_APOSTROPHE_TRANS).casefold()
+            for tok in _A2_ABSOLUTE_MID_TOKEN_RE.findall(match.group("mid"))
+        )
+        if not mid_tokens or any(tok in _A2_ABSOLUTE_MID_DISALLOWED for tok in mid_tokens):
+            continue
+        if _A2_ABSOLUTE_AFTER_FINITE_RE.match(text[match.end() :]) is not None:
+            continue
+        spans.append(match.span())
+    return spans
+
+
 def _a2_grammar_stoplist_spans(text: str) -> tuple[tuple[int, int], ...]:
     spans: list[tuple[int, int]] = []
     for pattern in (
@@ -5762,6 +5999,8 @@ def _a2_grammar_stoplist_spans(text: str) -> tuple[tuple[int, int], ...]:
         _A2_EMBEDDED_WHAT_RE,
         _A2_IT_IS_TIME_RE,
         _A2_QUOTED_SUBJECT_INVERSION_RE,
+        _A2_STATIVE_CONTINUOUS_RE,
+        _A2_PLEASE_NOTE_THAT_RE,
     ):
         spans.extend(m.span() for m in pattern.finditer(text))
     for m in _A2_WOULD_RE.finditer(text):
@@ -5779,6 +6018,7 @@ def _a2_grammar_stoplist_spans(text: str) -> tuple[tuple[int, int], ...]:
     spans.extend(_a2_question_tag_spans(text))
     spans.extend(_a2_passive_voice_spans(text))
     spans.extend(_a2_past_perfect_spans(text))
+    spans.extend(_a2_absolute_participle_spans(text))
     if "?" not in text:
         spans.extend(m.span() for m in _A2_INITIAL_WHAT_CLAUSE_RE.finditer(text))
     return tuple(spans)
