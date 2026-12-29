@@ -24,6 +24,7 @@ from linguary.application.validators.treatment import (
 )
 from linguary.domain import (
     BlockTreatment,
+    BlockType,
     ConceptType,
     GlossarySnapshotEntry,
     TranslationUnit,
@@ -70,6 +71,9 @@ _GLUED_SENTENCE_PUNCT = re.compile(
 
 #: Word tokens used for Russian inflection-aware mandatory glossary matching.
 _TERM_WORD = re.compile(r"[А-ЯЁа-яёA-Za-z0-9]+")
+_TERM_TOKEN_WITH_HYPHEN = re.compile(
+    r"[А-ЯЁа-яёA-Za-z0-9]+(?:['’-][А-ЯЁа-яёA-Za-z0-9]+)*"
+)
 _PARENS = re.compile(r"\([^)]*\)")
 _CASE_SENSITIVE_CONCEPT_TYPES = frozenset(
     {ConceptType.PERSON, ConceptType.PLACE, ConceptType.ORGANIZATION}
@@ -172,6 +176,7 @@ def translation_quality_warnings(
     for block in payload.blocks:
         block_id = block.source_block_id
         item = items.get(block_id)
+        block_type = item.block.type if item is not None else None
         source_text = _translated_source_text(block, item)
         raw_translated = joined_segment_translation(block)
         translated_text = (
@@ -228,6 +233,7 @@ def translation_quality_warnings(
                     translated_text=translated_text,
                     mandatory_glossary=mandatory_glossary,
                     covering_glossary=covering_glossary,
+                    block_type=block_type,
                 ):
                     add(glossary_warning)
 
@@ -518,9 +524,26 @@ _NON_COMPOUND_TITLE_PREFIXES: frozenset[str] = frozenset(
     }
 )
 _COMPOUND_LEFT_CAP_RE = re.compile(r"(?<![A-Za-z'-])([A-Z][A-Za-z'-]+)\s+$")
-_COMPOUND_RIGHT_OF_RE = re.compile(r"\s+of\s+([A-Z][A-Za-z'-]+)")
+_COMPOUND_RIGHT_OF_RE = re.compile(
+    r"[^\S\r\n]+(?i:of)[^\S\r\n]+(?:(?i:the|an?)[^\S\r\n]+)?([A-Z][A-Za-z'’-]+)"
+)
 _COMPOUND_RIGHT_TITLE_CONT_RE = re.compile(r"(?:['’]s)?\s+([A-Z][A-Za-z'-]+)")
 _SENTENCE_START_PUNCT = frozenset(".!?…\n\"'“‘«—–(")
+
+
+def _is_multiword_term(source_term: str, expected_translation: str) -> bool:
+    """Whether a glossary term or every translation alternative has at least two content words."""
+    term = source_term.strip()
+    article_match = _LEADING_ARTICLE.match(term)
+    if article_match is not None:
+        term = article_match.group(2).strip()
+    if len(_TERM_TOKEN_WITH_HYPHEN.findall(term)) >= 2:
+        return True
+    cleaned = _PARENS.sub(" ", expected_translation)
+    alternatives = [part.strip() for part in cleaned.split("/") if part.strip()]
+    return bool(alternatives) and all(
+        len(_TERM_TOKEN_WITH_HYPHEN.findall(alt)) >= 2 for alt in alternatives
+    )
 
 
 def _is_compound_homonym_occurrence(
@@ -533,9 +556,10 @@ def _is_compound_homonym_occurrence(
     r"""Whether a single-word non-PERSON span is embedded in a distinct compound proper name/title.
 
     Heuristically filters false positives like `in the Black Forest`, `Keeper of Keys`,
-    and `A Dragon Keeper's Guide` while keeping true standalone occurrences and
-    sentence-start capitalized words (e.g. `Then Forest grew dark`, `Was Keeper ready?`,
-    `the Gryffindor Keeper`). Note: `\s+of\s+[A-Z]` is an intentional heuristic
+    `Keeper of the Keys`, and `A Dragon Keeper's Guide` while keeping true standalone
+    occurrences and sentence-start capitalized words (e.g. `Then Forest grew dark`,
+    `Was Keeper ready?`, `the Gryffindor Keeper`). Note: same-line
+    `[^\S\r\n]+of[^\S\r\n]+(?:(?:the|an?)[^\S\r\n]+)?[A-Z]` is an intentional heuristic
     trade-off restricted to single-word non-PERSON entries whose expanded phrase is not
     already listed in `entry.source_text` or `entry.aliases`.
     """
@@ -547,20 +571,24 @@ def _is_compound_homonym_occurrence(
     if not term or len(_TERM_WORD.findall(term)) != 1 or not matched[:1].isupper():
         return False
 
-    known_terms = {
-        entry.source_text.strip().casefold(),
-        *(
-            alias.strip().casefold()
-            for alias in (getattr(entry, "aliases", ()) or ())
-            if alias.strip()
-        ),
-    }
+    known_terms: set[str] = set()
+    for raw in (entry.source_text, *(getattr(entry, "aliases", ()) or ())):
+        if not raw or not raw.strip():
+            continue
+        norm = " ".join(raw.split()).casefold()
+        known_terms.add(norm)
+        article_match = _LEADING_ARTICLE.match(norm)
+        if article_match is not None:
+            known_terms.add(article_match.group(2))
 
     after = source_text[end:]
     right_of = _COMPOUND_RIGHT_OF_RE.match(after)
     if right_of is not None:
-        expanded_right = f"{matched}{right_of.group(0)}".strip()
-        if expanded_right.casefold() not in known_terms:
+        expanded_cf = " ".join(f"{matched}{right_of.group(0)}".split()).casefold()
+        if not any(
+            kt == expanded_cf or kt.startswith(f"{expanded_cf} ")
+            for kt in known_terms
+        ):
             return True
 
     before = source_text[:start]
@@ -601,6 +629,7 @@ def _glossary_mismatch_warnings(
     translated_text: str,
     mandatory_glossary: Sequence[GlossarySnapshotEntry],
     covering_glossary: Sequence[GlossarySnapshotEntry] = (),
+    block_type: BlockType | None = None,
 ) -> list[str]:
     """Flags mandatory glossary terms present in `source_text` but missing from `translated_text`."""
     warnings: list[str] = []
@@ -658,15 +687,21 @@ def _glossary_mismatch_warnings(
         covered_spans.extend(uncovered)
         if not is_mandatory:
             continue
+        is_person_alias = is_alias and entry.type is ConceptType.PERSON
         expected = (
             _person_alias_expected_translation(
                 entry.translation,
                 canonical_source=entry.source_text,
                 matched_alias=source_term,
             )
-            if is_alias and entry.type is ConceptType.PERSON
+            if is_person_alias
             else entry.translation
         )
+        poem_source_term = "" if is_person_alias else source_term
+        if block_type is BlockType.POEM and _is_multiword_term(
+            poem_source_term, expected
+        ):
+            continue
         if not _translation_contains_term(translated_text, expected):
             glossary_kind = (
                 "обязательным глоссарием"

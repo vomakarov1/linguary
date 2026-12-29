@@ -4034,5 +4034,127 @@ def test_interrupted_thought_and_quote_guillemets_pass_v3_and_reject_spoken_or_s
         assert err.violation.rule_code == "dialogue_punctuation"
 
 
+def test_poem_validator_preserves_stanza_lines_and_softens_multiword_glossary_only() -> None:
+    """MR 6 end-to-end: `TranslationResultValidator` softens multi-word POEM drift, keeps line/stanza & Keeper checks."""
+    from linguary.domain import ConceptType, GlossarySnapshotEntry, TermStatus
+
+    sorting_hat = GlossarySnapshotEntry(
+        source_text="The Sorting Hat",
+        translation="Распределяющая шляпа",
+        type=ConceptType.TERM,
+        status=TermStatus.APPROVED,
+    )
+    sorting = GlossarySnapshotEntry(
+        source_text="Sorting",
+        translation="Распределение",
+        type=ConceptType.TERM,
+        status=TermStatus.APPROVED,
+    )
+    keeper = GlossarySnapshotEntry(
+        source_text="Keeper",
+        translation="вратарь",
+        type=ConceptType.TERM,
+        status=TermStatus.APPROVED,
+    )
+    mandatory = (sorting_hat, sorting, keeper)
+    validator = make_validator()
+
+    # 1. POEM with matching stanza separator and poetic rendering of multi-word term passes with 0 warnings.
+    poem_source = "Put on the Sorting Hat,\n\nAnd hear the song I sing."
+    poem_block = make_block(order=0, text=poem_source, type=BlockType.POEM)
+    poem_unit = make_unit((poem_block,))
+    poem_ok = make_response(
+        (
+            make_block_result(
+                poem_block,
+                translated_text="Надень волшебный наш колпак,\n\nИ песню слушай в тишине.",
+            ),
+        )
+    )
+    poem_results = validator.validate(
+        poem_ok,
+        unit=poem_unit,
+        target_language=TARGET_LANGUAGE,
+        note_id_factory=note_ids(),
+        mandatory_glossary=mandatory,
+        validation_policy="v2",
+    )
+    assert poem_results[0].warnings == ()
+
+    # 2. Dropping the blank stanza separator in POEM is still rejected.
+    poem_no_stanza = make_response(
+        (
+            make_block_result(
+                poem_block,
+                translated_text="Надень волшебный наш колпак,\nИ песню слушай в тишине.",
+            ),
+        )
+    )
+    with pytest.raises(ResultValidationError) as missing_blank:
+        validator.validate(
+            poem_no_stanza,
+            unit=poem_unit,
+            target_language=TARGET_LANGUAGE,
+            note_id_factory=note_ids(),
+            mandatory_glossary=mandatory,
+            validation_policy="v2",
+        )
+    assert "включая пустые" in str(missing_blank.value)
+
+    # 3. Compound title `Keeper of the Keys` passes with 0 warnings; standalone `Keeper` produces non-blocking QUALITY warning.
+    title_block = make_block(order=1, text="Hagrid was Keeper of the Keys and Grounds.")
+    title_unit = make_unit((title_block,))
+    title_results = validator.validate(
+        make_response(
+            (
+                make_block_result(
+                    title_block,
+                    translated_text="Хагрид был Хранителем ключей и угодий.",
+                ),
+            )
+        ),
+        unit=title_unit,
+        target_language=TARGET_LANGUAGE,
+        note_id_factory=note_ids(),
+        mandatory_glossary=mandatory,
+        validation_policy="v2",
+    )
+    assert title_results[0].warnings == ()
+
+    standalone_block = make_block(order=2, text="Wood was the Gryffindor Keeper.")
+    standalone_unit = make_unit((standalone_block,))
+    standalone_results = validator.validate(
+        make_response(
+            (
+                make_block_result(
+                    standalone_block,
+                    translated_text="Вуд был защитником Гриффиндора.",
+                ),
+            )
+        ),
+        unit=standalone_unit,
+        target_language=TARGET_LANGUAGE,
+        note_id_factory=note_ids(),
+        mandatory_glossary=mandatory,
+        validation_policy="v2",
+    )
+    assert len(standalone_results[0].warnings) == 1
+    assert standalone_results[0].warnings[0].kind is ResultWarningKind.QUALITY
+    assert "'Keeper'" in standalone_results[0].warnings[0].message
 
 
+def test_translation_prompt_includes_poetic_glossary_flexibility_and_two_anagram_options() -> None:
+    """MR 6: translation prompt documents freer poetic wording for multi-word terms and two cohesive anagram options."""
+    from linguary.application.prompts.translation import translation_prompt
+
+    for scope in ("unit", "regeneration"):
+        for level in ("a2", "b1", "b2", "c1"):
+            prompt = translation_prompt("en", "ru", level, scope=scope)
+            assert "живым естественным ритмичным языком" in prompt
+            assert "многословный термин глоссария" in prompt
+            assert "тем же числом строк" in prompt
+            assert "\\n\\n" in prompt
+            assert "Анаграммы" in prompt
+            assert "единая адаптация надписи" in prompt
+            assert "оригинальная надпись" in prompt
+            assert "не смешивай оба подхода" in prompt
