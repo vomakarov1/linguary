@@ -270,3 +270,41 @@ def test_mr5_analysis_prompts_subject_accuracy_a2_first_occurrence_and_budget_he
             assert token not in prompt
 
 
+def test_mr7_context_facts_compact_quotes_and_certainty_split_within_budget() -> None:
+    """MR 7: compact anchor quotes (2-6 words), explicit vs inferred split, preserved speaker/inferred, and budget <= 14 700."""
+    sound = NameTranslationPolicy(version=1, strategy=NameTranslationStrategy.SOUND)
+    narr = narrative_prompt("en", "ru", sound)
+    narr_vis = narrative_prompt("en", "ru", sound, extract_scene_visual_facts=True)
+    mono_a2 = monolithic_v5_prompt("en", "ru", "a2", scope="chapter", name_policy=sound)
+    mono_a2_frag = monolithic_v5_prompt("en", "ru", "a2", scope="fragment", name_policy=sound)
+
+    assert len(mono_a2_frag) <= 14_700, f"mono_a2_frag exceeded budget: {len(mono_a2_frag)}"
+    assert len(mono_a2) <= 14_700, f"mono_a2 exceeded budget: {len(mono_a2)}"
+    assert len(narr) <= 9_800, f"narr exceeded budget: {len(narr)}"
+    assert len(narr_vis) <= 9_800, f"narr_vis exceeded budget: {len(narr_vis)}"
+
+    for text in (narr, narr_vis, mono_a2, mono_a2_frag):
+        # Compact quotes for both subject_anchor.quote and anchors[].quote
+        assert "subject_anchor.quote" in text
+        assert "anchors[].quote" in text
+        assert "2–6 слов" in text
+        assert "не целый абзац" in text
+
+        # Clear explicit vs inferred split and unknown joint=false guidance
+        assert 'certainty="explicit"' in text
+        assert "прямо названо в тексте" in text
+        assert 'certainty="inferred"' in text
+        assert "безатрибутивной реплике" in text
+        assert "не explicit" in text
+        assert "value=null и joint=false" in text
+
+        # Mandatory speaker/inferred rules remain intact for downstream `Говорит …`
+        assert "неатрибутированной речи" in text
+        assert "he said" in text
+        assert "she whispered" in text
+        assert "НЕ добавляй speaker" in text
+
+        for token in _AUDIT_BOOK_SPECIFIC_FORBIDDEN_TOKENS:
+            assert token not in text, f"Forbidden token {token!r} found in prompt"
+
+

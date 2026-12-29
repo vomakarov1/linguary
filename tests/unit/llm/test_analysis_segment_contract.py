@@ -273,3 +273,84 @@ def test_narrative_joint_speaker_contract_and_pass_cache() -> None:
     restored = decode_pass(json.loads(json.dumps(encode_pass(dto))), pass_kind=AnalysisPassKind.NARRATIVE)
     assert [f.joint for f in restored.context_facts] == [True, True]
 
+
+def test_narrative_unknown_joint_speaker_normalizes_through_payload_cache_and_merge() -> None:
+    """Unknown choral speaker with joint=true normalizes to joint=false across schema, pass cache, and merge."""
+    from linguary.application.analysis_merge import validate_narrative_response
+    from linguary.domain import AnalysisPassKind
+
+    block_text = "‘Watch out!’ several unseen voices shouted from the alley."
+    body = {
+        "translation_instructions": "Keep tone.",
+        "chapter_summary": "Unseen voices shout a warning from the alley.",
+        "glossary_candidates": [],
+        "context_facts": [
+            {
+                "kind": "speaker",
+                "anchors": [{"block_id": "b1", "quote": "several unseen voices shouted"}],
+                "subject_anchor": {"block_id": "b1", "quote": "‘Watch out!’"},
+                "value": None,
+                "certainty": "unknown",
+                "joint": True,
+            }
+        ],
+        "scenes": [
+            {
+                "start_block_id": "b1",
+                "end_block_id": "b1",
+                "summary": "Предупреждение из переулка.",
+                "location": "переулок",
+                "participants": [],
+                "visual_facts": [],
+                "visual_assumptions": [],
+            }
+        ],
+    }
+    dto = parse_payload(
+        LLMResponseKind.CHAPTER_ANALYSIS_NARRATIVE,
+        json.dumps(body, ensure_ascii=False),
+    )
+    assert len(dto.context_facts) == 1
+    assert dto.context_facts[0].joint is False
+    assert dto.context_facts[0].certainty == "unknown"
+    assert dto.context_facts[0].value is None
+
+    encoded = encode_pass(dto)
+    assert "joint" not in encoded["response"]["context_facts"][0]
+    restored = decode_pass(json.loads(json.dumps(encoded)), pass_kind=AnalysisPassKind.NARRATIVE)
+    assert restored.context_facts[0].joint is False
+
+    _, validated_facts = validate_narrative_response(
+        restored,
+        aliases={"b1": "blk-1"},
+        texts={"blk-1": block_text},
+        visible_texts_by_alias={"b1": block_text},
+        ordered_block_ids=("blk-1",),
+    )
+    assert len(validated_facts) == 1
+    assert validated_facts[0].kind == "speaker"
+    assert validated_facts[0].certainty == "unknown"
+    assert validated_facts[0].value is None
+    assert validated_facts[0].joint is False
+
+    monolithic_v5 = {
+        "glossary_candidates": [],
+        "translation_instructions": "Keep tone.",
+        "treatment_plan": [{"source_block_id": "b1", "treatment": "TRANSLATE"}],
+        "before_you_read": [],
+        "chapter_summary": "Unseen voices shout a warning.",
+        "content_plan": {
+            "difficulties": [],
+            "context_facts": body["context_facts"],
+        },
+    }
+    parsed_v5 = parse_payload(
+        LLMResponseKind.CHAPTER_ANALYSIS,
+        json.dumps(monolithic_v5, ensure_ascii=False),
+        contract_version=5,
+    )
+    assert parsed_v5.content_plan is not None
+    assert parsed_v5.content_plan.context_facts[0].joint is False
+    assert parsed_v5.content_plan.context_facts[0].certainty == "unknown"
+    assert parsed_v5.content_plan.context_facts[0].value is None
+
