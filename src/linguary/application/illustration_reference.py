@@ -222,7 +222,7 @@ _BLOCKING_STOPWORDS = frozenset(
 _VISUAL_SLOT_ORDER: tuple[VisualSlot, ...] = (
     "silhouette", "hair", "face", "upper", "lower", "footwear", "headwear", "accessory", "mark", "surface",
 )
-_EXTRACT_RULES_VERSION = 3
+_EXTRACT_RULES_VERSION = 4
 _DESIGN_CARD_RULES_VERSION = 3
 _DESIGN_BATCH_MAX_CARDS = 6
 _DESIGN_REUSE_HISTORY_LIMIT = 10

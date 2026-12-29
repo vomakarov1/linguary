@@ -5582,7 +5582,7 @@ async def test_mr9b_extract_fingerprint_invalidates_pre_mr9b_cache_and_reuses_wa
             route_id=harness.runtime.route_id(), book_id=harness.book_id, conditions_id=snap.conditions_id,
         )
         assert new_spec.input_sha256 != old_sha
-        assert new_spec.summary["extract_rules_version"] == _EXTRACT_RULES_VERSION == 3
+        assert new_spec.summary["extract_rules_version"] == _EXTRACT_RULES_VERSION == 4
         assert new_spec.summary["form_key_rules_version"] == FORM_KEY_RULES_VERSION
         assert new_spec.summary["instructions_sha256"] == canonical_sha(_V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.EXTRACT])
         # Mutating instruction text MUST change input_sha256!

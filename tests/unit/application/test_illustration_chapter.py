@@ -6319,3 +6319,188 @@ async def test_mri1_chapter_pipeline_deserializes_jump_delta_and_survives_standa
     assert "Subject 2 (man, adult): Huge broad-shouldered frame, Long tangled black beard." in prompt
 
 
+async def test_mri2_extract_prompt_chapter_scoped_headwear_and_knobbly_knees_control(
+    tmp_path: Path,
+) -> None:
+    """MR I2: EXTRACT removes uniform from permanent and scopes fitting/formal/nightwear/generic uniform to episodic;
+    non-permanent headwear expires at chapter boundary while persisting within the same chapter;
+    compose_monochrome_prompt suppresses bare knees when lower is covered and preserves them for empty/shorts/skirt/kilt/tunic."""
+    from linguary.application.illustration_validation import IllustrationAppearancePart
+    from linguary.application.prompts.illustrations import _V2_STAGE_INSTRUCTIONS
+    from linguary.domain.illustration_appearance import build_form_key
+
+    # 1. EXTRACT prompt instructions: no "униформа" in permanent, situational outfits in episodic, book-neutral.
+    extract_instr = _V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.EXTRACT]
+    assert "униформа" not in extract_instr
+    assert "пижама" in extract_instr
+    assert "примерка формы" in extract_instr and "парадный костюм" in extract_instr
+    assert "родовое описание школьной/рабочей формы" in extract_instr
+    assert "разовый headwear" in extract_instr and "коллективное описание" in extract_instr
+    assert len(extract_instr.encode("utf-8")) <= 1850
+    for forbidden in ("Dursley", "Petunia", "Potter", "Privet Drive", "McGonagall", "Smeltings", "Гарри", "Хогвартс", "Дурсль", "Дадли"):
+        assert forbidden not in extract_instr
+
+    # 2. Direct compose_monochrome_prompt tests for knobbly knees suppression & preservation.
+    knees_part = IllustrationAppearancePart(("silhouette",), "Knobbly knees", "source_fact", ("f-knees",))
+    build_part = IllustrationAppearancePart(("silhouette",), "Small and skinny", "source_fact", ("f-build",))
+
+    def _app_with_lower(lower_desc: str | None, *, slots: tuple[str, ...] = ("lower",)) -> IllustrationAppearance:
+        parts = [build_part, knees_part]
+        desc_bits = ["Small and skinny", "Knobbly knees"]
+        if lower_desc is not None:
+            parts.append(IllustrationAppearancePart(slots, lower_desc, "source_fact", ("f-low",)))
+            desc_bits.append(lower_desc)
+        return IllustrationAppearance(
+            entity_id="ent-boy", name_ru="Мальчик", description_ru="Мальчик",
+            description_en=", ".join(desc_bits) + ".",
+            name_en="Leo", form_label="human: boy, child", parts=tuple(parts),
+        )
+
+    # Covered lower garments suppress knobbly knees cleanly (both IllustrationAppearance and dict, verbatim & v1).
+    for covered_desc, slots in (
+        ("Wears baggy old clothes", ("upper", "lower")),
+        ("Dark wool trousers", ("lower",)),
+        ("Black school robe", ("upper", "lower")),
+    ):
+        app = _app_with_lower(covered_desc, slots=slots)
+        for item in (app, app.to_dict()):
+            p_v2 = compose_monochrome_prompt("Subject 1 stands in the hall.", [item], verbatim_appearances=True)
+            assert "Knobbly knees" not in p_v2 and "knobbly knees" not in p_v2.casefold(), covered_desc
+            assert f"Small and skinny, {covered_desc}." in p_v2, p_v2
+        p_v1 = compose_monochrome_prompt("Leo stands in the hall.", [app], verbatim_appearances=False)
+        assert "knobbly knees" not in p_v1.casefold() and covered_desc in p_v1
+
+    # Leading bare knees clause with period or comma also strips without stray punctuation.
+    leading_app = IllustrationAppearance(
+        entity_id="ent-boy", name_ru="Мальчик", description_ru="Мальчик",
+        description_en="Knobbly knees, Dark wool trousers.",
+        name_en="Leo", form_label="human: boy, child",
+        parts=(knees_part, IllustrationAppearancePart(("lower",), "Dark wool trousers", "source_fact", ("f-low",))),
+    )
+    p_lead = compose_monochrome_prompt("Subject 1 stands.", [leading_app], verbatim_appearances=True)
+    assert "Subject 1 (boy, child): Dark wool trousers." in p_lead
+
+    # Empty lower OR open-knee lower garments (shorts, skirt, kilt, tunic) preserve knobbly knees.
+    for open_desc in (None, "Grey shorts", "Pleated wool skirt", "Tartan kilt", "Short linen tunic"):
+        app = _app_with_lower(open_desc)
+        p = compose_monochrome_prompt("Subject 1 stands in the hall.", [app], verbatim_appearances=True)
+        assert "Knobbly knees" in p, open_desc
+
+    # 3. End-to-end chapter test:
+    #    - Confirmed state_change headwear persists across scenes in Ch 0, expires in Ch 1, while permanent headwear persists.
+    #    - Knobbly knees is preserved when lower is empty (Ch 0), suppressed + passes validate_moment when lower is baggy clothes (Ch 1),
+    #      and reappears when lower is shorts (Ch 2)!
+    fk_child = build_form_key("human", "boy", "child")
+    sections = [
+        (
+            "sec-0", "Chapter 1", 0,
+            [
+                ("b-0", "Leo tried on a straw boater hat in the parlour while Bram wore a dark turban."),
+                ("b-1", "Leo stepped into the garden beside Bram under the oak tree."),
+            ],
+        ),
+        ("sec-1", "Chapter 2", 1, [("b-2", "Leo stood in the hallway next to Bram in baggy old clothes.")]),
+        ("sec-2", "Chapter 3", 2, [("b-3", "Leo ran across the lawn in grey shorts beside Bram.")]),
+    ]
+    leo_ent, leo_base = _anchored_character_items(_entity_item("ent-leo", "Leo"), sections, appearance_en="Slender boy frame")
+    leo_ent_pay = {**leo_ent.raw_payload(), "forms": [{**leo_ent.raw_payload()["forms"][0], "form_key": fk_child, "age_band": "child", "form_class_en": "boy"}]}
+    leo_card_pay = {**leo_base.raw_payload(), "form_key": fk_child, "age_band": "child", "form_class_en": "boy"}
+    leo_ent = replace(leo_ent, payload=leo_ent_pay, payload_sha256=canonical_sha(leo_ent_pay))
+    leo_card = replace(leo_base, item_key=f"card:ent-leo:{fk_child}", payload=leo_card_pay, payload_sha256=canonical_sha(leo_card_pay))
+
+    bram_ent, bram_card = _anchored_character_items(_entity_item("ent-bram", "Bram"), sections, appearance_en="Broad adult frame")
+
+    def _fact_v4(
+        fid: str, eid: str, sec: int, char: int, scope: str, slots: list[str], desc_en: str, fk: str,
+    ) -> RegistryItem:
+        base = _fact_item(fid, eid, section_order=sec, char_start=char, temporal_scope=scope, desc_ru="Деталь", desc_en=desc_en)
+        pay = {
+            **base.raw_payload(), "schema_version": 2, "slots": slots, "operation": "set",
+            "known_at_position_key": base.position_key, "form_key": fk, "extract_rules_version": 4,
+        }
+        return replace(base, payload=pay, payload_sha256=canonical_sha(pay))
+
+    def _mri2_handler(req: LLMRequest[Any], _attempt: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            blk = data["blocks"][-1]
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"],
+                events=(IllustrationCandidateEventV2DTO(
+                    event_id=f"ev-{blk['block_id']}", title_ru="Кадр", event_ru="Сцена.", significance_ru="Ключ", event_kind="action",
+                    action=TextEvidenceDTO(blk["block_id"], blk["text"], blk["text"], 1),
+                    participants=(
+                        TextEvidenceDTO(blk["block_id"], blk["text"], "Leo", 1),
+                        TextEvidenceDTO(blk["block_id"], blk["text"], "Bram", 1),
+                    ),
+                    location_names=(), insert_after_block_id=blk["block_id"],
+                ),),
+                zero_reason_ru=None, covered_source_unit_ids=tuple(str(b["source_unit_id"]) for b in data["blocks"]), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse(selected_candidate_ids=(cid,), selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Выбор"),))
+        assert req.kind is LLMResponseKind.ILLUSTRATION_PROMPT
+        return IllustrationPromptV2Response("Subject 1 stands near Subject 2", "Centered", "Courtyard", "Medium shot", "Daylight", caption_en="Leo stands near Bram")
+
+    harness = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=sections,
+        registry_items_spec=[
+            leo_ent, leo_card, bram_ent, bram_card,
+            _fact_v4("f-leo-build", "ent-leo", 0, 1, "permanent", ["silhouette"], "Small and skinny", fk_child),
+            _fact_v4("f-leo-knees", "ent-leo", 0, 2, "permanent", ["silhouette"], "Knobbly knees", fk_child),
+            _fact_v4("f-leo-hat", "ent-leo", 0, 3, "state_change", ["headwear"], "Straw boater hat", fk_child),
+            _fact_v4("f-leo-crown", "ent-leo", 0, 4, "episodic", ["headwear"], "Paper crown", fk_child),
+            _fact_v4("f-bram-turban", "ent-bram", 0, 5, "permanent", ["headwear"], "Wrapped dark turban", "human"),
+            _fact_v4("f-leo-baggy", "ent-leo", 1, 1, "state_change", ["upper", "lower"], "Wears baggy old clothes", fk_child),
+            _fact_v4("f-leo-shorts", "ent-leo", 2, 1, "state_change", ["lower"], "Grey shorts", fk_child),
+        ],
+        handler=_mri2_handler,
+        book_id="book-mri2-e2e",
+    )
+    # Verify same-chapter cross-scene behavior directly: in Ch 0 Scene 1 (scene_start at block 1),
+    # confirmed state_change headwear ("Straw boater hat") PERSISTS while episodic headwear ("Paper crown") EXPIRES!
+    from linguary.application.illustration_chapter import _resolve_anchored_appearance
+
+    with harness.uow.read_transaction() as tx:
+        same_ch_next_scene_card = SelectedMomentCard(
+            candidate_id="cand-same-ch", section_id="sec-0", scene_id="sec-0:scene:1",
+            title_ru="Сад", event_ru="Сцена.", significance_ru="Ключ", reason_ru="Ключ",
+            event_kind="action", anchors=(), participant_names=("Leo",), location_names=(),
+            insert_after_block_id="b-1", scene_start_block_id="b-1", scene_end_block_id="b-1",
+            event_position_key=format_position_key(0, 1, 20),
+        )
+        same_ch_app = _resolve_anchored_appearance(
+            tx, harness.generation_id, {**leo_ent.raw_payload(), "participant_name": "Leo"},
+            same_ch_next_scene_card, format_position_key(0, 1, 0), {},
+        )
+        assert "Straw boater hat" in same_ch_app.description_en
+        assert "Paper crown" not in same_ch_app.description_en
+
+    await _drain_chapter_tasks(harness)
+
+    m0 = _fact_test_moment(harness, "sec-0")
+    m1 = _fact_test_moment(harness, "sec-1")
+    m2 = _fact_test_moment(harness, "sec-2")
+
+    # Ch 0: episodic Paper crown (same scene b-0..b-1) overrides Straw boater hat, empty lower preserves Knobbly knees, Bram's permanent turban active.
+    assert "Paper crown" in m0["prompt_en"]
+    assert "Knobbly knees" in m0["prompt_en"]
+    assert "Wrapped dark turban" in m0["prompt_en"]
+
+    # Ch 1: BOTH episodic Paper crown and state_change Straw boater hat EXPIRED across chapter boundary;
+    #       Bram's permanent turban PERSISTS; baggy old clothes suppresses Knobbly knees in prompt_en AND passes validate_moment cleanly!
+    assert "Straw boater hat" not in m1["prompt_en"]
+    assert "Paper crown" not in m1["prompt_en"]
+    assert "Wrapped dark turban" in m1["prompt_en"]
+    assert "Wears baggy old clothes" in m1["prompt_en"]
+    assert "Knobbly knees" not in m1["prompt_en"]
+
+    # Ch 2: grey shorts expose knees -> Knobbly knees reappears in prompt_en and passes validate_moment!
+    assert "Grey shorts" in m2["prompt_en"]
+    assert "Knobbly knees" in m2["prompt_en"]
+    assert "Straw boater hat" not in m2["prompt_en"]
+    assert "Wrapped dark turban" in m2["prompt_en"]
+
+

@@ -132,6 +132,16 @@ _CLAUSE_STOPWORDS = frozenset(
 )
 _FORM_LABEL_FAMILY_PREFIX_RE = re.compile(r"^(?:human|nonhuman)\s*:\s*", re.IGNORECASE)
 _EMPTY_FORM_PREFIXES = frozenset({"human", "nonhuman", "person"})
+_OPEN_KNEE_LOWER_RE = re.compile(r"\b(?:shorts|skirts?|kilts?|tunics?)\b", re.IGNORECASE)
+_BARE_KNEES_CORE = r"(?:has\s+)?(?:very\s+)?(?:knobbly|knobby|bony|bare)\s+knees?"
+_BARE_KNEES_LEADING_RE = re.compile(
+    rf"(?:[,;]\s*|\s+(?:and|with)\s+)\b{_BARE_KNEES_CORE}\b",
+    re.IGNORECASE,
+)
+_BARE_KNEES_START_RE = re.compile(
+    rf"\b{_BARE_KNEES_CORE}\b(?:\s*[,;]\s*|\s+and\s+)?",
+    re.IGNORECASE,
+)
 
 
 def has_cyrillic(text: str) -> bool:
@@ -598,6 +608,41 @@ def _verbatim_form_prefix(form_label: Any, *, style_profile: str) -> str | None:
     return cleaned
 
 
+def _has_covered_lower_slot(item: IllustrationAppearance | Mapping[str, Any]) -> bool:
+    raw_parts = item.parts if isinstance(item, IllustrationAppearance) else _as_sequence(item.get("parts"))
+    lower_descs: list[str] = []
+    for part in raw_parts:
+        if isinstance(part, IllustrationAppearancePart):
+            slots, desc = part.slots, part.description_en
+        elif isinstance(part, Mapping):
+            slots = tuple(str(s) for s in _as_sequence(part.get("slots")))
+            desc = str(part.get("description_en", ""))
+        else:
+            continue
+        if "lower" in slots and desc.strip():
+            lower_descs.append(desc)
+    return bool(lower_descs) and not any(_OPEN_KNEE_LOWER_RE.search(desc) for desc in lower_descs)
+
+
+def _strip_bare_knees_detail(text: str) -> str:
+    stripped = _BARE_KNEES_LEADING_RE.sub("", text)
+    stripped = _BARE_KNEES_START_RE.sub("", stripped)
+    stripped = re.sub(r"\s*([,;])\s*([,;])+", r"\1 ", stripped)
+    stripped = re.sub(r"\.\s*\.", ".", stripped)
+    stripped = re.sub(r"\s+([,;.!?])", r"\1", stripped)
+    stripped = " ".join(stripped.split()).lstrip(" ,;.")
+    return stripped or text
+
+
+def _rendered_appearance_description(item: IllustrationAppearance | Mapping[str, Any]) -> str:
+    desc_en = item.description_en if isinstance(item, IllustrationAppearance) else str(item.get("description_en", "")).strip()
+    if not desc_en.strip():
+        return desc_en
+    if _has_covered_lower_slot(item):
+        return _strip_bare_knees_detail(desc_en)
+    return desc_en
+
+
 def compose_monochrome_prompt(
     scene_composition_en: str,
     appearances: Sequence[IllustrationAppearance | Mapping[str, Any]],
@@ -625,12 +670,11 @@ def compose_monochrome_prompt(
     for index, item in enumerate(appearances, start=1):
         if isinstance(item, IllustrationAppearance):
             raw_name = item.name_en if item.name_en is not None else item.name_ru
-            desc_en = item.description_en
             raw_form_label = item.form_label
         else:
             raw_name = item.get("name_en") or item.get("name_ru", "")
-            desc_en = str(item.get("description_en", "")).strip()
             raw_form_label = item.get("form_label")
+        desc_en = _rendered_appearance_description(item)
         name = str(raw_name).strip()
         if verbatim_appearances:
             if not desc_en.strip():
@@ -851,14 +895,15 @@ def validate_moment(
             )
     prompt_lower = parsed.prompt_en.casefold()
     for app in all_appearances:
-        desc_clean = " ".join(app.description_en.split()).strip()
+        rendered_desc = _rendered_appearance_description(app)
+        desc_clean = " ".join(rendered_desc.split()).strip()
         if not desc_clean:
             raise IllustrationValidationError(
                 IllustrationReasonCode.MODEL_OUTPUT_INVALID,
                 f"у образа {app.entity_id} отсутствует description_en",
             )
         reflected = (
-            app.description_en in parsed.prompt_en if anchored_appearances
+            rendered_desc in parsed.prompt_en if anchored_appearances
             else _appearance_reflected_in_prompt(desc_clean, prompt_lower)
         )
         if not reflected:

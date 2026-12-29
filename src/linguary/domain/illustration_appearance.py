@@ -17,7 +17,7 @@ type AgeBand = Literal["infant", "child", "adolescent", "adult"]
 type TemporalScope = Literal["permanent", "state_change", "episodic"]
 type FactOperation = Literal["set", "clear"]
 
-APPEARANCE_RULES_VERSION = 5
+APPEARANCE_RULES_VERSION = 6
 FORM_KEY_RULES_VERSION = 2
 VISUAL_SLOT_ORDER = (
     "silhouette", "hair", "face", "upper", "lower", "footwear",
@@ -55,7 +55,9 @@ _HAIR_STYLE_RE = re.compile(
 )
 _HAIR_ABSENCE_RE = re.compile(r"\b(?:bald|balding|shaved)\b", re.IGNORECASE)
 _HAIR_CURLS_NOUN_RE = re.compile(r"\bcurls\b", re.IGNORECASE)
-_FACE_EYES_RE = re.compile(r"\b(?:eyes?|eyed|eyebrows?|brows|eyelashes?|eyelids?|gaze|pupils?|irises?|iris)\b", re.IGNORECASE)
+_GENERAL_HAIR_NOUN_RE = re.compile(r"\b(?:hair|haired|locks|tresses|mane)\b", re.IGNORECASE)
+_EYEBROWS_RE = re.compile(r"\b(?:eyebrows?|brows)\b", re.IGNORECASE)
+_FACE_EYES_RE = re.compile(r"\b(?:eyes?|eyed|eyelashes?|eyelids?|gaze|pupils?|irises?|iris)\b", re.IGNORECASE)
 _EYE_WORD_RE = re.compile(r"\b(?:eyes?|eyed)\b", re.IGNORECASE)
 _EYE_COLOR_RE = re.compile(
     r"\b(?:green|emerald|blue|azure|brown|hazel|amber|gr[ae]y|black|dark|pale|violet|golden|yellow|red|steely|chestnut|honey|copper|silver)\b",
@@ -76,22 +78,55 @@ _SILHOUETTE_BUILD_RE = re.compile(
     r"overweight|underweight|compact|upright)\b",
     re.IGNORECASE,
 )
+_SILHOUETTE_OVERALL_RE = re.compile(
+    r"\b(?:tall|stature|build|built|frame|figure|silhouette|posture|proportions?|height|body|"
+    r"overweight|underweight|petite|diminutive)\b",
+    re.IGNORECASE,
+)
 _SILHOUETTE_DETAIL_RE = re.compile(
     r"\b(?:knees?|neck|shoulders?|arms?|hands?|fingers?|legs?|feet|foot|waist|chest|belly|stomach|"
-    r"back|hunch|hunched|stoop|stooped|spine|hips?|wrists?|ankles?|elbows?|tail|wings?|claws?|paws?|horns?|limbs?|knuckles?)\b",
+    r"back|hunch|hunched|stoop|stooped|spine|hips?|wrists?|ankles?|elbows?|tail|wings?|claws?|paws?|"
+    r"horns?|limbs?|knuckles?|heads?|bottoms?)\b",
     re.IGNORECASE,
 )
 _ALL_FACETS_BY_SLOT: dict[VisualSlot, frozenset[str]] = {
-    "hair": frozenset({"head_color", "head_style", "facial"}),
-    "face": frozenset({"face_features", "face_eyes"}),
+    "hair": frozenset({"head_color", "head_texture", "head_style", "facial", "eyebrows"}),
+    "face": frozenset({"face_features", "face_eyes", "face_eyebrows"}),
     "silhouette": frozenset({"silhouette_build", "silhouette_detail"}),
 }
 _INDELIBLE_SLOTS: frozenset[VisualSlot] = frozenset({"mark", "hair", "face"})
 _FACET_SORT_ORDER = {
     "silhouette_build": 0, "silhouette_detail": 1,
-    "head_color": 0, "head_style": 1, "facial": 2,
-    "face_features": 0, "face_eyes": 1,
+    "head_color": 0, "head_texture": 1, "head_style": 2, "facial": 3, "eyebrows": 4,
+    "face_features": 0, "face_eyes": 1, "face_eyebrows": 2,
 }
+_COLOR_WORD_RE = re.compile(
+    r"\b(?:black|dark|brown|chestnut|auburn|ginger|red|reddish|crimson|scarlet|maroon|burgundy|"
+    r"blonde?|fair|golden|gold|yellow|amber|honey|orange|white|silver|gr[ae]y|sandy|mousy|"
+    r"tawny|ash|pale|platinum|copper|bronze|flaxen|raven|snowy|grizzled|green|emerald|olive|"
+    r"blue|azure|navy|steely|teal|turquoise|hazel|violet|purple|lavender|pink|beige|tan|khaki|cream)\b",
+    re.IGNORECASE,
+)
+_GENERAL_ABSENCE_RE = re.compile(r"\b(?:clean-shaven|shaven|missing|without)\b", re.IGNORECASE)
+_HAIR_SHORT_RE = re.compile(r"\b(?:short|cropped|trimmed|buzzcut|crew\s+cut|bowl\s+cut|bob|chin-length)\b", re.IGNORECASE)
+_HAIR_LONG_RE = re.compile(r"\b(?:long|shoulder-length|waist-length|flowing)\b", re.IGNORECASE)
+_HAIR_DISTINCT_STYLE_RE = re.compile(
+    r"\b(?:buzzcut|cropped|mohawk|bob|afro|ponytail|bun|pigtails?|braids?|plaits?|dreadlocks|crew\s+cut|bowl\s+cut)\b",
+    re.IGNORECASE,
+)
+_HEIGHT_WORD_RE = re.compile(r"\b(?:tall|short)\b", re.IGNORECASE)
+_SIL_TALL_RE = re.compile(r"\b(?:tall|giant|gigantic|enormous|colossal)\b", re.IGNORECASE)
+_SIL_SHORT_RE = re.compile(r"\b(?:short|tiny|small|little|petite|diminutive)\b", re.IGNORECASE)
+_SIL_THIN_RE = re.compile(r"\b(?:thin|skinny|slender|slim|lean|gaunt|lanky|scrawny|frail|bony|underweight)\b", re.IGNORECASE)
+_SIL_HEAVY_RE = re.compile(r"\b(?:fat|plump|chubby|stout|rotund|portly|beefy|burly|heavy|heavyset|hefty|bulky|overweight)\b", re.IGNORECASE)
+_GARMENT_SHORT_RE = re.compile(r"\bshort\b", re.IGNORECASE)
+_GARMENT_LONG_RE = re.compile(r"\blong\b", re.IGNORECASE)
+_FACT_STOPWORDS: frozenset[str] = frozenset({
+    "a", "an", "the", "and", "or", "with", "of", "on", "in", "at", "to", "for", "from", "by",
+    "his", "her", "their", "its", "has", "have", "had", "is", "are", "was", "were", "be",
+    "wears", "wearing", "very", "quite", "rather", "some", "much", "more", "most", "too",
+    "that", "which", "who", "as", "like", "almost", "about", "around", "over", "under",
+})
 
 
 def build_form_key(family: FormFamily | None, form_class_en: str, age_band: AgeBand | None = None) -> str:
@@ -110,12 +145,22 @@ _HUMAN_ERA_FORM_KEYS: frozenset[str] = frozenset(
 
 
 def _hair_coarse_facets(text: str) -> frozenset[str]:
+    has_eyebrows = bool(_EYEBROWS_RE.search(text))
     has_facial = bool(_FACIAL_HAIR_RE.search(text))
-    cleaned = _FACIAL_HAIR_PHRASE_RE.sub(" ", text)
+    cleaned = _EYEBROWS_RE.sub(" ", _FACIAL_HAIR_PHRASE_RE.sub(" ", text))
     has_head = bool(_EXPLICIT_HEAD_HAIR_RE.search(cleaned)) or (
-        not has_facial and bool(_BRAID_RE.search(cleaned) or _HAIR_ABSENCE_RE.search(cleaned))
+        not has_facial
+        and not has_eyebrows
+        and bool(_BRAID_RE.search(cleaned) or _HAIR_ABSENCE_RE.search(cleaned))
     )
-    return frozenset({"facial"}) if has_facial and not has_head else (frozenset({"head"}) if has_head and not has_facial else frozenset({"head", "facial"}))
+    coarse: set[str] = set()
+    if has_head:
+        coarse.add("head")
+    if has_facial:
+        coarse.add("facial")
+    if has_eyebrows:
+        coarse.add("eyebrows")
+    return frozenset(coarse) if coarse else frozenset({"head", "facial", "eyebrows"})
 
 
 def _slot_facets(
@@ -131,31 +176,172 @@ def _slot_facets(
     text = part.description_en
     if slot == "hair":
         coarse = _hair_coarse_facets(text)
-        if coarse == frozenset({"facial"}):
-            return frozenset({"facial"})
-        if coarse != frozenset({"head"}):
-            return all_facets
-        if temporal_scope != "permanent" or _HAIR_ABSENCE_RE.search(text):
-            return frozenset({"head_color", "head_style"})
-        has_color, has_texture, has_style = (
-            bool(_HAIR_COLOR_RE.search(text)),
-            bool(_HAIR_TEXTURE_RE.search(text)),
-            bool(_HAIR_STYLE_RE.search(text)),
-        )
-        if has_style and not has_color:
-            return frozenset({"head_style"})
-        if (has_color or has_texture) and not has_style:
-            return frozenset({"head_color"})
-        return frozenset({"head_color", "head_style"})
+        result: set[str] = set()
+        if "facial" in coarse:
+            result.add("facial")
+        if "eyebrows" in coarse:
+            result.add("eyebrows")
+        if "head" in coarse:
+            if temporal_scope != "permanent" or _HAIR_ABSENCE_RE.search(text):
+                result.update({"head_color", "head_texture", "head_style"})
+            else:
+                cleaned = _EYEBROWS_RE.sub(" ", _FACIAL_HAIR_PHRASE_RE.sub(" ", text))
+                has_color = bool(_HAIR_COLOR_RE.search(cleaned))
+                has_texture = bool(_HAIR_TEXTURE_RE.search(cleaned))
+                has_style = bool(_HAIR_STYLE_RE.search(cleaned))
+                head_facets: set[str] = set()
+                if has_color:
+                    head_facets.add("head_color")
+                if has_texture and not (has_style and not _GENERAL_HAIR_NOUN_RE.search(cleaned)):
+                    head_facets.add("head_texture")
+                if has_style:
+                    head_facets.add("head_style")
+                if not head_facets:
+                    head_facets.update({"head_color", "head_texture", "head_style"})
+                result.update(head_facets)
+        return frozenset(result) if result else all_facets
     if temporal_scope != "permanent":
         return all_facets
     if slot == "face":
-        has_eyes, has_features = bool(_FACE_EYES_RE.search(text)), bool(_FACE_FEATURES_RE.search(text))
-        return frozenset({"face_eyes"}) if has_eyes and not has_features else (frozenset({"face_features"}) if has_features and not has_eyes else all_facets)
+        has_eyes = bool(_FACE_EYES_RE.search(text))
+        has_eyebrows = bool(_EYEBROWS_RE.search(text))
+        has_features = bool(_FACE_FEATURES_RE.search(text))
+        face_facets: set[str] = set()
+        if has_features:
+            face_facets.add("face_features")
+        if has_eyes:
+            face_facets.add("face_eyes")
+        if has_eyebrows:
+            face_facets.add("face_eyebrows")
+        return frozenset(face_facets) if face_facets else all_facets
     if slot == "silhouette":
         has_build, has_detail = bool(_SILHOUETTE_BUILD_RE.search(text)), bool(_SILHOUETTE_DETAIL_RE.search(text))
-        return frozenset({"silhouette_detail"}) if has_detail and not has_build else (frozenset({"silhouette_build"}) if has_build and not has_detail else all_facets)
+        if has_detail:
+            if not has_build:
+                return frozenset({"silhouette_detail"})
+            if _SILHOUETTE_OVERALL_RE.search(text):
+                return all_facets
+            head_clause = re.split(r"[;]|\bwith\b", text, maxsplit=1, flags=re.IGNORECASE)[0]
+            if _SILHOUETTE_BUILD_RE.search(head_clause) and not _SILHOUETTE_DETAIL_RE.search(head_clause):
+                return all_facets
+            return frozenset({"silhouette_detail"})
+        return frozenset({"silhouette_build"}) if has_build else all_facets
     return all_facets
+
+
+def _fact_words(text: str) -> list[str]:
+    return re.findall(r"[a-z]+", text.casefold())
+
+
+def _normalize_keyword(word: str) -> str:
+    if word == "bearded":
+        return "beard"
+    if word in {"mustached", "moustached", "moustache"}:
+        return "mustache"
+    if word == "haired":
+        return "hair"
+    if word == "gray":
+        return "grey"
+    if word == "blond":
+        return "blonde"
+    if word == "golden":
+        return "gold"
+    if word == "reddish":
+        return "red"
+    if word == "glasses":
+        return "glasses"
+    if len(word) > 4 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
+
+
+def _fact_keywords(text: str) -> frozenset[str]:
+    return frozenset(
+        _normalize_keyword(w)
+        for w in _fact_words(text)
+        if w not in _FACT_STOPWORDS
+    )
+
+
+def _extract_colors(text: str) -> frozenset[str]:
+    return frozenset(_normalize_keyword(m.group(0).casefold()) for m in _COLOR_WORD_RE.finditer(text))
+
+
+def _has_permanent_conflict(slot: VisualSlot, earlier_text: str, later_text: str) -> bool:
+    if slot == "hair" and _HAIR_ABSENCE_RE.search(later_text):
+        return True
+    if _GENERAL_ABSENCE_RE.search(later_text) and not _GENERAL_ABSENCE_RE.search(earlier_text):
+        return True
+    if _extract_colors(later_text) - _extract_colors(earlier_text):
+        return True
+    if slot == "hair":
+        earlier_short, later_short = bool(_HAIR_SHORT_RE.search(earlier_text)), bool(_HAIR_SHORT_RE.search(later_text))
+        earlier_long, later_long = bool(_HAIR_LONG_RE.search(earlier_text)), bool(_HAIR_LONG_RE.search(later_text))
+        if (earlier_short and later_long) or (earlier_long and later_short):
+            return True
+        later_styles = {
+            _normalize_keyword(m.group(0).casefold())
+            for m in _HAIR_DISTINCT_STYLE_RE.finditer(later_text)
+        }
+        earlier_styles = {
+            _normalize_keyword(m.group(0).casefold())
+            for m in _HAIR_DISTINCT_STYLE_RE.finditer(earlier_text)
+        }
+        if later_styles - earlier_styles:
+            return True
+    elif slot == "silhouette":
+        if (
+            (_SIL_TALL_RE.search(earlier_text) and _SIL_SHORT_RE.search(later_text))
+            or (_SIL_SHORT_RE.search(earlier_text) and _SIL_TALL_RE.search(later_text))
+        ):
+            return True
+        if (
+            (_SIL_THIN_RE.search(earlier_text) and _SIL_HEAVY_RE.search(later_text))
+            or (_SIL_HEAVY_RE.search(earlier_text) and _SIL_THIN_RE.search(later_text))
+        ):
+            return True
+    elif slot in {"upper", "lower"}:
+        if (
+            (_GARMENT_SHORT_RE.search(earlier_text) and _GARMENT_LONG_RE.search(later_text))
+            or (_GARMENT_LONG_RE.search(earlier_text) and _GARMENT_SHORT_RE.search(later_text))
+        ):
+            return True
+    return False
+
+
+def _should_prefer_earlier_permanent(
+    *,
+    slot: VisualSlot,
+    earlier_text: str,
+    later_text: str,
+    earlier_facets: frozenset[str],
+    later_facets: frozenset[str],
+) -> bool:
+    if _has_permanent_conflict(slot, earlier_text, later_text):
+        return False
+    if later_facets < earlier_facets:
+        later_kw = _fact_keywords(later_text)
+        return bool(later_kw) and later_kw <= _fact_keywords(earlier_text)
+    if later_facets == earlier_facets:
+        earlier_words = _fact_words(earlier_text)
+        later_words = _fact_words(later_text)
+        if len(earlier_words) >= len(later_words) + 3:
+            return True
+        if (
+            slot == "silhouette"
+            and _HEIGHT_WORD_RE.search(earlier_text)
+            and not _HEIGHT_WORD_RE.search(later_text)
+        ):
+            return True
+    return False
+
+
+@dataclass(frozen=True, slots=True)
+class _AcceptedFact:
+    faceted_slot: VisualSlot | None
+    facets: frozenset[str]
+    part: VisualPart
+    temporal_scope: TemporalScope | None
 
 
 def _is_human_source_fact(
@@ -503,10 +689,27 @@ def resolve_character_appearance(
     ) if compatible_cards else None
     card_facts = {part.fact_ids: part for part in card.parts if part.fact_ids} if card else {}
 
+    def _mark_slots(
+        target_slots: set[VisualSlot],
+        target_facets: dict[VisualSlot, set[str]],
+        slots: tuple[VisualSlot, ...],
+        faceted_slot: VisualSlot | None,
+        facets: frozenset[str],
+    ) -> None:
+        target_slots.update(slots)
+        if faceted_slot is not None:
+            target_facets.setdefault(faceted_slot, set()).update(facets)
+        else:
+            for slot in slots:
+                if slot in _ALL_FACETS_BY_SLOT:
+                    target_facets.setdefault(slot, set()).update(_ALL_FACETS_BY_SLOT[slot])
+
     occupied: set[VisualSlot] = set()
     slot_facets: dict[VisualSlot, set[str]] = {}
+    locked_slots: set[VisualSlot] = set()
+    locked_facets: dict[VisualSlot, set[str]] = {}
     pre_barrier_cleared: set[VisualSlot] = set()
-    resolved: list[VisualPart] = []
+    accepted: list[_AcceptedFact] = []
     for position, form_key, part in sorted(facts, key=lambda fact: (fact[0], fact[2].fact_ids), reverse=True):
         if position > event_position:
             continue
@@ -517,12 +720,6 @@ def resolve_character_appearance(
             if faceted_slot is not None
             else frozenset()
         )
-        if faceted_slot is not None:
-            used_facets = slot_facets.get(faceted_slot, set())
-            if used_facets >= facets if part.operation == "clear" else bool(used_facets & facets):
-                continue
-        elif occupied.issuperset(part.slots) if part.operation == "clear" else bool(occupied.intersection(part.slots)):
-            continue
         if current is None or current.family is None:
             if form_key is not None or (positions and position < positions[-1]):
                 continue
@@ -545,15 +742,75 @@ def resolve_character_appearance(
                 temporal_scope=part.temporal_scope, operation=part.operation,
             ):
                 continue
-        occupied.update(part.slots)
+
+        if part.operation == "clear":
+            _mark_slots(occupied, slot_facets, part.slots, faceted_slot, facets)
+            _mark_slots(locked_slots, locked_facets, part.slots, faceted_slot, facets)
+            continue
+
+        collides = (
+            bool(slot_facets.get(faceted_slot, set()) & facets)
+            if faceted_slot is not None
+            else bool(occupied.intersection(part.slots))
+        )
+        if not collides:
+            _mark_slots(occupied, slot_facets, part.slots, faceted_slot, facets)
+            if part.temporal_scope != "permanent":
+                _mark_slots(locked_slots, locked_facets, part.slots, faceted_slot, facets)
+            accepted.append(_AcceptedFact(faceted_slot, facets, effective, part.temporal_scope))
+            continue
+
+        if part.temporal_scope != "permanent":
+            _mark_slots(locked_slots, locked_facets, part.slots, faceted_slot, facets)
+            continue
+
         if faceted_slot is not None:
-            slot_facets.setdefault(faceted_slot, set()).update(facets)
+            if locked_facets.get(faceted_slot, set()) & facets:
+                continue
+            colliding = [
+                rec for rec in accepted
+                if faceted_slot in rec.part.slots
+                and (rec.faceted_slot != faceted_slot or bool(rec.facets & facets))
+            ]
+            if not colliding or any(
+                rec.temporal_scope != "permanent"
+                or rec.faceted_slot != faceted_slot
+                or not (rec.facets <= facets)
+                or not _should_prefer_earlier_permanent(
+                    slot=faceted_slot,
+                    earlier_text=effective.description_en,
+                    later_text=rec.part.description_en,
+                    earlier_facets=facets,
+                    later_facets=rec.facets,
+                )
+                for rec in colliding
+            ):
+                continue
         else:
-            for slot in part.slots:
-                if slot in _ALL_FACETS_BY_SLOT:
-                    slot_facets.setdefault(slot, set()).update(_ALL_FACETS_BY_SLOT[slot])
-        if part.operation != "clear":
-            resolved.append(effective)
+            if locked_slots.intersection(part.slots):
+                continue
+            part_slots_set = set(part.slots)
+            colliding = [rec for rec in accepted if part_slots_set.intersection(rec.part.slots)]
+            if (
+                len(colliding) != 1
+                or colliding[0].temporal_scope != "permanent"
+                or colliding[0].part.slots != part.slots
+                or not _should_prefer_earlier_permanent(
+                    slot=part.slots[0],
+                    earlier_text=effective.description_en,
+                    later_text=colliding[0].part.description_en,
+                    earlier_facets=frozenset(),
+                    later_facets=frozenset(),
+                )
+            ):
+                continue
+
+        colliding_ids = {id(rec) for rec in colliding}
+        accepted = [rec for rec in accepted if id(rec) not in colliding_ids]
+        accepted.append(_AcceptedFact(faceted_slot, facets, effective, part.temporal_scope))
+        _mark_slots(occupied, slot_facets, part.slots, faceted_slot, facets)
+
+    resolved: list[VisualPart] = [rec.part for rec in accepted]
 
     if card is not None:
         suppressed_design_slots = occupied | BASIC_CLOTHING_SLOTS
