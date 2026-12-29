@@ -27,6 +27,7 @@ from linguary.composition.system_facade import (
     CONFIG_PATH_VARIABLE,
     SUPPORTED_READER_LEVELS,
     SettingsError,
+    export_epub_to_html,
     load_settings,
     read_source_language_tag,
 )
@@ -288,7 +289,27 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="fail with exit code 1 if awaiting_human correction candidates exist",
     )
+    export.add_argument(
+        "--html-dir",
+        default=None,
+        help="optional output directory to also export the assembled EPUB as static HTML",
+    )
     export.set_defaults(handler=_export)
+
+    export_html = subparsers.add_parser(
+        "export-html",
+        parents=[common_parent],
+        help="export an EPUB 3 archive to a self-contained static HTML bundle",
+    )
+    export_html.add_argument("epub_path", help="path to input EPUB 3 file")
+    export_html.add_argument(
+        "--output-dir",
+        "-o",
+        required=True,
+        help="output directory for static HTML bundle",
+    )
+    export_html.add_argument("--json", dest="json_output", action="store_true")
+    export_html.set_defaults(handler=_export_html)
 
     glossary = subparsers.add_parser(
         "glossary", parents=[common_parent], help="inspect and approve book glossary items"
@@ -1046,6 +1067,12 @@ def _retry(args: argparse.Namespace) -> int:
 
 def _export(args: argparse.Namespace) -> int:
     """Assemble EPUB in selected mode (full by default)."""
+    raw_html_dir = getattr(args, "html_dir", None)
+    html_dir: str | None = None
+    if raw_html_dir is not None:
+        if not str(raw_html_dir).strip():
+            raise ApplicationError("каталог --html-dir не должен быть пустым")
+        html_dir = _expand_cli_path(str(raw_html_dir))
     application = _application(args)
     try:
         if getattr(args, "strict_corrections", False):
@@ -1080,15 +1107,47 @@ def _export(args: argparse.Namespace) -> int:
                 f"Warning: книга содержит непросмотренные предложения исправлений ({overview.pending_corrections}).",
                 file=sys.stderr,
             )
+        html_result: dict[str, Any] | None = None
+        if html_dir is not None:
+            try:
+                html_result = export_epub_to_html(result.path, html_dir)
+            except ValueError as error:
+                raise ApplicationError(str(error)) from error
         print(f"Book: {result.book_id}")
         print(f"Export: {result.path}")
         print(
             "EPUBCheck: "
             f"{result.validation_status.value if result.validation_status else 'none'}"
         )
+        if html_result is not None:
+            print(f"HTML: {html_result['index_path']}")
         return 0
     finally:
         asyncio.run(application.aclose())
+
+
+def _export_html(args: argparse.Namespace) -> int:
+    """Export an EPUB 3 archive to a static HTML viewer without touching the database."""
+    if not str(args.output_dir).strip():
+        raise ApplicationError("каталог --output-dir не должен быть пустым")
+    try:
+        result = export_epub_to_html(
+            _expand_cli_path(str(args.epub_path)),
+            _expand_cli_path(str(args.output_dir)),
+        )
+    except ValueError as error:
+        raise ApplicationError(str(error)) from error
+    if getattr(args, "json_output", False):
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    print(f"EPUB: {result['epub_path']}")
+    print(f"HTML: {result['index_path']}")
+    print(f"Title: {result['title']}")
+    print(f"Sections: {result['sections_count']}")
+    print(f"Assets: {result['assets_count']}")
+    if result["skipped_non_linear"]:
+        print(f"Skipped non-linear: {result['skipped_non_linear']}")
+    return 0
 
 
 def _glossary_list(args: argparse.Namespace) -> int:

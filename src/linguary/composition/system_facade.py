@@ -32,6 +32,7 @@ from linguary.adapters.db.system_settings import (
     SettingsRevisionConflict,
     SystemSettingsStore,
 )
+from linguary.adapters.epub.html_exporter import export_epub_to_html
 from linguary.adapters.epub.inline import read_source_language_tag
 from linguary.adapters.llm.connection_check import test_llm_connection
 from linguary.adapters.llm.openai_compatible import safe_detail
@@ -55,6 +56,7 @@ __all__ = [
     "SystemSettingsStore",
     "SystemSettingsUpdate",
     "SystemSettingsValidationError",
+    "export_epub_to_html",
     "load_settings",
     "proxy_secrets",
     "read_source_language_tag",
