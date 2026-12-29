@@ -69,6 +69,7 @@ from linguary.application.ports.persistence import UnitOfWork
 from linguary.application.prompts.illustrations import _V2_STAGE_INSTRUCTIONS
 from linguary.application.retry_policy import ResultValidationError, RetryPolicy
 from linguary.domain import (
+    BlockType,
     DocumentBlock,
     DocumentSection,
     ErrorType,
@@ -84,6 +85,7 @@ from linguary.domain.illustration_appearance import (
     FORM_KEY_RULES_VERSION,
     LEGACY_HUMAN_FORM_KEY,
     TIME_JUMP_FORM_KEY,
+    FormFamily,
     build_form_key,
 )
 from linguary.domain.illustrations import (
@@ -272,7 +274,17 @@ def _find_confirmed_time_jumps(document: Any, snapshot: IllustrationSourceSnapsh
             continue
         blocks = textual_blocks(section)
         pos_by_id = {b.id: idx for idx, b in enumerate(blocks)}
-        opening_indices = {0, 1} | {pos_by_id[s.start_block_id] for s in entry.scenes if s.start_block_id in pos_by_id}
+        non_heading_indices = [i for i, b in enumerate(blocks) if b.type != BlockType.HEADING]
+        opening_indices = set(non_heading_indices[:2])
+        for scene in entry.scenes:
+            start_idx = pos_by_id.get(scene.start_block_id)
+            if start_idx is None:
+                continue
+            end_idx = pos_by_id.get(scene.end_block_id, len(blocks) - 1)
+            for idx in range(start_idx, end_idx + 1):
+                if blocks[idx].type != BlockType.HEADING:
+                    opening_indices.add(idx)
+                    break
         for blk_order, blk in enumerate(blocks):
             if blk_order not in opening_indices:
                 continue
@@ -305,6 +317,19 @@ _NONHUMAN_FORM_MODIFIERS = frozenset(
     "elderly ancient".split()
 )
 _LEADING_ARTICLES = frozenset({"a", "an", "the"})
+_HUMAN_EXACT_FORM_LABELS = frozenset({
+    "giant", "boy", "girl", "man", "woman", "adult", "child", "adolescent", "elderly", "stranger",
+})
+
+
+def _normalize_exact_human_form_family(family: FormFamily | None, form_class_en: str) -> FormFamily | None:
+    if family is not None:
+        return family
+    norm = normalize_name_token(form_class_en)
+    tokens = norm.split()
+    if len(tokens) == 2 and tokens[0] in _LEADING_ARTICLES:
+        norm = tokens[1]
+    return "human" if norm in _HUMAN_EXACT_FORM_LABELS else None
 
 
 def _nonhuman_class_tokens(form_class_en: str) -> tuple[str, ...]:
@@ -368,19 +393,37 @@ def _canonicalize_form_timeline(
     ageless_human_key: str | None = None
     last_pos: str | None = None
     barrier_active = False
+    valid_positions = {
+        str(raw["known_at_position_key"])
+        for _, raw in ordered
+        if raw.get("family") is not None
+    }
+    has_valid_form = False
+    last_injected_jump_block: str | None = None
+
+    def _min_jump_years(age: str | None) -> int | None:
+        return 2 if age == "infant" else (5 if age in {"child", "adolescent"} else None)
 
     def _maybe_jump(before_pos: str) -> None:
-        nonlocal active_age, active_key, ageless_human_key, last_pos, barrier_active
-        min_yrs = 2 if active_age == "infant" else (5 if active_age in {"child", "adolescent"} else None)
+        nonlocal active_age, active_key, ageless_human_key, last_pos, barrier_active, last_injected_jump_block
+        min_yrs = _min_jump_years(active_age)
         if min_yrs is None or last_pos is None:
             return
         for j_sec, j_blk, j_char, j_years in time_jumps:
             j_pos = format_position_key(j_sec, j_blk, j_char)
             if j_years >= min_yrs and last_pos < j_pos <= before_pos:
-                normalized.append({"form_key": TIME_JUMP_FORM_KEY, "family": None, "form_class_en": "time jump", "age_band": None, "known_at_position_key": j_pos})
+                normalized.append({
+                    "form_key": TIME_JUMP_FORM_KEY,
+                    "family": None,
+                    "form_class_en": "time jump",
+                    "age_band": None,
+                    "known_at_position_key": j_pos,
+                    "delta_years": j_years,
+                })
                 keys_at_pos[j_pos]
                 active_age = active_key = ageless_human_key = last_pos = None
                 barrier_active = True
+                last_injected_jump_block = f"{j_sec:06d}:{j_blk:06d}:"
                 return
 
     for mk, raw in ordered:
@@ -393,14 +436,38 @@ def _canonicalize_form_timeline(
                     if mk is not None:
                         mention_keys[mk] = active_key
                     continue
+                if (
+                    last_injected_jump_block is not None
+                    and pos.startswith(last_injected_jump_block)
+                    and form.get("delta_years") is None
+                ):
+                    if mk is not None:
+                        mention_keys[mk] = None
+                    continue
+                if form.get("delta_years") is None and last_pos is not None:
+                    min_yrs = _min_jump_years(active_age)
+                    if min_yrs is not None:
+                        for j_sec, j_blk, j_char, j_years in time_jumps:
+                            j_block = f"{j_sec:06d}:{j_blk:06d}:"
+                            j_pos = format_position_key(j_sec, j_blk, j_char)
+                            if pos.startswith(j_block) and j_years >= min_yrs and last_pos < j_pos:
+                                form["delta_years"] = j_years
+                                last_injected_jump_block = j_block
+                                break
                 form["form_key"] = TIME_JUMP_FORM_KEY
                 active_age = active_key = ageless_human_key = last_pos = None
                 barrier_active = True
+            elif has_valid_form or pos in valid_positions:
+                if mk is not None:
+                    mention_keys[mk] = None
+                continue
             keys_at_pos[pos]
             if mk is not None:
                 mention_keys[mk] = None
             normalized.append(form)
             continue
+        has_valid_form = True
+        last_injected_jump_block = None
         if family == "human":
             age = form.get("age_band")
             if age is not None:
@@ -3053,9 +3120,10 @@ class IllustrationReference:
                     form_class = m.form.form_class_en.strip()
                     if not form_class or has_cyrillic(form_class):
                         return _ValidationResult(ok=False, repair_reason="для облика нужен общий класс на английском")
+                    family = _normalize_exact_human_form_family(m.form.family, form_class)
                     raw_form: dict[str, Any] = {
-                        "form_key": build_form_key(m.form.family, form_class, m.form.age_band),
-                        "family": m.form.family,
+                        "form_key": build_form_key(family, form_class, m.form.age_band),
+                        "family": family,
                         "form_class_en": form_class,
                         "age_band": m.form.age_band,
                         "known_at_position_key": max(mention["position_key"], proof.known_at_position_key),

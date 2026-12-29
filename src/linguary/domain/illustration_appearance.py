@@ -17,7 +17,7 @@ type AgeBand = Literal["infant", "child", "adolescent", "adult"]
 type TemporalScope = Literal["permanent", "state_change", "episodic"]
 type FactOperation = Literal["set", "clear"]
 
-APPEARANCE_RULES_VERSION = 4
+APPEARANCE_RULES_VERSION = 5
 FORM_KEY_RULES_VERSION = 2
 VISUAL_SLOT_ORDER = (
     "silhouette", "hair", "face", "upper", "lower", "footwear",
@@ -293,6 +293,7 @@ class FormEvidence:
     age_band: AgeBand | None
     known_at: str
     form_class_en: str | None = None
+    delta_years: int | None = None
 
     def compatible_with(self, other: FormEvidence) -> bool:
         if self.family is None or self.family != other.family:
@@ -344,6 +345,28 @@ class ResolvedAppearance:
         return anchor + "." if anchor and anchor[-1] not in ".!?" else anchor
 
 
+def _infer_post_jump_age_band(pre_age: AgeBand, delta_years: int) -> AgeBand | None:
+    if pre_age == "infant":
+        if delta_years >= 18:
+            return "adult"
+        if delta_years >= 13:
+            return "adolescent"
+        if delta_years >= 5:
+            return "child"
+        return None
+    if pre_age == "child":
+        if delta_years >= 14:
+            return "adult"
+        if delta_years >= 8:
+            return "adolescent"
+        return None
+    if pre_age == "adolescent":
+        if delta_years >= 6:
+            return "adult"
+        return None
+    return None
+
+
 def resolve_character_appearance(
     forms: Sequence[FormEvidence],
     cards: Sequence[CharacterCard],
@@ -353,24 +376,57 @@ def resolve_character_appearance(
 ) -> ResolvedAppearance:
     by_position: dict[str, FormEvidence | None] = {}
     jump_positions: set[str] = set()
+    jump_delta_by_pos: dict[str, int] = {}
     for form in forms:
-        if form.known_at <= event_position:
-            if form.family is None and form.form_key == TIME_JUMP_FORM_KEY:
-                jump_positions.add(form.known_at)
-            previous = by_position.setdefault(form.known_at, form)
-            if previous is not None:
-                if not previous.compatible_with(form):
-                    by_position[form.known_at] = None
-                elif previous.age_band is None or (
-                    previous.form_class_en is None and form.form_class_en is not None
-                ):
-                    by_position[form.known_at] = replace(
-                        previous,
-                        form_key=form.form_key if previous.age_band is None and form.age_band is not None else previous.form_key,
-                        age_band=previous.age_band or form.age_band,
-                        form_class_en=previous.form_class_en or form.form_class_en,
-                    )
-    positions = sorted(by_position)
+        if form.known_at > event_position:
+            continue
+        is_jump = form.family is None and form.form_key == TIME_JUMP_FORM_KEY
+        if is_jump:
+            jump_positions.add(form.known_at)
+            if form.delta_years is not None:
+                prev_delta = jump_delta_by_pos.get(form.known_at)
+                jump_delta_by_pos[form.known_at] = (
+                    form.delta_years if prev_delta is None else max(prev_delta, form.delta_years)
+                )
+        if form.known_at not in by_position:
+            by_position[form.known_at] = form
+            continue
+        previous = by_position[form.known_at]
+        if previous is None:
+            continue
+        prev_is_jump = previous.family is None and previous.form_key == TIME_JUMP_FORM_KEY
+        if is_jump and prev_is_jump:
+            if previous.delta_years is None and form.delta_years is not None:
+                by_position[form.known_at] = form
+            continue
+        if form.family is None and not is_jump:
+            continue
+        if previous.family is None and not prev_is_jump:
+            by_position[form.known_at] = form
+            continue
+        if not previous.compatible_with(form):
+            by_position[form.known_at] = None
+        elif previous.age_band is None or (
+            previous.form_class_en is None and form.form_class_en is not None
+        ):
+            by_position[form.known_at] = replace(
+                previous,
+                form_key=form.form_key if previous.age_band is None and form.age_band is not None else previous.form_key,
+                age_band=previous.age_band or form.age_band,
+                form_class_en=previous.form_class_en or form.form_class_en,
+            )
+    raw_positions = sorted(by_position)
+    positions: list[str] = []
+    has_valid_form = False
+    for position in raw_positions:
+        form = by_position[position]
+        if form is not None and form.family is not None:
+            has_valid_form = True
+            positions.append(position)
+        elif form is not None and form.family is None and position not in jump_positions and has_valid_form:
+            del by_position[position]
+        else:
+            positions.append(position)
     known_human_age: AgeBand | None = None
     known_human_key: str | None = None
     known_human_class: str | None = None
@@ -382,8 +438,19 @@ def resolve_character_appearance(
         form = by_position[position]
         if form is None or form.family is None:
             if position in jump_positions and known_human_age != "adult":
-                known_human_age = known_human_key = known_human_class = None
+                delta = jump_delta_by_pos.get(position)
+                inferred_age = (
+                    _infer_post_jump_age_band(known_human_age, delta)
+                    if known_human_age is not None and delta is not None
+                    else None
+                )
                 jump_barrier = position
+                if inferred_age is not None:
+                    inferred_key = build_form_key("human", "human", inferred_age)
+                    known_human_age, known_human_key, known_human_class = inferred_age, inferred_key, None
+                    by_position[position] = FormEvidence(inferred_key, "human", inferred_age, position)
+                else:
+                    known_human_age = known_human_key = known_human_class = None
                 barriers_at[position] = (jump_barrier, age_barrier)
             else:
                 barriers_at[position] = (None, None)

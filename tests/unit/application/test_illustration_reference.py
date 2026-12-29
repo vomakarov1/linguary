@@ -6762,6 +6762,329 @@ async def test_mr3_design_batch_verbatim_source_fact_survives_appearance_surname
     ))).ok
 
 
+def test_mri1_time_jumps_skip_headings_and_timeline_skips_non_jump_none_family(tmp_path: Path) -> None:
+    """MR I1: _find_confirmed_time_jumps skips BlockType.HEADING (both opening blocks and scene starts
+    within the same scene), _canonicalize_form_timeline emits delta_years and skips non-jump family=None
+    after/at valid forms while preserving all-None entities, and _validate_extract normalizes only exact
+    human form labels (leaving 'giant spider'/'giant squid' nonhuman)."""
+    from linguary.application.illustration_reference import (
+        _canonicalize_form_timeline,
+        _find_confirmed_time_jumps,
+    )
+    from linguary.application.illustration_source import IllustrationSourceSnapshot, SectionManifestEntry
+    from linguary.domain.content_plan import Scene
+    from linguary.domain.illustration_appearance import (
+        LEGACY_HUMAN_FORM_KEY,
+        TIME_JUMP_FORM_KEY,
+        build_form_key,
+    )
+    from linguary.domain.illustrations import IllustrationScope
+
+    def _blk(sec_id: str, bid: str, order: int, text: str, btype: BlockType = BlockType.PARAGRAPH) -> DocumentBlock:
+        return DocumentBlock(
+            id=bid, section_id=sec_id, type=btype, order=order, text=text,
+            source_reference=SourceReference(f"Text/{sec_id}.xhtml", f"p[{order}]"),
+            support_status=SupportStatus.SUPPORTED,
+        )
+
+    sec0 = DocumentSection(
+        id="sec-0", document_id="doc-mri1", title="Ch 1", order=0, source_resource_path="Text/sec-0.xhtml",
+        blocks=(
+            _blk("sec-0", "h0", 0, "CHAPTER ONE", BlockType.HEADING),
+            _blk("sec-0", "p0", 1, "A year later, the lantern still burned outside."),
+        ),
+    )
+    sec1 = DocumentSection(
+        id="sec-1", document_id="doc-mri1", title="Ch 2", order=1, source_resource_path="Text/sec-1.xhtml",
+        blocks=(
+            _blk("sec-1", "h1", 0, "CHAPTER TWO", BlockType.HEADING),
+            _blk("sec-1", "h2", 1, "THE GLASS ROOM", BlockType.HEADING),
+            _blk("sec-1", "p1", 2, "Nearly ten years had passed since the boy arrived on the doorstep."),
+            _blk("sec-1", "p2", 3, "Ordinary breakfast continued in the kitchen."),
+            _blk("sec-1", "p3", 4, "Ten years later, nothing inside the drawer had moved."),
+            _blk("sec-1", "h3", 5, "PART TWO", BlockType.HEADING),
+            _blk("sec-1", "p4", 6, "Five years later, the carriage rolled down the lane."),
+            _blk("sec-1", "h4", 7, "EPILOGUE", BlockType.HEADING),
+            _blk("sec-1", "p5", 8, "Six years later, the old clock stopped."),
+        ),
+    )
+    doc = CanonicalDocument(
+        id="doc-mri1", metadata=BookMetadata(title="Heading Jumps"),
+        source_language="en", target_language="ru", sections=(sec0, sec1),
+    )
+    snap = IllustrationSourceSnapshot(
+        book_id="doc-mri1", compatible=True, ready=True, reason_code=None,
+        source_sha256="a" * 64, conditions_id="c1", conditions_revision=1,
+        expected_chapters=2, ready_chapters=2, skipped_sections=0, blocking_section_id=None,
+        content_section_ids=("sec-0", "sec-1"), manifest={}, manifest_sha256="b" * 64,
+        source_authority={},
+        entries=(
+            SectionManifestEntry(
+                section_id="sec-0", order=0, title="Ch 1", skipped=False, skip_reason=None, block_digests={},
+                scenes=(Scene(id="s0", order=0, start_block_id="h0", end_block_id="p0", summary="Intro"),),
+            ),
+            SectionManifestEntry(
+                section_id="sec-1", order=1, title="Ch 2", skipped=False, skip_reason=None, block_digests={},
+                scenes=(
+                    Scene(id="s1", order=0, start_block_id="h1", end_block_id="p3", summary="Morning"),
+                    # Scene starts on Heading h3 -> shifts to p4 (same scene)!
+                    Scene(id="s2", order=1, start_block_id="h3", end_block_id="p4", summary="Part two"),
+                    # Heading-only scene h4 MUST NOT leak into next block p5!
+                    Scene(id="s3", order=2, start_block_id="h4", end_block_id="h4", summary="Divider"),
+                ),
+            ),
+        ),
+    )
+    jumps = _find_confirmed_time_jumps(doc, snap)
+    # sec-0 "A year later" rejected; sec-1 textual[2] (after 2 Headings) and scene s2 p4 (after h3) found;
+    # mid-chapter p3 and post-divider p5 (outside heading-only scene s3) excluded.
+    assert [(sec, blk, yrs) for sec, blk, _ch, yrs in jumps] == [(1, 2, 10), (1, 6, 5)]
+
+    # 2. _canonicalize_form_timeline records delta_years on injected jumps, skips non-jump family=None
+    #    once a valid form is established (or at the same position), and keeps all-None entities intact.
+    fk_infant = build_form_key("human", "baby", "infant")
+    fk_adult = build_form_key("human", "man", "adult")
+    fk_giant = build_form_key(None, "giant", None)
+    fk_goblin = build_form_key(None, "goblin", None)
+
+    jumped_forms, _, _, _, _ = _canonicalize_form_timeline(
+        [
+            ("m0", {"form_key": fk_infant, "family": "human", "form_class_en": "baby", "age_band": "infant", "known_at_position_key": "000000:000001:00000000"}),
+            ("m1", {"form_key": LEGACY_HUMAN_FORM_KEY, "family": "human", "form_class_en": "person", "age_band": None, "known_at_position_key": "000001:000003:00000000"}),
+        ],
+        time_jumps=jumps,
+    )
+    jump_entries = [f for f in jumped_forms if f["form_key"] == TIME_JUMP_FORM_KEY]
+    assert len(jump_entries) == 1
+    assert jump_entries[0]["known_at_position_key"] == "000001:000002:00000007"
+    assert jump_entries[0]["delta_years"] == 10
+
+    hagrid_forms, hagrid_mkeys, hagrid_pos_keys, hagrid_cards, _ = _canonicalize_form_timeline([
+        ("m-a", {"form_key": fk_giant, "family": None, "form_class_en": "giant", "age_band": None, "known_at_position_key": "000000:000001:00000010"}),
+        ("m-b", {"form_key": fk_adult, "family": "human", "form_class_en": "man", "age_band": "adult", "known_at_position_key": "000000:000001:00000010"}),
+        ("m-c", {"form_key": fk_giant, "family": None, "form_class_en": "giant", "age_band": None, "known_at_position_key": "000010:000003:00000000"}),
+    ])
+    assert len(hagrid_forms) == 1 and hagrid_forms[0]["family"] == "human" and hagrid_forms[0]["form_key"] == fk_adult
+    assert hagrid_mkeys == {"m-a": None, "m-b": fk_adult, "m-c": None}
+    assert "000010:000003:00000000" not in hagrid_pos_keys
+    assert list(hagrid_cards) == [fk_adult]
+
+    goblin_forms, goblin_mkeys, _, goblin_cards, _ = _canonicalize_form_timeline([
+        ("g1", {"form_key": fk_goblin, "family": None, "form_class_en": "goblin", "age_band": None, "known_at_position_key": "000010:000001:00000000"}),
+        ("g2", {"form_key": fk_goblin, "family": None, "form_class_en": "goblin", "age_band": None, "known_at_position_key": "000010:000002:00000000"}),
+    ])
+    assert len(goblin_forms) == 2 and all(f["family"] is None for f in goblin_forms)
+    assert goblin_mkeys == {"g1": None, "g2": None}
+    assert goblin_cards == {}
+
+    # 3. _validate_extract normalizes exact human labels from family=None -> 'human',
+    #    while keeping 'giant spider'/'giant squid' nonhuman (and not promoting them from None) and 'goblin' None.
+    text = (
+        "The giant met a boy, girl, man, woman, adult, child, adolescent, elderly, stranger, "
+        "a giant spider, a giant squid, a creeping giant spider, and a goblin."
+    )
+    blk = _blk("sec-0", "b-val", 0, text)
+    harness = _seed_book_with_narrative(
+        tmp_path,
+        sections_blocks=[("sec-0", "Ch 1", [("b-val", text)])],
+        handler=lambda _r, _n: None,
+        book_id="book-mri1-validate",
+    )
+    ref = IllustrationReference(harness.uow, source=harness.source, runtime=harness.runtime)
+    scope = IllustrationScope(
+        id="sc-1",
+        generation_id="gen-1",
+        parent_scope_id=None,
+        stage=IllustrationScopeStage.EXTRACT,
+        scope_key="extract:p0000",
+        section_id="sec-0",
+        section_order=0,
+        section_title="Ch 1",
+        task_id=None,
+        input_sha256="c" * 64,
+        state=IllustrationScopeState.PENDING,
+        reason_code=None,
+        attempt_id=None,
+        output_sha256=None,
+        payload=None,
+        summary={"expected_source_unit_ids": ["u0"], "ordered_block_ids": ["b-val"]},
+        created_at=datetime(2026, 12, 29, tzinfo=UTC),
+        updated_at=datetime(2026, 12, 29, tzinfo=UTC),
+    )
+
+    def _ev(excerpt: str, occ: int = 1) -> TextEvidenceDTO:
+        return TextEvidenceDTO("b-val", text, excerpt, occ)
+
+    human_labels = ("giant", "boy", "girl", "man", "woman", "adult", "child", "adolescent", "elderly", "stranger")
+    dto = IllustrationExtractV2Response(
+        mentions=(
+            *(
+                IllustrationMentionV2DTO(
+                    f"mh-{idx}", lbl, "person", None, _ev(lbl, 1),
+                    IllustrationFormEvidenceDTO(None, lbl.title() if idx == 1 else lbl, None, _ev(lbl, 1)),
+                )
+                for idx, lbl in enumerate(human_labels)
+            ),
+            IllustrationMentionV2DTO("m-spider-nh", "giant spider", "person", None, _ev("giant spider", 1), IllustrationFormEvidenceDTO("nonhuman", "giant spider", None, _ev("giant spider", 1))),
+            IllustrationMentionV2DTO("m-squid-nh", "giant squid", "person", None, _ev("giant squid", 1), IllustrationFormEvidenceDTO("nonhuman", "giant squid", None, _ev("giant squid", 1))),
+            IllustrationMentionV2DTO("m-spider-none", "giant spider", "person", None, _ev("giant spider", 2), IllustrationFormEvidenceDTO(None, "giant spider", None, _ev("giant spider", 2))),
+            IllustrationMentionV2DTO("m-goblin", "goblin", "person", None, _ev("goblin", 1), IllustrationFormEvidenceDTO(None, "goblin", None, _ev("goblin", 1))),
+        ),
+        facts=(),
+        covered_source_unit_ids=("u0",),
+        complete=True,
+    )
+    res = ref._validate_extract(scope, dto, {"b-val": (0, 0, blk)})
+    assert res.ok and res.payload is not None
+    by_id = {m["mention_id"]: m["form"] for m in res.payload["mentions"]}
+    for idx, lbl in enumerate(human_labels):
+        assert by_id[f"mh-{idx}"]["family"] == "human", lbl
+        assert by_id[f"mh-{idx}"]["form_key"] == LEGACY_HUMAN_FORM_KEY, lbl
+    assert by_id["m-spider-nh"]["family"] == "nonhuman"
+    assert by_id["m-squid-nh"]["family"] == "nonhuman"
+    assert by_id["m-spider-none"]["family"] is None
+    assert by_id["m-goblin"]["family"] is None
+
+
+def test_mri1_duplicate_llm_time_jump_in_same_block_preserves_inferred_age_and_indelible_traits() -> None:
+    """MR I1 regression: LLM-emitted TIME_JUMP_FORM_KEY in the same block as a confirmed time jump
+    (either after or before j_char) must not erase delta_years / inferred AgeBand / indelible traits,
+    while an unconfirmed LLM time jump in a separate block keeps strict refusal."""
+    from linguary.application.illustration_reference import _canonicalize_form_timeline
+    from linguary.domain.illustration_appearance import (
+        CharacterCard,
+        FormEvidence,
+        LEGACY_HUMAN_FORM_KEY,
+        TIME_JUMP_FORM_KEY,
+        VisualPart,
+        build_form_key,
+        resolve_character_appearance,
+    )
+
+    fk_infant = build_form_key("human", "baby", "infant")
+    fk_child = build_form_key("human", "human", "child")
+
+    infant_frame = VisualPart(("silhouette",), "Compact infant frame", "design_assumption", (), "Младенец")
+    swaddle = VisualPart(("upper", "lower"), "Wrapped in blankets", "source_fact", ("f-swaddle",), temporal_scope="permanent")
+    black_hair = VisualPart(("hair",), "Jet-black hair", "source_fact", ("f-hair",), temporal_scope="permanent")
+    scar = VisualPart(("mark",), "Lightning scar on forehead", "source_fact", ("f-scar",), temporal_scope="permanent")
+    cloak = VisualPart(("upper",), "Dark wool cloak", "source_fact", ("f-cloak",), temporal_scope="permanent")
+    infant_card = CharacterCard(
+        FormEvidence(fk_infant, "human", "infant", "000000:000001:00000010", form_class_en="baby"),
+        (infant_frame,),
+    )
+    facts = [
+        ("000000:000001:00000010", fk_infant, swaddle),
+        ("000000:000001:00000012", fk_infant, black_hair),
+        ("000000:000001:00000014", fk_infant, scar),
+        ("000001:000002:00000050", None, cloak),
+    ]
+    confirmed_jumps = ((1, 2, 7, 10),)
+
+    def _to_domain_forms(raw_forms: list[dict[str, Any]]) -> list[FormEvidence]:
+        return [
+            FormEvidence(
+                f["form_key"],
+                f["family"],
+                f["age_band"],
+                f["known_at_position_key"],
+                form_class_en=f.get("form_class_en"),
+                delta_years=f.get("delta_years"),
+            )
+            for f in raw_forms
+        ]
+
+    # 1. LLM time jump AFTER j_char (typical: proof end :27 vs m.start() :07) AND BEFORE j_char (:02 vs :07)
+    #    in the same block (1, 2): both keep a single delta_years=10 jump, infer child, and transfer indelible traits.
+    for llm_pos in ("000001:000002:00000027", "000001:000002:00000002"):
+        norm, mkeys, _, cards, _ = _canonicalize_form_timeline(
+            [
+                ("m0", {"form_key": fk_infant, "family": "human", "form_class_en": "baby", "age_band": "infant", "known_at_position_key": "000000:000001:00000010"}),
+                ("m-jump", {"form_key": TIME_JUMP_FORM_KEY, "family": None, "form_class_en": "time jump", "age_band": None, "known_at_position_key": llm_pos}),
+            ],
+            time_jumps=confirmed_jumps,
+        )
+        jumps_out = [f for f in norm if f["form_key"] == TIME_JUMP_FORM_KEY]
+        assert len(jumps_out) == 1, (llm_pos, norm)
+        assert jumps_out[0]["delta_years"] == 10, (llm_pos, jumps_out)
+        assert mkeys["m-jump"] is None
+        assert list(cards) == [fk_infant]
+
+        resolved = resolve_character_appearance(
+            _to_domain_forms(norm),
+            (infant_card,),
+            facts,
+            event_position="000001:000002:00000060",
+        )
+        assert resolved.form_key == fk_child, (llm_pos, resolved)
+        assert resolved.form_label == "human, child", (llm_pos, resolved)
+        assert resolved.parts == (black_hair, cloak, scar), (llm_pos, resolved)
+        assert "Wrapped in blankets" not in resolved.visual_anchor_en
+        assert "Compact infant frame" not in resolved.visual_anchor_en
+
+        # Also works when a subsequent human(age_band=None) mention follows in a later block.
+        norm_later, _, _, _, _ = _canonicalize_form_timeline(
+            [
+                ("m0", {"form_key": fk_infant, "family": "human", "form_class_en": "baby", "age_band": "infant", "known_at_position_key": "000000:000001:00000010"}),
+                ("m-jump", {"form_key": TIME_JUMP_FORM_KEY, "family": None, "form_class_en": "time jump", "age_band": None, "known_at_position_key": llm_pos}),
+                ("m2", {"form_key": LEGACY_HUMAN_FORM_KEY, "family": "human", "form_class_en": "boy", "age_band": None, "known_at_position_key": "000001:000003:00000010"}),
+            ],
+            time_jumps=confirmed_jumps,
+        )
+        res_later = resolve_character_appearance(
+            _to_domain_forms(norm_later),
+            (infant_card,),
+            facts,
+            event_position="000001:000003:00000020",
+        )
+        assert res_later.form_key == fk_child
+        assert res_later.form_label == "human: boy, child"
+        assert res_later.parts == (black_hair, cloak, scar)
+
+    # 2. Unconfirmed LLM time jump in another block with NO matching confirmed time_jumps keeps strict refusal.
+    unconfirmed_norm, _, _, _, _ = _canonicalize_form_timeline(
+        [
+            ("m0", {"form_key": fk_infant, "family": "human", "form_class_en": "baby", "age_band": "infant", "known_at_position_key": "000000:000001:00000010"}),
+            ("m-jump", {"form_key": TIME_JUMP_FORM_KEY, "family": None, "form_class_en": "time jump", "age_band": None, "known_at_position_key": "000002:000005:00000010"}),
+        ],
+        time_jumps=(),
+    )
+    assert len([f for f in unconfirmed_norm if f["form_key"] == TIME_JUMP_FORM_KEY]) == 1
+    assert unconfirmed_norm[-1].get("delta_years") is None
+    strict_res = resolve_character_appearance(
+        _to_domain_forms(unconfirmed_norm),
+        (infant_card,),
+        [("000000:000001:00000010", fk_infant, swaddle), ("000000:000001:00000014", fk_infant, scar)],
+        event_position="000002:000005:00000020",
+    )
+    assert strict_res.form_key is None
+    assert strict_res.form_label is None
+    assert strict_res.parts == ()
+
+    # 3. Separate LLM time jump in a DIFFERENT block after a confirmed jump in (1, 2) is NOT suppressed.
+    separate_norm, _, _, _, _ = _canonicalize_form_timeline(
+        [
+            ("m0", {"form_key": fk_infant, "family": "human", "form_class_en": "baby", "age_band": "infant", "known_at_position_key": "000000:000001:00000010"}),
+            ("m-other-jump", {"form_key": TIME_JUMP_FORM_KEY, "family": None, "form_class_en": "time jump", "age_band": None, "known_at_position_key": "000002:000005:00000010"}),
+        ],
+        time_jumps=confirmed_jumps,
+    )
+    separate_jumps = [f for f in separate_norm if f["form_key"] == TIME_JUMP_FORM_KEY]
+    assert len(separate_jumps) == 2
+    assert separate_jumps[0]["delta_years"] == 10
+    assert separate_jumps[1].get("delta_years") is None
+    separate_res = resolve_character_appearance(
+        _to_domain_forms(separate_norm),
+        (infant_card,),
+        [("000000:000001:00000014", fk_infant, scar)],
+        event_position="000002:000005:00000020",
+    )
+    assert separate_res.form_key is None
+    assert separate_res.parts == ()
+
+
+
+
 
 
 

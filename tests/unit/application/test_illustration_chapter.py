@@ -6185,3 +6185,137 @@ async def test_mr4_anchored_rendering_uses_effective_min_block_gap_and_adjusts_i
         # b-20 failed -> shortlist b-12 (|12-10|=2 < gap 3) SKIPPED, b-30 PROMOTED!
         assert [m["insert_after_block_id"] for m in moments] == ["b-6", "b-10", "b-30"]
 
+
+async def test_mri1_chapter_pipeline_deserializes_jump_delta_and_survives_standalone_none_family(
+    tmp_path: Path,
+) -> None:
+    """MR I1 chapter E2E: delta_years on TIME_JUMP_FORM_KEY infers child and transfers indelible traits
+    without leaking infant card/blankets, while standalone non-jump family=None preserves prior card/facts."""
+    from linguary.domain.illustration_appearance import (
+        LEGACY_HUMAN_FORM_KEY,
+        TIME_JUMP_FORM_KEY,
+        build_form_key,
+    )
+
+    fk_inf = build_form_key("human", "baby", "infant")
+    fk_adult = build_form_key("human", "man", "adult")
+    fk_giant = build_form_key(None, "giant", None)
+    sections = [
+        ("sec-0", "Ch 1", 0, [("b-0", "Alice slept in blankets while Bram stood tall with a tangled beard.")]),
+        ("sec-1", "Ch 2", 1, [("b-1", "Alice wore round taped glasses beside sleeping Bram.")]),
+    ]
+
+    alice_ent, alice_base_card = _anchored_character_items(_entity_item("ent-alice", "Alice"), sections)
+    alice_ent_pay = {
+        **alice_ent.raw_payload(),
+        "forms": [
+            {"form_key": fk_inf, "family": "human", "age_band": "infant", "form_class_en": "baby", "known_at_position_key": format_position_key(0, 0, 5)},
+            {"form_key": TIME_JUMP_FORM_KEY, "family": None, "age_band": None, "form_class_en": "time jump", "known_at_position_key": format_position_key(1, 0, 0), "delta_years": 10},
+            {"form_key": LEGACY_HUMAN_FORM_KEY, "family": "human", "age_band": None, "form_class_en": "girl", "known_at_position_key": format_position_key(1, 0, 5)},
+        ],
+    }
+    alice_card_pay = {
+        **alice_base_card.raw_payload(),
+        "form_key": fk_inf,
+        "age_band": "infant",
+        "form_class_en": "baby",
+        "design_cutoff_position_key": format_position_key(0, 0, 5),
+        "visual_anchor_en": "Compact infant frame.",
+        "parts": [
+            {"slots": ["silhouette"], "description_en": "Compact infant frame", "origin": "design_assumption", "fact_ids": [], "assumption_ru": "Младенец"},
+        ],
+    }
+    alice_ent = replace(alice_ent, payload=alice_ent_pay, payload_sha256=canonical_sha(alice_ent_pay))
+    alice_card = replace(
+        alice_base_card,
+        item_key=f"card:ent-alice:{fk_inf}",
+        position_key=format_position_key(0, 0, 5),
+        payload=alice_card_pay,
+        payload_sha256=canonical_sha(alice_card_pay),
+    )
+
+    bram_ent, bram_base_card = _anchored_character_items(_entity_item("ent-bram", "Bram"), sections)
+    bram_ent_pay = {
+        **bram_ent.raw_payload(),
+        "forms": [
+            {"form_key": fk_adult, "family": "human", "age_band": "adult", "form_class_en": "man", "known_at_position_key": format_position_key(0, 0, 20)},
+            # Warm-run persisted standalone non-jump family=None ("giant") at Ch 2:
+            {"form_key": fk_giant, "family": None, "age_band": None, "form_class_en": "giant", "known_at_position_key": format_position_key(1, 0, 25)},
+        ],
+    }
+    bram_card_pay = {
+        **bram_base_card.raw_payload(),
+        "form_key": fk_adult,
+        "age_band": "adult",
+        "form_class_en": "man",
+        "design_cutoff_position_key": format_position_key(0, 0, 20),
+        "visual_anchor_en": "Huge broad-shouldered frame, Long tangled black beard.",
+        "parts": [
+            {"slots": ["silhouette"], "description_en": "Huge broad-shouldered frame", "origin": "design_assumption", "fact_ids": [], "assumption_ru": "Великан"},
+            {"slots": ["hair"], "description_en": "Long tangled black beard", "origin": "source_fact", "fact_ids": ["f-bram-beard"], "assumption_ru": None},
+        ],
+    }
+    bram_ent = replace(bram_ent, payload=bram_ent_pay, payload_sha256=canonical_sha(bram_ent_pay))
+    bram_card = replace(
+        bram_base_card,
+        item_key=f"card:ent-bram:{fk_adult}",
+        position_key=format_position_key(0, 0, 20),
+        payload=bram_card_pay,
+        payload_sha256=canonical_sha(bram_card_pay),
+    )
+
+    def _f(fid: str, eid: str, sec: int, pos: int, slot: str, desc_en: str, fk: str | None) -> RegistryItem:
+        base = _anchored_fact_item(
+            _fact_item(fid, eid, section_order=sec, char_start=pos, temporal_scope="permanent", desc_ru="Черта", desc_en=desc_en),
+            slot,
+        )
+        pay = {**base.raw_payload(), "form_key": fk, "extract_rules_version": 3}
+        return replace(base, payload=pay, payload_sha256=canonical_sha(pay))
+
+    def _pair_handler(req: LLMRequest[Any], _attempt: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            blk = data["blocks"][0]
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"],
+                events=(IllustrationCandidateEventV2DTO(
+                    event_id=f"ev-{blk['block_id']}", title_ru="Кадр", event_ru="Сцена.", significance_ru="Ключ", event_kind="action",
+                    action=TextEvidenceDTO(blk["block_id"], blk["text"], blk["text"], 1),
+                    participants=(
+                        TextEvidenceDTO(blk["block_id"], blk["text"], "Alice", 1),
+                        TextEvidenceDTO(blk["block_id"], blk["text"], "Bram", 1),
+                    ),
+                    location_names=(), insert_after_block_id=blk["block_id"],
+                ),),
+                zero_reason_ru=None, covered_source_unit_ids=(str(blk["source_unit_id"]),), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse(selected_candidate_ids=(cid,), selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Выбор"),))
+        assert req.kind is LLMResponseKind.ILLUSTRATION_PROMPT
+        return IllustrationPromptV2Response("Subject 1 stands near Subject 2", "Centered", "Room", "Medium shot", "Ink", caption_en="Alice stands beside Bram")
+
+    harness = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=sections,
+        registry_items_spec=[
+            alice_ent, alice_card,
+            bram_ent, bram_card,
+            _f("f-swaddle", "ent-alice", 0, 1, "upper", "Wrapped in blankets", fk_inf),
+            _f("f-hair", "ent-alice", 0, 2, "hair", "Jet-black hair", fk_inf),
+            _f("f-scar", "ent-alice", 0, 3, "mark", "Lightning scar on forehead", fk_inf),
+            _f("f-glasses", "ent-alice", 1, 10, "accessory", "Round taped glasses", LEGACY_HUMAN_FORM_KEY),
+            _f("f-bram-beard", "ent-bram", 0, 20, "hair", "Long tangled black beard", fk_adult),
+        ],
+        handler=_pair_handler,
+        book_id="book-mri1-chapter-e2e",
+    )
+    await _drain_chapter_tasks(harness)
+    m = _fact_test_moment(harness, "sec-1")
+    prompt = m["prompt_en"]
+    assert "Subject 1 (girl, child): Jet-black hair, Round taped glasses, Lightning scar on forehead." in prompt
+    assert "Wrapped in blankets" not in prompt
+    assert "Compact infant frame" not in prompt
+    assert "Subject 2 (man, adult): Huge broad-shouldered frame, Long tangled black beard." in prompt
+
+
