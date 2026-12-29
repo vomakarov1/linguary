@@ -351,3 +351,221 @@ def test_persistent_state_change_mark_and_silhouette_until_clear_or_form_change(
     no_clear_facts = [("01", "human", perm_hair), ("015", "human", sc_mark), ("015", "human", sc_sil)]
     after_form = resolve_character_appearance((human_1, cat, human_2), (), no_clear_facts, event_position="05")
     assert after_form.parts == (perm_hair,)
+
+
+def test_mr9b_age_change_chain_preserves_new_era_card_across_unspecified_age_and_mixed_keys() -> None:
+    from linguary.domain.illustration_appearance import LEGACY_HUMAN_FORM_KEY, build_form_key
+
+    fk_infant = build_form_key("human", "baby", "infant")
+    fk_child = build_form_key("human", "boy", "child")
+    assert fk_infant != fk_child != LEGACY_HUMAN_FORM_KEY
+
+    infant_frame = VisualPart(("silhouette",), "Compact infant frame", "design_assumption", (), "Силуэт младенца")
+    child_frame = VisualPart(("silhouette",), "Slender boy frame", "design_assumption", (), "Силуэт мальчика")
+    swaddle = VisualPart(("upper", "lower"), "Wrapped in blankets", "source_fact", ("f-swaddle",), temporal_scope="permanent")
+    glasses = VisualPart(("accessory",), "Round taped glasses", "source_fact", ("f-glasses",), temporal_scope="permanent")
+    early_child_hair = VisualPart(("hair",), "Untidy black hair", "source_fact", ("f-hair",), temporal_scope="permanent")
+
+    # Case 1: New MR-9B keys — infant (01) -> child with 0 facts (02) -> age unspecified with base key (03).
+    forms_new = (
+        FormEvidence(fk_infant, "human", "infant", "01", form_class_en="baby"),
+        FormEvidence(fk_child, "human", "child", "02", form_class_en="boy"),
+        FormEvidence(LEGACY_HUMAN_FORM_KEY, "human", None, "03", form_class_en="boy"),
+    )
+    cards_new = (
+        CharacterCard(FormEvidence(fk_infant, "human", "infant", "01", form_class_en="baby"), (infant_frame,)),
+        CharacterCard(FormEvidence(fk_child, "human", "child", "02", form_class_en="boy"), (child_frame,)),
+    )
+    facts_new = [
+        ("01", fk_infant, swaddle),
+        # Same-sentence permanent fact preceding child form proof still binds via explicit child era key.
+        ("019", fk_child, early_child_hair),
+        ("03", LEGACY_HUMAN_FORM_KEY, glasses),
+    ]
+    ch1 = resolve_character_appearance(forms_new, cards_new, facts_new, event_position="01")
+    ch2 = resolve_character_appearance(forms_new, cards_new, facts_new, event_position="02")
+    ch3 = resolve_character_appearance(forms_new, cards_new, facts_new, event_position="03")
+    assert ch1.parts == (infant_frame, swaddle) and ch1.form_key == fk_infant
+    assert ch2.parts == (child_frame, early_child_hair) and ch2.form_key == fk_child
+    assert "Wrapped in blankets" not in ch2.visual_anchor_en
+    assert ch3.parts == (child_frame, early_child_hair, glasses) and ch3.form_key == fk_child
+    assert ch3.form_label == "human: boy, child"
+    assert "Compact infant frame" not in ch3.visual_anchor_en
+
+    # Case 2: Saved pre-MR9B forms all sharing LEGACY_HUMAN_FORM_KEY with distinct age-era cards & zero Ch.2 facts.
+    forms_legacy = (
+        FormEvidence(LEGACY_HUMAN_FORM_KEY, "human", "infant", "01", form_class_en="baby"),
+        FormEvidence(LEGACY_HUMAN_FORM_KEY, "human", "child", "02", form_class_en="boy"),
+        FormEvidence(LEGACY_HUMAN_FORM_KEY, "human", None, "03", form_class_en="boy"),
+    )
+    facts_legacy = [("01", LEGACY_HUMAN_FORM_KEY, swaddle), ("03", LEGACY_HUMAN_FORM_KEY, glasses)]
+    ch2_leg = resolve_character_appearance(forms_legacy, cards_new, facts_legacy, event_position="02")
+    ch3_leg = resolve_character_appearance(forms_legacy, cards_new, facts_legacy, event_position="03")
+    assert ch2_leg.parts == (child_frame,) and ch2_leg.form_key == fk_child
+    assert ch3_leg.parts == (child_frame, glasses) and ch3_leg.form_key == fk_child
+
+
+def test_mr9b_time_jump_with_unknown_age_blocks_old_infant_card_and_preserves_shapeshift() -> None:
+    from linguary.domain.illustration_appearance import (
+        LEGACY_HUMAN_FORM_KEY,
+        TIME_JUMP_FORM_KEY,
+        build_form_key,
+    )
+
+    fk_infant = build_form_key("human", "baby", "infant")
+    fk_child = build_form_key("human", "boy", "child")
+    fk_adult = build_form_key("human", "woman", "adult")
+    fk_cat = build_form_key("nonhuman", "tabby cat", None)
+    fk_shadow = build_form_key(None, "shadowy figure", None)
+
+    infant_frame = VisualPart(("silhouette",), "Compact infant frame", "design_assumption", (), "Младенец")
+    child_frame = VisualPart(("silhouette",), "Slender boy frame", "design_assumption", (), "Мальчик")
+    adult_frame = VisualPart(("silhouette",), "Tall upright posture", "design_assumption", (), "Женщина")
+    adult_hair = VisualPart(("hair",), "Tight dark bun", "source_fact", ("f-bun",), temporal_scope="permanent")
+    swaddle = VisualPart(("upper", "lower"), "Wrapped in blankets", "source_fact", ("f-swaddle",), temporal_scope="permanent")
+    post_jump_cloak = VisualPart(("upper",), "Dark travelling cloak", "source_fact", ("f-cloak",), temporal_scope="permanent")
+
+    infant_card = CharacterCard(FormEvidence(fk_infant, "human", "infant", "01", form_class_en="baby"), (infant_frame,))
+    child_card = CharacterCard(FormEvidence(fk_child, "human", "child", "04", form_class_en="boy"), (child_frame,))
+    adult_card = CharacterCard(FormEvidence(fk_adult, "human", "adult", "01", form_class_en="woman"), (adult_frame,))
+
+    # 1. infant (01) -> confirmed time jump (02, TIME_JUMP_FORM_KEY) -> age unspecified human (03)
+    forms_jump = (
+        FormEvidence(fk_infant, "human", "infant", "01", form_class_en="baby"),
+        FormEvidence(TIME_JUMP_FORM_KEY, None, None, "02", form_class_en="time jump"),
+        FormEvidence(LEGACY_HUMAN_FORM_KEY, "human", None, "03", form_class_en="person"),
+    )
+    # Without post-jump facts -> empty (blocks old infant card & infant blankets!).
+    no_facts_after_jump = resolve_character_appearance(
+        forms_jump, (infant_card,), [("01", fk_infant, swaddle)], event_position="03",
+    )
+    assert no_facts_after_jump.parts == ()
+    assert "Compact infant frame" not in no_facts_after_jump.visual_anchor_en
+    assert "Wrapped in blankets" not in no_facts_after_jump.visual_anchor_en
+
+    # Single post-jump mention with untagged fact (form_key=None at 025) resolves BOTH at 025 AND in Ch.3 (03)!
+    on_barrier = resolve_character_appearance(
+        forms_jump, (infant_card,),
+        [("01", fk_infant, swaddle), ("025", None, post_jump_cloak)],
+        event_position="025",
+    )
+    assert on_barrier.parts == (post_jump_cloak,)
+    after_barrier_untagged = resolve_character_appearance(
+        forms_jump, (infant_card,),
+        [("01", fk_infant, swaddle), ("025", None, post_jump_cloak)],
+        event_position="03",
+    )
+    assert after_barrier_untagged.parts == (post_jump_cloak,)
+    assert after_barrier_untagged.form_label == "human: person"
+
+    # Also with fact tagged LEGACY_HUMAN_FORM_KEY after barrier -> ONLY post-jump fact renders!
+    with_fact_after_jump = resolve_character_appearance(
+        forms_jump, (infant_card,),
+        [("01", fk_infant, swaddle), ("025", LEGACY_HUMAN_FORM_KEY, post_jump_cloak)],
+        event_position="03",
+    )
+    assert with_fact_after_jump.parts == (post_jump_cloak,)
+
+    # Subsequent explicit child (04) -> age unspecified (05) establishes child card cleanly.
+    forms_later_child = (
+        *forms_jump,
+        FormEvidence(fk_child, "human", "child", "04", form_class_en="boy"),
+        FormEvidence(LEGACY_HUMAN_FORM_KEY, "human", None, "05", form_class_en="boy"),
+    )
+    later_child = resolve_character_appearance(
+        forms_later_child, (infant_card, child_card), [("01", fk_infant, swaddle)], event_position="05",
+    )
+    assert later_child.parts == (child_frame,) and later_child.form_key == fk_child
+
+    # 2. Nonhuman shape-shift (human adult -> cat -> human age_band=None) keeps adult card.
+    shapeshift_forms = (
+        FormEvidence(fk_adult, "human", "adult", "01", form_class_en="woman"),
+        FormEvidence(fk_cat, "nonhuman", None, "02", form_class_en="tabby cat"),
+        FormEvidence(LEGACY_HUMAN_FORM_KEY, "human", None, "03", form_class_en="woman"),
+    )
+    returned = resolve_character_appearance(shapeshift_forms, (adult_card,), [("01", fk_adult, adult_hair)], event_position="03")
+    assert returned.parts == (adult_frame, adult_hair) and returned.form_key == fk_adult
+
+    # 3. Non-jump regression guard: ordinary family=None ("shadowy figure") OR same-position ambiguity
+    #    MUST NOT set a time-jump barrier or wipe out earlier adult card & permanent facts!
+    shadow_forms = (
+        FormEvidence(fk_adult, "human", "adult", "01", form_class_en="woman"),
+        FormEvidence(fk_shadow, None, None, "02", form_class_en="shadowy figure"),
+        FormEvidence(LEGACY_HUMAN_FORM_KEY, "human", None, "03", form_class_en="woman"),
+    )
+    after_shadow = resolve_character_appearance(shadow_forms, (adult_card,), [("01", fk_adult, adult_hair)], event_position="03")
+    assert after_shadow.parts == (adult_frame, adult_hair) and after_shadow.form_key == fk_adult
+
+    ambiguous_forms = (
+        FormEvidence(fk_adult, "human", "adult", "01", form_class_en="woman"),
+        FormEvidence(fk_cat, "nonhuman", None, "02", form_class_en="tabby cat"),
+        FormEvidence(fk_adult, "human", "adult", "02", form_class_en="woman"),
+        FormEvidence(LEGACY_HUMAN_FORM_KEY, "human", None, "03", form_class_en="woman"),
+    )
+    after_ambiguous = resolve_character_appearance(ambiguous_forms, (adult_card,), [("01", fk_adult, adult_hair)], event_position="03")
+    assert after_ambiguous.parts == (adult_frame, adult_hair) and after_ambiguous.form_key == fk_adult
+
+    # 4. Deferred age reveal (None -> adult) across a shapeshift keeps the initial ageless human card & permanent facts!
+    ageless_card = CharacterCard(FormEvidence(LEGACY_HUMAN_FORM_KEY, "human", None, "01", form_class_en="woman"), (adult_frame,))
+    deferred_shapeshift = (
+        FormEvidence(LEGACY_HUMAN_FORM_KEY, "human", None, "01", form_class_en="woman"),
+        FormEvidence(LEGACY_HUMAN_FORM_KEY, "human", "adult", "02", form_class_en="woman"),
+        FormEvidence(fk_cat, "nonhuman", None, "03", form_class_en="tabby cat"),
+        FormEvidence(LEGACY_HUMAN_FORM_KEY, "human", None, "04", form_class_en="woman"),
+    )
+    after_deferred = resolve_character_appearance(
+        deferred_shapeshift, (ageless_card,), [("01", LEGACY_HUMAN_FORM_KEY, adult_hair)], event_position="04",
+    )
+    assert after_deferred.parts == (adult_frame, adult_hair) and after_deferred.form_key == LEGACY_HUMAN_FORM_KEY
+    assert after_deferred.form_label == "human: woman, adult"
+
+
+def test_mr9b_separate_hair_and_beard_facts_preserve_both_while_clear_and_updates_work() -> None:
+    from linguary.domain.illustration_appearance import build_form_key
+
+    fk_adult = build_form_key("human", "man", "adult")
+    man = FormEvidence(fk_adult, "human", "adult", "01", form_class_en="man")
+    hair_1 = VisualPart(("hair",), "Long silver hair", "source_fact", ("f-hair-1",), temporal_scope="permanent")
+    beard_1 = VisualPart(("hair",), "Long silver beard", "source_fact", ("f-beard-1",), temporal_scope="permanent")
+    hair_2 = VisualPart(("hair",), "Trimmed white hair", "source_fact", ("f-hair-2",), temporal_scope="state_change")
+    beard_2 = VisualPart(("hair",), "Short grey beard", "source_fact", ("f-beard-2",), temporal_scope="state_change")
+    clear_hair = VisualPart(("hair",), "No hair", "source_fact", ("f-clear",), temporal_scope="state_change", operation="clear")
+    glasses = VisualPart(("accessory",), "Half-moon spectacles", "source_fact", ("f-glasses",), temporal_scope="permanent")
+
+    # Separate hair + beard facts in the single "hair" slot preserve BOTH in deterministic head->facial order!
+    both = resolve_character_appearance(
+        (man,), (), [("01", fk_adult, hair_1), ("02", fk_adult, beard_1), ("01", fk_adult, glasses)], event_position="02",
+    )
+    assert both.parts == (hair_1, beard_1, glasses)
+    assert both.visual_anchor_en == "Long silver hair, Long silver beard, Half-moon spectacles."
+
+    # Tricky hair/facial-hair phrasing cases preserve both without misclassifying facial hair or braided beards.
+    for head_desc, facial_desc in (
+        ("Long silver plaits", "Thick facial hair"),
+        ("Dark dreadlocks", "Long grey beard in two braids"),
+        ("Short dark pigtails", "Mustached"),
+        ("Neat dark braid", "Moustached with mutton chops"),
+    ):
+        hp = VisualPart(("hair",), head_desc, "source_fact", ("fh",), temporal_scope="permanent")
+        fp = VisualPart(("hair",), facial_desc, "source_fact", ("ff",), temporal_scope="permanent")
+        res = resolve_character_appearance((man,), (), [("01", fk_adult, hp), ("02", fk_adult, fp)], event_position="02")
+        assert res.parts == (hp, fp), (head_desc, facial_desc, res.parts)
+
+    # Updating head hair replaces only head hair while preserving beard; updating beard replaces only beard.
+    updated_head = resolve_character_appearance(
+        (man,), (), [("01", fk_adult, beard_1), ("01", fk_adult, hair_1), ("03", fk_adult, hair_2)], event_position="03",
+    )
+    assert updated_head.parts == (hair_2, beard_1)
+    updated_beard = resolve_character_appearance(
+        (man,), (), [("01", fk_adult, hair_1), ("01", fk_adult, beard_1), ("03", fk_adult, beard_2)], event_position="03",
+    )
+    assert updated_beard.parts == (hair_1, beard_2)
+
+    # Confirmed clear on "hair" clears BOTH head hair and beard without emitting clear text, and blocks pre-clear beard.
+    cleared_then_hair = resolve_character_appearance(
+        (man,), (),
+        [("01", fk_adult, hair_1), ("01", fk_adult, beard_1), ("02", fk_adult, clear_hair), ("03", fk_adult, hair_2)],
+        event_position="03",
+    )
+    assert cleared_then_hair.parts == (hair_2,)
+    assert "beard" not in cleared_then_hair.visual_anchor_en and "No hair" not in cleared_then_hair.visual_anchor_en

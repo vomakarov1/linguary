@@ -5342,4 +5342,279 @@ async def test_mr3_extract_and_design_rules_version_fingerprints_and_reuse(tmp_p
         assert "extract_rules_version" not in facts3[0].raw_payload()
 
 
+def test_mr9b_card_inputs_age_eras_and_confirmed_time_jump_detection(tmp_path: Path) -> None:
+    """MR 9B: _card_inputs separates age eras, keeps deferred age reveal as 1 card, protects adults from
+    LLM time-jump mentions, and _find_confirmed_time_jumps detects only opening-block forward jumps
+    outside double/UK-single dialogue, lore/biographical sentences, and prolepsis with exact char offsets."""
+    from linguary.application.illustration_reference import (
+        _canonicalize_form_timeline,
+        _card_inputs,
+        _find_confirmed_time_jumps,
+    )
+    from linguary.domain.illustration_appearance import (
+        LEGACY_HUMAN_FORM_KEY,
+        TIME_JUMP_FORM_KEY,
+        build_form_key,
+    )
+
+    fk_infant = build_form_key("human", "baby", "infant")
+    fk_child = build_form_key("human", "boy", "child")
+    fk_adult = build_form_key("human", "woman", "adult")
+
+    # 1. Saved pre-MR9B forms sharing LEGACY_HUMAN_FORM_KEY across infant -> child -> age=None produce 2 distinct cards.
+    legacy_entity = {
+        "canonical_name": "Leo",
+        "aliases": [],
+        "forms": [
+            {"form_key": LEGACY_HUMAN_FORM_KEY, "family": "human", "form_class_en": "baby", "age_band": "infant", "known_at_position_key": "000000:000000:00000010"},
+            {"form_key": LEGACY_HUMAN_FORM_KEY, "family": "human", "form_class_en": "boy", "age_band": "child", "known_at_position_key": "000001:000000:00000010"},
+            {"form_key": LEGACY_HUMAN_FORM_KEY, "family": "human", "form_class_en": "boy", "age_band": None, "known_at_position_key": "000007:000000:00000010"},
+        ],
+    }
+    legacy_facts = [
+        {"fact_id": "f-inf", "temporal_scope": "permanent", "form_key": LEGACY_HUMAN_FORM_KEY, "position_key": "000000:000000:00000009", "slots": ["upper", "lower"], "operation": "set", "description_en": "Wrapped in blankets"},
+        {"fact_id": "f-ch", "temporal_scope": "permanent", "form_key": LEGACY_HUMAN_FORM_KEY, "position_key": "000001:000000:00000010", "slots": ["accessory"], "operation": "set", "description_en": "Round taped glasses"},
+    ]
+    cards_leg = {req["form_key"]: (cutoff, req) for cutoff, req, _ in _card_inputs(legacy_entity, legacy_facts, "ink_watercolor")}
+    assert set(cards_leg) == {fk_infant, fk_child}
+    assert [f["description_en"] for f in cards_leg[fk_infant][1]["facts"]] == ["Wrapped in blankets"]
+    assert [f["description_en"] for f in cards_leg[fk_child][1]["facts"]] == ["Round taped glasses"]
+
+    # 2. infant -> time jump (TIME_JUMP_FORM_KEY) -> human(age_band=None) creates ONLY infant card (never guesses unknown age).
+    jump_entity = {
+        "canonical_name": "Leo",
+        "aliases": [],
+        "forms": [
+            {"form_key": fk_infant, "family": "human", "form_class_en": "baby", "age_band": "infant", "known_at_position_key": "000000:000000:00000010"},
+            {"form_key": TIME_JUMP_FORM_KEY, "family": None, "form_class_en": "time jump", "age_band": None, "known_at_position_key": "000001:000000:00000000"},
+            {"form_key": LEGACY_HUMAN_FORM_KEY, "family": "human", "form_class_en": "person", "age_band": None, "known_at_position_key": "000001:000000:00000040"},
+        ],
+    }
+    cards_jump = _card_inputs(jump_entity, [], "ink_watercolor")
+    assert len(cards_jump) == 1 and cards_jump[0][1]["form_key"] == fk_infant
+
+    # 3. Deferred age reveal (age_band=None in Ch.1 -> adult in Ch.2 -> age_band=None in Ch.3) creates ONLY 1 card
+    #    and preserves Ch.1 permanent facts!
+    deferred_entity = {
+        "canonical_name": "Ivo",
+        "aliases": [],
+        "forms": [
+            {"form_key": LEGACY_HUMAN_FORM_KEY, "family": "human", "form_class_en": "person", "age_band": None, "known_at_position_key": "000000:000000:00000010"},
+            {"form_key": fk_adult, "family": "human", "form_class_en": "man", "age_band": "adult", "known_at_position_key": "000001:000000:00000010"},
+            {"form_key": LEGACY_HUMAN_FORM_KEY, "family": "human", "form_class_en": "man", "age_band": None, "known_at_position_key": "000002:000000:00000010"},
+        ],
+    }
+    deferred_facts = [
+        {"fact_id": "f-ch1", "temporal_scope": "permanent", "form_key": LEGACY_HUMAN_FORM_KEY, "position_key": "000000:000000:00000010", "slots": ["face"], "operation": "set", "description_en": "Broad nose"},
+    ]
+    cards_def = _card_inputs(deferred_entity, deferred_facts, "ink_watercolor")
+    assert len(cards_def) == 1
+    assert cards_def[0][1]["form_key"] == LEGACY_HUMAN_FORM_KEY
+    assert [f["description_en"] for f in cards_def[0][1]["facts"]] == ["Broad nose"]
+
+    # 4. Adult character survives LLM-emitted time-jump mention without wiping active adult era or facts.
+    adult_norm, adult_mkeys, _, adult_cards, _ = _canonicalize_form_timeline([
+        ("m1", {"form_key": fk_adult, "family": "human", "form_class_en": "woman", "age_band": "adult", "known_at_position_key": "000000:000000:00000010"}),
+        ("m2", {"form_key": TIME_JUMP_FORM_KEY, "family": None, "form_class_en": "time jump", "age_band": None, "known_at_position_key": "000001:000000:00000010"}),
+        ("m3", {"form_key": LEGACY_HUMAN_FORM_KEY, "family": "human", "form_class_en": "woman", "age_band": None, "known_at_position_key": "000002:000000:00000010"}),
+    ])
+    assert list(adult_cards) == [fk_adult]
+    assert adult_mkeys["m2"] == fk_adult and adult_mkeys["m3"] == fk_adult
+    assert all(f["form_key"] != TIME_JUMP_FORM_KEY for f in adult_norm)
+
+    # 5. Mid-block time jump preserves exact j_char offset so pre-jump mention at char 0 stays before barrier!
+    mid_block_forms, _, _, _, _ = _canonicalize_form_timeline(
+        [
+            ("m0", {"form_key": fk_infant, "family": "human", "form_class_en": "baby", "age_band": "infant", "known_at_position_key": "000000:000000:00000010"}),
+            ("m1", {"form_key": LEGACY_HUMAN_FORM_KEY, "family": "human", "form_class_en": "baby", "age_band": None, "known_at_position_key": "000001:000000:00000005"}),
+            ("m2", {"form_key": LEGACY_HUMAN_FORM_KEY, "family": "human", "form_class_en": "person", "age_band": None, "known_at_position_key": "000001:000000:00000045"}),
+        ],
+        time_jumps=((1, 0, 25, 10),),
+    )
+    assert [(f["form_key"], f["known_at_position_key"]) for f in mid_block_forms] == [
+        (fk_infant, "000000:000000:00000010"),
+        (fk_infant, "000001:000000:00000005"),
+        (TIME_JUMP_FORM_KEY, "000001:000000:00000025"),
+        (LEGACY_HUMAN_FORM_KEY, "000001:000000:00000045"),
+    ]
+
+    # 6. _find_confirmed_time_jumps detects only chapter/scene opening forward jumps and excludes UK single quotes,
+    #    double quotes, mid-chapter backstory, biographical years, lore clauses, prolepsis (would/might/could), and short spans.
+    harness = _seed_book_with_narrative(
+        tmp_path,
+        sections_blocks=[
+            ("sec-0", "Ch 1", [
+                ("b0", "Ten years ago, the valley burned. He had lived there for ten years. She was ten years old. He was born in 1881; twenty years later he arrived in London."),
+                ("b1", "‘Many years had passed since the castle was built,’ said the guide. 'Ten years later,' he whispered. \"Ten years later he vanished,\" said Mara. Years later, she might still remember that night."),
+                ("b2", "Years had passed since anyone opened the dusty gallery. Many years had passed since the founders built the castle. Ten years passed in the old chronicle."),
+            ]),
+            ("sec-1", "Ch 2", [
+                ("b3", "Nearly ten years had passed since the family's nephew had arrived on the step."),
+                ("b4", "Five years later, Leo stood at the dark oak doorway."),
+                ("b5", "Ten years later, the story in the dusty book ended."),
+            ]),
+        ],
+        handler=lambda _r, _n: None,
+        policy=IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY),
+        book_id="book-mr9b-jumps",
+    )
+    with harness.uow.read_transaction() as tx:
+        doc = tx.documents.get(harness.book_id)
+        snap = harness.source.snapshot(tx, harness.book_id)
+        jumps = _find_confirmed_time_jumps(doc, snap)
+    assert [(sec, blk, yrs) for sec, blk, _ch, yrs in jumps] == [(1, 0, 10), (1, 1, 5)]
+
+
+async def test_mr9b_extract_fingerprint_invalidates_pre_mr9b_cache_and_reuses_warm_run(tmp_path: Path) -> None:
+    """MR 9B: v2 EXTRACT fingerprint includes instructions content + form_key rules version; pre-MR9B cache misses cold,
+    instruction/version change changes SHA, and warm consecutive MR-9B run reuses EXTRACT and DESIGN with 0 LLM calls."""
+    from collections import defaultdict
+    from unittest.mock import patch
+
+    from linguary.application.illustration_reference import (
+        _EXTRACT_RULES_VERSION,
+        _build_extract_scope_spec,
+    )
+    from linguary.application.illustrations import revoke_active_in_transaction
+    from linguary.application.prompts.illustrations import _V2_STAGE_INSTRUCTIONS
+    from linguary.domain.illustration_appearance import FORM_KEY_RULES_VERSION, build_form_key
+    from linguary.domain.illustrations import IllustrationScopeSpec
+
+    text = "Leo, a young boy, wore round taped glasses. Leo stepped into the hall."
+    calls: dict[LLMResponseKind, int] = defaultdict(int)
+
+    def _ev(excerpt: str, occ: int = 1) -> TextEvidenceDTO:
+        return TextEvidenceDTO("b-0", text, excerpt, occ)
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        calls[req.kind] += 1
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            return IllustrationExtractV2Response(
+                mentions=(
+                    IllustrationMentionV2DTO(
+                        "m1", "Leo", "person", None, _ev("Leo", 1),
+                        IllustrationFormEvidenceDTO("human", "boy", "child", _ev("a young boy")),
+                    ),
+                    IllustrationMentionV2DTO(
+                        "m2", "Leo", "person", None, _ev("Leo", 2),
+                        IllustrationFormEvidenceDTO("human", "boy", None, _ev("Leo", 2)),
+                    ),
+                ),
+                facts=(
+                    IllustrationFactV2DTO(
+                        "f1", "m1", "permanent", "Круглые очки", "Round taped glasses",
+                        ("accessory",), "set", _ev("round taped glasses"),
+                    ),
+                ),
+                covered_source_unit_ids=tuple(u["source_unit_id"] for u in data["units"]),
+                complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return IllustrationAliasResponse(
+                decisions=tuple(IllustrationAliasDecisionDTO(p["pair_id"], "same_entity", ()) for p in data["pairs"])
+            )
+        assert req.kind is LLMResponseKind.ILLUSTRATION_DESIGN
+        parts = [IllustrationVisualPartDTO(("silhouette",), "Slender boy frame", "design_assumption", (), "Силуэт")]
+        for f in data["facts"]:
+            parts.append(IllustrationVisualPartDTO(tuple(f["slots"]), f["description_en"], "source_fact", (f["fact_id"],), None))
+        return IllustrationDesignV2Response(data["form_key"], tuple(parts))
+
+    harness = _seed_book_with_narrative(
+        tmp_path,
+        sections_blocks=[("sec-0", "Chapter 1", [("b-0", text)])],
+        handler=_handler,
+        policy=IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY),
+        book_id="book-mr9b-fp",
+    )
+    ref = IllustrationReference(harness.uow, source=harness.source, runtime=harness.runtime)
+
+    # 1. Seed a non-empty pre-MR9B EXTRACT cache (v2 rules, without instructions_sha256 / form_key_rules_version).
+    with harness.uow.transaction() as tx:
+        head = tx.illustrations.get_head(harness.book_id)
+        snap = harness.source.snapshot(tx, harness.book_id)
+        assert head.settings_id is not None and snap.source_sha256 is not None and snap.manifest is not None and snap.manifest_sha256 is not None
+        rev = tx.illustrations.get_settings(harness.book_id, head.settings_id)
+        assert rev is not None
+        gen_old, _ = tx.illustrations.create_or_get_generation(
+            harness.book_id, settings_id=head.settings_id, request_key="req-pre-mr9b",
+            source_sha256=snap.source_sha256, source_authority=snap.source_authority or {},
+            requested_sections=snap.content_section_ids,
+        )
+        gen_old = tx.illustrations.seal_manifest(harness.book_id, gen_old.id, manifest=snap.manifest, manifest_sha256=snap.manifest_sha256)
+        units = [{"source_unit_id": "sec-0:scene:0", "section_id": "sec-0", "section_order": 0, "section_title": "Chapter 1",
+                  "scene_id": snap.entries[0].scenes[0].id, "scene_summary": snap.entries[0].scenes[0].summary,
+                  "location": snap.entries[0].scenes[0].location, "participants": list(snap.entries[0].scenes[0].participants),
+                  "blocks": [{"block_id": "b-0", "block_order": 0, "text": text}]}]
+        old_sha = canonical_sha({
+            "stage": IllustrationScopeStage.EXTRACT.value,
+            "contract_version": 2, "extract_rules_version": 2,
+            "request_input": {"units": units},
+            "model_reference": rev.settings.model_for_stage(IllustrationScopeStage.EXTRACT),
+            "route_id": harness.runtime.route_id(),
+            "policy": rev.settings.policy.to_payload(),
+        })
+        new_spec = _build_extract_scope_spec(
+            scope_key="extract:p0000", units=units, depth=0, revision=rev,
+            route_id=harness.runtime.route_id(), book_id=harness.book_id, conditions_id=snap.conditions_id,
+        )
+        assert new_spec.input_sha256 != old_sha
+        assert new_spec.summary["extract_rules_version"] == _EXTRACT_RULES_VERSION == 3
+        assert new_spec.summary["form_key_rules_version"] == FORM_KEY_RULES_VERSION
+        assert new_spec.summary["instructions_sha256"] == canonical_sha(_V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.EXTRACT])
+        # Mutating instruction text MUST change input_sha256!
+        with patch.dict(_V2_STAGE_INSTRUCTIONS, {IllustrationScopeStage.EXTRACT: _V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.EXTRACT] + " "}):
+            mutated = _build_extract_scope_spec(
+                scope_key="extract:p0000", units=units, depth=0, revision=rev,
+                route_id=harness.runtime.route_id(), book_id=harness.book_id, conditions_id=snap.conditions_id,
+            )
+            assert mutated.input_sha256 != new_spec.input_sha256
+
+        tx.illustrations.upsert_scopes(gen_old.id, [IllustrationScopeSpec(
+            stage=IllustrationScopeStage.EXTRACT, scope_key="extract:p0000", input_sha256=old_sha,
+            section_id="sec-0", summary={"extract_rules_version": 2, "request_input": {"units": units}},
+            state=IllustrationScopeState.ACCEPTED, payload={"schema_version": 2, "mentions": [], "facts": [], "covered_source_unit_ids": ["sec-0:scene:0"]},
+            output_sha256="a" * 64,
+        )])
+        revoke_active_in_transaction(tx, harness.book_id, reason_code="upgrade")
+
+    # 2. Cold MR-9B Gen 1 misses pre-MR9B cache -> runs fresh EXTRACT & DESIGN with consistent child era keys!
+    ref, gen1_id = _create_and_plan(harness)
+    await _drain_ref_tasks(harness, ref)
+    assert calls[LLMResponseKind.ILLUSTRATION_EXTRACT] == 1
+    assert calls[LLMResponseKind.ILLUSTRATION_DESIGN] == 1
+    fk_child = build_form_key("human", "boy", "child")
+    with harness.uow.read_transaction() as tx:
+        ext1 = tx.illustrations.list_scopes(gen1_id, stage=IllustrationScopeStage.EXTRACT)[0]
+        des1 = tx.illustrations.list_scopes(gen1_id, stage=IllustrationScopeStage.DESIGN)[0]
+        assert "reused_from_scope_id" not in ext1.summary
+        ent1 = tx.illustrations.query_registry_items(gen1_id, kind=IllustrationRegistryKind.ENTITY)[0][0].raw_payload()
+        fact1 = tx.illustrations.query_registry_items(gen1_id, kind=IllustrationRegistryKind.FACT)[0][0].raw_payload()
+        card1 = tx.illustrations.query_registry_items(gen1_id, kind=IllustrationRegistryKind.DESIGN)[0][0].raw_payload()
+        assert [f["form_key"] for f in ent1["forms"]] == [fk_child, fk_child]
+        assert fact1["form_key"] == fk_child and card1["form_key"] == fk_child
+
+    # 3. Warm MR-9B Gen 2 reuses BOTH EXTRACT and DESIGN with 0 extra LLM calls!
+    with harness.uow.transaction() as tx:
+        head = tx.illustrations.get_head(harness.book_id)
+        snap = harness.source.snapshot(tx, harness.book_id)
+        assert head.settings_id is not None and snap.source_sha256 is not None and snap.manifest is not None and snap.manifest_sha256 is not None
+        revoke_active_in_transaction(tx, harness.book_id, reason_code="warm")
+        gen2, _ = tx.illustrations.create_or_get_generation(
+            harness.book_id, settings_id=head.settings_id, request_key="req-mr9b-warm",
+            source_sha256=snap.source_sha256, source_authority=snap.source_authority or {},
+            requested_sections=snap.content_section_ids,
+        )
+        gen2 = tx.illustrations.seal_manifest(harness.book_id, gen2.id, manifest=snap.manifest, manifest_sha256=snap.manifest_sha256)
+        ref.plan_scopes(tx, gen2, snap)
+    await _drain_ref_tasks(harness, ref)
+    assert calls[LLMResponseKind.ILLUSTRATION_EXTRACT] == 1
+    assert calls[LLMResponseKind.ILLUSTRATION_DESIGN] == 1
+    with harness.uow.read_transaction() as tx:
+        ext2 = tx.illustrations.list_scopes(gen2.id, stage=IllustrationScopeStage.EXTRACT)[0]
+        des2 = tx.illustrations.list_scopes(gen2.id, stage=IllustrationScopeStage.DESIGN)[0]
+        assert ext2.summary.get("reused_from_scope_id") == ext1.id
+        assert des2.summary.get("reused_from_scope_id") == des1.id
+
+
 

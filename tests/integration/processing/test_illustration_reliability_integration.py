@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import pytest
 from sqlalchemy import event, text
 
 from linguary.adapters.config import AppSettings, CheckSettings, LLMSettings, ReadingSettings, StorageSettings
@@ -4294,6 +4295,303 @@ async def test_mr9a_chapter_cache_invalidation_prompt_reuse_and_active_retry_con
     assert "No hat" not in clean_view.selected_chapter.moments[0].prompt_en
     assert "wool trousers" in clean_view.selected_chapter.moments[0].prompt_en
     assert "Fresh temple scar" in clean_view.selected_chapter.moments[0].prompt_en
+
+
+@pytest.mark.parametrize("saved_pre_mr9b_extract", [False, True], ids=["new_extract", "saved_extract"])
+async def test_mr9b_age_change_and_time_jump_chains_end_to_end(
+    tmp_path: Path, saved_pre_mr9b_extract: bool,
+) -> None:
+    """MR 9B E2E: verify infant -> child (0 facts) -> age unspecified AND infant -> confirmed time jump ->
+    age unspecified across BOTH new MR-9B EXTRACT and persisted pre-MR9B EXTRACT, checking facts, cards,
+    and final prompt_en (plus adult preservation across time jump and warm reuse)."""
+    from linguary.domain.illustration_appearance import (
+        LEGACY_HUMAN_FORM_KEY,
+        build_form_key,
+    )
+    from linguary.domain.illustrations import IllustrationRegistryKind
+
+    sec0_text = "Baby Leo lay wrapped in a wool blanket while Baby Sam slept nearby, Mara stood tall, and Ivo had a broad nose."
+    sec1_text = "Nearly ten years had passed since that night. Leo, a thin boy, stepped beside Mara and Ivo, a stern man, while Sam wore a dark wool cloak."
+    sec2_text = "Leo adjusted his round taped glasses while Sam, Mara, and Ivo walked through the archway."
+
+    sections = (
+        DocumentSection(
+            id="sec-0", document_id="book-mr9b-e2e", title="Ch 1", order=0, source_resource_path="Text/ch0.xhtml",
+            blocks=(DocumentBlock(id="s0-b0", section_id="sec-0", type=BlockType.PARAGRAPH, order=0, text=sec0_text, source_reference=SourceReference("Text/ch0.xhtml", "p[0]"), support_status=SupportStatus.SUPPORTED),),
+        ),
+        DocumentSection(
+            id="sec-1", document_id="book-mr9b-e2e", title="Ch 2", order=1, source_resource_path="Text/ch1.xhtml",
+            blocks=(DocumentBlock(id="s1-b0", section_id="sec-1", type=BlockType.PARAGRAPH, order=0, text=sec1_text, source_reference=SourceReference("Text/ch1.xhtml", "p[0]"), support_status=SupportStatus.SUPPORTED),),
+        ),
+        DocumentSection(
+            id="sec-2", document_id="book-mr9b-e2e", title="Ch 3", order=2, source_resource_path="Text/ch2.xhtml",
+            blocks=(DocumentBlock(id="s2-b0", section_id="sec-2", type=BlockType.PARAGRAPH, order=0, text=sec2_text, source_reference=SourceReference("Text/ch2.xhtml", "p[0]"), support_status=SupportStatus.SUPPORTED),),
+        ),
+    )
+
+    db = tmp_path / "mr9b_e2e.db"
+    apply_migrations(db)
+    uow = SqlAlchemyUnitOfWork.for_engine(create_database_engine(db))
+    book_id = "book-mr9b-e2e"
+    source_sha = "8" * 64
+    conditions_id = "88888888-8888-4888-8888-888888888888"
+    doc = CanonicalDocument(id=book_id, metadata=BookMetadata(title="Age Chains"), source_language="en", target_language="ru", sections=sections)
+    app_settings = AppSettings(
+        llm=LLMSettings(provider="openai_compatible", base_url="https://api.openai.com/v1", model="gpt-5-mini", api_key="k", staged_analysis=True),
+        checks=CheckSettings(sequential_analysis=False),
+        reading=ReadingSettings(reader_level="b1", name_translation_strategy="sound"),
+        storage=StorageSettings(data_root=str(tmp_path / "data")),
+    )
+    epub_f = tmp_path / "book.epub"
+    epub_f.write_bytes(b"fake-epub")
+    book = BookRecord(id=book_id, metadata=doc.metadata, source_language="en", target_language="ru", status=BookStatus.GLOSSARY_REVIEW, source_epub_path=str(epub_f), created_at=datetime(2026, 12, 29, tzinfo=UTC))
+    cond_payload = conditions_payload(book, app_settings, revision=1, profile="content-plan-v3")
+    cond_payload["source_sha256"] = source_sha
+    prompts_version = int(cond_payload["versions"]["prompts"])
+    ctx_builder = ContextBuilder(content_plan_profile="content-plan-v3", name_translation_policy=NameTranslationPolicy(version=1, strategy=NameTranslationStrategy.SOUND), reader_level="b1")
+    model_deps = _pass_model_dependencies(cond_payload)
+    max_frag = narrative_max_fragment_blocks_for(cond_payload["llm_parameters"])
+    with uow.transaction() as tx:
+        tx.books.add(book)
+        tx.documents.save(doc)
+        tx.work.add_conditions(BookConditions(id=conditions_id, book_id=book_id, revision=1, payload=cond_payload, created_at=datetime(2026, 12, 29, tzinfo=UTC)))
+        for sec in sections:
+            b = sec.blocks[0]
+            narr = NarrativeAnalysisResponse(
+                translation_instructions="Стиль.", chapter_summary=sec.title,
+                scenes=(QuotedSceneResponse(start_block_id=b.id, end_block_id=b.id, summary=f"Сцена {sec.order}", location="Дом", participants=("Leo", "Sam", "Mara", "Ivo")),),
+            )
+            enc = encode_pass(narr)
+            enc["input_suggestions"] = []
+            enc["input_context"] = {"schema_version": 1, "sequential_analysis": False, "parallel_batch": False, "seed_active": False, "user_decisions": [], "nonbinding_suggestions": [], "prompts_version": prompts_version}
+            in_sha = ctx_builder.narrative_input_sha256(doc, sec, (), (), (), model_dependencies=model_deps, max_fragment_blocks=max_frag)
+            tx.analyses.save_pass(AnalysisPassResult(id=f"pass-{sec.id}", book_id=book_id, section_id=sec.id, pass_kind=AnalysisPassKind.NARRATIVE, scope_key="", input_sha256=in_sha, output_sha256=canonical_sha(enc), conditions_id=conditions_id, attempt_id=None, payload=enc))
+
+    llm_calls: dict[LLMResponseKind, int] = {}
+
+    def _ev(blk: Mapping[str, Any], excerpt: str) -> TextEvidenceDTO:
+        return TextEvidenceDTO(str(blk["block_id"]), str(blk["text"]), excerpt, 1)
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        llm_calls[req.kind] = llm_calls.get(req.kind, 0) + 1
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            mentions: list[IllustrationMentionV2DTO] = []
+            facts: list[IllustrationFactV2DTO] = []
+            for u in data["units"]:
+                for blk in u["blocks"]:
+                    bid = str(blk["block_id"])
+                    if bid == "s0-b0":
+                        mentions.extend([
+                            IllustrationMentionV2DTO("m-leo-0", "Leo", "person", None, _ev(blk, "Leo"), IllustrationFormEvidenceDTO("human", "baby", "infant", _ev(blk, "Baby Leo"))),
+                            IllustrationMentionV2DTO("m-sam-0", "Sam", "person", None, _ev(blk, "Sam"), IllustrationFormEvidenceDTO("human", "baby", "infant", _ev(blk, "Baby Sam"))),
+                            IllustrationMentionV2DTO("m-mara-0", "Mara", "person", None, _ev(blk, "Mara"), IllustrationFormEvidenceDTO("human", "woman", "adult", _ev(blk, "Mara stood tall"))),
+                            # Ivo: deferred age reveal (age_band=None in Ch.1, then adult in Ch.2) -> must create ONLY 1 card!
+                            IllustrationMentionV2DTO("m-ivo-0", "Ivo", "person", None, _ev(blk, "Ivo"), IllustrationFormEvidenceDTO("human", "person", None, _ev(blk, "Ivo"))),
+                        ])
+                        facts.extend([
+                            IllustrationFactV2DTO("f-leo-blanket", "m-leo-0", "permanent", "Одеяло", "Wrapped in wool blanket", ("upper", "lower"), "set", _ev(blk, "wrapped in a wool blanket")),
+                            IllustrationFactV2DTO("f-sam-blanket", "m-sam-0", "permanent", "Одеяло", "Tiny swaddled infant", ("silhouette",), "set", _ev(blk, "Baby Sam slept")),
+                            IllustrationFactV2DTO("f-ivo-nose", "m-ivo-0", "permanent", "Широкий нос", "Broad nose", ("face",), "set", _ev(blk, "broad nose")),
+                        ])
+                    elif bid == "s1-b0":
+                        # Leo: explicit child with 0 facts!
+                        # Sam: on new_extract, SINGLE realistic post-jump mention with f-sam-cloak attached directly to it!
+                        # Mara: on new_extract, even if LLM mistakenly emits time jump for adult, adult card survives!
+                        mentions.append(IllustrationMentionV2DTO("m-leo-1", "Leo", "person", None, _ev(blk, "Leo"), IllustrationFormEvidenceDTO("human", "boy", "child", _ev(blk, "a thin boy"))))
+                        mentions.append(IllustrationMentionV2DTO(
+                            "m-mara-1", "Mara", "person", None, _ev(blk, "Mara"),
+                            IllustrationFormEvidenceDTO(None, "time jump", None, _ev(blk, "Nearly ten years had passed"))
+                            if not saved_pre_mr9b_extract
+                            else IllustrationFormEvidenceDTO("human", "woman", None, _ev(blk, "Mara")),
+                        ))
+                        mentions.append(IllustrationMentionV2DTO("m-ivo-1", "Ivo", "person", None, _ev(blk, "Ivo"), IllustrationFormEvidenceDTO("human", "man", "adult", _ev(blk, "a stern man"))))
+                        mentions.append(IllustrationMentionV2DTO(
+                            "m-sam-1", "Sam", "person", None, _ev(blk, "Sam"),
+                            IllustrationFormEvidenceDTO(None, "time jump", None, _ev(blk, "Nearly ten years had passed"))
+                            if not saved_pre_mr9b_extract
+                            else IllustrationFormEvidenceDTO("human", "person", None, _ev(blk, "Sam wore")),
+                        ))
+                        facts.append(IllustrationFactV2DTO("f-sam-cloak", "m-sam-1", "permanent", "Тёмный плащ", "Dark wool cloak", ("upper",), "set", _ev(blk, "dark wool cloak")))
+                    elif bid == "s2-b0":
+                        mentions.extend([
+                            IllustrationMentionV2DTO("m-leo-2", "Leo", "person", None, _ev(blk, "Leo"), IllustrationFormEvidenceDTO("human", "boy", None, _ev(blk, "Leo"))),
+                            IllustrationMentionV2DTO("m-sam-2", "Sam", "person", None, _ev(blk, "Sam"), IllustrationFormEvidenceDTO("human", "person", None, _ev(blk, "Sam"))),
+                            IllustrationMentionV2DTO("m-mara-2", "Mara", "person", None, _ev(blk, "Mara"), IllustrationFormEvidenceDTO("human", "woman", None, _ev(blk, "Mara"))),
+                            IllustrationMentionV2DTO("m-ivo-2", "Ivo", "person", None, _ev(blk, "Ivo"), IllustrationFormEvidenceDTO("human", "man", None, _ev(blk, "Ivo"))),
+                        ])
+                        facts.append(IllustrationFactV2DTO("f-leo-glasses", "m-leo-2", "permanent", "Очки", "Round taped glasses", ("accessory",), "set", _ev(blk, "round taped glasses")))
+            return IllustrationExtractV2Response(mentions=tuple(mentions), facts=tuple(facts), covered_source_unit_ids=tuple(u["source_unit_id"] for u in data["units"]), complete=True)
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return IllustrationAliasResponse(decisions=tuple(
+                IllustrationAliasDecisionDTO(p["pair_id"], "same_entity" if p["left"]["name"] == p["right"]["name"] else "different", ())
+                for p in data["pairs"]
+            ))
+        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
+            age = data.get("age_band")
+            sil = "Compact infant frame" if age == "infant" else ("Slender boy frame" if age == "child" else ("Tall upright woman" if data.get("form_class_en") == "woman" else "Stout build"))
+            parts: list[IllustrationVisualPartDTO] = [
+                IllustrationVisualPartDTO(("silhouette",), sil, "design_assumption", (), "Силуэт"),
+            ]
+            for f in data.get("facts", ()):
+                if f.get("operation") == "set" and f.get("description_en") and "silhouette" not in f["slots"]:
+                    parts.append(IllustrationVisualPartDTO(tuple(f["slots"]), f["description_en"], "source_fact", (f["fact_id"],), None))
+                elif f.get("operation") == "set" and f.get("description_en") and "silhouette" in f["slots"]:
+                    parts[0] = IllustrationVisualPartDTO(tuple(f["slots"]), f["description_en"], "source_fact", (f["fact_id"],), None)
+            return IllustrationDesignV2Response(data["form_key"], tuple(parts))
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            blk = data["blocks"][0]
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"],
+                events=(IllustrationCandidateEventV2DTO(
+                    event_id=f"ev-{blk['block_id']}", title_ru="Кадр", event_ru="Сцена.", significance_ru="Ключевой кадр", event_kind="action",
+                    action=_ev(blk, str(blk["text"])),
+                    participants=(_ev(blk, "Leo"), _ev(blk, "Sam"), _ev(blk, "Mara"), _ev(blk, "Ivo")),
+                    location_names=(), insert_after_block_id=str(blk["block_id"]),
+                ),),
+                zero_reason_ru=None, covered_source_unit_ids=(str(blk["source_unit_id"]),), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse(selected_candidate_ids=(cid,), selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Кадр"),))
+        assert req.kind is LLMResponseKind.ILLUSTRATION_PROMPT
+        return IllustrationPromptV2Response("Subject 1, Subject 2, Subject 3, and Subject 4 appear together", "Balanced", "Stone hall", "Medium shot", "Crisp ink", caption_en="Four figures gather in the hall")
+
+    source = IllustrationSource(language_detector=Py3LangidDetector(), source_digest_fn=lambda _p: source_sha)
+    runtime = _LoggedStubRuntime(uow, _handler, debug_payloads=False)
+
+    async def _noop_sleep(_: float) -> None:
+        return None
+
+    ch_svc = IllustrationChapter(uow, source=source, runtime=runtime, sleep_fn=_noop_sleep)
+    ref_svc = IllustrationReference(uow, source=source, runtime=runtime, sleep_fn=_noop_sleep, plan_chapter_scopes=ch_svc.plan_chapter_scopes)
+    coord = IllustrationCoordinator(uow, source=source, plan_reference_scopes=ref_svc.plan_scopes, plan_chapter_scopes=ch_svc.plan_chapter_scopes)
+    svc = IllustrationService(uow, provider_ready_fn=runtime.is_provider_ready, default_model_fn=runtime.default_model, source_snapshot_fn=source.snapshot, reconcile_in_tx_fn=coord.reconcile_in_transaction)
+    rev = svc.save_settings(book_id, expected_revision=0, settings=IllustrationSettings(enabled=True, max_per_chapter=1, model_reference="gpt-5-mini", model_prompts="gpt-5-mini"))
+    v1 = await svc.prepare(book_id, expected_revision=rev.revision)
+    gen1_id = v1.active_generation_id
+    assert gen1_id is not None
+
+    if saved_pre_mr9b_extract:
+        with uow.read_transaction() as tx:
+            ext_tasks = [t for t in tx.tasks.list_for_book(book_id) if t.status is TaskStatus.PENDING]
+        for t in ext_tasks:
+            await ref_svc.run_task(t)
+        with uow.read_transaction() as tx:
+            ext_scopes = tx.illustrations.list_scopes(gen1_id, stage=IllustrationScopeStage.EXTRACT)
+        with uow.transaction() as tx:
+            from linguary.application.illustrations import revoke_active_in_transaction
+            from linguary.domain.illustrations import IllustrationScopeSpec
+            snap = source.snapshot(tx, book_id)
+            assert snap.source_sha256 is not None and snap.manifest is not None and snap.manifest_sha256 is not None
+            revoke_active_in_transaction(tx, book_id, reason_code="seed_legacy")
+            gen_leg, _ = tx.illustrations.create_or_get_generation(book_id, settings_id=rev.id, request_key="req-legacy-extract", source_sha256=snap.source_sha256, source_authority=snap.source_authority or {}, requested_sections=snap.content_section_ids)
+            gen_leg = tx.illustrations.seal_manifest(book_id, gen_leg.id, manifest=snap.manifest, manifest_sha256=snap.manifest_sha256)
+            legacy_specs = []
+            for s in ext_scopes:
+                pay = thaw(s.payload)
+                for m in pay["mentions"]:
+                    if "form" in m and m["form"]["family"] == "human":
+                        m["form"]["form_key"] = LEGACY_HUMAN_FORM_KEY
+                for f in pay["facts"]:
+                    if f.get("form_key") is not None:
+                        f["form_key"] = LEGACY_HUMAN_FORM_KEY
+                    f.pop("extract_rules_version", None)
+                leg_sum = {k: v for k, v in thaw(s.summary).items() if k not in {"extract_rules_version", "form_key_rules_version", "instructions_sha256"}}
+                legacy_specs.append(IllustrationScopeSpec(stage=IllustrationScopeStage.EXTRACT, scope_key=s.scope_key, input_sha256="2" * 64, section_id=s.section_id, summary=leg_sum, state=IllustrationScopeState.ACCEPTED, payload=pay, output_sha256=canonical_sha(pay)))
+            tx.illustrations.upsert_scopes(gen_leg.id, legacy_specs)
+            ref_svc._advance_reference_pipeline(tx, gen_leg, rev, snap, id_factory=lambda: str(uuid4()))
+            gen1_id = gen_leg.id
+
+    await _drain(uow, book_id, ref_svc, ch_svc)
+
+    assert svc.get(book_id).state == "ready"
+    fk_infant = build_form_key("human", "baby", "infant")
+    fk_child = build_form_key("human", "boy", "child")
+    fk_adult = build_form_key("human", "woman", "adult")
+
+    with uow.read_transaction() as tx:
+        entities = {i.raw_payload()["canonical_name"]: i.raw_payload() for i in tx.illustrations.query_registry_items(gen1_id, kind=IllustrationRegistryKind.ENTITY)[0]}
+        cards_by_ent: dict[str, list[dict[str, Any]]] = {}
+        for ci in tx.illustrations.query_registry_items(gen1_id, kind=IllustrationRegistryKind.DESIGN)[0]:
+            cards_by_ent.setdefault(ci.entity_id or "", []).append(ci.raw_payload())
+        facts_by_desc = {i.raw_payload()["description_en"]: i.raw_payload() for i in tx.illustrations.query_registry_items(gen1_id, kind=IllustrationRegistryKind.FACT)[0]}
+
+        leo_id, sam_id, mara_id, ivo_id = (
+            entities["Leo"]["entity_id"], entities["Sam"]["entity_id"], entities["Mara"]["entity_id"], entities["Ivo"]["entity_id"],
+        )
+        # Leo: 2 distinct cards under the SAME entity_id (infant + child), NO 3rd card for Ch.3 age=None!
+        assert {c["form_key"] for c in cards_by_ent[leo_id]} == {fk_infant, fk_child}
+        assert facts_by_desc["Wrapped in wool blanket"]["form_key"] == fk_infant
+        assert facts_by_desc["Round taped glasses"]["form_key"] == fk_child
+        # Sam: ONLY 1 card (infant) — no guessed post-jump card! On new_extract single jump mention, cloak is untagged (None).
+        assert [c["form_key"] for c in cards_by_ent[sam_id]] == [fk_infant]
+        assert facts_by_desc["Dark wool cloak"]["form_key"] == (LEGACY_HUMAN_FORM_KEY if saved_pre_mr9b_extract else None)
+        # Mara (adult): 1 adult card preserved across the 10-year jump (even when LLM emits time jump on adult)!
+        assert [c["form_key"] for c in cards_by_ent[mara_id]] == [fk_adult]
+        # Ivo (deferred age reveal None -> adult -> None): ONLY 1 card (keeps Ch.1 Broad nose fact)!
+        assert [c["form_key"] for c in cards_by_ent[ivo_id]] == [LEGACY_HUMAN_FORM_KEY]
+        assert facts_by_desc["Broad nose"]["form_key"] == LEGACY_HUMAN_FORM_KEY
+
+    ch0 = svc.get(book_id, section_id="sec-0").selected_chapter
+    ch1 = svc.get(book_id, section_id="sec-1").selected_chapter
+    ch2 = svc.get(book_id, section_id="sec-2").selected_chapter
+    assert ch0 is not None and ch1 is not None and ch2 is not None
+    p0, p1, p2 = ch0.moments[0].prompt_en, ch1.moments[0].prompt_en, ch2.moments[0].prompt_en
+
+    # Ch 1 (before jump): Leo & Sam use infant cards/facts; Mara uses adult card; Ivo has Broad nose.
+    assert "Compact infant frame, Wrapped in wool blanket" in p0
+    assert "Tiny swaddled infant" in p0
+    assert "Tall upright woman" in p0 and "Broad nose" in p0
+
+    # Ch 2 (after 10-year jump):
+    # - Leo (explicit child, 0 facts!): uses Slender boy frame (NO infant frame/blanket, NO appearance_unresolved!)
+    # - Sam (single post-jump mention with attached Dark wool cloak): uses ONLY Dark wool cloak (NO Tiny swaddled infant!)
+    # - Mara (adult): still uses Tall upright woman! Ivo (deferred adult): keeps Broad nose!
+    assert "Slender boy frame" in p1 and "Wrapped in wool blanket" not in p1 and "Compact infant frame" not in p1
+    assert "Dark wool cloak" in p1 and "Tiny swaddled infant" not in p1
+    assert "Tall upright woman" in p1 and "Broad nose" in p1
+
+    # Ch 3 (age unspecified for all four):
+    # - Leo preserves Slender boy frame + gains Round taped glasses (NO infant!)
+    # - Sam STILL keeps Dark wool cloak (NO infant!)
+    # - Mara preserves Tall upright woman & Ivo preserves Broad nose!
+    assert "Slender boy frame, Round taped glasses" in p2 and "Wrapped in wool blanket" not in p2 and "Compact infant frame" not in p2
+    assert "Dark wool cloak" in p2 and "Tiny swaddled infant" not in p2
+    assert "Tall upright woman" in p2 and "Broad nose" in p2
+
+    # Warm consecutive generation on new_extract reuses EXTRACT, DESIGN, and CHAPTER with 0 extra LLM calls!
+    if not saved_pre_mr9b_extract:
+        calls_before_warm = dict(llm_calls)
+        v2 = await svc.prepare(book_id, expected_revision=rev.revision, expected_generation_id=gen1_id, force_new_generation=True)
+        assert v2.active_generation_id is not None and v2.active_generation_id != gen1_id
+        await _drain(uow, book_id, ref_svc, ch_svc)
+        assert svc.get(book_id).state == "ready"
+        assert llm_calls == calls_before_warm
+
+    # Verify Sam's persisted post-jump forms & infant card resolve to empty (would trigger appearance_unresolved)
+    # whenever no post-jump facts exist — never carrying over the infant card!
+    from linguary.domain.illustration_appearance import (
+        CharacterCard,
+        FormEvidence,
+        VisualPart,
+        resolve_character_appearance,
+    )
+    from linguary.domain.illustrations import format_position_key
+
+    sam_forms = [
+        FormEvidence(f["form_key"], f["family"], f["age_band"], f["known_at_position_key"], form_class_en=f.get("form_class_en"))
+        for f in entities["Sam"]["forms"]
+    ]
+    sam_cards = [
+        CharacterCard(
+            FormEvidence(c["form_key"], c["family"], c["age_band"], c["design_cutoff_position_key"], form_class_en=c.get("form_class_en")),
+            tuple(VisualPart(tuple(p["slots"]), p["description_en"], p["origin"], tuple(p["fact_ids"]), p["assumption_ru"]) for p in c["parts"]),
+        )
+        for c in cards_by_ent[sam_id]
+    ]
+    resolved_empty = resolve_character_appearance(sam_forms, sam_cards, (), event_position=format_position_key(1, 0, len(sec1_text)))
+    assert resolved_empty.parts == () and resolved_empty.visual_anchor_en == ""
 
 
 
