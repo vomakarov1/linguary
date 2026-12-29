@@ -106,6 +106,25 @@ def test_images_survive_export_including_those_inside_tables(tmp_path: Path) -> 
     assert all(
         f"OEBPS/{element.get('src')}" in names for element in exported
     )
+    assert all(
+        (element.get("width") or "").isdigit()
+        and int(element.get("width") or "0") > 0
+        and (element.get("height") or "").isdigit()
+        and int(element.get("height") or "0") > 0
+        for element in exported
+    )
+    with zipfile.ZipFile(run.path) as archive:
+        infos = archive.infolist()
+        assert infos[0].filename == "mimetype"
+        assert infos[0].compress_type == zipfile.ZIP_STORED
+        assert infos[0].extra == b""
+        assert infos[0].external_attr == (0o644 << 16)
+        for info in infos[1:]:
+            assert info.external_attr == (0o644 << 16)
+            if info.filename.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")):
+                assert info.compress_type == zipfile.ZIP_STORED
+            else:
+                assert info.compress_type == zipfile.ZIP_DEFLATED
 
 
 def test_internal_links_and_footnotes_resolve_after_export(tmp_path: Path) -> None:

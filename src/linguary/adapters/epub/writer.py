@@ -25,6 +25,7 @@ artifact remains on disk.
 
 from __future__ import annotations
 
+import os
 import posixpath
 import re
 import zipfile
@@ -38,6 +39,7 @@ from urllib.parse import unquote
 
 from lxml import etree  # ty: ignore[missing-module-member]
 
+from linguary.adapters.epub.images import read_image_dimensions, write_zip_entry
 from linguary.adapters.epub.inline import clean_dc_text, local_name
 from linguary.adapters.epub.resources import package_path
 from linguary.application.analysis_merge import sanitize_before_you_read_explanation
@@ -504,7 +506,9 @@ class EpubExportWriter(EpubWriter):
             | {chapter.href for chapter in chapters}
             | {_NAVIGATION_FILE, _STYLESHEET_FILE}
         )
-        _resolve_references(chapters, known_files=known_files, warnings=warnings)
+        _resolve_references(
+            chapters, known_files=known_files, warnings=warnings, payloads=payloads
+        )
         source_dc = (
             (None, None)
             if clean_dc_text(request.document.metadata.rights)
@@ -2010,7 +2014,11 @@ class _OpaqueSource:
 
 
 def _resolve_references(
-    chapters: Sequence[_Chapter], *, known_files: set[str], warnings: _ExportWarnings
+    chapters: Sequence[_Chapter],
+    *,
+    known_files: set[str],
+    warnings: _ExportWarnings,
+    payloads: Mapping[str, bytes] | None = None,
 ) -> None:
     """Brings the book into a state where all internal references are resolvable.
 
@@ -2020,6 +2028,7 @@ def _resolve_references(
     is unwrapped into plain text, and the user receives a warning.
     """
     anchors = {chapter.href: _deduplicate_ids(chapter, warnings) for chapter in chapters}
+    dimensions_cache: dict[str, tuple[int, int] | None] = {}
     for chapter in chapters:
         for element in tuple(chapter.root.iter()):
             tag = local_name(element)
@@ -2033,7 +2042,12 @@ def _resolve_references(
                 )
             elif tag == "img":
                 _resolve_image(
-                    element, chapter=chapter, known_files=known_files, warnings=warnings
+                    element,
+                    chapter=chapter,
+                    known_files=known_files,
+                    warnings=warnings,
+                    payloads=payloads,
+                    dimensions_cache=dimensions_cache,
                 )
 
 
@@ -2098,20 +2112,75 @@ def _resolve_link(
     )
 
 
+def _positive_int_attr(value: str | None) -> int | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    if stripped.isdigit():
+        parsed = int(stripped)
+        return parsed if parsed > 0 else None
+    return None
+
+
+def _apply_image_dimensions(
+    element: etree._Element,
+    *,
+    matched: str,
+    payloads: Mapping[str, bytes],
+    dimensions_cache: dict[str, tuple[int, int] | None] | None,
+) -> None:
+    existing_w = element.get("width")
+    existing_h = element.get("height")
+    if existing_w and existing_h:
+        return
+    if dimensions_cache is not None and matched in dimensions_cache:
+        dims = dimensions_cache[matched]
+    else:
+        raw = payloads.get(matched)
+        dims = read_image_dimensions(raw) if raw is not None else None
+        if dimensions_cache is not None:
+            dimensions_cache[matched] = dims
+    if dims is None:
+        return
+    intrinsic_w, intrinsic_h = dims
+    if not existing_w and not existing_h:
+        element.set("width", str(intrinsic_w))
+        element.set("height", str(intrinsic_h))
+        return
+    if existing_w and not existing_h:
+        parsed_w = _positive_int_attr(existing_w)
+        if parsed_w is not None:
+            element.set("height", str(max(1, round(parsed_w * intrinsic_h / intrinsic_w))))
+    elif existing_h and not existing_w:
+        parsed_h = _positive_int_attr(existing_h)
+        if parsed_h is not None:
+            element.set("width", str(max(1, round(parsed_h * intrinsic_w / intrinsic_h))))
+
+
 def _resolve_image(
     element: etree._Element,
     *,
     chapter: _Chapter,
     known_files: set[str],
     warnings: _ExportWarnings,
+    payloads: Mapping[str, bytes] | None = None,
+    dimensions_cache: dict[str, tuple[int, int] | None] | None = None,
 ) -> None:
-    """Removes an image whose file is absent from the target book."""
+    """Removes an image whose file is absent from the target book and populates `width`/`height`."""
     source = element.get("src")
     if source and _is_external(source):
         return
     if source:
         path, _ = _resolve_target(source, base=chapter.href)
-        if _match_known_path(path, known_files) is not None:
+        matched = _match_known_path(path, known_files)
+        if matched is not None:
+            if payloads is not None:
+                _apply_image_dimensions(
+                    element,
+                    matched=matched,
+                    payloads=payloads,
+                    dimensions_cache=dimensions_cache,
+                )
             return
     _unwrap(element)
     warnings.record(
@@ -2443,13 +2512,15 @@ def _write_archive(target: Path, *, payloads: Mapping[str, bytes]) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
         with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("mimetype", _MIMETYPE, zipfile.ZIP_STORED)
-            archive.writestr(
+            write_zip_entry(archive, "mimetype", _MIMETYPE)
+            write_zip_entry(
+                archive,
                 "META-INF/container.xml",
                 _serialize(_container(f"{_PACKAGE_DIRECTORY}/{_PACKAGE_FILE}")),
             )
             for href, payload in sorted(payloads.items()):
-                archive.writestr(f"{_PACKAGE_DIRECTORY}/{href}", payload)
+                write_zip_entry(archive, f"{_PACKAGE_DIRECTORY}/{href}", payload)
+        os.chmod(target, 0o644)
     except OSError as error:
         target.unlink(missing_ok=True)
         raise EpubExportFatalError(

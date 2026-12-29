@@ -1,5 +1,7 @@
 """Unit tests for EPUB writer front-matter handling and recap behavior (P1.T1, AC-003, AC-004)."""
 
+from pathlib import Path
+
 from linguary.adapters.epub.writer import (
     EpubWriteRequest,
     _ExportWarnings,
@@ -2807,6 +2809,305 @@ def test_stylesheet_includes_grouped_ipa_key_and_omits_screen_only_rules() -> No
     assert ".lg-example-ref-ipa" not in _STYLESHEET
     assert "a.lg-backref" not in _STYLESHEET
     assert ".lg-ipa-key-link" not in _STYLESHEET
+
+
+def test_writer_sets_img_dimensions_zip_stored_media_0644_and_passes_epubcheck(
+    tmp_path: Path,
+) -> None:
+    """MR E2: `EpubExportWriter` populates `width`/`height` on `<img>`, uses `ZIP_STORED`+`0o644<<16`, and passes EPUBCheck."""
+    import io
+    import json
+    import shutil
+    import stat
+    import struct
+    import subprocess
+    import zipfile
+    import zlib
+
+    from lxml import etree
+    from PIL import Image
+
+    from linguary.adapters.epub.writer import EpubExportWriter, verify_exported_epub
+    from linguary.domain import DocumentResource, SupportStatus
+
+    def _png(w: int, h: int) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (w, h), (40, 90, 140)).save(buf, format="PNG")
+        return buf.getvalue()
+
+    def _jpg(w: int, h: int) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (w, h), (160, 100, 60)).save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+
+    def _webp(w: int, h: int) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (w, h), (60, 160, 100)).save(buf, format="WEBP")
+        return buf.getvalue()
+
+    def _bomb_png() -> bytes:
+        def _chunk(ctype: bytes, payload: bytes) -> bytes:
+            body = ctype + payload
+            return struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+        ihdr = struct.pack(">IIBBBBB", 20_000, 20_000, 8, 2, 0, 0, 0)
+        return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IEND", b"")
+
+    res_dir = tmp_path / "res"
+    res_dir.mkdir()
+    cover_file = res_dir / "cover.jpg"
+    scene_file = res_dir / "scene.png"
+    webp_file = res_dir / "detail.webp"
+    svg_file = res_dir / "diagram.svg"
+    bomb_file = res_dir / "bomb.png"
+    cover_file.write_bytes(_jpg(640, 480))
+    scene_file.write_bytes(_png(320, 200))
+    webp_file.write_bytes(_webp(160, 120))
+    svg_file.write_bytes(
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50">'
+        b'<rect width="100" height="50"/></svg>'
+    )
+    bomb_file.write_bytes(_bomb_png())
+
+    doc_id = "22222222-3333-4444-8555-666666666666"
+    cover_block = DocumentBlock(
+        id="b-cov",
+        section_id="sec-cover",
+        type=BlockType.IMAGE,
+        order=0,
+        text="",
+        attributes={"src": "images/cover.jpg", "alt": "Cover"},
+        source_reference=SourceReference(resource_path="cover.xhtml", structural_path="/body/img[1]"),
+    )
+    cover_sec = DocumentSection(
+        id="sec-cover",
+        document_id=doc_id,
+        title="Cover",
+        order=0,
+        source_resource_path="cover.xhtml",
+        blocks=(cover_block,),
+    )
+    ch1_blocks = (
+        _block("sec-ch1", "b-h1", "Chapter 1", BlockType.HEADING, 0),
+        DocumentBlock(
+            id="b-png",
+            section_id="sec-ch1",
+            type=BlockType.IMAGE,
+            order=1,
+            text="",
+            attributes={"src": "images/scene.png", "alt": "Scene"},
+            source_reference=SourceReference(resource_path="ch1.xhtml", structural_path="/body/img[1]"),
+        ),
+        DocumentBlock(
+            id="b-webp",
+            section_id="sec-ch1",
+            type=BlockType.IMAGE,
+            order=2,
+            text="",
+            attributes={"src": "images/detail.webp", "alt": "Detail"},
+            source_reference=SourceReference(resource_path="ch1.xhtml", structural_path="/body/img[2]"),
+        ),
+        DocumentBlock(
+            id="b-svg",
+            section_id="sec-ch1",
+            type=BlockType.IMAGE,
+            order=3,
+            text="",
+            attributes={"src": "images/diagram.svg", "alt": "Diagram"},
+            source_reference=SourceReference(resource_path="ch1.xhtml", structural_path="/body/img[3]"),
+        ),
+        DocumentBlock(
+            id="b-bomb",
+            section_id="sec-ch1",
+            type=BlockType.IMAGE,
+            order=4,
+            text="",
+            attributes={"src": "images/bomb.png", "alt": "Bomb"},
+            source_reference=SourceReference(resource_path="ch1.xhtml", structural_path="/body/img[4]"),
+        ),
+        _block("sec-ch1", "b-p1", "A short story paragraph.", BlockType.PARAGRAPH, 5),
+    )
+    ch1_sec = DocumentSection(
+        id="sec-ch1",
+        document_id=doc_id,
+        title="Chapter 1",
+        order=1,
+        source_resource_path="ch1.xhtml",
+        blocks=ch1_blocks,
+    )
+    base_resources = (
+        DocumentResource(id="r-cov", source_path="images/cover.jpg", media_type="image/jpeg", support_status=SupportStatus.SUPPORTED),
+        DocumentResource(id="r-png", source_path="images/scene.png", media_type="image/png", support_status=SupportStatus.SUPPORTED),
+        DocumentResource(id="r-webp", source_path="images/detail.webp", media_type="image/webp", support_status=SupportStatus.SUPPORTED),
+        DocumentResource(id="r-svg", source_path="images/diagram.svg", media_type="image/svg+xml", support_status=SupportStatus.SUPPORTED),
+        DocumentResource(id="r-bomb", source_path="images/bomb.png", media_type="image/png", support_status=SupportStatus.SUPPORTED),
+    )
+    doc = CanonicalDocument(
+        id=doc_id,
+        metadata=BookMetadata(title="Image Packaging Test", authors=("Author",)),
+        source_language="en",
+        target_language="ru",
+        sections=(cover_sec, ch1_sec),
+        resources=base_resources,
+    )
+
+    out_with_bomb = tmp_path / "with-bomb.epub"
+    EpubExportWriter().write(
+        EpubWriteRequest(
+            document=doc,
+            target_path=str(out_with_bomb),
+            stored_resource_paths={
+                "images/cover.jpg": str(cover_file),
+                "images/scene.png": str(scene_file),
+                "images/detail.webp": str(webp_file),
+                "images/diagram.svg": str(svg_file),
+                "images/bomb.png": str(bomb_file),
+            },
+        )
+    )
+    assert stat.S_IMODE(out_with_bomb.stat().st_mode) == 0o644
+    assert verify_exported_epub(out_with_bomb) == ()
+
+    with zipfile.ZipFile(out_with_bomb, "r") as zf:
+        infos = zf.infolist()
+        assert infos[0].filename == "mimetype"
+        assert infos[0].compress_type == zipfile.ZIP_STORED
+        assert infos[0].extra == b""
+        assert infos[0].external_attr == (0o644 << 16)
+
+        by_name = {info.filename: info for info in infos}
+        for media in (
+            "OEBPS/images/cover.jpg",
+            "OEBPS/images/scene.png",
+            "OEBPS/images/detail.webp",
+            "OEBPS/images/bomb.png",
+        ):
+            assert by_name[media].compress_type == zipfile.ZIP_STORED
+            assert by_name[media].external_attr == (0o644 << 16)
+
+        for text_entry in (
+            "META-INF/container.xml",
+            "OEBPS/content.opf",
+            "OEBPS/nav.xhtml",
+            "OEBPS/linguary.css",
+            "OEBPS/cover.xhtml",
+            "OEBPS/ch1.xhtml",
+            "OEBPS/images/diagram.svg",
+        ):
+            assert by_name[text_entry].compress_type == zipfile.ZIP_DEFLATED
+            assert by_name[text_entry].external_attr == (0o644 << 16)
+
+        imgs_by_src: dict[str, tuple[str | None, str | None]] = {}
+        for xhtml_name in ("OEBPS/cover.xhtml", "OEBPS/ch1.xhtml"):
+            root = etree.fromstring(zf.read(xhtml_name))
+            for el in root.iter():
+                if isinstance(el.tag, str) and el.tag.rpartition("}")[2] == "img":
+                    imgs_by_src[el.get("src") or ""] = (el.get("width"), el.get("height"))
+
+        assert imgs_by_src["images/cover.jpg"] == ("640", "480")
+        assert imgs_by_src["images/scene.png"] == ("320", "200")
+        assert imgs_by_src["images/detail.webp"] == ("160", "120")
+        assert imgs_by_src["images/diagram.svg"] == (None, None)
+        assert imgs_by_src["images/bomb.png"] == (None, None)
+
+    # Clean book (without synthetic header-only bomb PNG) passes EPUBCheck --usage with 0/0/0/0
+    clean_ch1 = DocumentSection(
+        id="sec-ch1",
+        document_id=doc_id,
+        title="Chapter 1",
+        order=1,
+        source_resource_path="ch1.xhtml",
+        blocks=tuple(b for b in ch1_blocks if b.id != "b-bomb"),
+    )
+    clean_doc = CanonicalDocument(
+        id=doc_id,
+        metadata=BookMetadata(title="Image Packaging Test", authors=("Author",)),
+        source_language="en",
+        target_language="ru",
+        sections=(cover_sec, clean_ch1),
+        resources=tuple(r for r in base_resources if r.id != "r-bomb"),
+    )
+    out_clean = tmp_path / "clean.epub"
+    EpubExportWriter().write(
+        EpubWriteRequest(
+            document=clean_doc,
+            target_path=str(out_clean),
+            stored_resource_paths={
+                "images/cover.jpg": str(cover_file),
+                "images/scene.png": str(scene_file),
+                "images/detail.webp": str(webp_file),
+                "images/diagram.svg": str(svg_file),
+            },
+        )
+    )
+    epubcheck = shutil.which("epubcheck") or (
+        "/opt/homebrew/bin/epubcheck"
+        if Path("/opt/homebrew/bin/epubcheck").is_file()
+        else None
+    )
+    if epubcheck is not None:
+        report_path = tmp_path / "epubcheck.json"
+        proc = subprocess.run(
+            [epubcheck, "--usage", "--json", str(report_path), str(out_clean)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        checker = report["checker"]
+        assert (
+            checker["nFatal"],
+            checker["nError"],
+            checker["nWarning"],
+            checker["nUsage"],
+        ) == (0, 0, 0, 0), f"epubcheck messages: {report.get('messages')}\nstderr: {proc.stderr}"
+
+
+def test_resolve_references_preserves_existing_dimensions_and_completes_single_axis() -> None:
+    """`_resolve_references` keeps explicit width+height, fills missing pairs, and scales a single axis."""
+    import io
+
+    from lxml import etree
+    from PIL import Image
+
+    from linguary.adapters.epub.writer import _Chapter, _resolve_references
+
+    buf = io.BytesIO()
+    Image.new("RGB", (400, 200), (10, 20, 30)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    root = etree.fromstring(
+        '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+        '<img id="i1" src="images/a.png" alt="both missing"/>'
+        '<img id="i2" src="images/a.png" width="120" height="80" alt="both present"/>'
+        '<img id="i3" src="images/a.png" width="100" alt="width only"/>'
+        '<img id="i4" src="images/a.png" height="50" alt="height only"/>'
+        '<img id="i5" src="images/a.png" width="100%" alt="non-numeric width"/>'
+        "</body></html>"
+    )
+    chapter = _Chapter(section_id="sec-1", href="ch1.xhtml", title="Ch 1", root=root)
+    warnings = _ExportWarnings()
+    _resolve_references(
+        (chapter,),
+        known_files={"ch1.xhtml", "images/a.png"},
+        warnings=warnings,
+        payloads={"images/a.png": png_bytes},
+    )
+
+    by_id = {
+        el.get("id"): (el.get("width"), el.get("height"))
+        for el in root.iter()
+        if isinstance(el.tag, str) and el.tag.rpartition("}")[2] == "img"
+    }
+    assert by_id == {
+        "i1": ("400", "200"),
+        "i2": ("120", "80"),
+        "i3": ("100", "50"),
+        "i4": ("100", "50"),
+        "i5": ("100%", None),
+    }
+
 
 
 
