@@ -143,3 +143,18 @@ def test_ipa_key_for_uk_normalized_dress_and_diphthongs_omits_standalone_e() -> 
     symbols = {item.symbol for item in ipa_key(displayed)}
     assert "e" not in symbols
     assert {"ɛ", "eɪ", "eə", "ˌ", "ˈ", "ɑː", "æ", "əʊ"} <= symbols
+
+
+def test_ipa_reference_happy_i_mentions_prevocalic_position_for_uk_and_covers_mysterious() -> None:
+    from linguary.application.layout.ipa_reference import ipa_symbol_display
+
+    by_symbol = {item.symbol: item for item in IPA_REFERENCE}
+    _, uk_desc = ipa_symbol_display(by_symbol["i"], ipa_variants=frozenset({"uk"}))
+    _, us_desc = ipa_symbol_display(by_symbol["i"], ipa_variants=frozenset({"us"}))
+    assert "в конце слова и перед гласной" in uk_desc
+    assert "в конце слова и перед гласной" in by_symbol["i"].description
+    assert "перед гласной" not in us_desc
+
+    normalized = normalize_display_ipa("/mɪˈstɪərɪəs/", variant="uk", form="mysterious")
+    assert normalized == "/mɪˈstɪəriəs/"
+    assert {"ˈ", "ɪ", "ɪə", "i", "ə"} <= {item.symbol for item in ipa_key((normalized,))}

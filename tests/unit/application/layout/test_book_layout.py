@@ -5155,7 +5155,7 @@ def test_chapter_ipa_transfers_to_first_visible_glossary_hint_across_suppressed_
         "to shiver",
         "/ˈʃɪvə/",
         "uk",
-        None,
+        "shiver",
     )
     b3_notes = _notes(layout, b3.id)
     assert len(b3_notes) == 1
@@ -5414,7 +5414,7 @@ def test_chapter_ipa_transfer_rejects_alien_inflections_non_hint_notes_irregular
     assert [(n.origin, n.ipa) for n in _notes(layout_b234, b_sturdy_fa.id)] == [("assistance", "/ˈstɜːdi/")]
 
     # Blocker 3: transferring `creep` to b_creep_0 does NOT erase `/krept/` on b_crept_1b, and ch2 skips already-shown `crept`.
-    assert [(n.term, n.ipa, n.ipa_form) for n in _notes(layout_b234, b_creep_0.id)] == [("to creep", "/kriːp/", None)]
+    assert [(n.term, n.ipa, n.ipa_form) for n in _notes(layout_b234, b_creep_0.id)] == [("to creep", "/kriːp/", "creep")]
     assert [(n.term, n.ipa, n.ipa_form) for n in _notes(layout_b234, b_crept_1b.id)] == [("to creep (crept)", "/krɛpt/", None)]
     assert _notes(layout_b234, b_creep_2.id) == ()
     assert _notes(layout_b234, b_ch2_crept.id) == ()
@@ -6431,6 +6431,54 @@ def test_mr5_intra_chapter_aspect_pair_pure_gloss_dedup_and_sole_rescue() -> Non
         ("held", ("задержать",)),
         ("cauldron", ("котёл",)),
     ]
+
+
+def test_chapter_ipa_transfer_prefers_base_headword_over_earlier_inflected_form_for_to_verb() -> None:
+    """MR 6: `_transfer_chapter_ipa_to_first_glossary_hints` prioritizes base `shiver` over earlier `shivered`."""
+    def _p(blk: DocumentBlock, word: str, ipa: str, pid: str) -> PronunciationAssistance:
+        start = blk.text.index(word)
+        return PronunciationAssistance(
+            SourceAnchor(blk.id, start, start + len(word), word),
+            word,
+            ipa,
+            "uk",
+            pid,
+            PronunciationEvidence(
+                "synthetic", "v1", f"e-{pid}", "s-1", "verb", word, ipa, "Synthetic"
+            ),
+        )
+
+    b0 = _block("c1", 0, "He shivered in the icy hallway.")
+    b1 = _block("c1", 1, "She shivered beside the window.")
+    b2 = _block("c1", 2, "Try not to shiver in the cold.")
+    layout = build_book_layout(
+        _inputs(
+            _document((_section("c1", 0, "Chapter 1", (b0, b1, b2)),)),
+            results={
+                b0.id: BlockProcessingResult(
+                    b0.id,
+                    BlockTreatment.GLOSSARY_ONLY,
+                    glossary_hints=(GlossaryHint("to shiver", "дрожать"),),
+                ),
+                b1.id: BlockProcessingResult(
+                    b1.id,
+                    BlockTreatment.READ_AS_IS,
+                    pronunciation_assistances=(_p(b1, "shivered", "ˈʃɪvəd", "p-shivered"),),
+                ),
+                b2.id: BlockProcessingResult(
+                    b2.id,
+                    BlockTreatment.READ_AS_IS,
+                    pronunciation_assistances=(_p(b2, "shiver", "ˈʃɪvə", "p-shiver"),),
+                ),
+            },
+            reader_level="a2",
+        )
+    )
+    assert [(n.term, n.ipa, n.variant, n.ipa_form) for n in _notes(layout, b0.id)] == [
+        ("to shiver", "/ˈʃɪvə/", "uk", "shiver")
+    ]
+    assert _notes(layout, b1.id) == ()
+    assert _notes(layout, b2.id) == ()
 
 
 

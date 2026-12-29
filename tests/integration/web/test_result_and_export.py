@@ -2934,8 +2934,8 @@ def test_result_block_renders_letter_ipa_markers_and_note_body_language(
         ipa_item, = ipa_group.xpath('./span[@class="lg-ipa-item"]')
         assert ipa_item.xpath('./span[@class="lg-num"]') == []
         assert ipa_item.xpath('./span[@class="lg-term"]')[0].text == "mysterious"
-        assert ipa_item.xpath('./span[@class="lg-ipa"]')[0].text == "/mɪˈstɪərɪəs/"
-        assert ipa_group.text_content().strip() == "mysterious /mɪˈstɪərɪəs/"
+        assert ipa_item.xpath('./span[@class="lg-ipa"]')[0].text == "/mɪˈstɪəriəs/"
+        assert ipa_group.text_content().strip() == "mysterious /mɪˈstɪəriəs/"
 
 
 def test_result_groups_renders_grouped_ipa_key_without_us_noise_for_uk_book(
@@ -3571,6 +3571,151 @@ async def test_mr5_web_and_epub_parity_for_titled_speakers_cumulative_pause_fals
     assert "Ложный друг." in ch_text
     assert "прошептать" not in ch_text
     assert "перешёптываться" in ch_text
+
+
+@pytest.mark.asyncio
+async def test_mr6_uk_ipa_web_and_epub_end_to_end(
+    client: TestClient, application: Application
+) -> None:
+    """MR 6 end-to-end: Web and EPUB match on `faltered`, `mysterious`, `beard`, `to guess (guess /ɡɛs/)`,
+    `to cling (clung) /klʌŋ/`, standalone selection (`climbing`/`scissors`/`handkerchief`/`sign` vs `daughter`/`amigo`),
+    and UK IPA key copy for `i`."""
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    from linguary.domain import GlossaryHint
+    from linguary.domain.content_plan import ContentEvidence, ContentPlan, SourceAnchor
+    from linguary.domain.pronunciation import PronunciationAssistance, PronunciationEvidence
+
+    filler = " ".join(["quietly"] * 500)
+    t0 = f"Can you guess why he faltered near the mysterious beard? {filler}"
+    t1 = f"She clung while climbing with scissors, a handkerchief, and a sign. {filler}"
+    t2 = f"His daughter greeted an amigo at the doorway. {filler}"
+    scenario = store_book(
+        application,
+        book_id="book-mr6-uk-ipa",
+        status=BookStatus.COMPLETED,
+        chapters=((t0, t1, t2),),
+        treatments={
+            0: (
+                BlockTreatment.GLOSSARY_ONLY,
+                BlockTreatment.GLOSSARY_ONLY,
+                BlockTreatment.READ_AS_IS,
+            )
+        },
+    )
+    b0, b1, b2 = [blk.id for blk in scenario.section().ordered_blocks]
+
+    def _p(block_id: str, text: str, word: str, ipa: str, pid: str) -> PronunciationAssistance:
+        start = text.index(word)
+        return PronunciationAssistance(
+            SourceAnchor(block_id, start, start + len(word), word),
+            word,
+            ipa,
+            "uk",
+            pid,
+            PronunciationEvidence(
+                "wiktionary-kaikki",
+                "wiktionary-kaikki@2026-10-30:parser-1",
+                f"uk:1:{word}",
+                None,
+                None,
+                word,
+                ipa,
+                "Wiktionary",
+                kind="lexicon_form",
+                license_id="CC-BY-SA-4.0",
+                source_uri="https://kaikki.org/dictionary/English/kaikki.org-dictionary-English.jsonl.gz",
+            ),
+        )
+
+    plan = ContentPlan(version=3, profile="content-plan-v3")
+    with application.unit_of_work.transaction() as uow:
+        book = uow.books.get(scenario.book_id)
+        assert book is not None
+        application.book_conditions.create(
+            uow, book, application.runtime_settings.revision, reader_level="a2",
+        )
+        for analysis in uow.analyses.list_for_book(scenario.book_id):
+            uow.analyses.save(scenario.book_id, replace(analysis, content_plan=plan))
+
+    ev = ContentEvidence(plan.sha256, (), version=plan.version)
+    start_run(
+        application,
+        scenario,
+        results=(
+            BlockProcessingResult(
+                b0,
+                BlockTreatment.GLOSSARY_ONLY,
+                glossary_hints=(GlossaryHint("to guess", "угадать"),),
+                pronunciation_assistances=(
+                    _p(b0, t0, "guess", "ɡɛs", "p-guess"),
+                    _p(b0, t0, "faltered", "ˈfɒltəd", "p-faltered"),
+                    _p(b0, t0, "mysterious", "mɪˈstɪərɪəs", "p-mysterious"),
+                    _p(b0, t0, "beard", "bˈiəd", "p-beard"),
+                ),
+                content_evidence=ev,
+            ),
+            BlockProcessingResult(
+                b1,
+                BlockTreatment.GLOSSARY_ONLY,
+                glossary_hints=(GlossaryHint("to cling", "цепляться"),),
+                pronunciation_assistances=(
+                    _p(b1, t1, "clung", "klʌŋ", "p-clung"),
+                    _p(b1, t1, "climbing", "ˈklaɪmɪŋ", "p-climbing"),
+                    _p(b1, t1, "scissors", "ˈsɪzəz", "p-scissors"),
+                    _p(b1, t1, "handkerchief", "ˈhæŋkətʃɪf", "p-handkerchief"),
+                    _p(b1, t1, "sign", "saɪn", "p-sign"),
+                ),
+                content_evidence=ev,
+            ),
+            BlockProcessingResult(
+                b2,
+                BlockTreatment.READ_AS_IS,
+                pronunciation_assistances=(
+                    _p(b2, t2, "daughter", "ˈdɔːtə", "p-daughter"),
+                    _p(b2, t2, "amigo", "əˈmiːɡəʊ", "p-amigo"),
+                ),
+                content_evidence=ev,
+            ),
+        ),
+    )
+
+    pin_conditions(application, scenario.book_id)
+    web_json = client.get(f"/books/{scenario.book_id}/result").json()
+    by_sym = {row["symbol"]: row for row in web_json["ipa_key"]}
+    assert "в конце слова и перед гласной" in by_sym["i"]["description"]
+
+    web_html = client.get(f"/books/{scenario.book_id}/result", headers={"accept": "text/html"}).text
+    web_text = html.fromstring(web_html).text_content()
+
+    export_resp = client.post(f"/books/{scenario.book_id}/export")
+    assert export_resp.status_code == 202, export_resp.text
+    assert all(t.status is TaskStatus.SUCCEEDED for t in await drain_tasks(application))
+    dl = client.get(f"/books/{scenario.book_id}/download")
+    assert dl.status_code == 200
+    with ZipFile(BytesIO(dl.content)) as zf:
+        sec_path = scenario.document.ordered_sections[0].source_resource_path
+        ch_text = html.fromstring(
+            zf.read(next(n for n in zf.namelist() if n.endswith(sec_path)))
+        ).text_content()
+        ipa_key_text = html.fromstring(
+            zf.read(next(n for n in zf.namelist() if n.endswith("ipa-key.xhtml")))
+        ).text_content()
+
+    for rendered in (web_text, ch_text):
+        assert "to guess (guess /ɡɛs/)" in rendered
+        assert "to cling (clung) /klʌŋ/" in rendered
+        assert "faltered /ˈfɔːltəd/" in rendered
+        assert "mysterious /mɪˈstɪəriəs/" in rendered
+        assert "beard /bɪəd/" in rendered
+        assert "climbing /ˈklaɪmɪŋ/" in rendered
+        assert "scissors /ˈsɪzəz/" in rendered
+        assert "handkerchief /ˈhæŋkətʃɪf/" in rendered
+        assert "sign /saɪn/" in rendered
+        assert "daughter /" not in rendered
+        assert "amigo /" not in rendered
+    assert "в конце слова и перед гласной" in ipa_key_text
 
 
 

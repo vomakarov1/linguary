@@ -151,7 +151,18 @@ def test_standalone_ipa_limit_and_opaque_a1_whitelist() -> None:
     assert standalone_ipa_limit_for_section(3_500) == 15
     assert standalone_ipa_limit_for_section(0) == 0
     # Must include opaque A1 traps, MUST NOT include basic high-frequency A1 words:
-    for opaque in ("laugh", "clothes", "island", "queue", "sword", "cupboard", "guess"):
+    for opaque in (
+        "laugh",
+        "clothes",
+        "island",
+        "queue",
+        "sword",
+        "cupboard",
+        "guess",
+        "scissors",
+        "handkerchief",
+        "sign",
+    ):
         assert opaque in _OPAQUE_A1_IPA_EXCEPTIONS
     for banned in (
         "eight",
@@ -175,6 +186,7 @@ def test_standalone_ipa_limit_and_opaque_a1_whitelist() -> None:
         "friend",
         "woman",
         "women",
+        "daughter",
         "eye",
         "eyes",
         "half",
@@ -678,4 +690,53 @@ def test_mixed_chapter_five_quintiles_read_as_is_slot_and_zero_score_guard() -> 
     # Q1: `bunk` (READ_AS_IS, score=0) MUST NOT displace any of the 3 hard TRANSLATE words!
     assert "bunk" not in chosen_terms
     assert {w for w, _ in q1_tr} <= chosen_terms
+
+
+def test_mr6_standalone_ipa_selection_exceptions_silent_mb_and_internationalisms() -> None:
+    """MR 6: `climbing`, `scissors`, `handkerchief`, `sign` are selected; `daughter` and `amigo`/`amigos` are dropped."""
+    filler = " ".join(["calmly"] * 300)
+    b0 = _block("c1", 0, f"He kept climbing with scissors and a handkerchief by the sign {filler}.")
+    b1 = _block("c1", 1, f"Her daughter waved to an amigo and his amigos near the casino {filler}.")
+    b2 = _block("c1", 2, f"The lumber and timber sat beside the museum and hotel {filler}.")
+    results = {
+        b0.id: BlockProcessingResult(
+            b0.id,
+            BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(
+                _pron(b0, "climbing", "ˈklaɪmɪŋ", "p-climb"),
+                _pron(b0, "scissors", "ˈsɪzəz", "p-sciss"),
+                _pron(b0, "handkerchief", "ˈhæŋkətʃɪf", "p-handk"),
+                _pron(b0, "sign", "saɪn", "p-sign"),
+            ),
+        ),
+        b1.id: BlockProcessingResult(
+            b1.id,
+            BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(
+                _pron(b1, "daughter", "ˈdɔːtə", "p-daughter"),
+                _pron(b1, "amigo", "əˈmiːɡəʊ", "p-amigo"),
+                _pron(b1, "amigos", "əˈmiːɡəʊz", "p-amigos"),
+                _pron(b1, "casino", "kəˈsiːnəʊ", "p-casino"),
+            ),
+        ),
+        b2.id: BlockProcessingResult(
+            b2.id,
+            BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(
+                _pron(b2, "lumber", "ˈlʌmbə", "p-lumber"),
+                _pron(b2, "timber", "ˈtɪmbə", "p-timber"),
+            ),
+        ),
+    }
+    layout = build_book_layout(
+        LayoutInputs(_document((_section("c1", 0, "Chapter 1", (b0, b1, b2)),)), results, (), (), reader_level="a2")
+    )
+    chosen_terms = {
+        item.note.term
+        for grouped in layout.chapters["c1"].units.values()
+        for unit in grouped
+        for item in unit.notes
+        if item.note.is_standalone_ipa
+    }
+    assert chosen_terms == {"climbing", "scissors", "handkerchief", "sign"}
 

@@ -23,7 +23,7 @@ _UK_NONFINAL_TENSE_I_RE = re.compile(
 
 _OPAQUE_SPELLING_RE = re.compile(
     r"ough|augh|eigh|igh|queu|(?:st|ft)le$|sten|bt(?=$|l)"
-    r"|^kn|^wr|^gn|gn$|mb$|mn$|^ps|^pn|^pt|^rh|gue$|que$|gh|ph"
+    r"|^kn|^wr|^gn|gn$|mb(?:ing|ed|s)?$|mn$|^ps|^pn|^pt|^rh|gue$|que$|gh|ph"
 )
 _SC_SOFT_RE = re.compile(r"sc[eiy]")
 _PALATAL_SPELL_RE = re.compile(r"(?:ti|ci|si)")
@@ -79,6 +79,10 @@ _UK_DISPLAY_ERRATA: Mapping[str, str] = {
     "merry": "ˈmɛri",
     "marshmallow": "ˌmɑːʃˈmæləʊ",
     "marshmallows": "ˌmɑːʃˈmæləʊz",
+    "falter": "ˈfɔːltə",
+    "falters": "ˈfɔːltəz",
+    "faltered": "ˈfɔːltəd",
+    "faltering": "ˈfɔːltərɪŋ",
 }
 
 _VOWEL_CHARS: frozenset[str] = frozenset("ɪieɛæʌɒɑɔʊuəɜɝao")
@@ -86,6 +90,9 @@ _STRESS_MARKS: frozenset[str] = frozenset("ˈˌ")
 _NON_CONSONANT_CHARS: frozenset[str] = _VOWEL_CHARS | _STRESS_MARKS | frozenset("ː. ,/-")
 _STRESSED_SCHWA_RE = re.compile(
     rf"ˈ[^{re.escape(''.join(sorted(_NON_CONSONANT_CHARS)))}]*ə(?!ʊ)"
+)
+_UK_UNSTRESSED_HAPPY_SCHWA_RE = re.compile(
+    rf"([ˈˌ][^{re.escape(''.join(sorted(_NON_CONSONANT_CHARS)))}]*ɪə)|(?<![aeɔ])ɪ(?=ə)"
 )
 
 _ONSET_CLUSTERS_3: frozenset[str] = frozenset({"spl", "spr", "str", "skr", "skw"})
@@ -456,6 +463,11 @@ def _normalize_token(token: str, *, variant: str, form: str | None) -> str:
     text = _shift_stress_to_onset(text, form=form)
     if "ˌ" in text and "ˈ" not in text:
         text = _promote_secondary_stress(text)
+    if variant == "uk" and ("ˈ" in text or "ˌ" in text):
+        text = _UK_UNSTRESSED_HAPPY_SCHWA_RE.sub(
+            lambda match: match.group(1) if match.group(1) is not None else "i",
+            text,
+        )
     if "ˌ" not in text and _count_syllable_nuclei(text) <= 1:
         text = text.replace("ˈ", "")
     return text

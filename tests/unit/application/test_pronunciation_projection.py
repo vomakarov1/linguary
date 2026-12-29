@@ -258,3 +258,75 @@ def test_pronunciation_projection_excludes_auto_unstressed_uk_but_preserves_manu
         ('b2', 'uneasy', 'uk', '/ʌnˈiːzi/'),
         ('b2', 'dishonest', 'uk', '/dɪsˈɒnɪst/'),
     ]
+
+
+def test_pronunciation_projection_applies_falter_errata_and_uk_happy_i_while_skipping_manual_errata():
+    from linguary.domain.pronunciation import (
+        GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+        GLOSSARY_PRONUNCIATION_SOURCE_ID,
+        GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+    )
+
+    b1 = block('b1', 0, 'He faltered near a mysterious beard.')
+    b2 = block('b2', 1, 'She faltered at the mysterious gate.')
+
+    def _span(blk, word):
+        pos = blk.text.index(word)
+        return SourceAnchor(blk.id, pos, pos + len(word), word)
+
+    def _lex(blk, word, ipa, variant, hint_id):
+        evidence = (
+            PronunciationEvidence(
+                'wiktionary-kaikki', 'wiktionary-kaikki@2026-10-30:parser-1', f'{variant}:1:{word}',
+                None, None, word, ipa, 'Wiktionary',
+                kind='lexicon_form', license_id='CC-BY-SA-4.0',
+                source_uri='https://kaikki.org/dictionary/English/kaikki.org-dictionary-English.jsonl.gz',
+            )
+            if variant == 'uk'
+            else PronunciationEvidence('synthetic', 'v1', f'e-{hint_id}', 's-1', 'adj', word, ipa, 'Synthetic')
+        )
+        return PronunciationAssistance(
+            _span(blk, word),
+            word,
+            ipa,
+            variant,
+            hint_id,
+            evidence,
+        )
+
+    manual_faltered = PronunciationAssistance(
+        _span(b2, 'faltered'),
+        'faltered',
+        'ˈfɒltəd',
+        'uk',
+        'h-faltered-manual',
+        PronunciationEvidence(
+            GLOSSARY_PRONUNCIATION_SOURCE_ID, GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+            'glossary:faltered:uk', None, None, 'faltered', 'ˈfɒltəd',
+            GLOSSARY_PRONUNCIATION_ATTRIBUTION, kind='glossary_approved',
+        ),
+    )
+
+    projected = project_pronunciations(
+        [b1, b2],
+        {
+            'b1': result(
+                'b1',
+                _lex(b1, 'faltered', 'ˈfɒltəd', 'uk', 'h-faltered-uk'),
+                _lex(b1, 'mysterious', 'mɪˈstɪərɪəs', 'uk', 'h-myst-uk'),
+                _lex(b1, 'beard', 'bˈiəd', 'uk', 'h-beard-uk'),
+            ),
+            'b2': result(
+                'b2',
+                manual_faltered,
+                _lex(b2, 'mysterious', 'mɪˈstɪɹiəs', 'us', 'h-myst-us'),
+            ),
+        },
+    )
+    assert [(p.block_id, p.quote, p.variant, p.ipa) for p in projected] == [
+        ('b1', 'faltered', 'uk', '/ˈfɔːltəd/'),
+        ('b1', 'mysterious', 'uk', '/mɪˈstɪəriəs/'),
+        ('b1', 'beard', 'uk', '/bɪəd/'),
+        ('b2', 'faltered', 'uk', '/ˈfɒltəd/'),
+        ('b2', 'mysterious', 'us', '/mɪˈstɪrɪəs/'),
+    ]

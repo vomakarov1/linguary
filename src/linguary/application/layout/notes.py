@@ -2391,14 +2391,13 @@ def _with_irregular_surface_form(term: str, surface: str) -> str:
 
 
 def _mismatching_ipa_form(term: str, surface_form: str) -> str | None:
-    """Return `surface_form` when it differs from `term` (ignoring `to ` and paired `(form)`)."""
+    """Return `surface_form` when it differs from `term` (ignoring paired `(form)`)."""
     quote_text = surface_form.strip()
     if not quote_text:
         return None
     term_folded = term.strip().casefold()
     quote_folded = quote_text.casefold()
-    base_term = term_folded[3:].strip() if term_folded.startswith("to ") else term_folded
-    if quote_folded in {term_folded, base_term} or term_folded.endswith(f" ({quote_folded})"):
+    if quote_folded == term_folded or term_folded.endswith(f" ({quote_folded})"):
         return None
     return quote_text
 
