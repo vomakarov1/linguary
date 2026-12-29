@@ -705,6 +705,7 @@ def _resolve_anchored_appearance(
             form_class_en=_sanitize_form_class_en(
                 f.get("form_class_en"), forbidden_names, is_monochrome=is_monochrome,
             ),
+            delta_years=raw_delta if type(raw_delta := f.get("delta_years")) is int else None,
         )
         for f in entity["forms"]
     ]

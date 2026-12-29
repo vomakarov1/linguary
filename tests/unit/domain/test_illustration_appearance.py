@@ -580,7 +580,7 @@ def test_mr1_rules_versions_and_indelible_permanent_traits_cross_age_and_jump_ba
         build_form_key,
     )
 
-    assert APPEARANCE_RULES_VERSION == 4
+    assert APPEARANCE_RULES_VERSION == 5
     assert FORM_KEY_RULES_VERSION == 2
 
     fk_infant = build_form_key("human", "baby", "infant")
@@ -914,3 +914,182 @@ def test_mr1_permanent_slot_facets_merge_non_conflicting_details_and_preserve_st
         (boy,), (), [("01", fk_child, long_blonde), ("02", fk_child, buzzcut)], event_position="02",
     )
     assert buzz_res.parts == (buzzcut,)
+
+
+def test_mri1_post_jump_age_inference_preserves_delta_and_strict_none_fallback() -> None:
+    from linguary.domain.illustration_appearance import (
+        LEGACY_HUMAN_FORM_KEY,
+        TIME_JUMP_FORM_KEY,
+        build_form_key,
+    )
+
+    fk_infant = build_form_key("human", "baby", "infant")
+    fk_child = build_form_key("human", "human", "child")
+    fk_adolescent = build_form_key("human", "human", "adolescent")
+    fk_adult = build_form_key("human", "human", "adult")
+
+    infant_frame = VisualPart(("silhouette",), "Compact infant frame", "design_assumption", (), "Младенец")
+    swaddle = VisualPart(("upper", "lower"), "Wrapped in blankets", "source_fact", ("f-swaddle",), temporal_scope="permanent")
+    black_hair = VisualPart(("hair",), "Jet-black hair", "source_fact", ("f-hair",), temporal_scope="permanent")
+    scar = VisualPart(("mark",), "Lightning scar on forehead", "source_fact", ("f-scar",), temporal_scope="permanent")
+    glasses = VisualPart(("accessory",), "Round taped glasses", "source_fact", ("f-glasses",), temporal_scope="permanent")
+    infant_card = CharacterCard(FormEvidence(fk_infant, "human", "infant", "01", form_class_en="baby"), (infant_frame,))
+
+    # 1. Single TIME_JUMP_FORM_KEY with delta_years=10 is NOT wiped by compatible_with(self),
+    #    infers child immediately after jump (even before any post-jump human form), blocks infant card/swaddle,
+    #    transfers indelible traits, and unlocks post-jump untagged/ageless facts and human(age_band=None).
+    jump_10 = FormEvidence(TIME_JUMP_FORM_KEY, None, None, "02", form_class_en="time jump", delta_years=10)
+    jump_none = FormEvidence(TIME_JUMP_FORM_KEY, None, None, "02", form_class_en="time jump", delta_years=None)
+    ageless_boy = FormEvidence(LEGACY_HUMAN_FORM_KEY, "human", None, "03", form_class_en="boy")
+    base_facts = [
+        ("01", fk_infant, swaddle),
+        ("01", fk_infant, black_hair),
+        ("01", fk_infant, scar),
+        ("025", None, glasses),
+    ]
+    for forms_seq in (
+        (FormEvidence(fk_infant, "human", "infant", "01", form_class_en="baby"), jump_10),
+        (FormEvidence(fk_infant, "human", "infant", "01", form_class_en="baby"), jump_10, jump_none),
+        (FormEvidence(fk_infant, "human", "infant", "01", form_class_en="baby"), jump_none, jump_10),
+    ):
+        res = resolve_character_appearance(forms_seq, (infant_card,), base_facts, event_position="025")
+        assert res.form_key == fk_child
+        assert res.form_label == "human, child"
+        assert res.parts == (black_hair, glasses, scar)
+        assert "Wrapped in blankets" not in res.visual_anchor_en
+        assert "Compact infant frame" not in res.visual_anchor_en
+
+    after_ageless = resolve_character_appearance(
+        (FormEvidence(fk_infant, "human", "infant", "01", form_class_en="baby"), jump_10, ageless_boy),
+        (infant_card,),
+        base_facts,
+        event_position="03",
+    )
+    assert after_ageless.form_key == fk_child
+    assert after_ageless.form_label == "human: boy, child"
+    assert after_ageless.parts == (black_hair, glasses, scar)
+
+    # 2. Strict refusal when delta_years is None (never guesses child).
+    res_strict = resolve_character_appearance(
+        (FormEvidence(fk_infant, "human", "infant", "01", form_class_en="baby"), jump_none),
+        (infant_card,),
+        [("01", fk_infant, swaddle)],
+        event_position="025",
+    )
+    assert res_strict.parts == ()
+    assert res_strict.form_key is None
+    assert res_strict.form_label is None
+
+    res_strict_ageless = resolve_character_appearance(
+        (FormEvidence(fk_infant, "human", "infant", "01", form_class_en="baby"), jump_none, ageless_boy),
+        (infant_card,),
+        [("01", fk_infant, swaddle), ("025", None, glasses)],
+        event_position="03",
+    )
+    assert res_strict_ageless.form_key == LEGACY_HUMAN_FORM_KEY
+    assert res_strict_ageless.form_label == "human: boy"
+    assert res_strict_ageless.parts == (glasses,)
+
+    # 3. Full post-jump AgeBand threshold matrix: infant, child, adolescent.
+    cases: tuple[tuple[str, str, int, str | None], ...] = (
+        (fk_infant, "infant", 4, None),
+        (fk_infant, "infant", 5, fk_child),
+        (fk_infant, "infant", 13, fk_adolescent),
+        (fk_infant, "infant", 18, fk_adult),
+        (fk_child, "child", 7, None),
+        (fk_child, "child", 8, fk_adolescent),
+        (fk_child, "child", 14, fk_adult),
+        (fk_adolescent, "adolescent", 5, None),
+        (fk_adolescent, "adolescent", 6, fk_adult),
+    )
+    for pre_key, pre_age, delta, expected_key in cases:
+        res = resolve_character_appearance(
+            (
+                FormEvidence(pre_key, "human", pre_age, "01", form_class_en="person"),  # type: ignore[arg-type]
+                FormEvidence(TIME_JUMP_FORM_KEY, None, None, "02", form_class_en="time jump", delta_years=delta),
+            ),
+            (),
+            [("01", pre_key, scar)],
+            event_position="025",
+        )
+        assert res.form_key == expected_key, (pre_age, delta, res)
+        if expected_key is None:
+            assert res.parts == ()
+        else:
+            assert res.parts == (scar,)
+
+
+def test_mri1_standalone_non_jump_none_family_preserves_valid_form_and_keeps_conflicts_and_goblin() -> None:
+    from linguary.domain.illustration_appearance import build_form_key
+
+    fk_adult = build_form_key("human", "man", "adult")
+    fk_giant = build_form_key(None, "giant", None)
+    fk_cat = build_form_key("nonhuman", "tabby cat", None)
+    fk_goblin = build_form_key(None, "goblin", None)
+
+    man = FormEvidence(fk_adult, "human", "adult", "01", form_class_en="man")
+    giant_none = FormEvidence(fk_giant, None, None, "05", form_class_en="giant")
+    giant_same_pos = FormEvidence(fk_giant, None, None, "01", form_class_en="giant")
+    cat = FormEvidence(fk_cat, "nonhuman", None, "01", form_class_en="tabby cat")
+
+    build_part = VisualPart(("silhouette",), "Huge broad-shouldered frame", "design_assumption", (), "Великан")
+    beard_part = VisualPart(("hair",), "Long tangled black beard", "source_fact", ("f-beard",), temporal_scope="permanent")
+    coat_part = VisualPart(("upper",), "Moleskin overcoat", "source_fact", ("f-coat",), temporal_scope="permanent")
+    hagrid_card = CharacterCard(man, (build_part, beard_part))
+
+    # 1. Standalone non-jump family=None at a later position (warm-run Hagrid/Harry bug) does NOT erase
+    #    the prior DESIGN card or earlier facts, and untagged facts at that position still attach!
+    hagrid = resolve_character_appearance(
+        (man, giant_none),
+        (hagrid_card,),
+        [("01", fk_adult, beard_part), ("05", None, coat_part)],
+        event_position="05",
+    )
+    assert hagrid.form_key == fk_adult
+    assert hagrid.form_label == "human: man, adult"
+    assert hagrid.parts == (build_part, beard_part, coat_part)
+
+    # Same-position non-jump family=None before or after a valid form is also ignored.
+    for order in ((giant_same_pos, man), (man, giant_same_pos)):
+        same_pos = resolve_character_appearance(order, (hagrid_card,), [("01", fk_adult, beard_part)], event_position="01")
+        assert same_pos.form_key == fk_adult
+        assert same_pos.parts == (build_part, beard_part)
+
+    # Also preserves prior nonhuman form when a later standalone family=None appears.
+    fur = VisualPart(("surface",), "Tabby fur", "source_fact", ("f-fur",), temporal_scope="permanent")
+    cat_card = CharacterCard(cat, (fur,))
+    cat_res = resolve_character_appearance(
+        (cat, FormEvidence(fk_goblin, None, None, "02", form_class_en="creature")),
+        (cat_card,),
+        [("01", fk_cat, fur)],
+        event_position="02",
+    )
+    assert cat_res.form_key == fk_cat
+    assert cat_res.parts == (fur,)
+
+    # 2. Explicit conflict between two valid forms (human + nonhuman) in the same position still yields empty!
+    conflict = resolve_character_appearance(
+        (man, FormEvidence(fk_adult, "human", "adult", "02", form_class_en="man"), FormEvidence(fk_cat, "nonhuman", None, "02", form_class_en="tabby cat")),
+        (hagrid_card,),
+        [("01", fk_adult, beard_part)],
+        event_position="02",
+    )
+    assert conflict.parts == ()
+    assert conflict.form_key is None
+
+    # 3. Entity whose forms are ALL family=None (e.g. goblin) retains previous behavior.
+    ears = VisualPart(("face",), "Pointed ears", "source_fact", ("f-ears",), temporal_scope="permanent")
+    suit = VisualPart(("upper",), "Dark waistcoat", "source_fact", ("f-suit",), temporal_scope="permanent")
+    goblin = resolve_character_appearance(
+        (
+            FormEvidence(fk_goblin, None, None, "01", form_class_en="goblin"),
+            FormEvidence(fk_goblin, None, None, "02", form_class_en="goblin"),
+        ),
+        (),
+        [("01", None, ears), ("02", None, suit)],
+        event_position="02",
+    )
+    assert goblin.form_key is None
+    assert goblin.form_label is None
+    assert goblin.parts == (suit,)
+
