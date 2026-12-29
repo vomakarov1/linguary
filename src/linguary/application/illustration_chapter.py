@@ -96,8 +96,10 @@ from linguary.domain import (
 from linguary.domain.book_conditions import thaw
 from linguary.domain.content_plan import SourceAnchor, canonical_sha
 from linguary.domain.illustration_appearance import (
+    APPEARANCE_RULES_VERSION,
     BASIC_CLOTHING_SLOTS,
     CharacterCard,
+    FactOperation,
     FormEvidence,
     VisualPart,
     resolve_character_appearance,
@@ -580,16 +582,14 @@ def _resolve_anchored_appearance(
         )
         if scene_only and item.position_key < scene_start:
             continue
+        operation: FactOperation = "clear" if fact.get("operation") == "clear" else "set"
+        raw_desc_en = str(fact.get("description_en") or "")
         desc_en = (
-            monochrome_fact_description(fact["description_en"])
-            if is_monochrome
-            else fact["description_en"]
+            ""
+            if operation == "clear"
+            else (monochrome_fact_description(raw_desc_en) if is_monochrome else raw_desc_en)
         )
-        if (
-            not desc_en
-            and (item.item_key,) not in card_fact_keys
-            and fact.get("operation") != "clear"
-        ):
+        if not desc_en and (item.item_key,) not in card_fact_keys and operation != "clear":
             continue
         registry[item.item_key] = fact
         facts.append((
@@ -600,6 +600,7 @@ def _resolve_anchored_appearance(
                 "source_fact",
                 (item.item_key,),
                 temporal_scope=temporal_scope,
+                operation=operation,
             ),
         ))
     resolved = resolve_character_appearance(forms, cards, facts, event_position=position)
@@ -1043,8 +1044,13 @@ def _chapter_payload_has_anchored_parts(payload: Mapping[str, Any]) -> bool:
                     return False
                 if any(
                     isinstance(part, Mapping)
-                    and part.get("origin") == "design_assumption"
-                    and BASIC_CLOTHING_SLOTS.intersection(part.get("slots") or ())
+                    and (
+                        not str(part.get("description_en") or "").strip()
+                        or (
+                            part.get("origin") == "design_assumption"
+                            and BASIC_CLOTHING_SLOTS.intersection(part.get("slots") or ())
+                        )
+                    )
                     for part in parts
                 ):
                     return False
@@ -1164,6 +1170,9 @@ class IllustrationChapter:
             if entry.section_id not in requested_set:
                 continue
 
+            anchored = (
+                revision.settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+            )
             chapter_fp = compute_chapter_fingerprint(
                 entry,
                 registry_sha256=generation.registry_sha256,
@@ -1181,9 +1190,7 @@ class IllustrationChapter:
                         }
                     )
                 ),
-            )
-            anchored = (
-                revision.settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+                appearance_rules_version=APPEARANCE_RULES_VERSION if anchored else None,
             )
             reusable = tx.illustrations.find_reusable_scope(
                 generation.book_id,
@@ -2386,30 +2393,6 @@ class IllustrationChapter:
 
         def _prepare_candidate(card: SelectedMomentCard, *, allow_new_dispatch: bool) -> tuple[IllustrationScope | None, str | None]:
             nonlocal dispatched
-            participants: dict[str, Mapping[str, Any]] = {}
-            for key, name in zip(card.participant_occurrence_keys, card.participant_names, strict=True):
-                owners = by_occurrence.get(key, ())
-                if len(owners) != 1:
-                    return None, IllustrationReasonCode.PARTICIPANT_UNRESOLVED.value
-                participants.setdefault(owners[0]["entity_id"], {**owners[0], "participant_name": name})
-            start_idx = block_order_by_id.get(card.scene_start_block_id) if card.scene_start_block_id else None
-            scene_start_pos = format_position_key(entry.order, start_idx if start_idx is not None else 0, 0)
-            try:
-                char_apps = [
-                    _resolve_anchored_appearance(
-                        tx,
-                        generation.id,
-                        ent,
-                        card,
-                        scene_start_pos,
-                        all_registry_facts,
-                        style=revision.settings.style,
-                    )
-                    for ent in participants.values()
-                ]
-            except IllustrationValidationError as err:
-                return None, err.reason_code
-
             pkey = f"prompt:{section_id}:{card.candidate_id}"
             existing_p = prompt_by_key.get(pkey)
             if existing_p is not None and existing_p.state in {
@@ -2417,7 +2400,40 @@ class IllustrationChapter:
                 IllustrationScopeState.SKIPPED,
             }:
                 return None, existing_p.reason_code or IllustrationReasonCode.MODEL_OUTPUT_INVALID.value
-            if existing_p is None:
+            if existing_p is not None:
+                if existing_p.state is IllustrationScopeState.ACCEPTED:
+                    for raw_char in existing_p.summary.get("characters", ()):
+                        if isinstance(raw_char, Mapping) and raw_char.get("entity_id"):
+                            for item in _load_all_registry_items(
+                                tx, generation.id, kind=IllustrationRegistryKind.FACT,
+                                entity_id=str(raw_char["entity_id"]), max_position_key=card.event_position_key,
+                            ):
+                                all_registry_facts[item.item_key] = item.raw_payload()
+            else:
+                participants: dict[str, Mapping[str, Any]] = {}
+                for key, name in zip(card.participant_occurrence_keys, card.participant_names, strict=True):
+                    owners = by_occurrence.get(key, ())
+                    if len(owners) != 1:
+                        return None, IllustrationReasonCode.PARTICIPANT_UNRESOLVED.value
+                    participants.setdefault(owners[0]["entity_id"], {**owners[0], "participant_name": name})
+                start_idx = block_order_by_id.get(card.scene_start_block_id) if card.scene_start_block_id else None
+                scene_start_pos = format_position_key(entry.order, start_idx if start_idx is not None else 0, 0)
+                try:
+                    char_apps = [
+                        _resolve_anchored_appearance(
+                            tx,
+                            generation.id,
+                            ent,
+                            card,
+                            scene_start_pos,
+                            all_registry_facts,
+                            style=revision.settings.style,
+                        )
+                        for ent in participants.values()
+                    ]
+                except IllustrationValidationError as err:
+                    return None, err.reason_code
+
                 scene_loc_ru, scene_summary = _resolve_scene_context(entry, section_id, card.scene_id)
                 anchor_quotes = [a.quote for a in card.anchors if a.quote and a.quote.strip()][:3]
 

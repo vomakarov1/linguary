@@ -3966,4 +3966,334 @@ async def test_mr3_end_to_end_two_characters_adjacent_scenes_clothing_and_reuse(
         assert g2_design and all("reused_from_scope_id" in s.summary for s in g2_design)
 
 
+async def test_mr9a_chapter_cache_invalidation_prompt_reuse_and_active_retry_consistency(
+    tmp_path: Path,
+) -> None:
+    """MR 9A E2E: pre-MR9A accepted plan stays viewable as-is; force_new_generation with the same registry
+    misses stale CHAPTER cache via appearance_rules_version, recomputes without clear text (preserving
+    independent lower & persistent mark), reuses unchanged PROMPT scopes, warms CHAPTER cache for Gen 3,
+    and retrying a persisted pre-MR9A active-generation PROMPT scope preserves request/result consistency."""
+    from sqlalchemy import update
+
+    from linguary.adapters.db.illustration_models import IllustrationScopeRow
+    from linguary.application.illustration_source import compute_chapter_fingerprint
+    from linguary.domain.illustrations import IllustrationRegistryKind
+
+    sec0_text = "Alice stood quietly in the courtyard holding a lantern."
+    sec1_text = "Alice took off her wide hat in dark wool trousers with a fresh scar."
+
+    prompt_calls_by_section: list[str] = []
+    fail_sec1_prompt = False
+
+    def _ev(blk: Mapping[str, Any], excerpt: str) -> TextEvidenceDTO:
+        return TextEvidenceDTO(str(blk["block_id"]), str(blk["text"]), excerpt, 1)
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            mentions: list[IllustrationMentionV2DTO] = []
+            facts: list[IllustrationFactV2DTO] = []
+            for u in data["units"]:
+                for blk in u["blocks"]:
+                    bid = str(blk["block_id"])
+                    if bid == "sec0-b0":
+                        mentions.append(IllustrationMentionV2DTO(
+                            "m-a0", "Alice", "person", None, _ev(blk, "Alice"),
+                            IllustrationFormEvidenceDTO("human", "woman", "adult", _ev(blk, "Alice")),
+                        ))
+                        facts.append(IllustrationFactV2DTO(
+                            "f-a-hat", "m-a0", "permanent", "Широкая шляпа", "Wide felt hat",
+                            ("headwear",), "set", _ev(blk, "Alice"),
+                        ))
+                    elif bid == "sec1-b0":
+                        mentions.append(IllustrationMentionV2DTO(
+                            "m-a1", "Alice", "person", None, _ev(blk, "Alice"), None,
+                        ))
+                        facts.extend([
+                            IllustrationFactV2DTO(
+                                "f-a-clear-hat", "m-a1", "state_change", "Без шляпы", "No hat",
+                                ("headwear",), "clear", _ev(blk, "took off her wide hat"),
+                            ),
+                            IllustrationFactV2DTO(
+                                "f-a-trousers", "m-a1", "state_change", "Тёмные шерстяные брюки",
+                                "Dark wool trousers", ("lower",), "set", _ev(blk, "dark wool trousers"),
+                            ),
+                            IllustrationFactV2DTO(
+                                "f-a-scar", "m-a1", "state_change", "Свежий шрам",
+                                "Fresh temple scar", ("mark",), "set", _ev(blk, "fresh scar"),
+                            ),
+                        ])
+            return IllustrationExtractV2Response(
+                mentions=tuple(mentions), facts=tuple(facts),
+                covered_source_unit_ids=tuple(u["source_unit_id"] for u in data["units"]), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return IllustrationAliasResponse(
+                decisions=tuple(
+                    IllustrationAliasDecisionDTO(p["pair_id"], "same_entity", ())
+                    for p in data["pairs"]
+                )
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
+            parts: list[IllustrationVisualPartDTO] = [
+                IllustrationVisualPartDTO(("silhouette",), "Slender upright frame", "design_assumption", (), "Силуэт"),
+            ]
+            for f in data.get("facts", ()):
+                if f.get("operation") == "set" and f.get("description_en"):
+                    parts.append(
+                        IllustrationVisualPartDTO(
+                            tuple(f["slots"]), f["description_en"], "source_fact", (f["fact_id"],), None,
+                        )
+                    )
+            return IllustrationDesignV2Response(data["form_key"], tuple(parts))
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            blk = data["blocks"][0]
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"],
+                events=(IllustrationCandidateEventV2DTO(
+                    event_id=f"ev-{blk['block_id']}", title_ru="Кадр", event_ru="Алиса в сцене.",
+                    significance_ru="Важный момент", event_kind="action",
+                    action=_ev(blk, str(blk["text"])),
+                    participants=(_ev(blk, "Alice"),),
+                    location_names=(), insert_after_block_id=str(blk["block_id"]),
+                ),),
+                zero_reason_ru=None,
+                covered_source_unit_ids=(str(blk["source_unit_id"]),),
+                complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=(cid,),
+                selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Ключевой кадр"),),
+            )
+        assert req.kind is LLMResponseKind.ILLUSTRATION_PROMPT
+        is_sec1 = "dark wool trousers" in json.dumps(data)
+        sec_tag = "sec-1" if is_sec1 else "sec-0"
+        prompt_calls_by_section.append(sec_tag)
+        if is_sec1 and fail_sec1_prompt:
+            raise LLMProviderError("temporary 503", status_code=503)
+        return IllustrationPromptV2Response(
+            "Subject 1 stands quietly", "Centered", "Stone hall", "Medium shot", "Soft lantern light",
+            caption_en="Alice stands quietly in the hall",
+        )
+
+    _e, uow, source, runtime, ref, ch, _coord, svc, book_id, rev = _setup_two_chapter_app(
+        tmp_path, _handler,
+        sec0_text=sec0_text, sec1_text=sec1_text,
+        sec0_participants=("Alice",), sec1_participants=("Alice",),
+    )
+
+    # Gen 1: run full pipeline and then rewrite Gen 1's CHAPTER + sec-1 PROMPT into pre-MR9A cache state
+    # (legacy chapter input_sha256 without appearance_rules_version, and literal "No hat" in sec-1).
+    v1 = await svc.prepare(book_id, expected_revision=rev.revision)
+    gen1_id = v1.active_generation_id
+    assert gen1_id is not None
+    await _drain(uow, book_id, ref, ch)
+    assert prompt_calls_by_section == ["sec-0", "sec-1"]
+
+    with uow.read_transaction() as tx:
+        snap = source.snapshot(tx, book_id)
+        gen1 = tx.illustrations.get_generation(book_id, gen1_id)
+        assert gen1 is not None and gen1.registry_sha256 is not None
+        g1_chapters = {
+            s.section_id: s for s in tx.illustrations.list_scopes(gen1_id, stage=IllustrationScopeStage.CHAPTER)
+        }
+        g1_p1 = tx.illustrations.list_scopes(gen1_id, stage=IllustrationScopeStage.PROMPT, section_id="sec-1")[0]
+        stale_ch1_pay = thaw(g1_chapters["sec-1"].payload)
+        stale_ch1_pay["moments"][0]["prompt_en"] = stale_ch1_pay["moments"][0]["prompt_en"].replace(
+            "Dark wool trousers", "Dark wool trousers, No hat",
+        )
+        stale_ch1_pay["moments"][0]["character_descriptions"][0]["description_en"] = (
+            "Slender upright frame, Dark wool trousers, No hat, Fresh temple scar."
+        )
+        stale_p1_pay = thaw(g1_p1.payload)
+        stale_p1_pay["prompt_en"] = stale_ch1_pay["moments"][0]["prompt_en"]
+        stale_p1_sum = thaw(g1_p1.summary)
+        stale_p1_sum["characters"][0]["description_en"] = stale_ch1_pay["moments"][0]["character_descriptions"][0]["description_en"]
+        stale_p1_sum["request_input"]["characters"][0]["description_en"] = stale_ch1_pay["moments"][0]["character_descriptions"][0]["description_en"]
+        stale_p1_sha = canonical_sha({
+            "stage": IllustrationScopeStage.PROMPT.value,
+            "request_input": stale_p1_sum["request_input"],
+            "model_prompts": rev.settings.model_for_stage(IllustrationScopeStage.PROMPT),
+            "route_id": runtime.route_id(),
+            "style": rev.settings.style,
+            "policy": rev.settings.policy.to_payload(),
+        })
+        legacy_ch_fps = {
+            e.section_id: compute_chapter_fingerprint(
+                e, registry_sha256=gen1.registry_sha256,
+                policy_payload=rev.settings.policy.to_payload(),
+                model_prompts=rev.settings.model_prompts or "",
+                route_id=runtime.route_id(), style=rev.settings.style,
+                max_per_chapter=rev.settings.max_per_chapter,
+            )
+            for e in snap.entries if not e.skipped
+        }
+
+    with uow._session_factory() as session:
+        session.execute(
+            update(IllustrationScopeRow)
+            .where(IllustrationScopeRow.id == g1_chapters["sec-0"].id)
+            .values(input_sha256=legacy_ch_fps["sec-0"])
+        )
+        session.execute(
+            update(IllustrationScopeRow)
+            .where(IllustrationScopeRow.id == g1_chapters["sec-1"].id)
+            .values(input_sha256=legacy_ch_fps["sec-1"], payload_json=stale_ch1_pay)
+        )
+        session.execute(
+            update(IllustrationScopeRow)
+            .where(IllustrationScopeRow.id == g1_p1.id)
+            .values(input_sha256=stale_p1_sha, payload_json=stale_p1_pay, summary_json=stale_p1_sum)
+        )
+        session.commit()
+
+    # 1. Existing pre-MR9A accepted plan remains viewable as-is before starting a new generation.
+    pre_view = svc.get(book_id, section_id="sec-1")
+    assert pre_view.state == "ready"
+    assert pre_view.selected_chapter is not None
+    assert "No hat" in pre_view.selected_chapter.moments[0].prompt_en
+
+    # 2. Prepare Gen 2 (force_new_generation=True) with the SAME registry:
+    #    - misses pre-MR9A CHAPTER cache on BOTH chapters (appearance_rules_version=2),
+    #    - reuses sec-0 PROMPT (unchanged appearance -> 0 new PROMPT calls for sec-0!),
+    #    - recomputes sec-1 PROMPT cleanly without "No hat" and without "Wide felt hat",
+    #    - preserves independent lower ("wool trousers") and persistent mark ("Fresh temple scar").
+    prompt_calls_by_section.clear()
+    v2 = await svc.prepare(
+        book_id, expected_revision=rev.revision, expected_generation_id=gen1_id, force_new_generation=True,
+    )
+    gen2_id = v2.active_generation_id
+    assert gen2_id is not None and gen2_id != gen1_id
+    await _drain(uow, book_id, ref, ch)
+
+    assert prompt_calls_by_section == ["sec-1"]  # sec-0 PROMPT reused; only changed sec-1 recomputed!
+    v2_sec0 = svc.get(book_id, section_id="sec-0").selected_chapter
+    v2_sec1 = svc.get(book_id, section_id="sec-1").selected_chapter
+    assert v2_sec0 is not None and "Wide felt hat" in v2_sec0.moments[0].prompt_en
+    assert v2_sec1 is not None and v2_sec1.state == "ready"
+    p1_clean = v2_sec1.moments[0].prompt_en
+    assert "No hat" not in p1_clean
+    assert "Wide felt hat" not in p1_clean
+    assert "wool trousers" in p1_clean
+    assert "Fresh temple scar" in p1_clean
+    with uow.read_transaction() as tx:
+        gen2 = tx.illustrations.get_generation(book_id, gen2_id)
+        assert gen2 is not None and gen2.registry_sha256 == gen1.registry_sha256
+        g2_p0 = tx.illustrations.list_scopes(gen2_id, stage=IllustrationScopeStage.PROMPT, section_id="sec-0")[0]
+        assert g2_p0.summary.get("reused_from_scope_id") is not None
+
+    # 3. Gen 3 (warm post-MR9A force_new_generation): hits Gen 2's CHAPTER cache -> 0 new PROMPT calls!
+    prompt_calls_by_section.clear()
+    v3 = await svc.prepare(
+        book_id, expected_revision=rev.revision, expected_generation_id=gen2_id, force_new_generation=True,
+    )
+    gen3_id = v3.active_generation_id
+    assert gen3_id is not None and gen3_id != gen2_id
+    await _drain(uow, book_id, ref, ch)
+    assert prompt_calls_by_section == []
+    with uow.read_transaction() as tx:
+        g3_ch1 = tx.illustrations.list_scopes(gen3_id, stage=IllustrationScopeStage.CHAPTER, section_id="sec-1")[0]
+        assert g3_ch1.summary.get("reused") is True
+
+    # 4. Active generation retry preserves request/result consistency for a persisted pre-MR9A PROMPT scope
+    #    even when that persisted scope contained pre-MR9A clear text (and its CHAPTER stays under legacy hash).
+    fail_sec1_prompt = True
+    _e2, uow2, src2, rt2, ref2, ch2, _c2, svc2, bid2, rev2 = _setup_two_chapter_app(
+        tmp_path / "retry_consistency", _handler,
+        sec0_text=sec0_text, sec1_text=sec1_text,
+        sec0_participants=("Alice",), sec1_participants=("Alice",),
+    )
+    vr = await svc2.prepare(bid2, expected_revision=rev2.revision, section_id="sec-1")
+    gen_r_id = vr.active_generation_id
+    assert gen_r_id is not None
+    await _drain(uow2, bid2, ref2, ch2)
+    assert svc2.get(bid2, section_id="sec-1").state == "failed"
+
+    # Mutate the failed PROMPT scope + pending CHAPTER scope into a pre-MR9A persisted state where
+    # pre-MR9A persisted "No hat." referencing the clear fact in the PROMPT request + characters.
+    with uow2.read_transaction() as tx:
+        snap_r = src2.snapshot(tx, bid2)
+        gen_r = tx.illustrations.get_generation(bid2, gen_r_id)
+        assert gen_r is not None and gen_r.registry_sha256 is not None
+        p_fail = tx.illustrations.list_scopes(gen_r_id, stage=IllustrationScopeStage.PROMPT, section_id="sec-1")[0]
+        ch_pend = tx.illustrations.list_scopes(gen_r_id, stage=IllustrationScopeStage.CHAPTER, section_id="sec-1")[0]
+        alice_card = tx.illustrations.query_registry_items(gen_r_id, kind=IllustrationRegistryKind.DESIGN)[0][0]
+        alice_ent_id = alice_card.entity_id
+        assert alice_ent_id is not None
+        fact_items_r, _ = tx.illustrations.query_registry_items(gen_r_id, kind=IllustrationRegistryKind.FACT)
+        clear_fact_item = next(
+            fi for fi in fact_items_r if fi.raw_payload().get("operation") == "clear"
+        )
+        clear_fid = clear_fact_item.item_key
+        legacy_p_sum = thaw(p_fail.summary)
+        legacy_p_sum["characters"] = [{
+            **legacy_p_sum["characters"][0],
+            "entity_id": alice_ent_id,
+            "description_en": "No hat.",
+            "visual_anchor_en": "No hat.",
+            "fact_ids": [clear_fid],
+            "parts": [{"slots": ["headwear"], "description_en": "No hat", "origin": "source_fact", "fact_ids": [clear_fid], "assumption_ru": None, "sources": []}],
+        }]
+        legacy_p_sum["request_input"]["characters"] = [{
+            "entity_id": alice_ent_id,
+            "name_en": "Alice",
+            "description_en": "No hat.",
+        }]
+        legacy_p_sha = canonical_sha({
+            "stage": IllustrationScopeStage.PROMPT.value,
+            "request_input": legacy_p_sum["request_input"],
+            "model_prompts": rev2.settings.model_for_stage(IllustrationScopeStage.PROMPT),
+            "route_id": rt2.route_id(),
+            "style": rev2.settings.style,
+            "policy": rev2.settings.policy.to_payload(),
+        })
+        e_sec1 = next(e for e in snap_r.entries if e.section_id == "sec-1")
+        legacy_ch1_sha = compute_chapter_fingerprint(
+            e_sec1, registry_sha256=gen_r.registry_sha256,
+            policy_payload=rev2.settings.policy.to_payload(),
+            model_prompts=rev2.settings.model_prompts or "",
+            route_id=rt2.route_id(), style=rev2.settings.style,
+            max_per_chapter=rev2.settings.max_per_chapter,
+        )
+    with uow2._session_factory() as session:
+        session.execute(
+            update(IllustrationScopeRow)
+            .where(IllustrationScopeRow.id == p_fail.id)
+            .values(input_sha256=legacy_p_sha, summary_json=legacy_p_sum)
+        )
+        session.execute(
+            update(IllustrationScopeRow)
+            .where(IllustrationScopeRow.id == ch_pend.id)
+            .values(input_sha256=legacy_ch1_sha)
+        )
+        session.commit()
+
+    # Retry the active generation: succeeds and keeps request, prompt_en, and character_descriptions consistent!
+    fail_sec1_prompt = False
+    await svc2.retry(bid2, expected_revision=rev2.revision, expected_generation_id=gen_r_id)
+    await _drain(uow2, bid2, ref2, ch2)
+    retried_view = svc2.get(bid2, section_id="sec-1")
+    assert retried_view.state == "ready"
+    assert retried_view.selected_chapter is not None
+    retried_moment = retried_view.selected_chapter.moments[0]
+    assert "Subject 1: No hat." in retried_moment.prompt_en
+    assert retried_moment.character_descriptions[0].description_en == "No hat."
+
+    # Starting a new generation afterwards misses the legacy retried CHAPTER cache and produces a clean MR9A plan!
+    v_clean = await svc2.prepare(
+        bid2, expected_revision=rev2.revision, expected_generation_id=gen_r_id,
+        section_id="sec-1", force_new_generation=True,
+    )
+    assert v_clean.active_generation_id is not None and v_clean.active_generation_id != gen_r_id
+    await _drain(uow2, bid2, ref2, ch2)
+    clean_view = svc2.get(bid2, section_id="sec-1")
+    assert clean_view.state == "ready"
+    assert clean_view.selected_chapter is not None
+    assert "No hat" not in clean_view.selected_chapter.moments[0].prompt_en
+    assert "wool trousers" in clean_view.selected_chapter.moments[0].prompt_en
+    assert "Fresh temple scar" in clean_view.selected_chapter.moments[0].prompt_en
+
+
 

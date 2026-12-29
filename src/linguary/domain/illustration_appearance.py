@@ -12,7 +12,9 @@ type VisualSlot = Literal[
 type FormFamily = Literal["human", "nonhuman"]
 type AgeBand = Literal["infant", "child", "adolescent", "adult"]
 type TemporalScope = Literal["permanent", "state_change", "episodic"]
+type FactOperation = Literal["set", "clear"]
 
+APPEARANCE_RULES_VERSION = 2
 VISUAL_SLOT_ORDER = (
     "silhouette", "hair", "face", "upper", "lower", "footwear",
     "headwear", "accessory", "mark", "surface",
@@ -28,6 +30,7 @@ class VisualPart:
     fact_ids: tuple[str, ...] = ()
     assumption_ru: str | None = None
     temporal_scope: TemporalScope | None = None
+    operation: FactOperation = "set"
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,7 +143,12 @@ def resolve_character_appearance(
     occupied: set[VisualSlot] = set()
     resolved: list[VisualPart] = []
     for position, form_key, part in sorted(facts, key=lambda fact: (fact[0], fact[2].fact_ids), reverse=True):
-        if position > event_position or occupied.intersection(part.slots):
+        if position > event_position:
+            continue
+        if part.operation == "clear":
+            if occupied.issuperset(part.slots):
+                continue
+        elif occupied.intersection(part.slots):
             continue
         if current is None or current.family is None:
             if form_key is not None or (positions and position < positions[-1]):
@@ -169,7 +177,8 @@ def resolve_character_appearance(
                     or previous is None or not previous.compatible_with(current)):
                 continue
         occupied.update(part.slots)
-        resolved.append(card_facts.get(part.fact_ids, part))
+        if part.operation != "clear":
+            resolved.append(card_facts.get(part.fact_ids, part))
 
     if card is not None:
         suppressed_design_slots = occupied | BASIC_CLOTHING_SLOTS
