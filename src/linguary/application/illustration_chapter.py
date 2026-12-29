@@ -737,6 +737,7 @@ def _resolve_anchored_appearance(
         for part in card_item.parts
         if part.fact_ids
     }
+    event_section_order = _parse_section_order(position)
     facts = []
     for item in _load_all_registry_items(
         tx, generation_id, kind=IllustrationRegistryKind.FACT,
@@ -758,6 +759,14 @@ def _resolve_anchored_appearance(
             )
         )
         if scene_only and item.position_key < scene_start:
+            continue
+        if (
+            temporal_scope != "permanent"
+            and "headwear" in slots
+            and event_section_order is not None
+            and (item_section_order := _parse_section_order(item.position_key)) is not None
+            and item_section_order != event_section_order
+        ):
             continue
         operation: FactOperation = "clear" if fact.get("operation") == "clear" else "set"
         raw_desc_en = str(fact.get("description_en") or "")

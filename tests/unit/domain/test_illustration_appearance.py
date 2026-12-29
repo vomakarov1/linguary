@@ -580,7 +580,7 @@ def test_mr1_rules_versions_and_indelible_permanent_traits_cross_age_and_jump_ba
         build_form_key,
     )
 
-    assert APPEARANCE_RULES_VERSION == 5
+    assert APPEARANCE_RULES_VERSION == 6
     assert FORM_KEY_RULES_VERSION == 2
 
     fk_infant = build_form_key("human", "baby", "infant")
@@ -1092,4 +1092,198 @@ def test_mri1_standalone_non_jump_none_family_preserves_valid_form_and_keeps_con
     assert goblin.form_key is None
     assert goblin.form_label is None
     assert goblin.parts == (suit,)
+
+
+def test_mri2_facet_fixes_silhouette_details_five_hair_facets_and_face_eyebrows() -> None:
+    from linguary.domain.illustration_appearance import build_form_key
+
+    fk_adult = build_form_key("human", "man", "adult")
+    fk_child = build_form_key("human", "boy", "child")
+    man = FormEvidence(fk_adult, "human", "adult", "01", form_class_en="man")
+    boy = FormEvidence(fk_child, "human", "child", "01", form_class_en="boy")
+
+    # 1. Silhouette: body-part details ("vast, muscular arms", "Thick, fat head", "fat bottom",
+    #    "Hands the size of dustbin lids") stay silhouette_detail and never erase overall height/build.
+    tall_build = VisualPart(("silhouette",), "Extremely tall, broad build", "source_fact", ("f-tall",), temporal_scope="permanent")
+    heavy_build = VisualPart(("silhouette",), "Very heavy build", "source_fact", ("f-heavy",), temporal_scope="permanent")
+    for base_build, detail_text in (
+        (tall_build, "vast, muscular arms"),
+        (tall_build, "Hands the size of dustbin lids"),
+        (heavy_build, "Thick, fat head"),
+        (heavy_build, "fat bottom"),
+    ):
+        detail = VisualPart(("silhouette",), detail_text, "source_fact", ("f-det",), temporal_scope="permanent")
+        fwd = resolve_character_appearance((man,), (), [("01", fk_adult, base_build), ("02", fk_adult, detail)], event_position="02")
+        rev = resolve_character_appearance((man,), (), [("01", fk_adult, detail), ("02", fk_adult, base_build)], event_position="02")
+        assert fwd.parts == (base_build, detail), detail_text
+        assert rev.parts == (base_build, detail), detail_text
+
+    # Combined overall build + detail replaces both build and detail cleanly.
+    combined_sil = VisualPart(
+        ("silhouette",), "Small and skinny with knobbly knees", "source_fact", ("f-comb",), temporal_scope="permanent",
+    )
+    knees = VisualPart(("silhouette",), "Knobbly knees", "source_fact", ("f-knees",), temporal_scope="permanent")
+    replaced_sil = resolve_character_appearance(
+        (boy,), (), [("01", fk_child, heavy_build), ("01", fk_child, knees), ("02", fk_child, combined_sil)], event_position="02",
+    )
+    assert replaced_sil.parts == (combined_sil,)
+
+    # 2. Hair (5 facets): "Untidy hair" (head_texture) does not erase "Black hair" (head_color);
+    #    "wild eyebrows" (eyebrows) does not erase combined hair+beard or standalone hair/beard.
+    black_hair = VisualPart(("hair",), "Black hair", "source_fact", ("f-black",), temporal_scope="permanent")
+    untidy_hair = VisualPart(("hair",), "Untidy hair", "source_fact", ("f-untidy",), temporal_scope="permanent")
+    for seq in (
+        [("01", fk_child, black_hair), ("02", fk_child, untidy_hair)],
+        [("01", fk_child, untidy_hair), ("02", fk_child, black_hair)],
+    ):
+        res = resolve_character_appearance((boy,), (), seq, event_position="02")
+        assert res.parts == (black_hair, untidy_hair)
+
+    shaggy_beard = VisualPart(
+        ("hair",), "Long, shaggy hair and a wild, tangled beard", "source_fact", ("f-shaggy",), temporal_scope="permanent",
+    )
+    wild_brows = VisualPart(("hair",), "wild eyebrows", "source_fact", ("f-brows",), temporal_scope="permanent")
+    for seq in (
+        [("01", fk_adult, black_hair), ("01", fk_adult, shaggy_beard), ("02", fk_adult, wild_brows)],
+        [("01", fk_adult, wild_brows), ("02", fk_adult, shaggy_beard), ("03", fk_adult, black_hair)],
+    ):
+        res = resolve_character_appearance((man,), (), seq, event_position="03")
+        assert res.parts == (black_hair, shaggy_beard, wild_brows)
+
+    # Hair clear clears all 5 facets including eyebrows.
+    clear_hair = VisualPart(("hair",), "No hair", "source_fact", ("f-ch",), temporal_scope="state_change", operation="clear")
+    cleared_hair = resolve_character_appearance(
+        (man,), (), [("01", fk_adult, black_hair), ("01", fk_adult, wild_brows), ("02", fk_adult, clear_hair)], event_position="02",
+    )
+    assert cleared_hair.parts == ()
+
+    # 3. Face: "bushy eyebrows" / "thick dark brows" separated from face_eyes and face_features.
+    thin_face = VisualPart(("face",), "Thin face", "source_fact", ("f-face",), temporal_scope="permanent")
+    glinting_eyes = VisualPart(("face",), "Glinting black eyes", "source_fact", ("f-eyes",), temporal_scope="permanent")
+    bushy_brows = VisualPart(("face",), "bushy eyebrows", "source_fact", ("f-face-brows",), temporal_scope="permanent")
+    for seq in (
+        [("01", fk_adult, thin_face), ("01", fk_adult, glinting_eyes), ("02", fk_adult, bushy_brows)],
+        [("01", fk_adult, bushy_brows), ("02", fk_adult, glinting_eyes), ("02", fk_adult, thin_face)],
+    ):
+        res = resolve_character_appearance((man,), (), seq, event_position="02")
+        assert res.parts == (thin_face, glinting_eyes, bushy_brows)
+
+
+def test_mri2_safe_permanent_anti_degradation_and_refusal_guards() -> None:
+    from linguary.domain.illustration_appearance import build_form_key
+
+    fk_adult = build_form_key("human", "man", "adult")
+    fk_child = build_form_key("human", "boy", "child")
+    man = FormEvidence(fk_adult, "human", "adult", "01", form_class_en="man")
+    boy = FormEvidence(fk_child, "human", "child", "01", form_class_en="boy")
+
+    # 1. later_facets < earlier_facets: narrow redundant repeat ("beard" / "wild beard" / "shaggy hair")
+    #    is dropped while keeping richer earlier fact, and coexists with disjoint facets ("wild eyebrows").
+    shaggy_beard = VisualPart(
+        ("hair",), "Long, shaggy hair and a wild, tangled beard", "source_fact", ("f-shaggy",), temporal_scope="permanent",
+    )
+    wild_brows = VisualPart(("hair",), "wild eyebrows", "source_fact", ("f-brows",), temporal_scope="permanent")
+    for narrow_text in ("beard", "wild beard", "shaggy hair"):
+        narrow = VisualPart(("hair",), narrow_text, "source_fact", ("f-narrow",), temporal_scope="permanent")
+        res = resolve_character_appearance(
+            (man,), (),
+            [("01", fk_adult, shaggy_beard), ("02", fk_adult, wild_brows), ("03", fk_adult, narrow)],
+            event_position="03",
+        )
+        assert res.parts == (shaggy_beard, wild_brows), narrow_text
+
+    # Multiple redundant narrow repeats (both shaggy hair + wild beard) both collapse back to richer earlier fact.
+    res_multi = resolve_character_appearance(
+        (man,), (),
+        [
+            ("01", fk_adult, shaggy_beard),
+            ("02", fk_adult, VisualPart(("hair",), "shaggy hair", "source_fact", ("f-n1",), temporal_scope="permanent")),
+            ("03", fk_adult, VisualPart(("hair",), "wild beard", "source_fact", ("f-n2",), temporal_scope="permanent")),
+        ],
+        event_position="03",
+    )
+    assert res_multi.parts == (shaggy_beard,)
+
+    # Refusal guards for later_facets < earlier_facets:
+    # new color, hair absence, conflicting length/style, or uncovered new keyword MUST NOT be dropped!
+    for replacement_text in ("Black beard", "Neat trimmed beard", "Completely bald", "Short cropped hair", "Buzzcut"):
+        repl = VisualPart(("hair",), replacement_text, "source_fact", ("f-repl",), temporal_scope="permanent")
+        res = resolve_character_appearance(
+            (man,), (), [("01", fk_adult, shaggy_beard), ("02", fk_adult, repl)], event_position="02",
+        )
+        assert res.parts == (repl,), replacement_text
+
+    # 2. Equal facets / equal slots: detailed earlier permanent beats short degraded repeat.
+    rich_glasses = VisualPart(
+        ("accessory",), "Round glasses held together with lots of Scotch tape", "source_fact", ("f-g1",), temporal_scope="permanent",
+    )
+    for degraded in ("glasses", "Wears broken glasses."):
+        short_g = VisualPart(("accessory",), degraded, "source_fact", ("f-g2",), temporal_scope="permanent")
+        res = resolve_character_appearance(
+            (boy,), (), [("01", fk_child, rich_glasses), ("02", fk_child, short_g)], event_position="02",
+        )
+        assert res.parts == (rich_glasses,), degraded
+
+    rich_scar = VisualPart(
+        ("mark",), "Very thin scar on his forehead shaped like a bolt of lightning", "source_fact", ("f-s1",), temporal_scope="permanent",
+    )
+    short_scar = VisualPart(("mark",), "cut-like mark on forehead", "source_fact", ("f-s2",), temporal_scope="permanent")
+    assert resolve_character_appearance(
+        (boy,), (), [("01", fk_child, rich_scar), ("02", fk_child, short_scar)], event_position="02",
+    ).parts == (rich_scar,)
+
+    rich_clothes = VisualPart(
+        ("upper", "lower"), "Oversized hand-me-down clothes from his large cousin", "source_fact", ("f-c1",), temporal_scope="permanent",
+    )
+    short_clothes = VisualPart(("upper", "lower"), "Wears baggy old clothes.", "source_fact", ("f-c2",), temporal_scope="permanent")
+    assert resolve_character_appearance(
+        (boy,), (), [("01", fk_child, rich_clothes), ("02", fk_child, short_clothes)], event_position="02",
+    ).parts == (rich_clothes,)
+
+    rich_build = VisualPart(
+        ("silhouette",), "Extremely tall, broad build, twice as tall as a normal man", "source_fact", ("f-b1",), temporal_scope="permanent",
+    )
+    short_build = VisualPart(("silhouette",), "Very heavy build", "source_fact", ("f-b2",), temporal_scope="permanent")
+    muscular_arms = VisualPart(("silhouette",), "vast, muscular arms", "source_fact", ("f-arms",), temporal_scope="permanent")
+    assert resolve_character_appearance(
+        (man,), (),
+        [("01", fk_adult, rich_build), ("02", fk_adult, muscular_arms), ("03", fk_adult, short_build)],
+        event_position="03",
+    ).parts == (rich_build, muscular_arms)
+
+    # Height marker loss (tall -> omitted) preserves earlier even with equal word count.
+    concise_tall = VisualPart(("silhouette",), "Tall, broad build", "source_fact", ("f-tb",), temporal_scope="permanent")
+    assert resolve_character_appearance(
+        (man,), (), [("01", fk_adult, concise_tall), ("02", fk_adult, short_build)], event_position="02",
+    ).parts == (concise_tall,)
+
+    # Refusal guards for equal facets:
+    # (a) opposite height/build conflict -> later wins;
+    short_skinny = VisualPart(("silhouette",), "Short, skinny build", "source_fact", ("f-ss",), temporal_scope="permanent")
+    assert resolve_character_appearance(
+        (man,), (), [("01", fk_adult, rich_build), ("02", fk_adult, short_skinny)], event_position="02",
+    ).parts == (short_skinny,)
+
+    # (b) color conflict -> later wins;
+    rich_cloak = VisualPart(("upper",), "Heavy dark red travelling cloak with silver clasps", "source_fact", ("f-rc",), temporal_scope="permanent")
+    black_cloak = VisualPart(("upper",), "Black cloak", "source_fact", ("f-bc",), temporal_scope="permanent")
+    assert resolve_character_appearance(
+        (man,), (), [("01", fk_adult, rich_cloak), ("02", fk_adult, black_cloak)], event_position="02",
+    ).parts == (black_cloak,)
+
+    # (c) intervening clear or state_change blocks earlier permanent from jumping over the boundary;
+    clear_g = VisualPart(("accessory",), "No glasses", "source_fact", ("f-gc",), temporal_scope="state_change", operation="clear")
+    sc_g = VisualPart(("accessory",), "Brass goggles", "source_fact", ("f-gsc",), temporal_scope="state_change")
+    bare_g = VisualPart(("accessory",), "glasses", "source_fact", ("f-gb",), temporal_scope="permanent")
+    for barrier in (clear_g, sc_g):
+        res_barrier = resolve_character_appearance(
+            (boy,), (), [("01", fk_child, rich_glasses), ("02", fk_child, barrier), ("03", fk_child, bare_g)], event_position="03",
+        )
+        assert res_barrier.parts == (bare_g,), barrier
+
+    # (d) composite clothing ("upper", "lower") is NOT protected against a single-slot ("upper",) change.
+    shirt = VisualPart(("upper",), "Plain shirt", "source_fact", ("f-sh",), temporal_scope="permanent")
+    assert resolve_character_appearance(
+        (boy,), (), [("01", fk_child, rich_clothes), ("02", fk_child, shirt)], event_position="02",
+    ).parts == (shirt,)
 
