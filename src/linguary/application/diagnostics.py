@@ -1,4 +1,5 @@
 """Bounded local diagnostics, independent of provider envelopes and storage technology."""
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import re
@@ -7,6 +8,7 @@ from typing import Any
 from linguary.application.ports.llm import LLMConfigurationError
 from linguary.application.ports.persistence import PersistenceError
 from linguary.application.errors import ApplicationError
+from linguary.domain import TaskType
 
 
 class DiagnosticNotFoundError(ApplicationError):
@@ -267,6 +269,300 @@ class Diagnostics:
                 if record is None or record['book_id'] != book_id:
                     raise DiagnosticNotFoundError('диагностическая запись не найдена')
             return transaction.llm_calls.purge_diagnostic_bodies(book_id, call_id=call_id)
+
+    def summary(self, book_id: str) -> dict[str, Any]:
+        """Read-only run-level diagnostic summary without full block result deserialization."""
+        from linguary.application.book_overview import result_warning_entries
+
+        read_tx = getattr(self.uow, 'read_transaction', self.uow.transaction)
+        with read_tx() as transaction:
+            self._require_book(transaction, book_id)
+            documents_repo = getattr(transaction, 'documents', None)
+            import_warnings = (
+                tuple(documents_repo.import_warnings(book_id))
+                if documents_repo is not None
+                and callable(getattr(documents_repo, 'import_warnings', None))
+                else ()
+            )
+            runs_repo = getattr(transaction, 'runs', None)
+            run = (
+                runs_repo.active_for_book(book_id)
+                if runs_repo is not None
+                and callable(getattr(runs_repo, 'active_for_book', None))
+                else None
+            )
+            results_repo = getattr(transaction, 'results', None)
+            stored_results = None
+            raw_result_warnings: tuple[Any, ...] = ()
+            if run is not None and results_repo is not None:
+                list_warnings_for_run = getattr(results_repo, 'list_warnings_for_run', None)
+                if callable(list_warnings_for_run):
+                    raw_result_warnings = tuple(list_warnings_for_run(run.id))
+                elif callable(getattr(results_repo, 'list_for_run', None)):
+                    stored_results = tuple(results_repo.list_for_run(run.id))
+                    raw_result_warnings = tuple(
+                        (result.block_id, warning)
+                        for result in stored_results
+                        for warning in result.warnings
+                    )
+
+            work_repo = getattr(transaction, 'work', None)
+            roots: tuple[Any, ...] = ()
+            if run is not None and work_repo is not None:
+                list_roots = getattr(work_repo, 'list_roots', None)
+                if callable(list_roots):
+                    roots = tuple(
+                        root
+                        for root in list_roots(book_id, run_id=run.id)
+                        if getattr(root, 'superseded_by', None) is None
+                    )
+
+            document = None
+            if (
+                (raw_result_warnings or roots)
+                and documents_repo is not None
+                and callable(getattr(documents_repo, 'get', None))
+            ):
+                document = documents_repo.get(book_id)
+
+            resolved_result_warnings = result_warning_entries(
+                document=document,
+                raw_warnings=raw_result_warnings,
+            )
+
+            llm_calls_repo = getattr(transaction, 'llm_calls', None)
+            calls = (
+                tuple(llm_calls_repo.list_for_book(book_id))
+                if llm_calls_repo is not None
+                and callable(getattr(llm_calls_repo, 'list_for_book', None))
+                else ()
+            )
+
+            candidates: tuple[Any, ...] = ()
+            if run is not None and work_repo is not None:
+                list_candidates = getattr(work_repo, 'list_correction_candidates', None)
+                if callable(list_candidates):
+                    candidates = tuple(list_candidates(run.id))
+
+            ipa_db_total = 0
+            ipa_blocks_with_ipa = 0
+            if run is not None and results_repo is not None:
+                pron_summary = getattr(results_repo, 'pronunciation_summary_for_run', None)
+                if callable(pron_summary):
+                    ipa_db_total, ipa_blocks_with_ipa = pron_summary(run.id)
+                else:
+                    if stored_results is None and callable(
+                        getattr(results_repo, 'list_for_run', None)
+                    ):
+                        stored_results = tuple(results_repo.list_for_run(run.id))
+                    if stored_results is not None:
+                        ipa_db_total = sum(
+                            len(result.pronunciation_assistances)
+                            for result in stored_results
+                        )
+                        ipa_blocks_with_ipa = sum(
+                            1
+                            for result in stored_results
+                            if result.pronunciation_assistances
+                        )
+
+            attempts_by_root: Mapping[str, Sequence[Any]] = {}
+            task_ids_by_root: dict[str, list[str]] = {}
+            if roots and work_repo is not None:
+                root_ids = tuple(root.id for root in roots)
+                list_attempts_for_roots = getattr(
+                    work_repo, 'list_attempts_for_roots', None
+                )
+                if callable(list_attempts_for_roots):
+                    attempts_by_root = list_attempts_for_roots(root_ids)
+                elif callable(getattr(work_repo, 'list_root_attempts', None)):
+                    attempts_by_root = {
+                        root.id: work_repo.list_root_attempts(root.id)
+                        for root in roots
+                    }
+                tasks_repo = getattr(transaction, 'tasks', None)
+                if tasks_repo is not None and callable(
+                    getattr(tasks_repo, 'list_for_book', None)
+                ):
+                    root_id_set = set(root_ids)
+                    rooted_tasks = [
+                        task
+                        for task in tasks_repo.list_for_book(book_id)
+                        if task.task_type
+                        in {
+                            TaskType.PROCESS_TRANSLATION_UNIT,
+                            TaskType.REGENERATE_BLOCK,
+                        }
+                    ]
+                    bindings_by_task: dict[str, Any] = {}
+                    if rooted_tasks:
+                        get_bindings = getattr(work_repo, 'get_bindings', None)
+                        if callable(get_bindings):
+                            bindings_by_task = dict(
+                                get_bindings('task', [task.id for task in rooted_tasks])
+                            )
+                        else:
+                            get_binding = getattr(work_repo, 'get_binding', None)
+                            if callable(get_binding):
+                                bindings_by_task = {
+                                    task.id: get_binding('task', task.id)
+                                    for task in rooted_tasks
+                                }
+                    for task in rooted_tasks:
+                        bound_root_ids: list[str] = []
+                        binding = bindings_by_task.get(task.id)
+                        if isinstance(binding, Mapping):
+                            payload = binding.get('payload_json')
+                            if isinstance(payload, Mapping):
+                                refs = payload.get('operation_refs')
+                                if isinstance(refs, Sequence) and not isinstance(
+                                    refs, (str, bytes)
+                                ):
+                                    for ref in refs:
+                                        if isinstance(ref, Mapping):
+                                            rid = ref.get('root_id')
+                                            if isinstance(rid, str) and rid in root_id_set:
+                                                bound_root_ids.append(rid)
+                        if not bound_root_ids and task.operation_id in root_id_set:
+                            bound_root_ids.append(task.operation_id)
+                        for rid in dict.fromkeys(bound_root_ids):
+                            task_ids_by_root.setdefault(rid, []).append(task.id)
+
+        serialized_import_warnings = [
+            {
+                'kind': warning.kind.value,
+                'message': warning.message,
+                'section_id': warning.section_id,
+                'block_id': warning.block_id,
+            }
+            for warning in import_warnings
+        ]
+        serialized_result_warnings = [
+            {
+                'kind': entry.warning.kind.value,
+                'message': entry.warning.message,
+                'block_id': entry.block_id,
+                'section_id': entry.section_id,
+                'chapter_number': entry.chapter_number,
+            }
+            for entry in resolved_result_warnings
+        ]
+        llm_retries = sum(1 for call in calls if call.attempt > 1)
+        failed_calls = [call for call in calls if not call.success]
+        failed_by_stage: dict[str, int] = {}
+        for call in failed_calls:
+            stage_key = call.stage.value if hasattr(call.stage, 'value') else str(call.stage)
+            failed_by_stage[stage_key] = failed_by_stage.get(stage_key, 0) + 1
+
+        auto_applied = sum(1 for c in candidates if c.state == 'auto_applied')
+        auto_rejected = sum(1 for c in candidates if c.state == 'auto_rejected')
+        awaiting_candidates = sorted(
+            (c for c in candidates if c.state == 'awaiting_human'),
+            key=lambda c: (c.section_id, c.block_id, c.candidate_id),
+        )
+        awaiting_human_candidates: list[dict[str, Any]] = []
+        for candidate in awaiting_candidates:
+            review_reason = ''
+            if isinstance(candidate.review, Mapping):
+                raw_reason = candidate.review.get('reason')
+                if isinstance(raw_reason, str):
+                    review_reason = raw_reason.strip()
+            awaiting_human_candidates.append(
+                {
+                    'candidate_id': candidate.candidate_id,
+                    'section_id': candidate.section_id,
+                    'block_id': candidate.block_id,
+                    'proposal_sha256': candidate.proposal_sha256,
+                    'input_sha256': candidate.input_sha256,
+                    'review_reason': review_reason,
+                }
+            )
+
+        sections_by_block: dict[str, str] = {}
+        block_order: dict[str, int] = {}
+        if document is not None:
+            pos = 0
+            for section in document.ordered_sections:
+                for block in section.ordered_blocks:
+                    sections_by_block[block.id] = section.id
+                    block_order[block.id] = pos
+                    pos += 1
+
+        fallback_order = len(block_order)
+        indexed_roots: list[tuple[int, str, dict[str, Any]]] = []
+        for root in roots:
+            attempts = attempts_by_root.get(root.id, ())
+            has_unknown_or_sent = any(
+                attempt.state in {'unknown', 'sent'} for attempt in attempts
+            )
+            manifest = root.manifest if isinstance(root.manifest, Mapping) else {}
+            raw_policy = manifest.get('policy')
+            policy = raw_policy if isinstance(raw_policy, Mapping) else {}
+            raw_max_calls = policy.get('max_calls')
+            limit = (
+                int(raw_max_calls) + int(root.extra_calls)
+                if isinstance(raw_max_calls, int) and not isinstance(raw_max_calls, bool)
+                else None
+            )
+            ordered_blocks = manifest.get('ordered_blocks')
+            section_id = None
+            first_pos = fallback_order
+            if (
+                isinstance(ordered_blocks, Sequence)
+                and not isinstance(ordered_blocks, (str, bytes))
+                and ordered_blocks
+            ):
+                first_bid = str(ordered_blocks[0])
+                first_pos = block_order.get(first_bid, fallback_order)
+                first_section = sections_by_block.get(first_bid)
+                if first_section is not None and all(
+                    sections_by_block.get(str(bid)) == first_section
+                    for bid in ordered_blocks
+                ):
+                    section_id = first_section
+            indexed_roots.append(
+                (
+                    first_pos,
+                    root.id,
+                    {
+                        'root_id': root.id,
+                        'generation': root.generation,
+                        'status': root.status,
+                        'reason': root.reason,
+                        'operation_kind': root.operation_kind,
+                        'calls_used': root.calls_used,
+                        'limit': limit,
+                        'section_id': section_id,
+                        'has_unknown_or_sent_attempts': has_unknown_or_sent,
+                        'task_ids': task_ids_by_root.get(root.id, []),
+                    },
+                )
+            )
+        indexed_roots.sort(key=lambda item: (item[0], item[1]))
+        recovery_roots = [entry for _, _, entry in indexed_roots]
+
+        return {
+            'book_id': book_id,
+            'run_id': run.id if run is not None else None,
+            'import_warnings': serialized_import_warnings,
+            'result_warnings': serialized_result_warnings,
+            'warnings_total': len(serialized_import_warnings) + len(serialized_result_warnings),
+            'llm_calls_total': len(calls),
+            'llm_retries': llm_retries,
+            'llm_validation_rejections': len(failed_calls),
+            'llm_failed_by_stage': dict(sorted(failed_by_stage.items())),
+            'corrections': {
+                'auto_applied': auto_applied,
+                'auto_rejected': auto_rejected,
+                'awaiting_human': len(awaiting_human_candidates),
+                'awaiting_human_candidates': awaiting_human_candidates,
+            },
+            'ipa': {
+                'db_total': int(ipa_db_total),
+                'blocks_with_ipa': int(ipa_blocks_with_ipa),
+            },
+            'recovery_roots': recovery_roots,
+        }
 
 
 def diagnostics_for(unit_of_work):

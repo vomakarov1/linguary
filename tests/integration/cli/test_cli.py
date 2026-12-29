@@ -1925,7 +1925,7 @@ def test_wp5_cli_analyze_pronunciation_variant_auto_detects_uk_and_falls_back_to
     """WP5.1: `cli analyze --pronunciation-help --pronunciation-variant auto` resolves en-GB -> uk and plain en -> us."""
     import asyncio
 
-    from epub_builder import build_epub, xhtml_document
+    from tests.integration.epub.epub_builder import build_epub, xhtml_document
     from linguary.adapters.config import load_settings
     from linguary.adapters.epub.inline import read_source_language_tag
     from linguary.composition import build_application

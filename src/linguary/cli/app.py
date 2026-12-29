@@ -9,8 +9,9 @@ retry of failed tasks, running analysis and processing, and technical export in
 from __future__ import annotations
 
 import argparse
-import json
 import asyncio
+import inspect
+import json
 import os
 import shutil
 import sys
@@ -87,6 +88,7 @@ _ILLUSTRATION_TASK_STATUS_ORDER: tuple[str, ...] = (
     TaskStatus.PENDING.value, TaskStatus.RUNNING.value, TaskStatus.FAILED.value,
     TaskStatus.SUCCEEDED.value, TaskStatus.SUPERSEDED.value,
 )
+_MAX_STATUS_WARNING_LINES = 5
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -458,7 +460,7 @@ def _parser() -> argparse.ArgumentParser:
         help="local diagnostic metadata and bodies",
     )
     actions = diagnostics.add_subparsers(dest="diagnostics_action", required=True)
-    for action in ("list", "show", "purge"):
+    for action in ("list", "show", "purge", "summary"):
         command = actions.add_parser(action, parents=[common_parent])
         command.add_argument("book_id")
         if action == "show":
@@ -475,6 +477,13 @@ def _parser() -> argparse.ArgumentParser:
             )
         if action == "purge":
             command.add_argument("--call-id")
+        if action == "summary":
+            command.add_argument("--json", dest="json_output", action="store_true")
+            command.add_argument(
+                "--pretty",
+                action="store_true",
+                help="pretty-print JSON output with indentation (implies --json)",
+            )
         command.set_defaults(handler=_diagnostics)
 
     illustrations = subparsers.add_parser(
@@ -678,20 +687,117 @@ def _doctor(args: argparse.Namespace) -> int:
         asyncio.run(application.aclose())
 
 
+def _call_book_overview(
+    unit_of_work: Any,
+    book_id: str,
+    *,
+    configured_correction_mode: str | None = None,
+    include_warnings: bool = False,
+) -> Any:
+    """Invoke `book_overview` forwarding only kwargs supported by its signature."""
+    params = inspect.signature(book_overview).parameters
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {}
+    if configured_correction_mode is not None and (
+        has_var_kw or "configured_correction_mode" in params
+    ):
+        kwargs["configured_correction_mode"] = configured_correction_mode
+    if include_warnings and (has_var_kw or "include_warnings" in params):
+        kwargs["include_warnings"] = True
+    return book_overview(unit_of_work, book_id, **kwargs)
+
+
+def _serialize_import_warnings(warnings: Sequence[Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "kind": w.kind.value if hasattr(w.kind, "value") else str(w.kind),
+            "message": str(w.message),
+            "section_id": w.section_id,
+            "block_id": w.block_id,
+        }
+        for w in warnings
+    ]
+
+
+def _serialize_result_warnings(entries: Sequence[Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "kind": (
+                entry.warning.kind.value
+                if hasattr(entry.warning.kind, "value")
+                else str(entry.warning.kind)
+            ),
+            "message": str(entry.warning.message),
+            "block_id": entry.block_id,
+            "section_id": entry.section_id,
+            "chapter_number": entry.chapter_number,
+        }
+        for entry in entries
+    ]
+
+
+def _format_warning_lines(
+    import_warnings: Sequence[Mapping[str, Any]],
+    result_warnings: Sequence[Mapping[str, Any]],
+) -> list[str]:
+    lines: list[str] = []
+    for item in import_warnings:
+        loc_parts = [
+            str(part)
+            for part in (item.get("section_id"), item.get("block_id"))
+            if part
+        ]
+        loc = f" ({'/'.join(loc_parts)})" if loc_parts else ""
+        msg = " ".join(str(item.get("message") or "").split())
+        lines.append(f"- [import:{item.get('kind')}]{loc}: {msg}")
+    for item in result_warnings:
+        loc_parts = []
+        chapter_number = item.get("chapter_number")
+        section_id = item.get("section_id")
+        block_id = item.get("block_id")
+        if chapter_number is not None:
+            loc_parts.append(f"ch{chapter_number}")
+        elif section_id:
+            loc_parts.append(str(section_id))
+        if block_id:
+            loc_parts.append(str(block_id))
+        loc = f" ({' '.join(loc_parts)})" if loc_parts else ""
+        msg = " ".join(str(item.get("message") or "").split())
+        lines.append(f"- [result:{item.get('kind')}]{loc}: {msg}")
+    return lines
+
+
+def _print_warning_lines(
+    import_warnings: Sequence[Mapping[str, Any]],
+    result_warnings: Sequence[Mapping[str, Any]],
+    *,
+    limit: int = _MAX_STATUS_WARNING_LINES,
+) -> None:
+    lines = _format_warning_lines(import_warnings, result_warnings)
+    for line in lines[:limit]:
+        print(line)
+    if len(lines) > limit:
+        print(f"  ... and {len(lines) - limit} more")
+
+
 def _status(args: argparse.Namespace) -> int:
     """Print concise book status, section progress, tasks, corrections, and warnings."""
     application = _application(args)
     try:
         checks_settings = getattr(getattr(application, "settings", None), "checks", None)
         configured_correction_mode = getattr(checks_settings, "correction_mode", None)
-        if configured_correction_mode is not None:
-            overview = book_overview(
-                application.unit_of_work,
-                args.book_id,
-                configured_correction_mode=configured_correction_mode,
-            )
-        else:
-            overview = book_overview(application.unit_of_work, args.book_id)
+        overview = _call_book_overview(
+            application.unit_of_work,
+            args.book_id,
+            configured_correction_mode=configured_correction_mode,
+            include_warnings=True,
+        )
+        serialized_import_warnings = _serialize_import_warnings(
+            getattr(overview, "import_warnings", ())
+        )
+        serialized_result_warnings = _serialize_result_warnings(
+            getattr(overview, "result_warnings", ())
+        )
         with application.unit_of_work.read_transaction() as tx:
             tasks = tx.tasks.list_for_book(args.book_id)
         tasks_by_type_and_status: dict[str, dict[str, int]] = {}
@@ -756,6 +862,8 @@ def _status(args: argparse.Namespace) -> int:
                 "illustration_tasks": illustration_tasks,
                 "awaiting_human": overview.pending_corrections,
                 "warnings": overview.warning_count,
+                "import_warnings": serialized_import_warnings,
+                "result_warnings": serialized_result_warnings,
             }
             if isinstance(correction_mode, str) and correction_mode.strip():
                 payload["correction_mode"] = correction_mode
@@ -794,6 +902,7 @@ def _status(args: argparse.Namespace) -> int:
             print(f"Blocks: {processed_blocks}/{planned_blocks} ({percent_complete}%)")
         print(f"Awaiting human: {overview.pending_corrections}")
         print(f"Warnings: {overview.warning_count}")
+        _print_warning_lines(serialized_import_warnings, serialized_result_warnings)
         print(f"EPUB ready: {overview.epub_ready}")
         if tasks_summary:
             print("Tasks:")
@@ -1748,6 +1857,68 @@ def _corrections_resolve(args: argparse.Namespace) -> int:
         asyncio.run(application.aclose())
 
 
+def _print_diagnostics_summary(summary: Mapping[str, Any]) -> None:
+    print(f"Book: {summary.get('book_id')}")
+    print(f"Run: {summary.get('run_id') or 'none'}")
+    import_warnings = summary.get("import_warnings") or ()
+    result_warnings = summary.get("result_warnings") or ()
+    print(
+        f"Warnings: {summary.get('warnings_total', 0)} "
+        f"(import={len(import_warnings)}, result={len(result_warnings)})"
+    )
+    _print_warning_lines(import_warnings, result_warnings)
+    print(
+        f"LLM calls: {summary.get('llm_calls_total', 0)} "
+        f"(retries={summary.get('llm_retries', 0)}, "
+        f"rejections={summary.get('llm_validation_rejections', 0)})"
+    )
+    failed_by_stage = summary.get("llm_failed_by_stage") or {}
+    if failed_by_stage:
+        stage_parts = ", ".join(
+            f"{stage}={count}" for stage, count in failed_by_stage.items()
+        )
+        print(f"LLM failed by stage: {stage_parts}")
+    corrections = summary.get("corrections") or {}
+    print(
+        f"Corrections: auto_applied={corrections.get('auto_applied', 0)}, "
+        f"auto_rejected={corrections.get('auto_rejected', 0)}, "
+        f"awaiting_human={corrections.get('awaiting_human', 0)}"
+    )
+    for cand in corrections.get("awaiting_human_candidates") or ():
+        reason = cand.get("review_reason") or ""
+        suffix = f" — {reason}" if reason else ""
+        print(
+            f"- {cand.get('candidate_id')} "
+            f"{cand.get('section_id')}/{cand.get('block_id')}{suffix}"
+        )
+    ipa = summary.get("ipa") or {}
+    print(
+        f"IPA: db_total={ipa.get('db_total', 0)}, "
+        f"blocks_with_ipa={ipa.get('blocks_with_ipa', 0)}"
+    )
+    roots = summary.get("recovery_roots") or ()
+    print(f"Recovery roots: {len(roots)}")
+    for root in roots:
+        limit = root.get("limit")
+        calls_part = (
+            f"{root.get('calls_used', 0)}/{limit}"
+            if limit is not None
+            else str(root.get("calls_used", 0))
+        )
+        details = [
+            f"kind={root.get('operation_kind') or 'unknown'}",
+            f"calls={calls_part}",
+        ]
+        if root.get("reason"):
+            details.append(f"reason={root['reason']}")
+        if root.get("has_unknown_or_sent_attempts"):
+            details.append("in_flight_or_unknown=true")
+        print(
+            f"- {root.get('root_id')} [gen={root.get('generation', 0)}] "
+            f"{root.get('status')} ({', '.join(details)})"
+        )
+
+
 def _diagnostics(args: argparse.Namespace) -> int:
     """Local/container alternative to loopback-only HTTP; never invokes a model."""
     application = _application(args)
@@ -1767,6 +1938,11 @@ def _diagnostics(args: argparse.Namespace) -> int:
                     else:
                         if isinstance(parsed_body, (dict, list)):
                             value = {**value, 'body_parsed': parsed_body}
+        elif args.diagnostics_action == 'summary':
+            value = service.summary(args.book_id)
+            if not getattr(args, 'json_output', False) and not getattr(args, 'pretty', False):
+                _print_diagnostics_summary(value)
+                return 0
         else:
             value = dict(purged=service.purge(args.book_id, call_id=args.call_id))
         if getattr(args, 'pretty', False):

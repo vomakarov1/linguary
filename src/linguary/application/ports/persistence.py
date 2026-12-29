@@ -31,6 +31,7 @@ from linguary.domain import (
     LLMCallLog,
     ProcessingRun,
     ProcessingTask,
+    ResultWarning,
     TaskIdentity,
     TaskType,
     TermConcept,
@@ -250,6 +251,18 @@ class BlockResultRepository(Protocol):
 
     def count_warnings_for_run(self, run_id: str) -> int:
         """Number of result warnings persisted for the run."""
+
+    def list_warnings_for_run(
+        self, run_id: str
+    ) -> tuple[tuple[str, ResultWarning], ...]:
+        """All result warnings persisted for the run as `(block_id, ResultWarning)` pairs.
+
+        Reads only the `result_warnings` table without loading or deserializing
+        `block_results`.
+        """
+
+    def pronunciation_summary_for_run(self, run_id: str) -> tuple[int, int]:
+        """Total stored pronunciation hints and number of blocks with at least one hint."""
 
     def allocate_note_ids(
         self, run_id: str, chapter_number: int, count: int

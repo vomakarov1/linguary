@@ -187,6 +187,8 @@ class BookOverview:
     book: BookRecord
     progress: BookProgress
     warning_count: int = 0
+    import_warnings: tuple[BookImportWarning, ...] = ()
+    result_warnings: tuple[ResultWarningEntry, ...] = ()
     conditions: Mapping = field(default_factory=dict)
     reproducibility: str = 'unknown'
     recovery: Mapping = field(default_factory=dict)
@@ -692,6 +694,7 @@ def book_overview(
     input_price_per_mtok: float | None = None,
     output_price_per_mtok: float | None = None,
     configured_correction_mode: str | None = None,
+    include_warnings: bool = False,
 ) -> BookOverview:
     """Book card: status, progress, treatment counters, and failed tasks.
 
@@ -733,20 +736,42 @@ def book_overview(
             preload=preload,
             configured_correction_mode=configured_correction_mode,
         )
-        import_warnings = transaction.documents.import_warnings(book_id)
+        import_warnings = tuple(transaction.documents.import_warnings(book_id))
+        result_warnings: tuple[ResultWarningEntry, ...] = ()
         result_warning_count = 0
         if run is not None:
-            count_warnings_for_run = getattr(
-                transaction.results, "count_warnings_for_run", None
-            )
-            if callable(count_warnings_for_run):
-                result_warning_count = count_warnings_for_run(run.id)
-            else:
-                if stored_results is None:
-                    stored_results = transaction.results.list_for_run(run.id)
-                result_warning_count = sum(
-                    len(result.warnings) for result in stored_results
+            if include_warnings:
+                list_warnings_for_run = getattr(
+                    transaction.results, "list_warnings_for_run", None
                 )
+                if callable(list_warnings_for_run):
+                    raw_warnings = list_warnings_for_run(run.id)
+                    result_warnings = result_warning_entries(
+                        document=document,
+                        raw_warnings=raw_warnings,
+                    )
+                    result_warning_count = len(result_warnings)
+                else:
+                    if stored_results is None:
+                        stored_results = transaction.results.list_for_run(run.id)
+                    result_warnings = _warnings_of(
+                        document=document,
+                        import_warnings=(),
+                        results=stored_results,
+                    ).result_warnings
+                    result_warning_count = len(result_warnings)
+            else:
+                count_warnings_for_run = getattr(
+                    transaction.results, "count_warnings_for_run", None
+                )
+                if callable(count_warnings_for_run):
+                    result_warning_count = count_warnings_for_run(run.id)
+                else:
+                    if stored_results is None:
+                        stored_results = transaction.results.list_for_run(run.id)
+                    result_warning_count = sum(
+                        len(result.warnings) for result in stored_results
+                    )
         warning_count = len(import_warnings) + result_warning_count
         is_book_paused_fn = getattr(transaction.work, "is_book_paused", None)
         pause_requested = bool(is_book_paused_fn(book_id)) if is_book_paused_fn is not None else False
@@ -802,6 +827,8 @@ def book_overview(
             ),
         ),
         warning_count=warning_count,
+        import_warnings=import_warnings,
+        result_warnings=result_warnings,
         pending_corrections=pending_corrections,
         pause_requested=pause_requested,
         is_paused=is_paused,
@@ -988,10 +1015,24 @@ def book_warnings(unit_of_work: UnitOfWork, book_id: str) -> BookWarnings:
     """Import warnings and block processing result warnings for a book."""
     with _read_transaction(unit_of_work) as transaction:
         _book(transaction, book_id)
-        import_warnings = transaction.documents.import_warnings(book_id)
+        import_warnings = tuple(transaction.documents.import_warnings(book_id))
         document = transaction.documents.get(book_id)
         run = transaction.runs.active_for_book(book_id)
-        results = transaction.results.list_for_run(run.id) if run is not None else ()
+        if run is None:
+            return BookWarnings(import_warnings=import_warnings)
+        list_warnings_for_run = getattr(
+            transaction.results, "list_warnings_for_run", None
+        )
+        if callable(list_warnings_for_run):
+            raw_warnings = list_warnings_for_run(run.id)
+            return BookWarnings(
+                import_warnings=import_warnings,
+                result_warnings=result_warning_entries(
+                    document=document,
+                    raw_warnings=raw_warnings,
+                ),
+            )
+        results = transaction.results.list_for_run(run.id)
     return _warnings_of(
         document=document, import_warnings=import_warnings, results=results
     )
@@ -1558,6 +1599,48 @@ def result_block(
         ),)
 
 
+def _block_reading_order(document: CanonicalDocument | None) -> Mapping[str, int]:
+    """0-based reading-order position for each block in the document."""
+    if document is None:
+        return {}
+    order: dict[str, int] = {}
+    position = 0
+    for section in document.ordered_sections:
+        for block in section.ordered_blocks:
+            order[block.id] = position
+            position += 1
+    return order
+
+
+def result_warning_entries(
+    *,
+    document: CanonicalDocument | None,
+    raw_warnings: Sequence[tuple[str, ResultWarning]],
+) -> tuple[ResultWarningEntry, ...]:
+    """Attach section/chapter coordinates and sort raw warnings in document order."""
+    if not raw_warnings:
+        return ()
+    sections_by_block = _sections_by_block(document)
+    numbers = _chapter_numbers(document)
+    block_order = _block_reading_order(document)
+    fallback_position = len(block_order)
+    indexed = [
+        (
+            block_order.get(block_id, fallback_position),
+            index,
+            ResultWarningEntry(
+                warning=warning,
+                block_id=block_id,
+                section_id=sections_by_block.get(block_id),
+                chapter_number=numbers.get(sections_by_block.get(block_id, "")),
+            ),
+        )
+        for index, (block_id, warning) in enumerate(raw_warnings)
+    ]
+    indexed.sort(key=lambda item: (item[0], item[1]))
+    return tuple(entry for _, _, entry in indexed)
+
+
 def _warnings_of(
     *,
     document: CanonicalDocument | None,
@@ -2085,4 +2168,5 @@ __all__ = [
     "list_books",
     "processing_plan",
     "result_block",
+    "result_warning_entries",
 ]
