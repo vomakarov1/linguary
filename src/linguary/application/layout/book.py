@@ -630,7 +630,7 @@ _GRAMMAR_PATTERN_RULES: tuple[tuple[str, re.Pattern[str], int, int], ...] = (
             r"|разделительн\w*\s+вопрос"
             r"|вопрос\w*(?:\s+с\s+[«\"']?хвостик\w*[»\"']?|-хвостик\w*)"
             r"|[«\"']?хвостик\w*[»\"']?\s+вопрос"
-            r"|,\s*(?:is|are|was|were|do|does|did|have|has|had|will|would|can|could|should|shall|must|may|might)(?:n't|\s+not)?\s+(?:i|you|he|she|it|we|they|there|yeh)\s*\?",
+            r"|,\s*(?:won't|can't|shan't|(?:is|are|was|were|do|does|did|have|has|had|will|would|can|could|should|shall|must|may|might)(?:n't|\s+not)?)\s+(?:i|you|he|she|it|we|they|there|yeh)\s*\?",
             re.IGNORECASE,
         ),
         2,
@@ -654,10 +654,41 @@ _GRAMMAR_PATTERN_RULES: tuple[tuple[str, re.Pattern[str], int, int], ...] = (
     ),
 )
 
-_DIALECT_DECODING_NOTE_RE = re.compile(
-    r"(?:[«\"'‘“]['’]?[a-z][a-z'’-]{0,24}[»\"'’”]\s*(?:→|->|=>|=)\s*[«\"'‘“][a-z][a-z\s'’-]{1,30}[»\"'’”]"
-    r"|\b[a-z]+'[a-z]{1,4}\s*(?:→|->|=>)\s*[a-z]+(?:\s+[a-z']+){1,3}\b"
-    r"|\b(?:shouldn'ta|wouldn'ta|couldn'ta|mighta|musta|oughta)\b)",
+_DIALECT_MODAL_A_RE = re.compile(
+    r"\b(?:shouldn'ta|wouldn'ta|couldn'ta|mighta|musta|oughta|shoulda|woulda|coulda)\b",
+    re.IGNORECASE,
+)
+_QUOTED_DECODING_PAIR_RE = re.compile(
+    r"[«\"'‘“](['’]?[a-z][a-z'’-]{0,24})[»\"'’”]\s*(?:→|->|=>|=)\s*[«\"'‘“]([a-z][a-z\s'’-]{1,30})[»\"'’”]",
+    re.IGNORECASE,
+)
+_UNQUOTED_DECODING_PAIR_RE = re.compile(
+    r"\b([a-z]+'[a-z]{1,4})\s*(?:→|->|=>)\s*([a-z]+(?:\s+[a-z']+){1,3})\b",
+    re.IGNORECASE,
+)
+_STANDARD_ENGLISH_CONTRACTION_RE = re.compile(
+    r"^(?:"
+    r"(?:must|would|could|should|might|may)(?:n't)?'ve"
+    r"|(?:is|are|was|were|do|does|did|have|has|had|wo|would|ca|could|should|sha|must|might|need|dare|ought)n't"
+    r"|(?:i|you|he|she|it|we|they|who|what|where|when|why|how|that|there|here)'(?:m|re|s|ve|d|ll)"
+    r"|let's"
+    r"|must|would|could|should|might|may|shall|will|can|have|has|had|not"
+    r")$",
+    re.IGNORECASE,
+)
+_TAG_QUESTION_EXPLICIT_RE = re.compile(
+    r"\b(?:tag\s+questions?|question\s+tags?)\b"
+    r"|разделительн\w*\s+вопрос"
+    r"|вопрос\w*(?:\s+с\s+[«\"']?хвостик\w*[»\"']?|-хвостик\w*)"
+    r"|[«\"']?хвостик\w*[»\"']?\s+вопрос",
+    re.IGNORECASE,
+)
+_DIALECT_TAG_YEH_RE = re.compile(
+    r",\s*(?:won't|can't|shan't|(?:is|are|was|were|do|does|did|have|has|had|will|would|can|could|should|shall|must|may|might)(?:n't|\s+not)?)\s+yeh\s*\?",
+    re.IGNORECASE,
+)
+_DIALECT_YEH_PROSE_CUE_RE = re.compile(
+    r"диалект|простореч|вместо\s+[«\"'‘]?you\b",
     re.IGNORECASE,
 )
 
@@ -3820,10 +3851,36 @@ def _pure_gloss_pos_format(original: str) -> str | None:
     return None
 
 
+def _pure_gloss_pos_bucket(hint: GlossaryHint, key: str) -> str | None:
+    """POS-shape bucket, keeping primary and secondary senses of polysemous A1 words separate."""
+    base = _pure_gloss_pos_format(hint.original)
+    if base is None:
+        return None
+    if key in _A1_PRIMARY_TRANSLATION_ROOTS or key in _A1_PRIMARY_EXACT_WORDS:
+        tier = "secondary_a1" if _hint_has_secondary_a1_meaning(hint) else "primary_a1"
+        return f"{base}:{tier}"
+    return base
+
+
 def _all_single_word_ru_senses(tr_senses: frozenset[str]) -> bool:
     return bool(tr_senses) and all(
         len(_RU_WORD_RE.findall(sense)) <= 1 for sense in tr_senses
     )
+
+
+def _is_dialect_decoding_note(haystack: str) -> bool:
+    """True when `haystack` decodes a non-standard/dialect form (excluding standard EN contractions)."""
+    if _DIALECT_MODAL_A_RE.search(haystack) is not None:
+        return True
+    for pattern in (_QUOTED_DECODING_PAIR_RE, _UNQUOTED_DECODING_PAIR_RE):
+        for match in pattern.finditer(haystack):
+            lhs = match.group(1).strip()
+            rhs = match.group(2).strip()
+            if not lhs or not rhs or lhs.casefold() == rhs.casefold():
+                continue
+            if _STANDARD_ENGLISH_CONTRACTION_RE.fullmatch(lhs) is None:
+                return True
+    return False
 
 
 def _deduplicate_glossary_hints(
@@ -3928,7 +3985,7 @@ def _deduplicate_glossary_hints(
             continue
         tr_senses = _normalized_translation_senses(hint.translation, hint.original)
         is_pure = is_pure_translation_gloss_hint(hint, result.block_id, evidences, known, dropped_difficulty_ids)
-        pos_format = _pure_gloss_pos_format(hint.original)
+        pos_format = _pure_gloss_pos_bucket(hint, key)
         has_single_word_ru = _all_single_word_ru_senses(tr_senses)
         state = history.get(key)
         if chapter_num > 0 and grammar_history is not None:
@@ -3992,7 +4049,7 @@ def _deduplicate_glossary_hints(
             and pos_format is not None
             and pos_format in state.seen_pos_formats
             and (
-                pos_format == "to_verb"
+                pos_format.startswith("to_verb")
                 or (has_single_word_ru and pos_format in state.seen_single_word_ru_pos)
             )
         )
@@ -4095,7 +4152,7 @@ def _deduplicate_glossary_hints(
         rescue_senses = _normalized_translation_senses(
             rescued_hint.translation, rescued_hint.original
         )
-        rescue_pos = _pure_gloss_pos_format(rescued_hint.original)
+        rescue_pos = _pure_gloss_pos_bucket(rescued_hint, rescue_key)
         rescue_single_ru = _all_single_word_ru_senses(rescue_senses)
         state = history.get(rescue_key)
         if (
@@ -4136,9 +4193,16 @@ def _deduplicate_glossary_hints(
 def _grammar_note_rule(note: LanguageNote) -> tuple[str, int, int] | None:
     """Classify a `LanguageNote` into one of the 12 closed grammar keys, if matched."""
     haystack = f"{note.original_excerpt or ''} {note.note}".translate(_SPEECH_STYLE_APOSTROPHES)
-    dialect_decoding = _DIALECT_DECODING_NOTE_RE.search(haystack) is not None
+    dialect_decoding = _is_dialect_decoding_note(haystack)
     for key, pattern, cap, min_gap in _GRAMMAR_PATTERN_RULES:
         if key == "modal_perfect" and dialect_decoding:
+            continue
+        if (
+            key == "tag_question"
+            and _TAG_QUESTION_EXPLICIT_RE.search(haystack) is None
+            and _DIALECT_TAG_YEH_RE.search(haystack) is not None
+            and (dialect_decoding or _DIALECT_YEH_PROSE_CUE_RE.search(haystack) is not None)
+        ):
             continue
         if pattern.search(haystack) is not None:
             return key, cap, min_gap
@@ -4430,7 +4494,11 @@ def _deduplicate_grammar_notes(
             note, evidences, known, dropped_difficulty_ids
         )
         is_protected = bool(linked_kinds & _PROTECTED_TERM_DEDUP_KINDS)
-        matched = _grammar_note_rule(note)
+        matched = (
+            None
+            if is_protected and "grammar" not in linked_kinds
+            else _grammar_note_rule(note)
+        )
         if (
             matched is not None
             and matched[0] == "modal_perfect"

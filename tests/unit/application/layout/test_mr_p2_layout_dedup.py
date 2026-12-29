@@ -427,3 +427,263 @@ def test_grammar_rules_twelve_keys_tag_question_and_causative_make_caps_and_non_
     assert [len(_notes_for(layout, f"c{ch}", ch_blocks[ch][0].id)) for ch in range(1, 6)] == [1, 0, 1, 0, 0]
     # `causative_make` (cap=1): Ch1 shown (1), Ch2..Ch5 all suppressed.
     assert [len(_notes_for(layout, f"c{ch}", ch_blocks[ch][1].id)) for ch in range(1, 6)] == [1, 0, 0, 0, 0]
+
+
+def test_pure_gloss_synonym_dedup_preserves_a1_primary_to_secondary_sense_transitions() -> None:
+    """Polysemous A1 primary <-> secondary transitions (`to look`: смотреть -> выглядеть; `present`: подарок -> присутствующий) are never suppressed as synonyms."""
+    # Case A: reader_level="a2" — Ch1 sole GLOSSARY_ONLY `to look — смотреть` survives as fallback,
+    # and Ch2 TRANSLATE `to look — выглядеть` MUST NOT be suppressed by same_pos_pure_synonym!
+    a2_c1 = _block("c1", 0, "He paused to look at the garden gate.")
+    a2_c2 = _block("c2", 0, "The old house did not look welcoming at all.")
+    a2_layout = build_book_layout(
+        LayoutInputs(
+            _document((_section("c1", 0, "Chapter 1", (a2_c1,)), _section("c2", 1, "Chapter 2", (a2_c2,)))),
+            {
+                a2_c1.id: BlockProcessingResult(
+                    a2_c1.id,
+                    BlockTreatment.GLOSSARY_ONLY,
+                    glossary_hints=(GlossaryHint("to look", "смотреть"),),
+                ),
+                a2_c2.id: BlockProcessingResult(
+                    a2_c2.id,
+                    BlockTreatment.TRANSLATE,
+                    translated_text="Старый дом совсем не выглядел приветливым.",
+                    glossary_hints=(GlossaryHint("to look", "выглядеть"),),
+                ),
+            },
+            (),
+            (),
+            reader_level="a2",
+        )
+    )
+    assert [(n.term, n.body) for n in _notes_for(a2_layout, "c1", a2_c1.id)] == [
+        ("to look", ("смотреть",)),
+    ]
+    assert [(n.term, n.body) for n in _notes_for(a2_layout, "c2", a2_c2.id)] == [
+        ("to look", ("выглядеть",)),
+    ]
+
+    # Case B: reader_level=None — `present — подарок` (primary) -> `present — присутствующий` (secondary)
+    # and reverse secondary -> primary (`to look — выглядеть` -> `to look — смотреть`) both preserved!
+    b_c1 = _block("n1", 0, "He held a wrapped present and did not look tired.")
+    b_c2 = _block("n2", 0, "She was present at the hall and paused to look around.")
+    base_layout = build_book_layout(
+        LayoutInputs(
+            _document((_section("n1", 0, "Chapter 1", (b_c1,)), _section("n2", 1, "Chapter 2", (b_c2,)))),
+            {
+                b_c1.id: BlockProcessingResult(
+                    b_c1.id,
+                    BlockTreatment.TRANSLATE,
+                    translated_text="Он держал подарок и не выглядел усталым.",
+                    glossary_hints=(
+                        GlossaryHint("present", "подарок"),
+                        GlossaryHint("to look", "выглядеть"),
+                    ),
+                ),
+                b_c2.id: BlockProcessingResult(
+                    b_c2.id,
+                    BlockTreatment.TRANSLATE,
+                    translated_text="Она присутствовала в зале и остановилась посмотреть вокруг.",
+                    glossary_hints=(
+                        GlossaryHint("present", "присутствующий"),
+                        GlossaryHint("to look", "смотреть"),
+                    ),
+                ),
+            },
+            (),
+            (),
+            reader_level=None,
+        )
+    )
+    assert [(n.term, n.body) for n in _notes_for(base_layout, "n2", b_c2.id)] == [
+        ("present", ("присутствующий",)),
+        ("to look", ("смотреть",)),
+    ]
+
+
+def test_standard_contractions_still_classify_as_modal_perfect_and_respect_cap() -> None:
+    """Standard EN contractions (`must've`, `could've`, `would've`, `should've`, `might've`, `shouldn't`) are NOT dialect decoding and stay subject to `modal_perfect` cap=3."""
+    standard_notes = (
+        LanguageNote("mp-1", "b", "must've been", "Сокращение «must've» = «must have»: наверняка был."),
+        LanguageNote("mp-2", "b", "could've told", "«could've» → «could have» + V3: мог бы сказать."),
+        LanguageNote("mp-3", "b", "would've gone", "«would've» = «would have» + V3: пошёл бы."),
+        LanguageNote("mp-4", "b", "should've known", "«should've» → «should have» + V3: следовало знать."),
+        LanguageNote("mp-5", "b", "might've left", "«might've» = «might have» + V3: возможно, ушёл."),
+        LanguageNote("mp-6", "b", "shouldn't have done", "«shouldn't» = «should not» + have + V3: не следовало делать."),
+    )
+    for note in standard_notes:
+        assert _grammar_note_rule(note) == ("modal_perfect", 3, 2), note
+
+    # Verify cap=3 enforcement end-to-end across chapters 1, 3, 5, 7 with `'ve` expansion notes.
+    b1 = _block("c1", 0, "He must've been late.")
+    b3 = _block("c3", 0, "She could've told us.")
+    b5 = _block("c5", 0, "They would've gone home.")
+    b7 = _block("c7", 0, "You should've known better.")
+    sections = (
+        _section("c1", 0, "Chapter 1", (b1,)),
+        _section("c2", 1, "Chapter 2", (_block("c2", 0, "Filler."),)),
+        _section("c3", 2, "Chapter 3", (b3,)),
+        _section("c4", 3, "Chapter 4", (_block("c4", 0, "Filler."),)),
+        _section("c5", 4, "Chapter 5", (b5,)),
+        _section("c6", 5, "Chapter 6", (_block("c6", 0, "Filler."),)),
+        _section("c7", 6, "Chapter 7", (b7,)),
+    )
+    results = {
+        b1.id: BlockProcessingResult(
+            b1.id,
+            BlockTreatment.READ_AS_IS,
+            language_notes=(LanguageNote("ln-1", b1.id, "must've been", "«must've» = «must have» + V3."),),
+        ),
+        b3.id: BlockProcessingResult(
+            b3.id,
+            BlockTreatment.READ_AS_IS,
+            language_notes=(LanguageNote("ln-3", b3.id, "could've told", "«could've» → «could have» + V3."),),
+        ),
+        b5.id: BlockProcessingResult(
+            b5.id,
+            BlockTreatment.READ_AS_IS,
+            language_notes=(LanguageNote("ln-5", b5.id, "would've gone", "«would've» = «would have» + V3."),),
+        ),
+        b7.id: BlockProcessingResult(
+            b7.id,
+            BlockTreatment.READ_AS_IS,
+            language_notes=(LanguageNote("ln-7", b7.id, "should've known", "«should've» → «should have» + V3."),),
+        ),
+    }
+    layout = build_book_layout(LayoutInputs(_document(sections), results, (), (), reader_level="a2"))
+    assert len(_notes_for(layout, "c1", b1.id)) == 1
+    assert len(_notes_for(layout, "c3", b3.id)) == 1
+    assert len(_notes_for(layout, "c5", b5.id)) == 1
+    assert _notes_for(layout, "c7", b7.id) == ()
+
+
+def test_tag_question_matches_wont_cant_shant_and_protects_speech_style_from_tag_and_double_negative() -> None:
+    """`tag_question` matches `won't`/`can't`/`shan't`, skips dialectal `, ... yeh?` decoding without explicit tag cue, and `is_protected` notes bypass grammar caps (`tag_question`, `double_negative`)."""
+    # (1) Irregular contracted auxiliaries in tag questions match `tag_question`.
+    for excerpt in (
+        "You'll come, won't you?",
+        "You can swim, can't you?",
+        "We shall see, shan't we?",
+    ):
+        assert _grammar_note_rule(
+            LanguageNote("tq-irr", "b", excerpt, "Короткий уточняющий вопрос в конце фразы.")
+        ) == ("tag_question", 2, 2), excerpt
+
+    # (2) Unlinked dialectal `, ... yeh?` with dialect decoding and no explicit tag-question mention is NOT `tag_question`.
+    assert (
+        _grammar_note_rule(
+            LanguageNote("sp-yeh-1", "b", "You know him, don't yeh?", "Диалектная форма: «yeh» → «you».")
+        )
+        is None
+    )
+    assert (
+        _grammar_note_rule(
+            LanguageNote("sp-yeh-2", "b", "You know him, don't yeh?", "Просторечное «yeh» вместо «you».")
+        )
+        is None
+    )
+    # Explicit tag-question explanation on `, ... yeh?` still classifies as `tag_question`.
+    assert _grammar_note_rule(
+        LanguageNote("tq-yeh-exp", "b", "You know him, don't yeh?", "Разделительный вопрос с диалектным «yeh» → «you».")
+    ) == ("tag_question", 2, 2)
+
+    # (3) Linked `speech_style` notes survive even after `tag_question` (cap=2) and `double_negative` (cap=3) caps are exhausted!
+    b1 = _block("c1", 0, "You'll come, won't you? He didn't know nothing.")
+    b3 = _block("c3", 0, "You can swim, can't you? She didn't say nothing.")
+    b5 = _block("c5", 0, "They didn't see nobody.")
+    b6_tq = _block("c6", 0, "‘You know him, don't yeh?’ the keeper asked.")
+    b6_dn = _block("c6", 1, "‘I didn't do nothing wrong,’ the boy muttered.")
+
+    d_sp_tq = Difficulty(
+        "d-sp-tq",
+        (_anchor(b6_tq, "You know him, don't yeh?"),),
+        b6_tq.id,
+        "speech_style",
+        "useful",
+        "explanation",
+        (RequiredPoint("p1", "Разговорное «yeh» вместо «you»."),),
+    )
+    d_sp_dn = Difficulty(
+        "d-sp-dn",
+        (_anchor(b6_dn, "didn't do nothing"),),
+        b6_dn.id,
+        "speech_style",
+        "useful",
+        "explanation",
+        (RequiredPoint("p1", "Просторечная речь персонажа."),),
+    )
+    plan_c6 = ContentPlan(version=3, profile="content-plan-v3", difficulties=(d_sp_tq, d_sp_dn))
+    analysis_c6 = ChapterAnalysis.create(
+        id="an-c6-prot",
+        section_id="c6",
+        treatment_plan=TreatmentPlan.of_treatments(
+            "c6",
+            ((b6_tq.id, BlockTreatment.TRANSLATE), (b6_dn.id, BlockTreatment.TRANSLATE)),
+        ),
+        translation_instructions="Keep tone.",
+        chapter_summary="Summary.",
+        expected_block_ids=[b6_tq.id, b6_dn.id],
+        content_plan=plan_c6,
+    )
+    n_sp_tq = LanguageNote(
+        "ln-sp-tq",
+        b6_tq.id,
+        "You know him, don't yeh?",
+        "Разделительный вопрос в разговорной речи: «yeh» → «you».",
+    )
+    n_sp_dn = LanguageNote(
+        "ln-sp-dn",
+        b6_dn.id,
+        "didn't do nothing",
+        "Двойное отрицание как черта просторечия героя.",
+    )
+    sections = (
+        _section("c1", 0, "Chapter 1", (b1,)),
+        _section("c2", 1, "Chapter 2", (_block("c2", 0, "Filler."),)),
+        _section("c3", 2, "Chapter 3", (b3,)),
+        _section("c4", 3, "Chapter 4", (_block("c4", 0, "Filler."),)),
+        _section("c5", 4, "Chapter 5", (b5,)),
+        _section("c6", 5, "Chapter 6", (b6_tq, b6_dn)),
+    )
+    results = {
+        b1.id: BlockProcessingResult(
+            b1.id,
+            BlockTreatment.READ_AS_IS,
+            language_notes=(
+                LanguageNote("ln-tq-1", b1.id, "You'll come, won't you?", "Разделительный вопрос."),
+                LanguageNote("ln-dn-1", b1.id, "didn't know nothing", "Двойное отрицание."),
+            ),
+        ),
+        b3.id: BlockProcessingResult(
+            b3.id,
+            BlockTreatment.READ_AS_IS,
+            language_notes=(
+                LanguageNote("ln-tq-2", b3.id, "You can swim, can't you?", "Разделительный вопрос."),
+                LanguageNote("ln-dn-2", b3.id, "didn't say nothing", "Двойное отрицание."),
+            ),
+        ),
+        b5.id: BlockProcessingResult(
+            b5.id,
+            BlockTreatment.READ_AS_IS,
+            language_notes=(LanguageNote("ln-dn-3", b5.id, "didn't see nobody", "Двойное отрицание."),),
+        ),
+        b6_tq.id: BlockProcessingResult(
+            b6_tq.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Ты же его знаешь, да?",
+            language_notes=(n_sp_tq,),
+            content_evidence=ContentEvidence(plan_c6.sha256, (_note_evidence(d_sp_tq, n_sp_tq),)),
+        ),
+        b6_dn.id: BlockProcessingResult(
+            b6_dn.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Я ничего плохого не делал.",
+            language_notes=(n_sp_dn,),
+            content_evidence=ContentEvidence(plan_c6.sha256, (_note_evidence(d_sp_dn, n_sp_dn),)),
+        ),
+    }
+    layout = build_book_layout(
+        LayoutInputs(_document(sections), results, (analysis_c6,), (), reader_level="a2")
+    )
+    assert len(_notes_for(layout, "c6", b6_tq.id)) == 1
+    assert len(_notes_for(layout, "c6", b6_dn.id)) == 1
