@@ -157,3 +157,104 @@ def test_pronunciation_projection_normalizes_display_ipa_and_matches_initial_see
     reprojected = project_pronunciations([b1], {'b1': result('b1', colonel)}, initial_seen={key: 'prior-col'})
     assert reprojected[0].hint_id == 'prior-col'
     assert reprojected[0].is_primary is False
+
+
+def test_pronunciation_projection_excludes_auto_unstressed_uk_but_preserves_manual_and_us():
+    from linguary.domain.pronunciation import (
+        GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+        GLOSSARY_PRONUNCIATION_SOURCE_ID,
+        GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+    )
+
+    text = 'Scented marshes near a choir, bio, hiring, daydress, marshmallow, moustache, and scented herbs.'
+    b1 = block('b1', 0, text)
+    b2 = block('b2', 1, 'He bought scented candles and marshmallows, feeling uneasy and dishonest.')
+
+    def _span(blk, word, start_from=0):
+        pos = blk.text.index(word, start_from)
+        return SourceAnchor(blk.id, pos, pos + len(word), word)
+
+    def _lex_uk(blk, word, ipa, hint_id, start_from=0):
+        return PronunciationAssistance(
+            _span(blk, word, start_from),
+            word,
+            ipa,
+            'uk',
+            hint_id,
+            PronunciationEvidence(
+                'wiktionary-kaikki', 'wiktionary-kaikki@2026-10-30:parser-1', f'uk:1:{word}',
+                None, None, word, ipa, 'Wiktionary',
+                kind='lexicon_form', license_id='CC-BY-SA-4.0',
+                source_uri='https://kaikki.org/dictionary/English/kaikki.org-dictionary-English.jsonl.gz',
+            ),
+        )
+
+    def _manual_uk(blk, word, ipa, hint_id, start_from=0):
+        return PronunciationAssistance(
+            _span(blk, word, start_from),
+            word,
+            ipa,
+            'uk',
+            hint_id,
+            PronunciationEvidence(
+                GLOSSARY_PRONUNCIATION_SOURCE_ID, GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+                f'glossary:{word}:uk', None, None, word, ipa,
+                GLOSSARY_PRONUNCIATION_ATTRIBUTION, kind='glossary_approved',
+            ),
+        )
+
+    auto_scented_sense = PronunciationAssistance(
+        _span(b1, 'Scented'), 'Scented', 'sɛntɪd', 'uk', 'h-scented-sense',
+        PronunciationEvidence('synthetic', 'v1', 'e-scented', 's-1', 'adj', 'Scented', 'sɛntɪd', 'Synthetic'),
+    )
+    auto_marshes_lex = _lex_uk(b1, 'marshes', 'mɑːʃɪz', 'h-marshes')
+    auto_choir_lex = _lex_uk(b1, 'choir', 'kwaɪə', 'h-choir')
+    auto_bio_lex = _lex_uk(b1, 'bio', 'baɪəʊ', 'h-bio')
+    auto_hiring_lex = _lex_uk(b1, 'hiring', 'haɪərɪŋ', 'h-hiring')
+    auto_daydress = _lex_uk(b1, 'daydress', 'ˈdeɪdres', 'h-daydress')
+    auto_marshmallow = _lex_uk(b1, 'marshmallow', 'mɑːʃˈmæləʊ', 'h-marsh')
+    auto_moustache = _lex_uk(b1, 'moustache', 'məˌstɑːʃ', 'h-moust')
+    manual_scented = _manual_uk(b1, 'scented', 'sɛntɪd', 'h-scented-manual', text.index('herbs') - 10)
+    us_unstressed_scented = PronunciationAssistance(
+        _span(b2, 'scented'), 'scented', 'sɛntɪd', 'us', 'h-scented-us',
+        PronunciationEvidence('synthetic', 'v1', 'e-scented-us', 's-1', 'adj', 'scented', 'sɛntɪd', 'Synthetic'),
+    )
+    manual_custom_marshmallows = _manual_uk(b2, 'marshmallows', 'ˈmɑːʃˌmæləʊz', 'h-marsh-manual')
+    manual_uneasy = _manual_uk(b2, 'uneasy', 'ʌnˈiːzi', 'h-uneasy-manual')
+    manual_dishonest = _manual_uk(b2, 'dishonest', 'dɪsˈɒnɪst', 'h-dishonest-manual')
+
+    projected = project_pronunciations(
+        [b1, b2],
+        {
+            'b1': result(
+                'b1',
+                auto_scented_sense,
+                auto_marshes_lex,
+                auto_choir_lex,
+                auto_bio_lex,
+                auto_hiring_lex,
+                auto_daydress,
+                auto_marshmallow,
+                auto_moustache,
+                manual_scented,
+            ),
+            'b2': result(
+                'b2',
+                us_unstressed_scented,
+                manual_custom_marshmallows,
+                manual_uneasy,
+                manual_dishonest,
+            ),
+        },
+    )
+    assert [(p.block_id, p.quote, p.variant, p.ipa) for p in projected] == [
+        ('b1', 'choir', 'uk', '/kwaɪə/'),
+        ('b1', 'daydress', 'uk', '/ˈdeɪdrɛs/'),
+        ('b1', 'marshmallow', 'uk', '/ˌmɑːʃˈmæləʊ/'),
+        ('b1', 'moustache', 'uk', '/məˈstɑːʃ/'),
+        ('b1', 'scented', 'uk', '/sɛntɪd/'),
+        ('b2', 'scented', 'us', '/sɛntɪd/'),
+        ('b2', 'marshmallows', 'uk', '/ˈmɑːʃˌmæləʊz/'),
+        ('b2', 'uneasy', 'uk', '/ʌnˈiːzi/'),
+        ('b2', 'dishonest', 'uk', '/dɪsˈɒnɪst/'),
+    ]

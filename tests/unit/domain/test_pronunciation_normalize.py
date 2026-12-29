@@ -9,6 +9,7 @@ from linguary.domain.pronunciation_normalize import (
     LEARNER_IPA_REFERENCE_SYMBOLS,
     _longest_onset_suffix,
     ipa_sanity_issues,
+    is_missing_polysyllabic_stress,
     normalize_display_ipa,
     phonetic_difficulty_score,
     pronunciation_lemma_key,
@@ -376,12 +377,97 @@ def test_uk_display_errata_audit_fixes_do_not_affect_us() -> None:
         ("/təˈriːn/", "tureen", "/tjʊəˈriːn/"),
         ("/təˈriːnz/", "tureens", "/tjʊəˈriːnz/"),
         ("/ˈmʌri/", "merry", "/ˈmɛri/"),
+        ("/mɑːʃˈmæləʊ/", "marshmallow", "/ˌmɑːʃˈmæləʊ/"),
+        ("/mɑːʃˈmæləʊz/", "marshmallows", "/ˌmɑːʃˈmæləʊz/"),
+        ("/mɑːʃˈmæləʊ/", "Marshmallow", "/ˌmɑːʃˈmæləʊ/"),
     ],
 )
-def test_uk_display_errata_all_eleven_entries(raw_ipa: str, form: str, expected: str) -> None:
+def test_uk_display_errata_all_entries(raw_ipa: str, form: str, expected: str) -> None:
     normalized = normalize_display_ipa(raw_ipa, variant="uk", form=form)
     assert normalized == expected
     assert ipa_sanity_issues(normalized, variant="uk") == ()
+
+
+def test_normalize_display_ipa_apply_errata_false_keeps_prefix_barriers() -> None:
+    assert (
+        normalize_display_ipa("/ˈmɑːʃˌmæləʊ/", variant="uk", form="marshmallow", apply_errata=False)
+        == "/ˈmɑːʃˌmæləʊ/"
+    )
+    assert (
+        normalize_display_ipa("/ʌnˈiːzi/", variant="uk", form="uneasy", apply_errata=False)
+        == "/ʌnˈiːzi/"
+    )
+    assert (
+        normalize_display_ipa("/dɪsˈɒnɪst/", variant="uk", form="dishonest", apply_errata=False)
+        == "/dɪsˈɒnɪst/"
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw_ipa", "variant", "form", "expected"),
+    [
+        # UK DRESS /e/ normalizes to /ɛ/.
+        ("/dres/", "uk", "dress", "/drɛs/"),
+        ("/ˈnaɪtdres/", "uk", "nightdress", "/ˈnaɪtdrɛs/"),
+        ("/ˈsiːtbelt/", "uk", "seatbelt", "/ˈsiːtbɛlt/"),
+        ("/əˈfendə/", "uk", "offender", "/əˈfɛndə/"),
+        ("/bˈed/", "uk", "bed", "/bɛd/"),
+        # Mixed words: DRESS /e/ -> /ɛ/ while diphthongs /eɪ/ and /eə/ stay intact.
+        ("/ˈdeɪdres/", "uk", "daydress", "/ˈdeɪdrɛs/"),
+        ("/zenˈdeɪə/", "uk", "Zendaya", "/zɛnˈdeɪə/"),
+        ("/deɪ/", "uk", "day", "/deɪ/"),
+        ("/beə/", "uk", "bear", "/beə/"),
+        ("/skweə/", "uk", "square", "/skweə/"),
+        ("/bˈeɐ/", "uk", "bear", "/beə/"),
+        # US entries remain untouched by UK errata and UK DRESS normalization.
+        ("/ˈmɑɹʃˌmɛɫoʊ/", "us", "marshmallow", "/ˈmɑrʃˌmɛloʊ/"),
+        ("/ˈmɑɹʃˌmɛɫoʊz/", "us", "marshmallows", "/ˈmɑrʃˌmɛloʊz/"),
+        ("/bed/", "us", "bed", "/bed/"),
+    ],
+)
+def test_uk_dress_e_normalization_preserves_diphthongs_and_us(
+    raw_ipa: str, variant: str, form: str, expected: str
+) -> None:
+    assert normalize_display_ipa(raw_ipa, variant=variant, form=form) == expected
+
+
+@pytest.mark.parametrize(
+    ("display_ipa", "expected"),
+    [
+        ("/sɛntɪd/", True),
+        ("/spɒtɪd/", True),
+        ("/mɑːʃɪz/", True),
+        ("/baɪəʊ/", True),
+        ("/haɪərɪŋ/", True),
+        ("/ðə sɛntɪd/", True),
+        ("/ˈsɛntɪd, sɛntɪd/", True),
+        ("/ˈsɛntɪd/", False),
+        ("/ˌmɑːʃˈmæləʊ/", False),
+        ("/məˈstɑːʃ/", False),
+        ("/ˌɑːftəˈnuːn/", False),
+        ("/kwaɪə/", False),
+        ("/aʊə/", False),
+        ("/waɪə/", False),
+        ("/taɪə/", False),
+        ("/ʃaɪə/", False),
+        ("/bɔɪəl/", False),
+        ("/sɛnt/", False),
+        ("/drɛs/", False),
+        ("/kjuː/", False),
+        ("/beə/", False),
+        ("/deɪ/", False),
+        ("/lʌntʃ ruːm/", False),
+        ("", False),
+    ],
+)
+def test_is_missing_polysyllabic_stress_uses_nucleus_count(
+    display_ipa: str, expected: bool
+) -> None:
+    assert is_missing_polysyllabic_stress(display_ipa) is expected
+
+
+def test_validate_learner_ipa_still_accepts_legacy_unstressed_polysyllable() -> None:
+    assert validate_learner_ipa("/sɛntɪd/", variant="uk") == "/sɛntɪd/"
 
 
 def test_phonetic_difficulty_score_s_to_sh_opacity_with_tion_guard() -> None:
