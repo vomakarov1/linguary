@@ -1914,23 +1914,24 @@ def test_match_fixed_handles_reflexive_and_object_slots_without_final_wildcard()
         assert notes[0].marker_end == expected_end, (original, text)
 
     negative_cases = (
-        ("He climbed onto the roof.", "to be onto something"),
-        ("He was onto the roof in seconds.", "to be onto something"),
-        ("She was onto it immediately.", "to be onto something"),
-        ("He braced himself.", "to brace oneself for"),
-        ("He allowed the boy to stay.", "to allow oneself"),
-        ("She talked the very tall old man into it.", "to talk sb into"),
-        ("He told the crowd quietly.", "to tell someone"),
-        ("She did the dishes.", "to do sth"),
-        ("He put him on the chair.", "to put someone off"),
+        ("He climbed onto the roof.", "to be onto something", False),
+        ("He was onto the roof in seconds.", "to be onto something", False),
+        ("She was onto it immediately.", "to be onto something", False),
+        ("He braced himself.", "to brace oneself for", True),
+        ("He allowed the boy to stay.", "to allow oneself", True),
+        ("She talked the very tall old man into it.", "to talk sb into", True),
+        ("He told the crowd quietly.", "to tell someone", False),
+        ("She did the dishes.", "to do sth", False),
+        ("He put him on the chair.", "to put someone off", False),
     )
     from linguary.application.layout.notes import hint_grounded_in_text
 
-    for text, original in negative_cases:
+    for text, original, expected_grounded in negative_cases:
         assert _infinitive_end(text, original) is None, (original, text)
         assert find_hint_marker_end(text, original) is None, (original, text)
+        assert hint_grounded_in_text(text, original) is expected_grounded, (original, text)
         notes = _hint_notes(text, GlossaryHint(original, "перевод"))
-        if hint_grounded_in_text(text, original):
+        if expected_grounded:
             assert len(notes) == 1 and notes[0].marker_end is None, (original, text)
         else:
             assert notes == (), (original, text)

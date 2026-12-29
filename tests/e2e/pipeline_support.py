@@ -241,9 +241,11 @@ def _translation_reply(section: DocumentSection, fixture: dict[str, object]) -> 
     note = fixture["language_note"]
     assert isinstance(hint, dict)
     assert isinstance(note, dict)
+    blocks = textual_blocks(section)
     aliases = _block_aliases(section)
-    note_alias = next(alias for alias, block in zip(aliases, textual_blocks(section), strict=True)
+    note_alias = next(alias for alias, block in zip(aliases, blocks, strict=True)
                       if note['original_excerpt'] in block.text)
+    hint_original = str(hint["original"]).casefold()
     return FakeReply.of_payload(
         {
             "blocks": [
@@ -251,9 +253,9 @@ def _translation_reply(section: DocumentSection, fixture: dict[str, object]) -> 
                     "source_block_id": alias,
                     "treatment": "TRANSLATE",
                     "translated_text": f"{fixture['translated_text']} ({alias[1:]}).",
-                    "glossary_hints": [hint],
+                    "glossary_hints": [hint] if hint_original in block.text.casefold() else [],
                 }
-                for alias in aliases
+                for alias, block in zip(aliases, blocks, strict=True)
             ],
             "language_notes": [
                 {
