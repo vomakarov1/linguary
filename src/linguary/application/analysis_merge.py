@@ -46,6 +46,8 @@ from linguary.domain.llm_log import Violation
 
 from linguary.application.a2_core_vocab import (
     _TITLE_CASE_MINOR_WORDS,
+    is_all_trivial_a1_text,
+    is_trivial_a1_hint,
     non_core_a2_word_spans,
     non_core_a2_words,
 )
@@ -5459,6 +5461,28 @@ _A2_REMEMBER_VING_RE = re.compile(
     r"(?:(?:me|you|him|her|it|us|them)\s+(?:(?:not|never|always|still)\s+)?)?(?P<gerund>[a-z]{2,}ing)\b",
     re.IGNORECASE,
 )
+_A2_CANT_HELP_VING_RE = re.compile(
+    r"\b(?:can['’]t|cannot|can\s+not|couldn['’]t|could\s+not)\s+help\s+(?:not\s+)?(?P<gerund>[a-z]{2,}ing)\b",
+    re.IGNORECASE,
+)
+_A2_TAG_CLAUSE_BREAK_RE = re.compile(r"[.!?;:—–‘“\"]|(?<!\w)'")
+_A2_TAG_ABBREV_PERIOD_RE = re.compile(r"(?:^|\W)(?:(?i:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St)|[A-Z])\.$")
+_A2_TAG_LEADING_INTERJECTION_RE = re.compile(
+    r"^(?:\s*(?:oh|ah|well|yes|yeah|no|hey|hi|hello|wait|look|listen|sorry|please|really|excuse\s+me)\s*,\s*)+",
+    re.IGNORECASE,
+)
+_A2_TAG_VOCATIVE_TITLES = frozenset({
+    "mr", "mrs", "ms", "miss", "dr", "prof", "professor", "uncle", "aunt", "auntie", "sir", "madam", "madame", "lady", "lord",
+})
+_A2_SIMPLE_TAG_PREFIXES = frozenset({
+    ("excuse", "me"), ("thank", "you"), ("come", "on"), ("come", "now"),
+    ("oh", "yes"), ("oh", "no"), ("oh", "well"), ("oh", "dear"),
+    ("look", "here"), ("listen", "here"), ("all", "right"), ("never", "mind"),
+    ("hold", "on"), ("hang", "on"), ("my", "dear"), ("dear", "me"), ("good", "heavens"),
+    ("wait", "a", "minute"), ("wait", "a", "second"), ("just", "a", "minute"), ("just", "a", "second"),
+    ("good", "morning"), ("good", "evening"), ("good", "afternoon"), ("good", "night"),
+    ("yes", "sir"), ("no", "sir"), ("yes", "madam"), ("no", "madam"),
+})
 _A2_POLITE_WOULD_LIKE_AFTER_RE = re.compile(
     rf"^\s+you\s+like\b"
     rf"(?!\s+(?:me|him|her|us|them|someone|anyone|somebody|anybody|(?-i:[A-Z][a-z]+))\s+to\b)"
@@ -5690,6 +5714,45 @@ class _PromotedBlock:
     promoted_ranges: tuple[tuple[int, int], ...] | None = None
 
 
+def _is_two_word_proper_vocative(clause: str) -> bool:
+    """True when `clause` is solely a two-word Title Case name/vocative (`Harry Potter`, `Dear Harry`)."""
+    tokens = re.findall(r"[A-Za-z]+(?:['’][A-Za-z]+)?", clause)
+    if len(tokens) != 2:
+        return False
+    first, second = tokens
+    if first == "I" or "'" in first or "’" in first or "'" in second or "’" in second:
+        return False
+    return (
+        first[0].isupper()
+        and second[0].isupper()
+        and not (first.isupper() and len(first) > 1)
+        and not (second.isupper() and len(second) > 1)
+    )
+
+
+def _a2_question_tag_spans(text: str) -> list[tuple[int, int]]:
+    """Find genuine question tags while skipping simple A1 interjection/vocative questions."""
+    spans: list[tuple[int, int]] = []
+    for match in _QUESTION_TAG_RE.finditer(text):
+        prefix = text[: match.start()]
+        clause_start = 0
+        for brk in _A2_TAG_CLAUSE_BREAK_RE.finditer(prefix):
+            if brk.group(0) == "." and _A2_TAG_ABBREV_PERIOD_RE.search(prefix[: brk.end()]) is not None:
+                continue
+            clause_start = brk.end()
+        clause = _A2_TAG_LEADING_INTERJECTION_RE.sub("", prefix[clause_start:])
+        words = expression_words(clause)
+        if (
+            len(words) < 2
+            or words in _A2_SIMPLE_TAG_PREFIXES
+            or (len(words) == 2 and words[0] in _A2_TAG_VOCATIVE_TITLES)
+            or _is_two_word_proper_vocative(clause)
+        ):
+            continue
+        spans.append(match.span())
+    return spans
+
+
 def _a2_grammar_stoplist_spans(text: str) -> tuple[tuple[int, int], ...]:
     spans: list[tuple[int, int]] = []
     for pattern in (
@@ -5710,6 +5773,10 @@ def _a2_grammar_stoplist_spans(text: str) -> tuple[tuple[int, int], ...]:
     for m in _A2_REMEMBER_VING_RE.finditer(text):
         if m.group("gerund").casefold() not in _A2_REMEMBER_NON_GERUND_ING:
             spans.append(m.span())
+    for m in _A2_CANT_HELP_VING_RE.finditer(text):
+        if m.group("gerund").casefold() not in _A2_REMEMBER_NON_GERUND_ING:
+            spans.append(m.span())
+    spans.extend(_a2_question_tag_spans(text))
     spans.extend(_a2_passive_voice_spans(text))
     spans.extend(_a2_past_perfect_spans(text))
     if "?" not in text:
@@ -6545,6 +6612,36 @@ def _materialize_a2_glossary_difficulties(
     return (*difficulties, *appended)
 
 
+def _is_elementary_core_glossary_slice(
+    text: str, nonbasic_reporting: frozenset[str], *, known_names: Sequence[str] = (),
+) -> bool:
+    """True when Latin `text` has no A2 stoplist, B1 words/phrases/phrasals, or non-core A2 words."""
+    if dominant_script(text) != "LATIN" or _has_a2_nonlexical_stoplist(text):
+        return False
+    words = expression_words(text)
+    return (
+        bool(words)
+        and not any(w in _SHORT_B1_WORDS or w in nonbasic_reporting for w in words)
+        and not any(_contains_phrase(words, phrase) for phrase in _SHORT_B1_PHRASES)
+        and _A2_B1_PHRASAL_VERB_RE.search(text) is None
+        and not non_core_a2_word_spans(text, known_names=known_names)
+    )
+
+
+def _is_trivial_a1_glossary_difficulty(
+    difficulty, owners: frozenset[str], covered_points: Mapping[str, set[str]],
+) -> bool:
+    anchors = getattr(difficulty, "anchors", ())
+    return (
+        difficulty.owner_block_id in owners
+        and difficulty.kind == "vocabulary"
+        and difficulty.help_kind == "lexical_hint"
+        and not covered_points.get(difficulty.id)
+        and bool(anchors)
+        and all(getattr(a, "block_id", None) in owners and is_trivial_a1_hint(getattr(a, "quote", "")) for a in anchors)
+    )
+
+
 def _demote_vacuous_mixed_glossary_segments(
     item: TreatmentPlanItemResponse,
     block: DocumentBlock,
@@ -6552,19 +6649,41 @@ def _demote_vacuous_mixed_glossary_segments(
     owners: frozenset[str],
     *,
     known_names: Sequence[str] = (),
+    demote_whole_block: bool = False,
+    covered_points: Mapping[str, set[str]] = {},
+    dropped_difficulty_ids: set[str] | None = None,
 ) -> TreatmentPlanItemResponse:
-    """Demote elementary GLOSSARY_ONLY sentences in mixed segmented blocks to READ_AS_IS.
-
-    Prevents translation retry loops on mixed TRANSLATE+GLOSSARY_ONLY blocks where a
-    GLOSSARY_ONLY sentence has zero anchored difficulties and purely core A1–A2 vocabulary.
-    """
-    if block.type is BlockType.POEM or not item.segments:
+    """Demote vacuous elementary GLOSSARY_ONLY segments (mixed blocks) or A2 whole blocks to READ_AS_IS."""
+    if block.type is BlockType.POEM:
+        return item
+    nonbasic_reporting = _NONBASIC_REPORTING - _BASIC_REPORTING
+    is_whole_glossary = item.treatment is BlockTreatment.GLOSSARY_ONLY and (
+        not item.segments
+        or all(seg.treatment is BlockTreatment.GLOSSARY_ONLY for seg in item.segments)
+    )
+    if is_whole_glossary:
+        if (
+            not demote_whole_block
+            or not _is_elementary_core_glossary_slice(block.text, nonbasic_reporting, known_names=known_names)
+            or not is_all_trivial_a1_text(block.text, known_names=known_names)
+        ):
+            return item
+        related = [
+            diff
+            for diff in difficulties
+            if diff.owner_block_id in owners
+            or any(getattr(anchor, "block_id", None) in owners for anchor in getattr(diff, "anchors", ()))
+        ]
+        if related:
+            if not all(_is_trivial_a1_glossary_difficulty(diff, owners, covered_points) for diff in related):
+                return item
+            if dropped_difficulty_ids is not None:
+                dropped_difficulty_ids.update(diff.id for diff in related)
+        return _force_block_treatment(item, BlockTreatment.READ_AS_IS)
+    if not item.segments:
         return item
     seg_modes = tuple(seg.treatment for seg in item.segments)
-    if (
-        BlockTreatment.TRANSLATE not in seg_modes
-        or BlockTreatment.GLOSSARY_ONLY not in seg_modes
-    ):
+    if BlockTreatment.TRANSLATE not in seg_modes or BlockTreatment.GLOSSARY_ONLY not in seg_modes:
         return item
     spans = block.segment_spans
     sentence_bounds = _sentence_bounds_by_index(block)
@@ -6574,7 +6693,6 @@ def _demote_vacuous_mixed_glossary_segments(
             sentence_segments.setdefault(
                 spans[segment.index - 1].sentence_index, []
             ).append(segment)
-    nonbasic_reporting = _NONBASIC_REPORTING - _BASIC_REPORTING
     demoted_sentences: set[int] = set()
     for sentence_index, segs in sentence_segments.items():
         if sentence_index not in sentence_bounds:
@@ -6583,22 +6701,11 @@ def _demote_vacuous_mixed_glossary_segments(
             continue
         s_start, s_end = sentence_bounds[sentence_index]
         s_text = block.text[s_start:s_end]
-        if dominant_script(s_text) != "LATIN":
-            continue
         if _has_difficulty_in_range(
             difficulties, owners, block.text, s_start, s_end, whole_block=False
         ):
             continue
-        if _has_a2_nonlexical_stoplist(s_text):
-            continue
-        words = expression_words(s_text)
-        if any(word in _SHORT_B1_WORDS or word in nonbasic_reporting for word in words):
-            continue
-        if any(_contains_phrase(words, phrase) for phrase in _SHORT_B1_PHRASES):
-            continue
-        if _A2_B1_PHRASAL_VERB_RE.search(s_text) is not None:
-            continue
-        if non_core_a2_word_spans(s_text, known_names=known_names):
+        if not _is_elementary_core_glossary_slice(s_text, nonbasic_reporting, known_names=known_names):
             continue
         demoted_sentences.add(sentence_index)
     if not demoted_sentences:
@@ -6747,18 +6854,28 @@ def normalize_pedagogical_response(
                     owners for owners in demoted_blocks
                     if not (owners & promoted_full_translate_owners)
                 ]
-        # Step 3b: Demote vacuous elementary GLOSSARY_ONLY segments in mixed segmented blocks.
+        # Step 3b: Demote vacuous elementary GLOSSARY_ONLY segments (mixed blocks) and A2 whole blocks.
+        dropped_vacuous_ids: set[str] = set()
         for idx, item in enumerate(items):
             block = _block_for_plan_item(item.source_block_id, blocks_by_id, block_ids_by_alias)
             if block is None:
                 continue
             owners = frozenset(part for part in (item.source_block_id, block.id) if part)
             updated = _demote_vacuous_mixed_glossary_segments(
-                item, block, difficulties, owners, known_names=known_names
+                item,
+                block,
+                difficulties,
+                owners,
+                known_names=known_names,
+                demote_whole_block=is_a2,
+                covered_points=covered_points,
+                dropped_difficulty_ids=dropped_vacuous_ids,
             )
             if updated is not item:
                 items[idx] = updated
                 changed = True
+    else:
+        dropped_vacuous_ids = set()
 
     # Step 4: Compute promoted blocks (from original -> post-step-3 items) and update model difficulties.
     promoted_blocks: list[_PromotedBlock] = []
@@ -6780,6 +6897,10 @@ def normalize_pedagogical_response(
     if is_a2:
         switched_list = []
         for difficulty in difficulties:
+            if difficulty.id in dropped_vacuous_ids:
+                for pt in difficulty.required_points:
+                    pruned_removed_points.add((difficulty.id, pt.id))
+                continue
             after_promo = _switch_promoted_hint(difficulty, promoted_blocks, covered_points)
             if after_promo is None or (
                 after_promo is not difficulty and _is_auto_vocab_difficulty(difficulty)

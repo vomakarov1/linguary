@@ -3456,7 +3456,7 @@ def test_a2_ch1_ch7_reading_quality_fixes_end_to_end(tmp_path: Path) -> None:
     assert scaled_chapter_note_limit(300, 3) == 3
 
     # --- P5.T1: A2 thresholds 15/45, non-dialogue demotion, forward-quote pruning, pronoun speaker resolution ---
-    b_dlg14 = _blk("sec-p5", 0, f"{_OPEN}Wait here for a minute,{_CLOSE} said Harry. {_OPEN}I will bring the key soon.{_CLOSE}")
+    b_dlg14 = _blk("sec-p5", 0, f"{_OPEN}Wait here for a minute,{_CLOSE} said Harry. {_OPEN}I will bring the torch soon.{_CLOSE}")
     b_narr40 = _blk(
         "sec-p5",
         1,

@@ -5504,8 +5504,9 @@ def test_normalize_demotes_vacuous_mixed_glossary_segments_across_levels_and_pre
             BlockTreatment.TRANSLATE,
             BlockTreatment.GLOSSARY_ONLY,
         ]
-        # b5: unsegmented block untouched.
-        assert normalized.treatment_plan[4].treatment is BlockTreatment.GLOSSARY_ONLY
+        # b5: vacuous A1 whole-block GLOSSARY_ONLY demotes to READ_AS_IS on A2, untouched on B2.
+        expected_b5 = BlockTreatment.READ_AS_IS if level == "a2" else BlockTreatment.GLOSSARY_ONLY
+        assert normalized.treatment_plan[4].treatment is expected_b5
         # b6: poem stanza unified to TRANSLATE by Step 3 and untouched by Step 3b.
         assert normalized.treatment_plan[5].treatment is BlockTreatment.TRANSLATE
         assert [s.treatment for s in normalized.treatment_plan[5].segments] == [
@@ -6683,5 +6684,146 @@ def test_mr4_a2_grammar_ever_seen_remember_ving_could_have_mixed_polite_would_an
         BlockTreatment.GLOSSARY_ONLY,
         BlockTreatment.TRANSLATE,
     ]
+
+
+def test_mr5_demotes_vacuous_whole_block_a1_glossary_only_and_stoplist_cant_help_and_tags() -> None:
+    """MR 5: whole-block trivial A1 GLOSSARY_ONLY demotes to READ_AS_IS; couldn't help + V-ing & tags hit A2 stoplist."""
+    from linguary.application.analysis_merge import (
+        _has_a2_nonlexical_stoplist,
+        normalize_pedagogical_response,
+        validate_content_plan,
+    )
+    from linguary.application.llm_dto import (
+        ChapterAnalysisResponse,
+        PedagogicalAnalysisResponse,
+        QuotedContentPlanResponse,
+        QuotedDifficultyResponse,
+        QuotedSourceAnchorResponse,
+    )
+    from linguary.domain.content_plan import RequiredPoint
+
+    pt = (RequiredPoint("p1", "Пояснить слово или конструкцию."),)
+
+    # 1. Whole-block GLOSSARY_ONLY demotion vs guards.
+    b_empty_a1 = make_analysis_block(section_id=SECTION_ID, order=0, text="They didn’t believe their eyes.")
+    b_trivial_diffs = make_analysis_block(
+        section_id=SECTION_ID, order=1, text="Do not enter; it won’t last for ever under the blankets.",
+    )
+    b_grammar_guard = make_analysis_block(section_id=SECTION_ID, order=2, text="Do not enter this room.")
+    b_expl_guard = make_analysis_block(section_id=SECTION_ID, order=3, text="He did not believe it.")
+    b_non_a1_word = make_analysis_block(section_id=SECTION_ID, order=4, text="He sat alone in the dark.")
+    b_non_latin = make_analysis_block(section_id=SECTION_ID, order=5, text="Привет мир.")
+
+    blocks = (b_empty_a1, b_trivial_diffs, b_grammar_guard, b_expl_guard, b_non_a1_word, b_non_latin)
+    aliases = {f"b{i + 1}": blk.id for i, blk in enumerate(blocks)}
+    payload = ChapterAnalysisResponse(
+        translation_instructions="Keep voice.",
+        chapter_summary="Summary.",
+        treatment_plan=tuple(
+            TreatmentPlanItemResponse(f"b{i + 1}", BlockTreatment.GLOSSARY_ONLY) for i in range(len(blocks))
+        ),
+        content_plan=QuotedContentPlanResponse(
+            difficulties=(
+                QuotedDifficultyResponse("d-enter", (QuotedSourceAnchorResponse("b2", "enter"),), "b2", "vocabulary", "useful", "lexical_hint", pt),
+                QuotedDifficultyResponse("d-forever", (QuotedSourceAnchorResponse("b2", "for ever"),), "b2", "vocabulary", "useful", "lexical_hint", pt),
+                QuotedDifficultyResponse("d-blankets", (QuotedSourceAnchorResponse("b2", "blankets"),), "b2", "vocabulary", "useful", "lexical_hint", pt),
+                QuotedDifficultyResponse("d-gram", (QuotedSourceAnchorResponse("b3", "Do not enter"),), "b3", "grammar", "useful", "explanation", pt),
+                QuotedDifficultyResponse("d-expl", (QuotedSourceAnchorResponse("b4", "believe"),), "b4", "vocabulary", "useful", "explanation", pt),
+            ),
+        ),
+    )
+
+    norm_a2 = normalize_pedagogical_response(payload, blocks, aliases, reader_level="a2", english_help=False)
+    assert isinstance(norm_a2, ChapterAnalysisResponse)
+    assert [item.treatment for item in norm_a2.treatment_plan] == [
+        BlockTreatment.READ_AS_IS,
+        BlockTreatment.READ_AS_IS,
+        BlockTreatment.GLOSSARY_ONLY,
+        BlockTreatment.GLOSSARY_ONLY,
+        BlockTreatment.GLOSSARY_ONLY,
+        BlockTreatment.GLOSSARY_ONLY,
+    ]
+    assert norm_a2.content_plan is not None
+    assert {d.id for d in norm_a2.content_plan.difficulties} == {"d-gram", "d-expl"}
+    # Validated plan accepts demoted READ_AS_IS blocks because trivial lexical_hints were dropped cleanly.
+    validated = validate_content_plan(
+        norm_a2, aliases, {b.id: b.text for b in blocks}, visible_texts_by_alias={f"b{i + 1}": b.text for i, b in enumerate(blocks)}, blocks=blocks,
+    )
+    assert validated is not None
+
+    # B2 and english_help=True leave whole-block GLOSSARY_ONLY untouched.
+    norm_b2 = normalize_pedagogical_response(payload, blocks, aliases, reader_level="b2", english_help=False)
+    assert all(item.treatment is BlockTreatment.GLOSSARY_ONLY for item in norm_b2.treatment_plan)
+    norm_eh = normalize_pedagogical_response(payload, blocks, aliases, reader_level="a2", english_help=True)
+    assert all(item.treatment is BlockTreatment.GLOSSARY_ONLY for item in norm_eh.treatment_plan)
+
+    # 2. Stoplist: couldn't/can't help + V-ing & question tags with simple A1 guards.
+    for pos in (
+        "He couldn't help smiling.",
+        "Harry couldn’t help laughing.",
+        "She can't help thinking about it.",
+        "I could not help noticing the door.",
+        "It was cold, wasn't it?",
+        "You didn't tell him, did you?",
+        "No problems, were there?",
+        "Yes, it was strange, really, wasn't it?",
+        "You didn't, did you?",
+        "It wasn't, was it?",
+        "They can't, can they?",
+        "That's Harry's, isn't it?",
+        "That's Mr. Dursley, isn't it?",
+        "You saw Dr. Smith, didn't you?",
+        "You’ve met Mrs. Figg, haven’t you?",
+    ):
+        assert _has_a2_nonlexical_stoplist(pos) is True, pos
+
+    for neg in (
+        "He couldn't help anything.",
+        "She couldn't help during the storm.",
+        "He couldn't help him.",
+        "Oh, is it?",
+        "Well, did he?",
+        "No, wait, is it?",
+        "Harry, did you?",
+        "Mr Dursley, did you?",
+        "Mr. Dursley, did you?",
+        "Harry Potter, did you?",
+        "Oh dear, is it?",
+        "Look here, did you?",
+        "Excuse me, are you?",
+    ):
+        assert _has_a2_nonlexical_stoplist(neg) is False, neg
+
+    # Unbacked READ_AS_IS / GLOSSARY_ONLY promote to TRANSLATE; grammar-backed GLOSSARY_ONLY stays GLOSSARY_ONLY.
+    s_blocks = (
+        make_analysis_block(section_id=SECTION_ID, order=10, text="He couldn't help smiling."),
+        make_analysis_block(section_id=SECTION_ID, order=11, text="He couldn't help smiling."),
+        make_analysis_block(section_id=SECTION_ID, order=12, text="It was cold, wasn't it?"),
+        make_analysis_block(section_id=SECTION_ID, order=13, text="It was cold, wasn't it?"),
+        make_analysis_block(section_id=SECTION_ID, order=14, text="Oh, is it?"),
+    )
+    s_aliases = {f"b{i + 1}": b.id for i, b in enumerate(s_blocks)}
+    s_payload = PedagogicalAnalysisResponse(
+        treatment_plan=(
+            TreatmentPlanItemResponse("b1", BlockTreatment.READ_AS_IS),
+            TreatmentPlanItemResponse("b2", BlockTreatment.GLOSSARY_ONLY),
+            TreatmentPlanItemResponse("b3", BlockTreatment.READ_AS_IS),
+            TreatmentPlanItemResponse("b4", BlockTreatment.GLOSSARY_ONLY),
+            TreatmentPlanItemResponse("b5", BlockTreatment.READ_AS_IS),
+        ),
+        difficulties=(
+            QuotedDifficultyResponse("d-ch", (QuotedSourceAnchorResponse("b2", "couldn't help smiling"),), "b2", "grammar", "useful", "explanation", pt),
+            QuotedDifficultyResponse("d-tag", (QuotedSourceAnchorResponse("b4", "wasn't it?"),), "b4", "grammar", "useful", "explanation", pt),
+        ),
+    )
+    s_norm = normalize_pedagogical_response(s_payload, s_blocks, s_aliases, reader_level="a2", english_help=False)
+    assert [i.treatment for i in s_norm.treatment_plan] == [
+        BlockTreatment.TRANSLATE,
+        BlockTreatment.GLOSSARY_ONLY,
+        BlockTreatment.TRANSLATE,
+        BlockTreatment.GLOSSARY_ONLY,
+        BlockTreatment.READ_AS_IS,
+    ]
+
 
 

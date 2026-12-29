@@ -6278,4 +6278,161 @@ def test_mr4_review_hardening_pure_gloss_proper_homonyms_polysemous_a1_stemmer_a
     assert [n.term for n in _notes(layout, b_c2_trunk.id)] == ["trunk", "goblet"]
 
 
+def test_mr5_intra_chapter_aspect_pair_pure_gloss_dedup_and_sole_rescue() -> None:
+    """MR 5: same-chapter pure glosses in one Russian verb aspect family dedup when other help exists,
+    while sole GLOSSARY_ONLY hints keep their compact fallback via `glossary_only_rescue_by_bucket`."""
+    from linguary.domain import LanguageNote
+
+    b0 = _block("c1", 0, "She began to whisper in the hall.")
+    b1 = _block("c1", 1, "He whispered beside the cauldron.")
+    b2 = _block("c1", 2, "They stood whispering near the lantern.")
+    b3 = _block("c1", 3, "They were whispering again.")
+    b4 = _block("c1", 4, "He muttered softly and frowned.")
+    b5 = _block("c1", 5, "She muttered beside the goblet.")
+    b6 = _block("c1", 6, "He looked at the trunk.")
+    b7 = _block("c1", 7, "He looked pale beside the trunk.")
+
+    results = {
+        b0.id: BlockProcessingResult(
+            b0.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("to whisper", "шептать"),),
+        ),
+        b1.id: BlockProcessingResult(
+            b1.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(
+                GlossaryHint("whispered", "прошептать"),
+                GlossaryHint("cauldron", "котёл"),
+            ),
+        ),
+        b2.id: BlockProcessingResult(
+            b2.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("whispering", "перешёптываться"),),
+            language_notes=(LanguageNote("ln-lan", b2.id, "lantern", "Большой фонарь."),),
+        ),
+        b3.id: BlockProcessingResult(
+            b3.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("whispering", "перешёптываться", "Перешёптываться."),),
+        ),
+        b4.id: BlockProcessingResult(
+            b4.id,
+            BlockTreatment.READ_AS_IS,
+            language_notes=(LanguageNote("ln-mut", b4.id, "muttered", "Глагол to mutter — бормотать."),),
+        ),
+        b5.id: BlockProcessingResult(
+            b5.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(
+                GlossaryHint("muttered", "пробормотать"),
+                GlossaryHint("goblet", "кубок"),
+            ),
+        ),
+        b6.id: BlockProcessingResult(
+            b6.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(
+                GlossaryHint("to look", "смотреть"),
+                GlossaryHint("trunk", "сундук"),
+            ),
+        ),
+        b7.id: BlockProcessingResult(
+            b7.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(
+                GlossaryHint("looked", "выглядеть"),
+                GlossaryHint("trunk", "ствол дерева"),
+            ),
+        ),
+    }
+    doc = _document((_section("c1", 0, "Chapter 1", (b0, b1, b2, b3, b4, b5, b6, b7)),))
+    layout = build_book_layout(_inputs(doc, results=results, reader_level="a2"))
+
+    assert [(n.term, n.body) for n in _notes(layout, b0.id)] == [("to whisper", ("шептать",))]
+    # b1 has `cauldron` -> aspect-related `прошептать` suppressed!
+    assert [n.term for n in _notes(layout, b1.id)] == ["cauldron"]
+    # b2 has visible LanguageNote `lantern` -> aspect-related `перешёптываться` suppressed!
+    assert [n.origin for n in _notes(layout, b2.id)] == ["language_note"]
+    # b3 is sole GLOSSARY_ONLY hint with no other help -> rescued compact (note stripped)!
+    assert [(n.origin, n.term, n.body) for n in _notes(layout, b3.id)] == [
+        ("glossary_hint", "whispering", ("перешёптываться",)),
+    ]
+    # b5: cross-channel LanguageNote `бормотать` suppresses same-chapter aspect-related `пробормотать`!
+    assert [n.term for n in _notes(layout, b5.id)] == ["goblet"]
+    # b7: distinct senses (`выглядеть` vs `смотреть`, `ствол дерева` vs `сундук`) are NOT suppressed!
+    assert [(n.term, n.body) for n in _notes(layout, b7.id)] == [
+        ("to look", ("выглядеть",)),
+        ("trunk", ("ствол дерева",)),
+    ]
+
+    # Direct verb aspect-pair checks: true aspect pairs (incl. root-initial `с-`) match;
+    # meaning-changing prefixed verbs and non-verbs MUST NOT match!
+    from linguary.application.layout.book import _ru_words_aspect_related
+
+    for a, b in (
+        ("шептать", "прошептать"),
+        ("шептать", "перешёптываться"),
+        ("прошептать", "перешёптываться"),
+        ("бормотать", "пробормотать"),
+        ("смотреть", "посмотреть"),
+        ("скрипеть", "проскрипеть"),
+        ("свистеть", "просвистеть"),
+        ("прятать", "спрятать"),
+        ("слышать", "услышать"),
+    ):
+        assert _ru_words_aspect_related(a, b) is True, (a, b)
+
+    for a, b in (
+        ("ставить", "заставить"),
+        ("держать", "задержать"),
+        ("держать", "выдержать"),
+        ("ступать", "отступить"),
+        ("пустить", "отпустить"),
+        ("служить", "заслужить"),
+        ("спросить", "попросить"),
+        ("уступить", "поступить"),
+        ("свет", "рассвет"),
+        ("поворот", "переворот"),
+        ("ручка", "выручка"),
+        ("берег", "сберёг"),
+    ):
+        assert _ru_words_aspect_related(a, b) is False, (a, b)
+
+    # End-to-end cross-channel check: non-verb LanguageNote (`свет`) does NOT suppress `рассвет`,
+    # and meaning-changing verb (`держать` vs `задержать`) stays preserved, while `скрипеть`/`проскрипеть` deduplicates.
+    n0 = _block("c1", 0, "A bright glow shone as the gate creaked and he held the rope.")
+    n1 = _block("c1", 1, "At dawn glow, the door creaked while they held the suspect near the cauldron.")
+    n_results = {
+        n0.id: BlockProcessingResult(
+            n0.id,
+            BlockTreatment.READ_AS_IS,
+            language_notes=(
+                LanguageNote("ln-glow", n0.id, "glow", "«glow» — свет."),
+                LanguageNote("ln-creak", n0.id, "creaked", "Глагол to creak — скрипеть."),
+                LanguageNote("ln-hold", n0.id, "held", "Глагол to hold — держать."),
+            ),
+        ),
+        n1.id: BlockProcessingResult(
+            n1.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(
+                GlossaryHint("glow", "рассвет"),
+                GlossaryHint("creaked", "проскрипеть"),
+                GlossaryHint("held", "задержать"),
+                GlossaryHint("cauldron", "котёл"),
+            ),
+        ),
+    }
+    n_layout = build_book_layout(_inputs(_document((_section("c1", 0, "Chapter 1", (n0, n1)),)), results=n_results, reader_level="a2"))
+    assert [(n.term, n.body) for n in _notes(n_layout, n1.id)] == [
+        ("glow", ("рассвет",)),
+        ("held", ("задержать",)),
+        ("cauldron", ("котёл",)),
+    ]
+
+
+
+
 

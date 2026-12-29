@@ -3485,45 +3485,61 @@ def _collapse(
     return notes
 
 
+_FALSE_FRIEND_WARNING_RE = re.compile(
+    r"\bне\s+пута(?:йте|ть)\s+со?\s+(?:русск|(?:словом\s+)?[«\"'„][А-Яа-яЁё])"
+    r"|\bложн\w*\s+друг\w*\s+переводчик",
+    re.IGNORECASE,
+)
+
+
 def _extract_leading_kind_labels(
     body: tuple[str, ...],
     labels: tuple[str, ...],
     *,
     suppress_promoted_labels: frozenset[str] = frozenset(),
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Promote leading canonical `KIND_LABELS` prefixes from `body[0]` into `labels`.
-
-    Labels listed in `suppress_promoted_labels` are stripped from `body[0]` without
-    being promoted into `labels` (preventing Russian prefixes on English bodies).
-    """
+    """Promote leading `KIND_LABELS` prefixes and false-friend warnings into `labels`."""
     if not body:
         return body, labels
     label_list = list(labels)
-    first = body[0]
-    changed = True
-    while changed:
-        changed = False
-        stripped = first.lstrip()
-        folded = stripped.casefold()
-        for canonical in _CANONICAL_KIND_LABELS:
-            stem = canonical.strip().rstrip(".:").casefold()
-            for sep in (".", ":"):
-                prefix = f"{stem}{sep}"
-                if folded.startswith(prefix):
-                    rest = stripped[len(prefix) :].lstrip()
-                    if rest:
+    false_friend_label = KIND_LABELS.get("false_friend")
+    pieces = list(body)
+    prefix_candidates = [
+        pair
+        for canonical in _CANONICAL_KIND_LABELS
+        for stem in (canonical.strip().rstrip(".:").casefold(),)
+        for pair in ((("ложный друг переводчика", canonical), (stem, canonical)) if stem == "ложный друг" else ((stem, canonical),))
+    ]
+    for index, raw_piece in enumerate(pieces):
+        current, changed = raw_piece, True
+        while changed:
+            changed = False
+            stripped = current.lstrip()
+            folded = stripped.casefold()
+            for stem, canonical in prefix_candidates:
+                if index > 0 and canonical != false_friend_label:
+                    continue
+                for sep in (".", ":"):
+                    prefix = f"{stem}{sep}"
+                    if folded.startswith(prefix) and (rest := stripped[len(prefix) :].lstrip()):
                         if "а" <= rest[0] <= "я" or rest[0] == "ё":
                             rest = rest[0].upper() + rest[1:]
                         if canonical not in label_list and canonical not in suppress_promoted_labels:
                             label_list.append(canonical)
-                        first = rest
-                        changed = True
+                        current, changed = rest, True
                         break
-            if changed:
-                break
-    if first == body[0] and len(label_list) == len(labels):
-        return body, labels
-    return (first, *body[1:]), tuple(label_list)
+                if changed:
+                    break
+        pieces[index] = current
+    if (
+        false_friend_label is not None
+        and false_friend_label not in label_list
+        and false_friend_label not in suppress_promoted_labels
+        and any(_FALSE_FRIEND_WARNING_RE.search(piece) for piece in pieces)
+    ):
+        label_list.append(false_friend_label)
+    updated_body = tuple(pieces)
+    return (body, labels) if updated_body == body and len(label_list) == len(labels) else (updated_body, tuple(label_list))
 
 
 def _strip_duplicate_kind_prefixes(
@@ -3623,14 +3639,14 @@ def _note_from(
     effective_source = source_language or "en"
     effective_target = target_language or "ru"
     speech_label = KIND_LABELS.get("speech_style")
-    suppress_promoted: frozenset[str] = frozenset()
-    if (
-        speech_label is not None
-        and body_language is not None
-        and body_language == effective_source
-        and body_language != effective_target
-    ):
-        suppress_promoted = frozenset({speech_label})
+    false_friend_label = KIND_LABELS.get("false_friend")
+    suppress_set: set[str] = set()
+    if body_language is not None and body_language == effective_source:
+        if false_friend_label is not None:
+            suppress_set.add(false_friend_label)
+        if speech_label is not None and body_language != effective_target:
+            suppress_set.add(speech_label)
+    suppress_promoted = frozenset(suppress_set)
     promoted_body, promoted_labels = _extract_leading_kind_labels(
         raw_body,
         all_labels,

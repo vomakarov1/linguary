@@ -782,3 +782,34 @@ def test_mr4_expanded_simple_a1_words_within_budget() -> None:
         assert is_trivial_a1_hint(non_trivial) is False, non_trivial
 
 
+def test_mr5_for_ever_blanket_and_all_trivial_a1_text() -> None:
+    """MR 5: `for ever` and `blanket*` are trivial A1; `is_all_trivial_a1_text` checks whole blocks."""
+    from linguary.application.a2_core_vocab import is_all_trivial_a1_text, is_trivial_a1_hint
+
+    for item in (
+        "their",
+        "believe",
+        "to believe",
+        "enter",
+        "to enter",
+        "for ever",
+        "For ever",
+        "blanket",
+        "blankets",
+        "a blanket",
+        "the blankets",
+    ):
+        assert is_trivial_a1_hint(item) is True, item
+    assert is_trivial_a1_hint("alone") is False
+    assert is_trivial_a1_hint("for everything") is False
+
+    assert is_all_trivial_a1_text("They didn’t believe their eyes.") is True
+    assert is_all_trivial_a1_text("It won’t last for ever.") is True
+    assert is_all_trivial_a1_text("He slept under Harry’s warm blankets.", known_names=("Harry",)) is True
+    assert is_all_trivial_a1_text("Do not enter this room.") is True
+    assert is_all_trivial_a1_text("‘That car’s new, he’s not sitting in it alone …’") is False
+    assert is_all_trivial_a1_text("The old gardener walked across the yard.") is False
+    assert is_all_trivial_a1_text("3. One pair of dragon-hide gloves.") is False
+
+
+
