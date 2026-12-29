@@ -2116,6 +2116,137 @@ def test_cli_corrections_list_json_includes_original_and_current_text_with_db_fa
     assert items["cand-fb"]["proposed_text"] == "Предложенный перевод 2."
 
 
+def test_cli_export_html_standalone_text_json_and_errors(
+    tmp_path: Path, capsys
+) -> None:
+    """MR E1b: `export-html` exports EPUB to static HTML without DB/config and handles errors."""
+    import json
+    import stat
+
+    text_out = tmp_path / "html_text"
+    rc_text = main(["export-html", str(SYNTHETIC_EPUB), "--output-dir", str(text_out)])
+    captured_text = capsys.readouterr()
+    assert rc_text == 0
+    assert "HTML:" in captured_text.out
+    assert "Sections:" in captured_text.out
+    index_text = text_out / "index.html"
+    assert index_text.is_file()
+    assert stat.S_IMODE(index_text.stat().st_mode) == 0o644
+
+    json_out = tmp_path / "html_json"
+    rc_json = main(["export-html", str(SYNTHETIC_EPUB), "--output-dir", str(json_out), "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc_json == 0
+    assert Path(payload["index_path"]) == (json_out / "index.html").resolve()
+    assert payload["sections_count"] >= 1
+    assert Path(payload["index_path"]).is_file()
+
+    # Missing EPUB -> exit code 1 with JSON error on stderr
+    rc_missing = main(
+        ["export-html", str(tmp_path / "missing.epub"), "--output-dir", str(tmp_path / "m_out"), "--json"]
+    )
+    missing_err = json.loads(capsys.readouterr().err)
+    assert rc_missing == 1
+    assert missing_err["detail"]["reason_code"] == "error"
+
+    # Corrupt EPUB -> ValueError wrapped into clean CLI error (exit code 1)
+    bad_epub = tmp_path / "bad.epub"
+    bad_epub.write_bytes(b"not a zip archive")
+    rc_bad = main(["export-html", str(bad_epub), "--output-dir", str(tmp_path / "bad_out")])
+    assert rc_bad == 1
+    assert "Invalid EPUB archive" in capsys.readouterr().err
+
+    # Empty --output-dir rejected cleanly
+    rc_blank = main(["export-html", str(SYNTHETIC_EPUB), "--output-dir", "   "])
+    assert rc_blank == 1
+    assert "--output-dir" in capsys.readouterr().err
+
+
+def test_cli_export_with_html_dir_and_failure_guard(tmp_path: Path, capsys) -> None:
+    """MR E1b: `export --html-dir` writes static HTML after EPUB export and skips on export failure."""
+    config = _config(tmp_path)
+    epub_out = tmp_path / "book.epub"
+    html_dir = tmp_path / "book_html"
+
+    assert (
+        main(
+            [
+                "--config",
+                str(config),
+                "import",
+                str(SYNTHETIC_EPUB),
+                "--book-id",
+                "book-export-html",
+            ]
+        )
+        == 0
+    )
+    assert main(["--config", str(config), "worker", "--once"]) == 0
+    capsys.readouterr()
+
+    # Failing full export must NOT create --html-dir
+    fail_html_dir = tmp_path / "should_not_exist"
+    rc_fail = main(
+        [
+            "--config",
+            str(config),
+            "export",
+            "book-export-html",
+            "--output",
+            str(epub_out),
+            "--html-dir",
+            str(fail_html_dir),
+        ]
+    )
+    capsys.readouterr()
+    assert rc_fail == 1
+    assert not fail_html_dir.exists()
+
+    # Blank --html-dir fails before exporting
+    rc_blank = main(
+        [
+            "--config",
+            str(config),
+            "export",
+            "book-export-html",
+            "--output",
+            str(epub_out),
+            "--mode",
+            "structure_only",
+            "--html-dir",
+            "   ",
+        ]
+    )
+    assert rc_blank == 1
+    assert "--html-dir" in capsys.readouterr().err
+    assert not epub_out.exists()
+
+    # Successful structure_only export with --html-dir produces both EPUB and static HTML bundle
+    rc_ok = main(
+        [
+            "--config",
+            str(config),
+            "export",
+            "book-export-html",
+            "--output",
+            str(epub_out),
+            "--mode",
+            "structure_only",
+            "--html-dir",
+            str(html_dir),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc_ok == 0
+    assert epub_out.is_file()
+    assert (html_dir / "index.html").is_file()
+    assert f"HTML: {(html_dir / 'index.html').resolve()}" in out
+    index_html = (html_dir / "index.html").read_text(encoding="utf-8")
+    assert '<summary lang="ru">Содержание</summary>' in index_html
+    assert "content-visibility: auto;" in index_html
+
+
+
 
 
 
