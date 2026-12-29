@@ -22,7 +22,10 @@ from linguary.application.block_processing import (
     note_id_factory,
     run_note_numbering,
 )
-from linguary.application.chapter_instructions import instructions_respecting_glossary
+from linguary.application.chapter_instructions import (
+    instructions_respecting_glossary,
+    note_respecting_glossary,
+)
 from linguary.application.context_builder import _extract_word_stems
 from linguary.application.correction import (
     _glossary_snapshot_payload,
@@ -66,12 +69,14 @@ from linguary.application.validators.content_plan import (
     validate_content_coverage,
     validate_note_sources,
 )
+from linguary.application.validators.dialogue import segmented_dialogue_seam_violation
 from linguary.domain import (
     BlockTreatment,
     LLMCallStage,
     TaskStatus,
     TaskType,
     TranslationUnit,
+    TranslationUnitItem,
     glossary_key,
     without_footnote_markers,
 )
@@ -179,15 +184,73 @@ def _clean_glossary_entry(entry: Any) -> Any:
     }
 
 
-def _llm_run_glossary(glossary: Any) -> Any:
+def _reconcile_glossary_entry_note(
+    entry: Any,
+    *,
+    mandatory_glossary: Sequence[Any],
+    chapter_candidates: Sequence[Any],
+) -> Any:
+    if not mandatory_glossary or not isinstance(entry, Mapping):
+        return entry
+    raw_note = entry.get('note')
+    source_text = entry.get('source_text')
+    if (
+        not isinstance(raw_note, str)
+        or not raw_note.strip()
+        or not isinstance(source_text, str)
+    ):
+        return entry
+    translation = entry.get('translation')
+    reconciled_note = note_respecting_glossary(
+        cast(
+            Any,
+            SimpleNamespace(
+                source_text=source_text,
+                translation=translation if isinstance(translation, str) else '',
+                type=entry.get('type'),
+                note=raw_note,
+            ),
+        ),
+        decisions=cast(Any, mandatory_glossary),
+        chapter_candidates=cast(Any, chapter_candidates),
+    )
+    if reconciled_note == raw_note:
+        return entry
+    return {**entry, 'note': reconciled_note}
+
+
+def _llm_run_glossary(
+    glossary: Any,
+    *,
+    mandatory_glossary: Sequence[Any] = (),
+    chapter_candidates: Sequence[Any] = (),
+) -> Any:
     raw = thaw(glossary)
     if isinstance(raw, Mapping):
         out = {k: v for k, v in raw.items() if k not in _STRIPPED_GLOSSARY_KEYS}
         if isinstance(out.get('entries'), (list, tuple)):
-            out['entries'] = [_clean_glossary_entry(e) for e in out['entries']]
+            out['entries'] = [
+                _clean_glossary_entry(
+                    _reconcile_glossary_entry_note(
+                        e,
+                        mandatory_glossary=mandatory_glossary,
+                        chapter_candidates=chapter_candidates,
+                    )
+                )
+                for e in out['entries']
+            ]
         return out
     if isinstance(raw, (list, tuple)):
-        return [_clean_glossary_entry(e) for e in raw]
+        return [
+            _clean_glossary_entry(
+                _reconcile_glossary_entry_note(
+                    e,
+                    mandatory_glossary=mandatory_glossary,
+                    chapter_candidates=chapter_candidates,
+                )
+            )
+            for e in raw
+        ]
     return raw
 
 
@@ -240,13 +303,43 @@ def _filtered_chapter_context(
         run_glossary_snapshot is not None
         and getattr(run_glossary_snapshot, 'entries', None)
     )
+    mandatory_glossary = (
+        tuple(getattr(run_glossary_snapshot, 'mandatory_entries', ()) or ())
+        if run_glossary_snapshot is not None
+        else ()
+    )
+    analysis_obj = getattr(inputs, 'analysis', None)
+    chapter_candidates = (
+        tuple(getattr(analysis_obj, 'glossary_candidates', ()) or ())
+        if analysis_obj is not None
+        else ()
+    )
+    if not chapter_candidates and isinstance(context.get('chapter_analysis'), Mapping):
+        raw_cands = context['chapter_analysis'].get('glossary_candidates')
+        if isinstance(raw_cands, (list, tuple)):
+            chapter_candidates = tuple(
+                SimpleNamespace(
+                    source_text=c['source_text'],
+                    suggested_translation=c['suggested_translation'],
+                )
+                for c in raw_cands
+                if isinstance(c, Mapping)
+                and isinstance(c.get('source_text'), str)
+                and isinstance(c.get('suggested_translation'), str)
+            )
     if 'run_glossary' in context and context['run_glossary'] is not None:
         if use_full_run_glossary:
             context['run_glossary'] = _llm_run_glossary(
-                _glossary_snapshot_payload(run_glossary_snapshot)
+                _glossary_snapshot_payload(run_glossary_snapshot),
+                mandatory_glossary=mandatory_glossary,
+                chapter_candidates=chapter_candidates,
             )
         else:
-            context['run_glossary'] = _llm_run_glossary(context['run_glossary'])
+            context['run_glossary'] = _llm_run_glossary(
+                context['run_glossary'],
+                mandatory_glossary=mandatory_glossary,
+                chapter_candidates=chapter_candidates,
+            )
     aliases = getattr(inputs, 'block_aliases', {})
     window_block_ids: set[str] | None = None
     blocks = getattr(inputs, 'blocks', ())
@@ -321,17 +414,6 @@ def _filtered_chapter_context(
         block_order: dict[str, int] = {
             b.id: idx for idx, b in enumerate(ordered_blocks) if hasattr(b, 'id')
         }
-        mandatory_glossary = (
-            tuple(getattr(run_glossary_snapshot, 'mandatory_entries', ()) or ())
-            if run_glossary_snapshot is not None
-            else ()
-        )
-        analysis_obj = getattr(inputs, 'analysis', None)
-        chapter_candidates = (
-            tuple(getattr(analysis_obj, 'glossary_candidates', ()) or ())
-            if analysis_obj is not None
-            else ()
-        )
         context['chapter_analysis'] = _llm_chapter_analysis(
             context['chapter_analysis'],
             aliases,
@@ -391,6 +473,66 @@ def _wire_request_bytes(
     )
 
 
+def _segmented_dialogue_seam_warning_for_block(
+    inputs: Any,
+    block_id: str,
+    result: Any,
+    blocks_by_id: Mapping[str, Any],
+) -> str | None:
+    if result is None:
+        return None
+    document = getattr(inputs, 'document', None)
+    target_language = getattr(document, 'target_language', None)
+    if not isinstance(target_language, str):
+        ctx = getattr(inputs, 'context', None)
+        raw_lang = ctx.get('target_language') if isinstance(ctx, Mapping) else None
+        target_language = raw_lang if isinstance(raw_lang, str) else ''
+    if not target_language:
+        return None
+    source_block = blocks_by_id.get(block_id)
+    if (
+        source_block is None
+        or not hasattr(source_block, 'segments')
+        or len(source_block.segments) < 2
+    ):
+        return None
+    seg_translations = getattr(result, 'segment_translations', None)
+    if not seg_translations:
+        return None
+    seg_treatments = getattr(result, 'segment_treatments', ()) or ()
+    if not seg_treatments:
+        analysis = getattr(inputs, 'analysis', None)
+        plan = getattr(analysis, 'treatment_plan', None) if analysis is not None else None
+        if plan is not None and hasattr(plan, 'items'):
+            plan_item = next((p for p in plan.items if p.block_id == block_id), None)
+            if plan_item is not None and getattr(plan_item, 'segment_treatments', ()):
+                seg_treatments = plan_item.segment_treatments
+    treatment = getattr(result, 'treatment', BlockTreatment.TRANSLATE)
+    segments = tuple(
+        SegmentTranslationResponse(index=index, translated_text=text)
+        for index, text in enumerate(seg_translations, start=1)
+        if isinstance(text, str) and text.strip()
+    )
+    if len(segments) < 2:
+        return None
+    block_resp = BlockResultResponse(
+        source_block_id=block_id,
+        treatment=treatment,
+        translated_text=None,
+        segments=segments,
+    )
+    unit_item = TranslationUnitItem(
+        block=source_block,
+        treatment=treatment,
+        segment_treatments=tuple(seg_treatments),
+    )
+    return segmented_dialogue_seam_violation(
+        block_resp,
+        item=unit_item,
+        target_language=target_language,
+    )
+
+
 def _build_propose_input_text(
     inputs: Any,
     block_ids: Sequence[str],
@@ -402,6 +544,13 @@ def _build_propose_input_text(
     context = _filtered_chapter_context(inputs, block_ids)
     aliases = getattr(inputs, 'block_aliases', {}) or {}
     results = getattr(inputs, 'results', None) or {}
+    section = getattr(inputs, 'section', None)
+    source_blocks = (
+        section.ordered_blocks
+        if section is not None and hasattr(section, 'ordered_blocks')
+        else getattr(inputs, 'blocks', ())
+    )
+    blocks_by_id = {b.id: b for b in source_blocks if hasattr(b, 'id')}
     blocks_payload = []
     for block_id in block_ids:
         alias = aliases.get(block_id, block_id)
@@ -420,15 +569,28 @@ def _build_propose_input_text(
             current_result=current_result,
         )
         warnings = getattr(result, 'warnings', None) if result is not None else None
-        if is_v2 and warnings:
+        if is_v2:
             aliased_warnings: list[str] = []
-            for w in warnings:
-                raw_msg = w.get('message') if isinstance(w, Mapping) else getattr(w, 'message', None)
-                if not isinstance(raw_msg, str) or not raw_msg.strip():
-                    continue
+            if warnings:
+                for w in warnings:
+                    raw_msg = w.get('message') if isinstance(w, Mapping) else getattr(w, 'message', None)
+                    if not isinstance(raw_msg, str) or not raw_msg.strip():
+                        continue
+                    aliased_warnings.append(
+                        _alias_error_for_retry(
+                            raw_msg.strip(),
+                            aliases,
+                            difficulty_aliases,
+                            fact_aliases,
+                        )
+                    )
+            seam_warning = _segmented_dialogue_seam_warning_for_block(
+                inputs, block_id, result, blocks_by_id
+            )
+            if seam_warning:
                 aliased_warnings.append(
                     _alias_error_for_retry(
-                        raw_msg.strip(),
+                        seam_warning,
                         aliases,
                         difficulty_aliases,
                         fact_aliases,
