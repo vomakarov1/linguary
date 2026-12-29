@@ -900,6 +900,28 @@ def test_mr_p4_known_names_multiword_case_and_hyphen_boundaries() -> None:
         known_names=("Madam Malkin\u2019s Robes for All Occasions",),
     ) is True
 
+    # 6. Multiword known_names with lowercase non-English particles (da/de/van/von/la/del/du).
+    particle_names = (
+        "Leonardo da Vinci",
+        "Ludwig van Beethoven",
+        "Sir Nicholas de Mimsy-Porpington",
+        "Otto von Bismarck",
+        "Marie la Fontaine",
+        "Geronimo del Toro",
+        "Jean du Bois",
+    )
+    assert non_core_a2_words("Leonardo da Vinci was a painter.", known_names=particle_names) == ()
+    assert non_core_a2_words("Ludwig van Beethoven wrote music.", known_names=particle_names) == ()
+    assert is_all_trivial_a1_text("Ludwig van Beethoven wrote music.", known_names=particle_names) is True
+    assert non_core_a2_words("Sir Nicholas de Mimsy-Porpington bowed.", known_names=particle_names) == ()
+    assert non_core_a2_words("Otto von Bismarck lived here.", known_names=particle_names) == ()
+    assert non_core_a2_words("Marie la Fontaine smiled.", known_names=particle_names) == ()
+    assert non_core_a2_words("Geronimo del Toro arrived.", known_names=particle_names) == ()
+    assert non_core_a2_words("Jean du Bois talked.", known_names=particle_names) == ()
+    # All-lowercase occurrence does not match a capitalized multiword name phrase.
+    assert non_core_a2_words("leonardo da vinci was here.", known_names=particle_names) == ("leonardo", "da", "vinci")
+
+
 
 
 

@@ -308,6 +308,8 @@ def test_mr_p4_state_change_idioms_with_intensifiers(text: str) -> None:
         "We walked home, our boots squelching in the mud.",
         "He sat down, his eyes shining, his heart beating fast.",
         "‘Stop!’ cried Harry, his heart beating fast.",
+        'He said, "He sat down, his heart beating fast."',
+        "Last night, Harry stood by the window, his eyes shining.",
     ],
 )
 def test_mr_p4_absolute_participle_detected(text: str) -> None:
@@ -338,6 +340,27 @@ def test_mr_p4_absolute_participle_detected(text: str) -> None:
         "He looked up, her brother and the cat sleeping.",
         "He met John, his shining star.",
         "He smiled. Suddenly, her mother is calling.",
+        # Direct speech after reporting remark + introductory phrase/interjection
+        'He said, "Suddenly, his mother shouting scared me."',
+        'He said, "In the morning, his loud singing woke us."',
+        'He said, "Yes, my new swimming pool is ready."',
+        'He said, "Oh, my warm sleeping bag is wet."',
+        'He said, "Then, his friend working late arrived."',
+        "He said, \u2018Suddenly, his mother shouting scared me.\u2019",
+        "He said, 'In the morning, his loud singing woke us.'",
+        'He said, "Oh, yes, his loud singing woke us."',
+        'He said, \u201cShe whispered, \u2018Suddenly, his mother shouting scared me.\u2019\u201d',
+        # Introductory phrase after dash
+        "He stopped \u2014 suddenly, his dog barking scared me.",
+        "He stopped \u2013 in the morning, his dog barking scared me.",
+        # Basic A1/A2 -ing nouns (building, shopping, dining) and this/last/every time intros
+        "He looked at the house, his old building, and smiled.",
+        "He opened the box, his new shopping bag, and smiled.",
+        "He showed me the room, his old dining table, and smiled.",
+        "Last night, his loud singing woke me.",
+        "Every morning, his loud singing wakes us.",
+        "This morning, his new building opened.",
+        "Last week, his old building fell down.",
     ],
 )
 def test_mr_p4_absolute_participle_anti_fp_guards(text: str) -> None:

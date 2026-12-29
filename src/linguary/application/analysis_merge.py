@@ -5667,6 +5667,7 @@ _A2_ABSOLUTE_NON_PARTICIPLE_ING = _A2_REMEMBER_NON_GERUND_ING | frozenset({
     "meeting", "feeling", "meaning", "training", "painting", "drawing",
     "breathing", "hearing", "greeting", "cooking", "beginning", "ending",
     "reading", "writing", "opening", "warning", "living",
+    "building", "shopping", "dining",
 })
 _A2_ABSOLUTE_AFTER_FINITE_RE = re.compile(
     r"^\s+(?:began|ended|started|had|hadn['’]t|was|wasn['’]t|were|weren['’]t|"
@@ -5685,34 +5686,33 @@ _A2_ABSOLUTE_INTRO_LEAD_WORDS = frozenset({
     "oh", "ah", "yes", "yeah", "no", "well", "please", "sorry", "hey",
     "wait", "look", "listen",
 })
-_A2_ABSOLUTE_INTRO_PHRASES = frozenset({
-    ("all", "at", "once"),
-    ("just", "then"),
-    ("right", "then"),
-    ("right", "now"),
-    ("even", "then"),
-    ("even", "now"),
-    ("even", "so"),
-    ("once", "again"),
-    ("once", "more"),
-    ("one", "day"),
-    ("one", "morning"),
-    ("one", "evening"),
-    ("one", "night"),
-    ("next", "day"),
-    ("next", "morning"),
-    ("the", "next", "day"),
-    ("the", "next", "morning"),
-    ("that", "day"),
-    ("that", "morning"),
-    ("that", "evening"),
-    ("that", "night"),
-    ("a", "moment", "later"),
-    ("a", "minute", "later"),
-    ("a", "second", "later"),
-    ("no", "doubt"),
-    ("not", "surprisingly"),
-})
+_A2_ABSOLUTE_INTRO_PHRASES = (
+    frozenset({
+        ("all", "at", "once"),
+        ("just", "then"),
+        ("right", "then"),
+        ("right", "now"),
+        ("even", "then"),
+        ("even", "now"),
+        ("even", "so"),
+        ("once", "again"),
+        ("once", "more"),
+        ("a", "moment", "later"),
+        ("a", "minute", "later"),
+        ("a", "second", "later"),
+        ("no", "doubt"),
+        ("not", "surprisingly"),
+    })
+    | frozenset(
+        (det, unit)
+        for det in ("one", "next", "that", "this", "last", "every")
+        for unit in ("day", "morning", "afternoon", "evening", "night", "week")
+    )
+    | frozenset(
+        ("the", "next", unit)
+        for unit in ("day", "morning", "afternoon", "evening", "night", "week")
+    )
+)
 _A2_ABSOLUTE_MID_DISALLOWED = frozenset({
     # Auxiliaries, modals, and negated contractions
     "am", "is", "are", "was", "were", "be", "been", "being",
@@ -5910,22 +5910,64 @@ def _a2_question_tag_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _unclosed_quote_floor(text: str, limit: int) -> int:
+    floor = 0
+    for q_start, q_end in dialogue_quote_spans(text):
+        if q_start < limit < q_end:
+            floor = max(floor, q_start + 1)
+    if floor > 0:
+        inner = text[floor:limit]
+        for inner_start, inner_end in dialogue_quote_spans(inner):
+            if inner_end == len(inner) and inner and inner[-1] not in '’”»"':
+                floor = max(floor, floor + inner_start + 1)
+    open_single: int | None = None
+    length = len(text)
+    for idx in range(floor, limit):
+        if text[idx] != "'":
+            continue
+        prev_alnum = idx > 0 and text[idx - 1].isalnum()
+        next_alnum = idx + 1 < length and text[idx + 1].isalnum()
+        if prev_alnum and next_alnum:
+            continue
+        if open_single is None:
+            if not prev_alnum and next_alnum:
+                if (
+                    text[idx + 1 : idx + 3].casefold() == "em"
+                    and (idx + 3 == length or not text[idx + 3].isalnum())
+                ):
+                    continue
+                open_single = idx
+        elif not next_alnum:
+            open_single = None
+    if open_single is not None:
+        floor = max(floor, open_single + 1)
+    return floor
+
+
+def _is_absolute_clause_fragment(fragment: str) -> bool:
+    words = expression_words(fragment)
+    if len(words) < 2:
+        return False
+    if words[0] in _A2_ABSOLUTE_INTRO_LEAD_WORDS:
+        return False
+    if words in _A2_ABSOLUTE_INTRO_PHRASES:
+        return False
+    return True
+
+
 def _has_full_clause_before_comma(text: str, comma_pos: int) -> bool:
-    clause_start = 0
-    for index in range(comma_pos - 1, -1, -1):
-        if text[index] in ".!?…;:" and not _abbreviation_period(text, index):
+    quote_floor = _unclosed_quote_floor(text, comma_pos)
+    clause_start = quote_floor
+    for index in range(comma_pos - 1, quote_floor - 1, -1):
+        if text[index] in ".!?…;:—–" and not _abbreviation_period(text, index):
             clause_start = index + 1
             break
     before = text[clause_start:comma_pos].strip()
-    words = expression_words(before)
-    if len(words) < 2:
+    if not before:
         return False
     if "," not in before:
-        if words[0] in _A2_ABSOLUTE_INTRO_LEAD_WORDS:
-            return False
-        if words in _A2_ABSOLUTE_INTRO_PHRASES:
-            return False
-    return True
+        return _is_absolute_clause_fragment(before)
+    return any(_is_absolute_clause_fragment(part) for part in before.split(","))
 
 
 def _a2_absolute_participle_spans(text: str) -> list[tuple[int, int]]:

@@ -1267,23 +1267,25 @@ def _known_name_tokens(known_names: Sequence[str]) -> frozenset[str]:
     return frozenset(tokens)
 
 
-def _known_name_phrases(known_names: Sequence[str]) -> tuple[tuple[str, ...], ...]:
-    phrases: list[tuple[str, ...]] = []
-    seen: set[tuple[str, ...]] = set()
+def _known_name_phrases(
+    known_names: Sequence[str],
+) -> tuple[tuple[tuple[str, bool], ...], ...]:
+    phrases: list[tuple[tuple[str, bool], ...]] = []
+    seen: set[tuple[tuple[str, bool], ...]] = set()
     for name in known_names:
-        norms = tuple(
-            norm
+        items = tuple(
+            (norm, raw[0].isupper())
             for match in _TOKEN_RE.finditer(name)
-            if (norm := _normalize_token(match.group(0)))
+            if (raw := match.group(0)) and (norm := _normalize_token(raw))
         )
-        if len(norms) < 2:
+        if len(items) < 2 or not any(is_upper for _, is_upper in items):
             continue
-        if norms not in seen:
-            seen.add(norms)
-            phrases.append(norms)
-        if len(norms) >= 3 and norms[0] == "the":
-            stripped = norms[1:]
-            if stripped not in seen:
+        if items not in seen:
+            seen.add(items)
+            phrases.append(items)
+        if len(items) >= 3 and items[0][0] == "the":
+            stripped = items[1:]
+            if any(is_upper for _, is_upper in stripped) and stripped not in seen:
                 seen.add(stripped)
                 phrases.append(stripped)
     return tuple(phrases)
@@ -1305,7 +1307,7 @@ def _phrase_sep_allowed(text: str, left: re.Match[str], right: re.Match[str]) ->
 def _known_phrase_match_indices(
     text: str,
     matches: tuple[re.Match[str], ...],
-    known_phrases: tuple[tuple[str, ...], ...],
+    known_phrases: tuple[tuple[tuple[str, bool], ...], ...],
 ) -> frozenset[int]:
     if not matches or not known_phrases:
         return frozenset()
@@ -1319,7 +1321,8 @@ def _known_phrase_match_indices(
             continue
         for start in range(total - plen + 1):
             matched = True
-            for offset, target in enumerate(phrase):
+            has_upper = False
+            for offset, (target, target_upper) in enumerate(phrase):
                 pos = start + offset
                 if offset > 0 and not _phrase_sep_allowed(text, matches[pos - 1], matches[pos]):
                     matched = False
@@ -1337,14 +1340,17 @@ def _known_phrase_match_indices(
                         matched = False
                         break
                 raw = raws[pos]
+                if raw[0].isupper() and target not in _TITLE_CASE_MINOR_WORDS:
+                    has_upper = True
                 if (
-                    target not in _TITLE_CASE_MINOR_WORDS
+                    target_upper
+                    and target not in _TITLE_CASE_MINOR_WORDS
                     and any(ch.isalpha() for ch in raw)
                     and not raw[0].isupper()
                 ):
                     matched = False
                     break
-            if matched:
+            if matched and has_upper:
                 covered.update(range(start, start + plen))
     return frozenset(covered)
 
