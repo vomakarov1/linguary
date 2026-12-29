@@ -22,12 +22,15 @@ if TYPE_CHECKING:
 
 MONOCHROME_INK_DIRECTIVE = (
     "monochrome ink, clear silhouettes, separated foreground and background, "
-    "moderate hatching, no color-dependent information, no essential small lettering"
+    "moderate hatching, no color-dependent information, "
+    "4:3 landscape composition, edge-to-edge or soft vignette with no black border or rectangular frame, "
+    "no captions or speech bubbles"
 )
 INK_WATERCOLOR_DIRECTIVE = (
     "classic book illustration in fine ink linework and soft watercolor washes, "
     "clear silhouettes, separated foreground and background, restrained natural palette, "
-    "no essential small lettering"
+    "4:3 landscape composition, edge-to-edge or soft vignette with no black border or rectangular frame, "
+    "no captions or speech bubbles"
 )
 _STYLE_DIRECTIVES: Mapping[str, str] = {
     ILLUSTRATION_STYLE_MONOCHROME_INK: MONOCHROME_INK_DIRECTIVE,

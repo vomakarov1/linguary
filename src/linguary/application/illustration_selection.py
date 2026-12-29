@@ -56,6 +56,10 @@ from linguary.application.ports.llm import (
     LLMResponseKind,
 )
 from linguary.application.ports.persistence import UnitOfWork
+from linguary.application.prompts.illustrations import (
+    _STAGE_INSTRUCTIONS,
+    _V2_STAGE_INSTRUCTIONS,
+)
 from linguary.application.retry_policy import ResultValidationError, RetryPolicy
 from linguary.domain import (
     DocumentBlock,
@@ -819,6 +823,12 @@ def _build_candidate_scope_spec(
         }
         if cleaned_gloss:
             request_input["glossary_terms_ru"] = cleaned_gloss
+    anchored = policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+    instructions_sha256 = canonical_sha(
+        _V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.CANDIDATES]
+        if anchored
+        else _STAGE_INSTRUCTIONS[IllustrationScopeStage.CANDIDATES]
+    )
     input_sha256 = canonical_sha(
         {
             "stage": IllustrationScopeStage.CANDIDATES.value,
@@ -827,6 +837,7 @@ def _build_candidate_scope_spec(
             "route_id": route_id,
             "style": revision.settings.style,
             "policy": policy.to_payload(),
+            "instructions_sha256": instructions_sha256,
             **({"registry_sha256": registry_sha256} if registry_sha256 is not None else {}),
         }
     )
@@ -836,6 +847,7 @@ def _build_candidate_scope_spec(
         "depth": depth,
         "is_composite": len(blocks_chunk) > 1 or bool(batch_scenes),
         "scene_id": str(scene_meta["scene_id"]),
+        "instructions_sha256": instructions_sha256,
         **({"batch_scenes": batch_scenes} if batch_scenes is not None else {}),
         **({"registry_sha256": registry_sha256} if registry_sha256 is not None else {}),
         "scene_start_block_id": str(scene_meta["scene_start_block_id"]),

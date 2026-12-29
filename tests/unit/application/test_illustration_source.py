@@ -1606,3 +1606,59 @@ async def test_illustration_source_handles_pipelined_candidate_order_between_cha
         assert snap.ready is True
         assert snap.reason_code is None
         assert snap.ready_chapters == 2
+
+
+def test_mr_i3_compute_chapter_fingerprint_optional_invalidation_params() -> None:
+    """MR I3: optional prior_chapter_tail/style_directive/stage_instructions SHAs preserve legacy default and invalidate deterministically."""
+    from linguary.application.illustration_source import (
+        SectionManifestEntry,
+        compute_chapter_fingerprint,
+    )
+
+    entry = SectionManifestEntry(
+        section_id="sec-1",
+        order=1,
+        title="Chapter 2",
+        skipped=False,
+        skip_reason=None,
+        block_digests={"b-0": "a" * 64},
+        input_sha256="b" * 64,
+        response_sha256="c" * 64,
+    )
+    base_kwargs = dict(
+        registry_sha256="d" * 64,
+        policy_payload={"policy_version": "character_anchors_v2"},
+        model_prompts="gpt-5-mini",
+        route_id="route-1",
+        style="ink_watercolor",
+        max_per_chapter=3,
+        appearance_rules_version=6,
+    )
+    legacy = compute_chapter_fingerprint(entry, **base_kwargs)
+    explicit_none = compute_chapter_fingerprint(
+        entry,
+        **base_kwargs,
+        prior_chapter_tail_sha256=None,
+        style_directive_sha256=None,
+        stage_instructions_sha256=None,
+    )
+    assert explicit_none == legacy
+
+    with_tail_a = compute_chapter_fingerprint(entry, **base_kwargs, prior_chapter_tail_sha256="1" * 64)
+    with_tail_b = compute_chapter_fingerprint(entry, **base_kwargs, prior_chapter_tail_sha256="2" * 64)
+    with_dir_a = compute_chapter_fingerprint(entry, **base_kwargs, style_directive_sha256="3" * 64)
+    with_dir_b = compute_chapter_fingerprint(entry, **base_kwargs, style_directive_sha256="4" * 64)
+    with_instr_a = compute_chapter_fingerprint(entry, **base_kwargs, stage_instructions_sha256="5" * 64)
+    with_instr_b = compute_chapter_fingerprint(entry, **base_kwargs, stage_instructions_sha256="6" * 64)
+
+    all_fps = {
+        legacy,
+        with_tail_a,
+        with_tail_b,
+        with_dir_a,
+        with_dir_b,
+        with_instr_a,
+        with_instr_b,
+    }
+    assert len(all_fps) == 7
+

@@ -1054,7 +1054,12 @@ class IllustrationContext:
                 cleaned_variant := raw_variant.strip().casefold()
             ) in {"uk", "us"}:
                 v2_prompt_payload["source_variant"] = cleaned_variant
-            for opt_key in ("event_ru", "scene_location_ru", "scene_summary"):
+            for opt_key in (
+                "event_ru",
+                "scene_location_ru",
+                "scene_summary",
+                "prior_environment_context",
+            ):
                 val = input_payload.get(opt_key)
                 if isinstance(val, str) and val.strip():
                     v2_prompt_payload[opt_key] = val.strip()
