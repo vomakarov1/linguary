@@ -2865,5 +2865,123 @@ async def test_mr4_stepped_cap_to_5_and_unified_effective_min_block_gap(tmp_path
     assert all(orders[i + 1] - orders[i] >= 3 for i in range(len(orders) - 1))
 
 
+def test_mr_i3_candidates_input_sha256_invalidates_on_instructions_change() -> None:
+    """MR I3: CANDIDATES.input_sha256 includes instructions_sha256 and invalidates when stage instructions change."""
+    from dataclasses import replace
+    from datetime import UTC, datetime
+    from unittest.mock import patch
+
+    from linguary.application.illustration_selection import _build_candidate_scope_spec
+    from linguary.application.prompts.illustrations import (
+        _STAGE_INSTRUCTIONS,
+        _V2_STAGE_INSTRUCTIONS,
+    )
+    from linguary.domain.illustrations import (
+        ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
+        LEGACY_ILLUSTRATION_POLICY_VERSION,
+        IllustrationPolicy,
+        IllustrationScopeStage,
+        IllustrationSettings,
+        IllustrationSettingsRevision,
+    )
+
+    now = datetime(2026, 12, 30, tzinfo=UTC)
+    rev_v2 = IllustrationSettingsRevision(
+        id="rev-v2",
+        book_id="book-cand-sha",
+        revision=1,
+        settings_sha256="a" * 64,
+        settings=IllustrationSettings(
+            enabled=True,
+            model_reference="gpt-5-mini",
+            model_prompts="gpt-5-mini",
+            policy=IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY),
+        ),
+        created_at=now,
+    )
+    scene_meta = {
+        "scene_id": "sec-0:scene:0",
+        "scene_summary": "Герой открывает коробку с запиской.",
+        "location": "Хижина на скале",
+        "participants": ["Leo"],
+        "scene_start_block_id": "b-0",
+        "scene_end_block_id": "b-0",
+    }
+    blocks = [{"source_unit_id": "b-0", "block_id": "b-0", "block_order": 0, "text": "Leo opened the box."}]
+
+    spec = _build_candidate_scope_spec(
+        section_id="sec-0",
+        section_order=0,
+        section_title="Chapter 1",
+        scope_key="cand:sec-0:s000:p000",
+        scene_meta=scene_meta,
+        blocks_chunk=blocks,
+        depth=0,
+        revision=rev_v2,
+        route_id="route-1",
+    )
+    expected_instr_sha = canonical_sha(_V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.CANDIDATES])
+    assert spec.summary["instructions_sha256"] == expected_instr_sha
+
+    from linguary.domain.book_conditions import thaw
+
+    legacy_sha = canonical_sha(
+        {
+            "stage": IllustrationScopeStage.CANDIDATES.value,
+            "request_input": thaw(spec.summary["request_input"]),
+            "model_prompts": rev_v2.settings.model_for_stage(IllustrationScopeStage.CANDIDATES),
+            "route_id": "route-1",
+            "style": rev_v2.settings.style,
+            "policy": rev_v2.settings.policy.to_payload(),
+        }
+    )
+    assert spec.input_sha256 != legacy_sha
+
+    with patch.dict(
+        _V2_STAGE_INSTRUCTIONS,
+        {
+            IllustrationScopeStage.CANDIDATES: (
+                _V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.CANDIDATES] + " "
+            )
+        },
+    ):
+        mutated = _build_candidate_scope_spec(
+            section_id="sec-0",
+            section_order=0,
+            section_title="Chapter 1",
+            scope_key="cand:sec-0:s000:p000",
+            scene_meta=scene_meta,
+            blocks_chunk=blocks,
+            depth=0,
+            revision=rev_v2,
+            route_id="route-1",
+        )
+    assert mutated.input_sha256 != spec.input_sha256
+
+    rev_v1 = replace(
+        rev_v2,
+        id="rev-v1",
+        settings=replace(
+            rev_v2.settings,
+            policy=IllustrationPolicy(policy_version=LEGACY_ILLUSTRATION_POLICY_VERSION),
+        ),
+    )
+    spec_v1 = _build_candidate_scope_spec(
+        section_id="sec-0",
+        section_order=0,
+        section_title="Chapter 1",
+        scope_key="cand:sec-0:s000:p000",
+        scene_meta=scene_meta,
+        blocks_chunk=blocks,
+        depth=0,
+        revision=rev_v1,
+        route_id="route-1",
+    )
+    assert spec_v1.summary["instructions_sha256"] == canonical_sha(
+        _STAGE_INSTRUCTIONS[IllustrationScopeStage.CANDIDATES]
+    )
+
+
+
 
 

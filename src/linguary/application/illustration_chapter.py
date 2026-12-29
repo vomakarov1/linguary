@@ -68,6 +68,7 @@ from linguary.application.illustration_validation import (
     has_cyrillic,
     monochrome_fact_description,
     resolve_insert_after_block_id,
+    style_directive_for,
     validate_moment,
 )
 from linguary.application.illustrations import (
@@ -88,10 +89,15 @@ from linguary.application.ports.llm import (
     LLMResponseKind,
 )
 from linguary.application.ports.persistence import UnitOfWork
+from linguary.application.prompts.illustrations import (
+    _STAGE_INSTRUCTIONS,
+    _V2_STAGE_INSTRUCTIONS,
+)
 from linguary.application.retry_policy import ResultValidationError, RetryPolicy
 from linguary.domain import (
     AnalysisPassKind,
     AnalysisPassResult,
+    BlockType,
     ErrorType,
     ProcessingTask,
     TaskError,
@@ -278,12 +284,77 @@ _MAX_FAST_PATH_PERMANENT_FACTS = 4
 _MAX_FAST_PATH_DESC_EN = 400
 _MAX_FAST_PATH_DESC_RU = 600
 _DEFAULT_PROMPT_CONTEXT_BLOCK_CHARS = 700
+_MAX_PRIOR_ENVIRONMENT_CONTEXT_BYTES = 450
 _PROMPT_CONTEXT_TIERS: tuple[tuple[int, bool], ...] = (
     (_DEFAULT_PROMPT_CONTEXT_BLOCK_CHARS, True),
     (350, True),
     (350, False),
     (180, False),
 )
+_LOCATION_WORD_RE = re.compile(r"[^\W\d_]{2,}", re.UNICODE)
+_RU_LOCATION_SUFFIX_RE = re.compile(
+    r"(?:иями|ями|ами|ого|его|ому|ему|ыми|ими|ою|ею|ой|ей|ом|ем|ах|ях|"
+    r"ий|ый|ая|яя|ое|ее|ие|ые|ую|юю|ии|ам|ям|ы|и|а|я|о|е|у|ю)$"
+)
+_LOCATION_STOPWORDS = frozenset(
+    "the and for with from into onto over under near beside inside outside around through across "
+    "behind before after above below between front back main upper lower side first second other same "
+    "small large big little old new dark dim bright quiet empty narrow wide long short high low "
+    "wooden stone brick broken shabby внутри снаружи около возле перед рядом через между после под над "
+    "при для или этого этой этом больш маленьк стар нов темн светл пуст тих ветх деревянн каменн кирпичн заброшенн тесн".split()
+)
+_GENERIC_LOCATION_STEMS = frozenset(
+    "дом здан комнат мест улиц двер порог крыльц "
+    "house building room place street road door doorway step doorstep floor wall window corner number".split()
+)
+_TIME_SHIFT_OR_WAKING_RE = re.compile(
+    r"(?<!tomorrow\s)(?<!yesterday\s)(?<!завтра\s)(?<!вчера\s)\b(?:"
+    r"woke(?:\s+up)?|awoke|waken(?:ed|ing|s)?|awaken(?:ed|ing|s)?|wake(?:s|ing)?\s+up|"
+    r"morning|daylight|sunlight|sunshine|sunrise|daybreak|at\s+dawn|early\s+dawn|"
+    r"(?:the\s+)?(?:next|following)\s+(?:day|morning|afternoon|evening|week|month|year)|the\s+day\s+after|"
+    r"(?:years|months|weeks|days)\s+(?:later|had\s+passed|passed)|"
+    r"просыпа(?:ет|ют)ся|просну(?:л(?:ся|ась|ись)|вшись)|пробужда(?:ет|ют)ся|пробуди(?:л(?:ся|ась|ись)|вшись)|"
+    r"утр(?:ом|а|о|енн\w*)|рассвет(?:е|а|ом|ает|ал\w*)?|дневн\w*\s+свет\w*|солнечн\w*\s+свет\w*|"
+    r"на\s+следующ(?:ий|ее|ую)\s+(?:день|утро|вечер)|на\s+другой\s+день|"
+    r"(?:спустя|через|прошл[оаи])\s+(?:\S+\s+){0,3}(?:дн(?:я|ей)|недел(?:ю|и|ь)|месяц(?:а|ев)?|год(?:а)?|лет)"
+    r")\b",
+    re.IGNORECASE,
+)
+_ENV_TAG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "fire",
+        re.compile(
+            r"\b(?:fire(?:place|light|wood)?|hearth|flame\w*|blaz(?:e|ing|ed)|ember\w*|spark\w*|"
+            r"burn(?:ing|s|ed|t)|kindl(?:e|ed|ing)|roaring\s+fire|crackling\s+fire|"
+            r"камин\w*|огон\w*|огн\w*|плам\w*|очаг\w*|кост[её]р\w*|костр\w*|"
+            r"разж\w*|развод\w*\s+огон\w*|разв[её]л\w*\s+огон\w*|горящ\w*|горит|горел\w*|пыла\w*|тле\w*|искр\w*|угл\w*)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "weather",
+        re.compile(
+            r"\b(?:storm\w*|tempest\w*|thunder\w*|lightning|rain\w*|downpour|wind\w*|gale\w*|hurricane|"
+            r"snow\w*|blizzard|fog\w*|mist\w*|wave\w*|sea\s+spray|freezing|damp|cold|chill\w*|"
+            r"шторм\w*|бур[яиюе]\w*|гроз\w*|гром\w*|молни\w*|дожд\w*|ливн\w*|ливен\w*|"
+            r"вет[её]р\w*|ветр\w*|вихр\w*|ураган\w*|снег\w*|метел\w*|вьюг\w*|туман\w*|волн\w*|прибо\w*|холод\w*|сыр\w*|мороз\w*|промок\w*)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "time_light",
+        re.compile(
+            r"\b(?:night\w*|midnight|dark(?:ness|ened|ening)?|dim(?:ly|med)?|dusk|twilight|sunset|"
+            r"moon(?:light|lit)?|starlight|shadow\w*|candle(?:light|s)?|lantern\w*|lamp\w*|torch\w*|"
+            r"lighting|glow(?:ing|ed|s)?|morning|dawn|daylight|sunlight|sunshine|evening|"
+            r"ноч\w*|полноч\w*|полуноч\w*|сумерк\w*|закат\w*|темн\w*|тьм\w*|мрак\w*|полумрак\w*|"
+            r"освещ\w*|свет(?:ит|ил\w*|а|ом|е|л\w*)?|свеч\w*|фонар\w*|ламп\w*|факел\w*|люстр\w*|"
+            r"лун\w*|зв[её]зд\w*|утр\w*|рассвет\w*|солнц\w*|солнечн\w*|дневн\w*|вечер\w*|погаш\w*|потуш\w*|погас\w*)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+_ENV_SPLIT_RE = re.compile(r"(?<=[.!?…;])\s+")
 _DEFAULT_ZERO_UNRESOLVED_RU = (
     "Не удалось однозначно определить образы ключевых участников для выбранных моментов главы."
 )
@@ -422,6 +493,374 @@ def _resolve_scene_location_ru(
     return _resolve_scene_context(
         entry, section_id, scene_id, max_location_chars=max_chars
     )[0]
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    """Truncate text cleanly to at most `max_bytes` UTF-8 bytes without splitting codepoints."""
+    cleaned = " ".join(text.split()).strip()
+    if not cleaned or max_bytes <= 0:
+        return ""
+    encoded = cleaned.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return cleaned
+    if max_bytes <= 3:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore").strip()
+    prefix = encoded[: max_bytes - 3].decode("utf-8", errors="ignore").rstrip()
+    if " " in prefix:
+        word_cut = prefix.rsplit(" ", 1)[0].rstrip(" ,;:-")
+        if word_cut and len(word_cut.encode("utf-8")) >= (max_bytes - 3) // 2:
+            prefix = word_cut
+    prefix = prefix.rstrip(" ,;:-.")
+    return f"{prefix}..." if prefix else encoded[:max_bytes].decode("utf-8", errors="ignore").strip()
+
+
+def _normalize_location_text(text: str) -> str:
+    lowered = text.casefold().replace("ё", "е")
+    return " ".join(re.findall(r"[^\W_]+", lowered, re.UNICODE))
+
+
+def _stem_location_token(word: str) -> str:
+    if word.isascii():
+        if len(word) > 4 and word.endswith("es"):
+            return word[:-2]
+        if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+            return word[:-1]
+        return word
+    stem = word
+    if len(stem) >= 5:
+        stripped = _RU_LOCATION_SUFFIX_RE.sub("", stem)
+        if len(stripped) >= 3:
+            stem = stripped
+    elif len(stem) == 4 and stem[-1] in "аяеиоуыю":
+        stem = stem[:-1]
+    if len(stem) >= 5 and stem[-2] in "ое" and stem[-1] not in "аеиоуыэюя":
+        stem = stem[:-2] + stem[-1]
+    return stem
+
+
+def _location_token_sets(location: str) -> tuple[frozenset[str], frozenset[str]]:
+    lowered = location.casefold().replace("ё", "е")
+    nonstop: set[str] = set()
+    specific: set[str] = set()
+    for raw in _LOCATION_WORD_RE.findall(lowered):
+        if raw in _LOCATION_STOPWORDS:
+            continue
+        stem = _stem_location_token(raw)
+        if len(stem) < 3 or stem in _LOCATION_STOPWORDS:
+            continue
+        nonstop.add(stem)
+        if stem not in _GENERIC_LOCATION_STEMS:
+            specific.add(stem)
+    return frozenset(specific), frozenset(nonstop)
+
+
+def _locations_match(loc_a: str | None, loc_b: str | None) -> bool:
+    """Return True when two scene locations refer to the same continuous physical place."""
+    if not loc_a or not loc_b:
+        return False
+    norm_a = _normalize_location_text(loc_a)
+    norm_b = _normalize_location_text(loc_b)
+    if not norm_a or not norm_b:
+        return False
+    if norm_a == norm_b:
+        return True
+    spec_a, nonstop_a = _location_token_sets(loc_a)
+    spec_b, nonstop_b = _location_token_sets(loc_b)
+    if spec_a and spec_b:
+        overlap = len(spec_a & spec_b)
+        return overlap > 0 and (overlap >= 2 or overlap * 2 >= min(len(spec_a), len(spec_b)))
+    if not spec_a and not spec_b:
+        return bool(nonstop_a) and nonstop_a == nonstop_b
+    return False
+
+
+def _has_time_shift_or_waking_marker(text: str | None) -> bool:
+    if not text or not text.strip():
+        return False
+    return _TIME_SHIFT_OR_WAKING_RE.search(text) is not None
+
+
+def _environment_tags(text: str) -> frozenset[str]:
+    return frozenset(tag for tag, pattern in _ENV_TAG_PATTERNS if pattern.search(text))
+
+
+def _truncate_env_fragment(text: str, max_bytes: int) -> str:
+    cleaned = " ".join(text.split()).strip()
+    if not cleaned or max_bytes <= 0:
+        return ""
+    if len(cleaned.encode("utf-8")) <= max_bytes:
+        return cleaned
+    front = _truncate_utf8_bytes(cleaned, max_bytes)
+    match = next((m for _, pat in _ENV_TAG_PATTERNS if (m := pat.search(cleaned)) is not None), None)
+    if match is None or _environment_tags(front) or max_bytes <= 3:
+        return front
+    from_match = cleaned[match.start() :]
+    if len(from_match.encode("utf-8")) > max_bytes - 3:
+        return f"...{_truncate_utf8_bytes(from_match, max_bytes - 3)}"
+    raw_tail = cleaned.encode("utf-8")[-(max_bytes - 3) :].decode("utf-8", errors="ignore").lstrip()
+    if " " in raw_tail:
+        word_tail = raw_tail.split(" ", 1)[1].lstrip(" ,;:-")
+        if word_tail and _environment_tags(word_tail):
+            raw_tail = word_tail
+    result = f"...{raw_tail}" if raw_tail else front
+    return result if len(result.encode("utf-8")) <= max_bytes else _truncate_utf8_bytes(result, max_bytes)
+
+
+def _fit_key_env_fragments(
+    fragments: Sequence[tuple[int, str]], max_bytes: int,
+) -> list[tuple[int, str]]:
+    available = max_bytes - max(0, len(fragments) - 1)
+    if not fragments or available <= 0:
+        return []
+    sizes = [len(text.encode("utf-8")) for _, text in fragments]
+    if sum(sizes) <= available:
+        return list(fragments)
+    remaining, allocations, unassigned = available, [0] * len(fragments), set(range(len(fragments)))
+    while unassigned:
+        share = remaining // len(unassigned)
+        settled = [i for i in unassigned if sizes[i] <= share]
+        if not settled:
+            for pos, i in enumerate(sorted(unassigned)):
+                allocations[i] = share + (1 if pos < (remaining % len(unassigned)) else 0)
+            break
+        for i in settled:
+            allocations[i] = sizes[i]
+            remaining -= sizes[i]
+            unassigned.remove(i)
+    return [
+        (order_idx, piece)
+        for i, (order_idx, text) in enumerate(fragments)
+        if allocations[i] > 0
+        and (piece := text if sizes[i] <= allocations[i] else _truncate_env_fragment(text, allocations[i]))
+    ]
+
+
+def _split_environment_fragments(summary: str) -> list[str]:
+    cleaned = " ".join(str(summary or "").split()).strip()
+    if not cleaned:
+        return []
+    return [
+        piece if piece[-1] in ".!?…;" else f"{piece}."
+        for raw in _ENV_SPLIT_RE.split(cleaned)
+        if (piece := raw.strip())
+    ]
+
+
+def _previous_content_entry(
+    snapshot: IllustrationSourceSnapshot, entry: SectionManifestEntry,
+) -> SectionManifestEntry | None:
+    prev: SectionManifestEntry | None = None
+    for candidate in snapshot.entries:
+        if candidate.section_id == entry.section_id:
+            return prev
+        if not candidate.skipped:
+            prev = candidate
+    return None
+
+
+def _prior_chapter_tail_sha256(
+    snapshot: IllustrationSourceSnapshot, entry: SectionManifestEntry,
+) -> str | None:
+    prev_entry = _previous_content_entry(snapshot, entry)
+    if prev_entry is None or not prev_entry.scenes:
+        return None
+    tail_scene = prev_entry.scenes[-1]
+    return canonical_sha(
+        {
+            "section_id": prev_entry.section_id,
+            "location": " ".join(str(tail_scene.location or "").split()).strip(),
+            "summary": " ".join(str(tail_scene.summary or "").split()).strip(),
+        }
+    )
+
+
+def _scene_opening_blocks(
+    scene: Any,
+    section_blocks: Sequence[Any],
+    block_order_by_id: Mapping[str, int] | None,
+    *,
+    before_block_idx: int | None = None,
+    limit: int = 2,
+) -> tuple[str, ...]:
+    if not section_blocks or not block_order_by_id:
+        return ()
+    start_idx = block_order_by_id.get(scene.start_block_id)
+    end_idx = block_order_by_id.get(scene.end_block_id)
+    if start_idx is None or end_idx is None:
+        return ()
+    if end_idx < start_idx:
+        start_idx, end_idx = end_idx, start_idx
+    if before_block_idx is not None:
+        end_idx = min(end_idx, before_block_idx - 1)
+    out: list[str] = []
+    for idx in range(start_idx, end_idx + 1):
+        blk = section_blocks[idx]
+        if getattr(blk, "type", None) == BlockType.HEADING:
+            continue
+        if text := " ".join(source_text_for_model(blk).split()).strip():
+            out.append(text)
+            if len(out) >= limit:
+                break
+    return tuple(out)
+
+
+def _pack_prior_environment_context(
+    sources: Sequence[tuple[bool, str]],
+    *,
+    exclude_fragments: AbstractSet[str] = frozenset(),
+    max_bytes: int = _MAX_PRIOR_ENVIRONMENT_CONTEXT_BYTES,
+) -> str | None:
+    frags: list[tuple[int, str, bool, frozenset[str]]] = []
+    seen: set[str] = set(exclude_fragments)
+    for is_opener, summary in sources:
+        for piece in _split_environment_fragments(summary):
+            key = piece.rstrip(".;!?… ").casefold()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            frags.append((len(frags), piece, is_opener, _environment_tags(piece)))
+    if not frags:
+        return None
+
+    env_frags = [f for f in frags if f[3]]
+    selected: dict[int, str] = {}
+
+    if env_frags:
+        # Guarantee earliest establishing env fragment + latest update for each env tag (e.g. lit fireplace).
+        latest_by_tag: dict[str, int] = {}
+        for order_idx, _text, _is_opener, tags in env_frags:
+            for tag in tags:
+                latest_by_tag[tag] = order_idx
+        key_ids = {env_frags[0][0], *latest_by_tag.values()}
+        key_frags = [(order_idx, text) for order_idx, text, _, _ in env_frags if order_idx in key_ids]
+        extra_env = [(order_idx, text) for order_idx, text, _, _ in env_frags if order_idx not in key_ids]
+        for order_idx, piece in _fit_key_env_fragments(key_frags, max_bytes):
+            selected[order_idx] = piece
+
+        def _try_add(order_idx: int, text: str) -> None:
+            if order_idx in selected:
+                return
+            used = sum(len(t.encode("utf-8")) for t in selected.values()) + max(0, len(selected) - 1)
+            add = len(text.encode("utf-8")) + (1 if selected else 0)
+            if used + add <= max_bytes:
+                selected[order_idx] = text
+
+        for order_idx, text in extra_env:
+            _try_add(order_idx, text)
+        for order_idx, text, is_opener, _ in frags:
+            if is_opener:
+                _try_add(order_idx, text)
+    else:
+        opener_frags = [(order_idx, text) for order_idx, text, is_opener, _ in frags if is_opener]
+        candidates = opener_frags or [(order_idx, text) for order_idx, text, _, _ in frags]
+        used = 0
+        for order_idx, text in candidates:
+            size = len(text.encode("utf-8"))
+            sep = 1 if selected else 0
+            if used + sep + size <= max_bytes:
+                selected[order_idx] = text
+                used += sep + size
+            elif not selected:
+                if clipped := _truncate_utf8_bytes(text, max_bytes):
+                    selected[order_idx] = clipped
+                break
+
+    if not selected:
+        return None
+    joined = " ".join(text for _, text in sorted(selected.items()))
+    return _truncate_utf8_bytes(joined, max_bytes) or None
+
+
+def _resolve_prior_environment_context(
+    snapshot: IllustrationSourceSnapshot,
+    entry: SectionManifestEntry,
+    section_id: str,
+    scene_id: str,
+    *,
+    local_context_blocks: Sequence[str] = (),
+    section_blocks: Sequence[Any] = (),
+    block_order_by_id: Mapping[str, int] | None = None,
+    action_block_idx: int | None = None,
+    max_bytes: int = _MAX_PRIOR_ENVIRONMENT_CONTEXT_BYTES,
+) -> str | None:
+    """Resolve bounded, location- and time-safe `prior_environment_context` (`<= 450` B)."""
+    scene_index: int | None = None
+    for idx, scene in enumerate(entry.scenes):
+        if scene.id == scene_id or f"{section_id}:scene:{idx}" == scene_id:
+            scene_index = idx
+            break
+    if scene_index is None:
+        return None
+
+    current_scene = entry.scenes[scene_index]
+    current_location = " ".join(str(current_scene.location or "").split()).strip()
+    current_summary = " ".join(str(current_scene.summary or "").split()).strip()
+    if not current_location:
+        return None
+
+    current_opening = _scene_opening_blocks(
+        current_scene, section_blocks, block_order_by_id, before_block_idx=action_block_idx,
+    )
+    if (
+        _has_time_shift_or_waking_marker(current_summary)
+        or any(_has_time_shift_or_waking_marker(blk) for blk in local_context_blocks)
+        or any(_has_time_shift_or_waking_marker(blk) for blk in current_opening)
+    ):
+        return None
+
+    exclude_frags = frozenset(
+        piece.rstrip(".;!?… ").casefold()
+        for piece in _split_environment_fragments(current_summary)
+        if piece.rstrip(".;!?… ")
+    )
+
+    if scene_index == 0:
+        prev_entry = _previous_content_entry(snapshot, entry)
+        if prev_entry is None or not prev_entry.scenes:
+            return None
+        prev_scene = prev_entry.scenes[-1]
+        if not _locations_match(prev_scene.location, current_location):
+            return None
+        return _pack_prior_environment_context(
+            [(True, prev_scene.summary)],
+            exclude_fragments=exclude_frags,
+            max_bytes=max_bytes,
+        )
+
+    def _scene_starts_new_time(scene: Any) -> bool:
+        if _has_time_shift_or_waking_marker(scene.summary):
+            return True
+        opening = _scene_opening_blocks(scene, section_blocks, block_order_by_id)
+        return any(_has_time_shift_or_waking_marker(blk) for blk in opening)
+
+    start = scene_index
+    for idx in range(scene_index - 1, -1, -1):
+        candidate_scene = entry.scenes[idx]
+        if not _locations_match(candidate_scene.location, current_location):
+            break
+        start = idx
+        if _scene_starts_new_time(candidate_scene):
+            break
+
+    if start == scene_index:
+        return None
+
+    sources: list[tuple[bool, str]] = []
+    if start == 0 and not _scene_starts_new_time(entry.scenes[0]):
+        prev_entry = _previous_content_entry(snapshot, entry)
+        if (
+            prev_entry is not None
+            and prev_entry.scenes
+            and _locations_match(prev_entry.scenes[-1].location, current_location)
+        ):
+            sources.append((True, prev_entry.scenes[-1].summary))
+    for idx in range(start, scene_index):
+        sources.append((idx == start, entry.scenes[idx].summary))
+    return _pack_prior_environment_context(
+        sources,
+        exclude_fragments=exclude_frags,
+        max_bytes=max_bytes,
+    )
 
 
 def _display_name_ru_at_position(
@@ -1095,6 +1534,7 @@ def _build_prompt_scope_spec(
     entity_names: Sequence[str] = (),
     scene_location_ru: str | None = None,
     scene_summary: str | None = None,
+    prior_environment_context: str | None = None,
     anchor_quotes: Sequence[str] | None = None,
     local_context_blocks: Sequence[str] | None = None,
     glossary_terms_ru: Mapping[str, str] | None = None,
@@ -1145,6 +1585,12 @@ def _build_prompt_scope_spec(
         request_input["scene_location_ru"] = scene_location_ru.strip()[:240]
     if scene_summary and scene_summary.strip():
         request_input["scene_summary"] = scene_summary.strip()[:400]
+    if prior_environment_context and prior_environment_context.strip():
+        bounded_prior_env = _truncate_utf8_bytes(
+            prior_environment_context, _MAX_PRIOR_ENVIRONMENT_CONTEXT_BYTES
+        )
+        if bounded_prior_env:
+            request_input["prior_environment_context"] = bounded_prior_env
     raw_quotes = (
         [a.quote for a in moment_card.anchors if a.quote and a.quote.strip()]
         if anchor_quotes is None
@@ -1169,6 +1615,11 @@ def _build_prompt_scope_spec(
         }
         if cleaned_gloss:
             request_input["glossary_terms_ru"] = cleaned_gloss
+    instructions_sha256 = canonical_sha(
+        _V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.PROMPT]
+        if anchored
+        else _STAGE_INSTRUCTIONS[IllustrationScopeStage.PROMPT]
+    )
     input_sha256 = canonical_sha(
         {
             "stage": IllustrationScopeStage.PROMPT.value,
@@ -1177,12 +1628,14 @@ def _build_prompt_scope_spec(
             "route_id": route_id,
             "style": revision.settings.style,
             "policy": policy.to_payload(),
+            "instructions_sha256": instructions_sha256,
         }
     )
     summary = {
         "depth": 0,
         "is_composite": False,
         "moment_id": moment_card.candidate_id,
+        "instructions_sha256": instructions_sha256,
         "moment_card": moment_card.to_dict(),
         "characters": [c.to_dict() for c in characters],
         "locations": [loc.to_dict() for loc in locations],
@@ -1377,6 +1830,23 @@ class IllustrationChapter:
             anchored = (
                 revision.settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
             )
+            stage_instructions = _V2_STAGE_INSTRUCTIONS if anchored else _STAGE_INSTRUCTIONS
+            stage_instructions_sha256 = canonical_sha(
+                {
+                    IllustrationScopeStage.CANDIDATES.value: stage_instructions[
+                        IllustrationScopeStage.CANDIDATES
+                    ],
+                    IllustrationScopeStage.PROMPT.value: stage_instructions[
+                        IllustrationScopeStage.PROMPT
+                    ],
+                }
+            )
+            style_directive_sha256 = canonical_sha(
+                style_directive_for(revision.settings.style)
+            )
+            prior_chapter_tail_sha256 = (
+                _prior_chapter_tail_sha256(snapshot, entry) if anchored else None
+            )
             chapter_fp = compute_chapter_fingerprint(
                 entry,
                 registry_sha256=generation.registry_sha256,
@@ -1395,6 +1865,9 @@ class IllustrationChapter:
                     )
                 ),
                 appearance_rules_version=APPEARANCE_RULES_VERSION if anchored else None,
+                prior_chapter_tail_sha256=prior_chapter_tail_sha256,
+                style_directive_sha256=style_directive_sha256,
+                stage_instructions_sha256=stage_instructions_sha256,
             )
             reusable = tx.illustrations.find_reusable_scope(
                 generation.book_id,
@@ -2653,7 +3126,10 @@ class IllustrationChapter:
                     and not has_cyrillic(cap_name)
                 }
 
-                def _build_and_measure(ctx_blocks: Sequence[str]) -> tuple[IllustrationScopeSpec, int]:
+                def _build_and_measure(
+                    ctx_blocks: Sequence[str],
+                    prior_env: str | None,
+                ) -> tuple[IllustrationScopeSpec, int]:
                     spec = _build_prompt_scope_spec(
                         section_id=section_id, section_order=entry.order, section_title=entry.title,
                         scope_key=pkey, moment_card=card, characters=char_apps, locations=(),
@@ -2661,6 +3137,7 @@ class IllustrationChapter:
                         allowed_design_keys=(),
                         scene_location_ru=scene_loc_ru,
                         scene_summary=scene_summary,
+                        prior_environment_context=prior_env,
                         anchor_quotes=anchor_quotes,
                         local_context_blocks=ctx_blocks,
                         caption_names=caption_names,
@@ -2687,10 +3164,31 @@ class IllustrationChapter:
                         ctx_candidates.append(candidate_ctx)
                 ctx_candidates.append(())
 
+                indexed_action_blocks = [
+                    block_order_by_id[a.block_id]
+                    for a in card.anchors
+                    if a.block_id in block_order_by_id
+                ]
+                action_block_idx = max(indexed_action_blocks) if indexed_action_blocks else None
+                prior_env_ctx = _resolve_prior_environment_context(
+                    snapshot,
+                    entry,
+                    section_id,
+                    card.scene_id,
+                    local_context_blocks=ctx_candidates[0],
+                    section_blocks=section_blocks,
+                    block_order_by_id=block_order_by_id,
+                    action_block_idx=action_block_idx,
+                )
+                budget_candidates: list[tuple[tuple[str, ...], str | None]] = []
+                if prior_env_ctx is not None:
+                    budget_candidates.append((ctx_candidates[0], prior_env_ctx))
+                budget_candidates.extend((candidate_ctx, None) for candidate_ctx in ctx_candidates)
+
                 draft: IllustrationScopeSpec | None = None
                 draft_size = 0
-                for candidate_ctx in ctx_candidates:
-                    draft, draft_size = _build_and_measure(candidate_ctx)
+                for candidate_ctx, candidate_prior_env in budget_candidates:
+                    draft, draft_size = _build_and_measure(candidate_ctx, candidate_prior_env)
                     if draft_size <= policy.initial_target_bytes:
                         break
                 assert draft is not None

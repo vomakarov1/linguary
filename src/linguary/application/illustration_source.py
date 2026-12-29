@@ -253,6 +253,9 @@ def compute_chapter_fingerprint(
     max_per_chapter: int,
     stage_models: Mapping[str, str] | None = None,
     appearance_rules_version: int | None = None,
+    prior_chapter_tail_sha256: str | None = None,
+    style_directive_sha256: str | None = None,
+    stage_instructions_sha256: str | None = None,
 ) -> str:
     """Content-addressed fingerprint for one chapter's illustration prompts (`ALG-01`)."""
     payload: dict[str, Any] = {
@@ -274,6 +277,12 @@ def compute_chapter_fingerprint(
             payload["stage_models"] = cleaned
     if appearance_rules_version is not None:
         payload["appearance_rules_version"] = appearance_rules_version
+    if prior_chapter_tail_sha256 is not None:
+        payload["prior_chapter_tail_sha256"] = prior_chapter_tail_sha256
+    if style_directive_sha256 is not None:
+        payload["style_directive_sha256"] = style_directive_sha256
+    if stage_instructions_sha256 is not None:
+        payload["stage_instructions_sha256"] = stage_instructions_sha256
     return canonical_sha(payload)
 
 
