@@ -201,6 +201,19 @@ class IllustrationDesignV2Response:
 
 
 @dataclass(frozen=True, slots=True)
+class IllustrationDesignBatchItemDTO:
+    card_id: str
+    form_key: str
+    parts: tuple[IllustrationVisualPartDTO, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class IllustrationDesignBatchV2Response:
+    cards: tuple[IllustrationDesignBatchItemDTO, ...]
+    contract_version: Literal[3] = 3
+
+
+@dataclass(frozen=True, slots=True)
 class IllustrationCandidateEventV2DTO:
     event_id: str
     title_ru: str
@@ -252,6 +265,8 @@ __all__ = [
     "IllustrationCandidateEventV2DTO",
     "IllustrationCandidatesResponse",
     "IllustrationCandidatesV2Response",
+    "IllustrationDesignBatchItemDTO",
+    "IllustrationDesignBatchV2Response",
     "IllustrationDesignResponse",
     "IllustrationDesignTraitDTO",
     "IllustrationDesignV2Response",

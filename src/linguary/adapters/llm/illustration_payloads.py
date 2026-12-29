@@ -21,6 +21,8 @@ from linguary.application.illustration_dto import (
     IllustrationCandidateEventV2DTO,
     IllustrationCandidatesResponse,
     IllustrationCandidatesV2Response,
+    IllustrationDesignBatchItemDTO,
+    IllustrationDesignBatchV2Response,
     IllustrationDesignResponse,
     IllustrationDesignTraitDTO,
     IllustrationDesignV2Response,
@@ -52,6 +54,7 @@ _MAX_COVERED_IDS = 256
 _MAX_PROMPT_USED_FACT_IDS = 128
 _MAX_ANCHORS = 16
 _MAX_ALIAS_PAIRS = 64
+_MAX_DESIGN_BATCH_CARDS = 8
 
 
 class _IllustrationStrictBase(BaseModel):
@@ -416,15 +419,17 @@ _TEXT = Annotated[str, Field(min_length=1, max_length=_MAX_STR)]
 _COMPOSITION = Annotated[str, Field(max_length=_MAX_COMPACT_DESC, pattern=r"\S")]
 
 
-class _IllustrationV2Base(_IllustrationStrictBase):
-    contract_version: Literal[2]
-
-    @field_validator("contract_version", mode="before")
+class _IllustrationIntVersionBase(_IllustrationStrictBase):
+    @field_validator("contract_version", mode="before", check_fields=False)
     @classmethod
     def _require_integer_version(cls, value: object) -> object:
         if type(value) is not int:
             raise ValueError("contract_version должен быть целым числом")
         return value
+
+
+class _IllustrationV2Base(_IllustrationIntVersionBase):
+    contract_version: Literal[2]
 
 
 class _TextEvidenceSchema(IllustrationQuoteAnchorSchema):
@@ -539,6 +544,23 @@ class IllustrationDesignV2Schema(_IllustrationV2Base):
         return IllustrationDesignV2Response(self.form_key, tuple(part.to_dto() for part in self.parts))
 
 
+class _DesignBatchCardSchema(_IllustrationStrictBase):
+    card_id: _ID
+    form_key: _ID
+    parts: list[_VisualPartSchema] = Field(min_length=1, max_length=12)
+
+    def to_dto(self) -> IllustrationDesignBatchItemDTO:
+        return IllustrationDesignBatchItemDTO(self.card_id, self.form_key, tuple(p.to_dto() for p in self.parts))
+
+
+class IllustrationDesignBatchV2Schema(_IllustrationIntVersionBase):
+    contract_version: Literal[3]
+    cards: list[_DesignBatchCardSchema] = Field(min_length=1, max_length=_MAX_DESIGN_BATCH_CARDS)
+
+    def to_dto(self) -> IllustrationDesignBatchV2Response:
+        return IllustrationDesignBatchV2Response(tuple(card.to_dto() for card in self.cards))
+
+
 class _CandidateEventV2Schema(_IllustrationStrictBase):
     event_id: _ID
     title_ru: _NAME
@@ -609,6 +631,7 @@ ILLUSTRATION_SCHEMA_CLASSES: tuple[type[BaseModel], ...] = (
     IllustrationAliasSchema,
     IllustrationDesignSchema,
     IllustrationDesignV2Schema,
+    IllustrationDesignBatchV2Schema,
     IllustrationFactScopeSchema,
     IllustrationFactScopeV2Schema,
     IllustrationCandidatesSchema,
@@ -625,6 +648,7 @@ __all__ = [
     "IllustrationCandidateEventSchema",
     "IllustrationCandidatesSchema",
     "IllustrationCandidatesV2Schema",
+    "IllustrationDesignBatchV2Schema",
     "IllustrationDesignSchema",
     "IllustrationDesignTraitSchema",
     "IllustrationDesignV2Schema",

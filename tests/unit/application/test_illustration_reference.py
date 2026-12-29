@@ -33,6 +33,8 @@ from linguary.application.illustration_dto import (
     IllustrationAliasResponse,
     IllustrationCandidateEventV2DTO,
     IllustrationCandidatesV2Response,
+    IllustrationDesignBatchItemDTO,
+    IllustrationDesignBatchV2Response,
     IllustrationDesignResponse,
     IllustrationDesignV2Response,
     IllustrationDesignTraitDTO,
@@ -788,6 +790,17 @@ async def test_no_unbounded_final_merge(tmp_path: Path) -> None:
             assert all(pair["left"]["name"] == pair["right"]["name"] for pair in data["pairs"])
             return _same_entity_aliases(data)
         assert req.kind is LLMResponseKind.ILLUSTRATION_DESIGN
+        if "cards" in data:
+            assert req.contract_version == 3
+            items = []
+            for card in data["cards"]:
+                fact, = card["facts"]
+                assert fact["description_en"] == "Narrow face"
+                items.append(IllustrationDesignBatchItemDTO(
+                    card["card_id"], card["form_key"],
+                    (IllustrationVisualPartDTO(("face",), "Narrow face", "source_fact", (fact["fact_id"],), None),),
+                ))
+            return IllustrationDesignBatchV2Response(tuple(items))
         fact, = data["facts"]
         assert fact["description_en"] == "Narrow face"
         return IllustrationDesignV2Response(
@@ -803,7 +816,7 @@ async def test_no_unbounded_final_merge(tmp_path: Path) -> None:
     assert kinds == (
         [LLMResponseKind.ILLUSTRATION_EXTRACT] * len(sections)
         + [LLMResponseKind.ILLUSTRATION_ALIAS]
-        + [LLMResponseKind.ILLUSTRATION_DESIGN] * len(sections)
+        + [LLMResponseKind.ILLUSTRATION_DESIGN]
     )
     sizer = _real_sizer()
     assert all(sizer.measure(r).size_bytes <= 24576 for r in harness.client.requests)
@@ -3115,34 +3128,42 @@ async def test_v2_reference_counts_text_occurrences_and_designs_anonymous_forms(
                 caption_en="The cat lands on the floor",
             )
         assert req.kind is LLMResponseKind.ILLUSTRATION_DESIGN
-        assert req.contract_version == 2
         assert "Mara" not in req.input_text and "The Keeper's Story" not in req.input_text
         assert "Pale hair" not in req.input_text and "silver hair" not in req.input_text
         policy = IllustrationPolicy()
         cap = policy.max_request_bytes if req.repair_turns else policy.initial_target_bytes
         assert _real_sizer().measure(req).size_bytes <= cap
-        design_inputs.append(data)
-        human = data["family"] == "human"
-        assumption = IllustrationVisualPartDTO(
-            ("face" if human else "silhouette",),
-            "Even facial contours" if human else ("Mara with green fur" if reject_cat_card else "Small feline silhouette"),
-            "design_assumption", (), "Деталь для силуэта",
-        )
-        parts = [assumption]
-        if human:
-            attempts = sum(item["family"] == "human" for item in design_inputs)
-            stature, = (
-                fact for fact in data["facts"] if fact.get("description_en") == "Tall stature"
+
+        def _parts_for_card(card: dict[str, Any], *, count_human_attempt: bool) -> tuple[IllustrationVisualPartDTO, ...]:
+            human = card["family"] == "human"
+            assumption = IllustrationVisualPartDTO(
+                ("face" if human else "silhouette",),
+                "Even facial contours" if human else ("Mara with green fur" if reject_cat_card else "Small feline silhouette"),
+                "design_assumption", (), "Деталь для силуэта",
             )
-            parts.append(IllustrationVisualPartDTO(
-                ("silhouette",), "Short stature" if attempts == 1 else "Tall stature",
-                "source_fact", (stature["fact_id"],), None,
-            ))
-            if attempts == 2:
+            parts = [assumption]
+            if human:
+                attempts = sum(item["family"] == "human" for item in design_inputs) if count_human_attempt else 1
+                stature, = (fact for fact in card["facts"] if fact.get("description_en") == "Tall stature")
                 parts.append(IllustrationVisualPartDTO(
-                    ("headwear",), "Wide hat", "design_assumption", (), "Деталь головного убора",
+                    ("silhouette",), "Short stature" if attempts == 1 else "Tall stature",
+                    "source_fact", (stature["fact_id"],), None,
                 ))
-        return IllustrationDesignV2Response(data["form_key"], tuple(parts))
+                if attempts == 2:
+                    parts.append(IllustrationVisualPartDTO(
+                        ("headwear",), "Wide hat", "design_assumption", (), "Деталь головного убора",
+                    ))
+            return tuple(parts)
+
+        if "cards" in data:
+            assert req.contract_version == 3
+            return IllustrationDesignBatchV2Response(tuple(
+                IllustrationDesignBatchItemDTO(c["card_id"], c["form_key"], _parts_for_card(c, count_human_attempt=False))
+                for c in data["cards"]
+            ))
+        assert req.contract_version == 2
+        design_inputs.append(data)
+        return IllustrationDesignV2Response(data["form_key"], _parts_for_card(data, count_human_attempt=True))
 
 
     harness = _seed_book_with_narrative(
@@ -6140,6 +6161,607 @@ def test_mr25_regression_named_animal_title_surnames_kinship_conflicts_and_forei
         ambiguous_stripped=hh_amb_s, person_token_concepts=hh_tok,
     )
     assert same_surname_anc["m1"] == same_surname_anc["m2"]
+
+
+async def test_mr3_design_batch_packing_6_card_cap_singleton_fallback_and_wire_budget(tmp_path: Path) -> None:
+    """MR 3: packs up to 6 cards in 23 376 B (incl. 0-fact persons), falls back to single v2 for 1 leftover card, and maps cN_fM back to canonical fact_id."""
+    design_batches_seen: list[tuple[int, dict[str, Any]]] = []
+    # 7 recurring heroes: heroes 1..5 have 1 permanent fact, heroes 6..7 have 0 facts (must NOT be dropped!).
+    sections = [
+        (
+            f"sec-{i}", f"Chapter {i}",
+            [(f"b-{i}", f"Hero{i:02d}, a tall figure with dark hair, walked. Hero{i:02d} turned.")],
+        )
+        for i in range(1, 8)
+    ]
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            unit, = data["units"]
+            blk, = unit["blocks"]
+            hero_idx = int(blk["block_id"].split("-")[1])
+            name = f"Hero{hero_idx:02d}"
+            facts = (
+                (IllustrationFactV2DTO(
+                    f"f{hero_idx}", "m1", "permanent", "Тёмные волосы", "Dark hair",
+                    ("hair",), "set", _evidence(blk, "dark hair"),
+                ),)
+                if hero_idx <= 5 else ()
+            )
+            return IllustrationExtractV2Response(
+                mentions=(
+                    IllustrationMentionV2DTO(
+                        "m1", name, "person", None, _evidence(blk, name),
+                        IllustrationFormEvidenceDTO("human", "figure", "adult", _evidence(blk, "a tall figure with dark hair")),
+                    ),
+                    IllustrationMentionV2DTO("m2", name, "person", None, _evidence(blk, name, 2), None),
+                ),
+                facts=facts, covered_source_unit_ids=(unit["source_unit_id"],), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return _same_entity_aliases(data)
+        assert req.kind is LLMResponseKind.ILLUSTRATION_DESIGN
+        design_batches_seen.append((req.contract_version, data))
+        assert _real_sizer().measure(req).size_bytes <= IllustrationPolicy().initial_target_bytes
+        if "cards" in data:
+            assert req.contract_version == 3
+            items = []
+            for card in data["cards"]:
+                cid = card["card_id"]
+                assert all(f["fact_id"].startswith(f"{cid}_") for f in card["facts"])
+                parts = [
+                    IllustrationVisualPartDTO(tuple(f["slots"]), f["description_en"], "source_fact", (f["fact_id"],), None)
+                    for f in card["facts"]
+                ]
+                parts.append(IllustrationVisualPartDTO(("silhouette",), "Upright silhouette", "design_assumption", (), "Силуэт"))
+                items.append(IllustrationDesignBatchItemDTO(cid, card["form_key"], tuple(parts)))
+            return IllustrationDesignBatchV2Response(tuple(items))
+        assert req.contract_version == 2
+        parts = [
+            IllustrationVisualPartDTO(tuple(f["slots"]), f["description_en"], "source_fact", (f["fact_id"],), None)
+            for f in data["facts"]
+        ]
+        parts.append(IllustrationVisualPartDTO(("silhouette",), "Upright silhouette", "design_assumption", (), "Силуэт"))
+        return IllustrationDesignV2Response(data["form_key"], tuple(parts))
+
+    seven_dir = tmp_path / "seven"
+    seven_dir.mkdir()
+    harness = _seed_book_with_narrative(seven_dir, sections_blocks=sections, handler=_handler, book_id="book-mr3-pack7")
+    ref, gen_id = _create_and_plan(harness)
+    await _drain_ref_tasks(harness, ref)
+
+    # 7 cards -> 1 batch of 6 (contract_version=3) + 1 singleton (contract_version=2) = 2 calls!
+    assert len(design_batches_seen) == 2
+    assert design_batches_seen[0][0] == 3 and [c["card_id"] for c in design_batches_seen[0][1]["cards"]] == [f"c{i}" for i in range(1, 7)]
+    assert design_batches_seen[1][0] == 2 and "cards" not in design_batches_seen[1][1]
+
+    with harness.uow.read_transaction() as tx:
+        gen = tx.illustrations.get_generation(harness.book_id, gen_id)
+        assert gen is not None and gen.registry_sha256 is not None
+        cards, total_cards = tx.illustrations.query_registry_items(gen_id, kind=IllustrationRegistryKind.DESIGN)
+        facts, _ = tx.illustrations.query_registry_items(gen_id, kind=IllustrationRegistryKind.FACT)
+        canonical_fact_ids = {f.item_key for f in facts}
+        assert total_cards == 7 and len(cards) == 7
+        source_fact_parts = 0
+        for card in cards:
+            pay = card.raw_payload()
+            assert pay["schema_version"] == 2
+            assert card.item_key == f"card:{pay['entity_id']}:{pay['form_key']}"
+            for part in pay["parts"]:
+                if part["origin"] == "source_fact":
+                    source_fact_parts += 1
+                    # Local cN_fM MUST be reverse-mapped back to canonical extract fact_id!
+                    assert all(fid in canonical_fact_ids for fid in part["fact_ids"])
+        assert source_fact_parts == 5  # 5 factful heroes + 2 zero-fact heroes kept!
+
+    # Tight wire budget (computed dynamically between 2-card and 4-card batch sizes) forces multiple pages <= initial_target_bytes.
+    from linguary.application.illustration_context import IllustrationContext
+    from linguary.domain.illustration_appearance import build_form_key
+    tight_batches: list[int] = []
+    tight_sections = [
+        (f"sec-{i}", f"Ch {i}", [(f"b-{i}", f"Actor{i:02d}, a slender figure with long woven scarf, stood. Actor{i:02d} sat.")])
+        for i in range(1, 5)
+    ]
+
+    def _tight_handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            u, = data["units"]
+            b, = u["blocks"]
+            idx = int(b["block_id"].split("-")[1])
+            nm = f"Actor{idx:02d}"
+            return IllustrationExtractV2Response(
+                mentions=(
+                    IllustrationMentionV2DTO("m1", nm, "person", None, _evidence(b, nm), IllustrationFormEvidenceDTO("human", "figure", "adult", _evidence(b, "a slender figure with long woven scarf"))),
+                    IllustrationMentionV2DTO("m2", nm, "person", None, _evidence(b, nm, 2), None),
+                ),
+                facts=(IllustrationFactV2DTO(f"f{idx}", "m1", "permanent", "Длинный шарф", "Long woven scarf", ("accessory",), "set", _evidence(b, "long woven scarf")),),
+                covered_source_unit_ids=(u["source_unit_id"],), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return _same_entity_aliases(data)
+        assert req.kind is LLMResponseKind.ILLUSTRATION_DESIGN
+        tight_batches.append(len(data["cards"]) if "cards" in data else 1)
+        if "cards" in data:
+            return IllustrationDesignBatchV2Response(tuple(
+                IllustrationDesignBatchItemDTO(c["card_id"], c["form_key"], (
+                    IllustrationVisualPartDTO(("accessory",), "Long woven scarf", "source_fact", (c["facts"][0]["fact_id"],), None),
+                ))
+                for c in data["cards"]
+            ))
+        return IllustrationDesignV2Response(data["form_key"], (
+            IllustrationVisualPartDTO(("accessory",), "Long woven scarf", "source_fact", (data["facts"][0]["fact_id"],), None),
+        ))
+
+    fk_fig = build_form_key("human", "figure", "adult")
+
+    def _probe_batch_bytes(n_cards: int) -> int:
+        sample_cards = [
+            {"card_id": f"c{i}", "form_key": fk_fig, "family": "human", "form_class_en": "figure",
+             "age_band": "adult", "facts": [{"fact_id": f"c{i}_f1", "slots": ["accessory"], "operation": "set", "description_en": "Long woven scarf"}]}
+            for i in range(1, n_cards + 1)
+        ]
+        return _real_sizer().measure(IllustrationContext.build_for_kind(
+            kind=LLMResponseKind.ILLUSTRATION_DESIGN, stage=IllustrationScopeStage.DESIGN,
+            input_payload={"style": "monochrome_ink", "cards": sample_cards},
+            book_id="book-mr3-tight", conditions_id=None, policy=IllustrationPolicy(),
+        )).size_bytes
+
+    size_2, size_3 = _probe_batch_bytes(2), _probe_batch_bytes(3)
+    assert size_2 < size_3
+    tight_target = size_2 + 20
+    tight_policy = IllustrationPolicy(max_request_bytes=tight_target + 1200, repair_reserve_bytes=1200)
+    tight_dir = tmp_path / "tight"
+    tight_dir.mkdir()
+    h_tight = _seed_book_with_narrative(
+        tight_dir, sections_blocks=tight_sections, handler=_tight_handler,
+        policy=tight_policy, book_id="book-mr3-tight",
+    )
+    ref_t, gen_t = _create_and_plan(h_tight)
+    await _drain_ref_tasks(h_tight, ref_t)
+    assert len(tight_batches) >= 2 and sum(tight_batches) == 4
+    design_reqs = [r for r in h_tight.client.requests if r.kind is LLMResponseKind.ILLUSTRATION_DESIGN]
+    assert all(_real_sizer().measure(r).size_bytes <= tight_policy.initial_target_bytes for r in design_reqs)
+    with h_tight.uow.read_transaction() as tx:
+        assert tx.illustrations.get_generation(h_tight.book_id, gen_t).registry_sha256 is not None  # type: ignore[union-attr]
+
+
+def test_mr3_design_batch_validation_card_id_set_cross_card_forbidden_names_and_clothing_ban(tmp_path: Path) -> None:
+    """MR 3: batch validator enforces exact card_id set, form_key, card-local fact_ids, cross-card forbidden_names, and clothing ban."""
+    from dataclasses import replace
+    from linguary.application.illustration_reference import _build_design_batch_scope_spec, _build_design_scope_spec
+    from linguary.domain.book_conditions import thaw
+
+    harness = _seed_book_with_narrative(tmp_path, sections_blocks=[("sec-0", "Ch 1", [("b-0", "Hi.")])], handler=lambda _r, _n: None)
+    ref = IllustrationReference(harness.uow, source=harness.source, runtime=harness.runtime)
+    with harness.uow.read_transaction() as tx:
+        rev = tx.illustrations.get_head(harness.book_id).settings_revision
+        assert rev is not None
+
+    ent1 = {"entity_id": "ent-1", "entity_kind": "person", "canonical_name": "Clara Vance", "aliases": ["Clara"]}
+    ent2 = {"entity_id": "ent-2", "entity_kind": "person", "canonical_name": "Marcus Reed", "aliases": ["Marcus"]}
+    req1 = {"form_key": "human:woman:adult", "family": "human", "form_class_en": "woman", "age_band": "adult", "style": "monochrome_ink",
+            "facts": [{"fact_id": "f1", "slots": ["hair"], "operation": "set", "description_en": "Dark braided hair"}]}
+    req2 = {"form_key": "human:man:adult", "family": "human", "form_class_en": "man", "age_band": "adult", "style": "monochrome_ink",
+            "facts": [{"fact_id": "f1", "slots": ["face"], "operation": "set", "description_en": "Broad square jaw"}]}
+    s1 = _build_design_scope_spec(entity=ent1, request_input=req1, revision=rev, route_id="r", design_cutoff="000000:000000:00000001", fact_aliases={"f1": "extract:p0000::f1"})
+    s2 = _build_design_scope_spec(entity=ent2, request_input=req2, revision=rev, route_id="r", design_cutoff="000000:000000:00000002", fact_aliases={"f1": "extract:p0000::f2"})
+    batch_spec = _build_design_batch_scope_spec(
+        scope_key="design:b0000",
+        entries=[{**thaw(s.summary), "card_key": s.scope_key, "card_input_sha256": s.input_sha256} for s in (s1, s2)],
+        depth=0, revision=rev, route_id="r",
+    )
+
+    ok_c1 = IllustrationDesignBatchItemDTO("c1", "human:woman:adult", (
+        IllustrationVisualPartDTO(("hair",), "Dark braided hair", "source_fact", ("c1_f1",), None),
+        IllustrationVisualPartDTO(("silhouette",), "Upright posture", "design_assumption", (), "Осанка"),
+    ))
+    ok_c2 = IllustrationDesignBatchItemDTO("c2", "human:man:adult", (
+        IllustrationVisualPartDTO(("face",), "Broad square jaw", "source_fact", ("c2_f1",), None),
+        IllustrationVisualPartDTO(("silhouette",), "Heavy shoulders", "design_assumption", (), "Плечи"),
+    ))
+
+    # 1. Valid batch succeeds and reverse-maps c1_f1 / c2_f1 to canonical fact_ids.
+    good = ref._validate_design_batch(batch_spec.summary, IllustrationDesignBatchV2Response((ok_c1, ok_c2)))
+    assert good.ok and good.payload is not None and good.payload["schema_version"] == 3
+    assert list(good.payload["cards"][0]["card"]["parts"][1]["fact_ids"]) == ["extract:p0000::f1"]
+    assert list(good.payload["cards"][1]["card"]["parts"][1]["fact_ids"]) == ["extract:p0000::f2"]
+
+    # 2. Missing, duplicate, unknown card_id, wrong form_key.
+    assert not ref._validate_design_batch(batch_spec.summary, IllustrationDesignBatchV2Response((ok_c1,))).ok
+    assert not ref._validate_design_batch(batch_spec.summary, IllustrationDesignBatchV2Response((ok_c1, ok_c1))).ok
+    assert not ref._validate_design_batch(batch_spec.summary, IllustrationDesignBatchV2Response((ok_c1, ok_c2, replace(ok_c1, card_id="c3")))).ok
+    assert not ref._validate_design_batch(batch_spec.summary, IllustrationDesignBatchV2Response((ok_c1, replace(ok_c2, form_key="human:woman:adult")))).ok
+
+    # 3. Cross-card fact_id reference (c2 referencing c1_f1) rejected.
+    cross_fact = IllustrationDesignBatchItemDTO("c2", "human:man:adult", (
+        IllustrationVisualPartDTO(("face",), "Broad square jaw", "source_fact", ("c1_f1",), None),
+    ))
+    assert not ref._validate_design_batch(batch_spec.summary, IllustrationDesignBatchV2Response((ok_c1, cross_fact))).ok
+
+    # 4. Cross-card forbidden_names leak: c1's name ("Clara") inside c2's description_en OR assumption_ru rejected!
+    leak_desc = IllustrationDesignBatchItemDTO("c2", "human:man:adult", (
+        IllustrationVisualPartDTO(("face",), "Broad square jaw", "source_fact", ("c2_f1",), None),
+        IllustrationVisualPartDTO(("silhouette",), "Standing taller than Clara", "design_assumption", (), "Силуэт"),
+    ))
+    leak_assump = IllustrationDesignBatchItemDTO("c2", "human:man:adult", (
+        IllustrationVisualPartDTO(("face",), "Broad square jaw", "source_fact", ("c2_f1",), None),
+        IllustrationVisualPartDTO(("silhouette",), "Heavy shoulders", "design_assumption", (), "Рядом с Clara"),
+    ))
+    assert not ref._validate_design_batch(batch_spec.summary, IllustrationDesignBatchV2Response((ok_c1, leak_desc))).ok
+    assert not ref._validate_design_batch(batch_spec.summary, IllustrationDesignBatchV2Response((ok_c1, leak_assump))).ok
+
+    # 5. Clothing design_assumption in upper/lower/footwear inside batch card rejected!
+    bad_cloth = IllustrationDesignBatchItemDTO("c2", "human:man:adult", (
+        IllustrationVisualPartDTO(("face",), "Broad square jaw", "source_fact", ("c2_f1",), None),
+        IllustrationVisualPartDTO(("upper",), "Ragged wool coat", "design_assumption", (), "Пальто"),
+    ))
+    assert not ref._validate_design_batch(batch_spec.summary, IllustrationDesignBatchV2Response((ok_c1, bad_cloth))).ok
+
+
+async def test_mr3_design_batch_split_to_singleton_without_seal_deadlock(tmp_path: Path) -> None:
+    """MR 3: failing 4-card batch splits 4 -> 2+2 -> 1+1 leaves (v2), seals registry with zero deadlock and standard RegistryItems."""
+    from linguary.application.ports.llm import LLMResponseFormatError
+
+    design_events: list[tuple[int, int]] = []  # (contract_version, card_count)
+    sections = [
+        (f"sec-{i}", f"Ch {i}", [(f"b-{i}", f"Hero{i}, a tall adult, paused. Hero{i} nodded.")])
+        for i in range(1, 5)
+    ]
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            u, = data["units"]
+            b, = u["blocks"]
+            idx = int(b["block_id"].split("-")[1])
+            nm = f"Hero{idx}"
+            return IllustrationExtractV2Response(
+                mentions=(
+                    IllustrationMentionV2DTO("m1", nm, "person", None, _evidence(b, nm), IllustrationFormEvidenceDTO("human", f"role{idx}", "adult", _evidence(b, "a tall adult"))),
+                    IllustrationMentionV2DTO("m2", nm, "person", None, _evidence(b, nm, 2), None),
+                ),
+                facts=(), covered_source_unit_ids=(u["source_unit_id"],), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return _same_entity_aliases(data)
+        assert req.kind is LLMResponseKind.ILLUSTRATION_DESIGN
+        if "cards" in data:
+            cards = data["cards"]
+            design_events.append((req.contract_version, len(cards)))
+            # 4-card batch truncates -> triggers immediate SPLIT into two 2-card batches!
+            if len(cards) == 4:
+                raise LLMResponseFormatError("truncated batch", truncated=True)
+            # First 2-card half (contains role1) returns invalid clothing assumption -> exhausts repairs -> SPLITS to 1+1 singletons!
+            if any(c["form_class_en"] == "role1" for c in cards):
+                return IllustrationDesignBatchV2Response(tuple(
+                    IllustrationDesignBatchItemDTO(c["card_id"], c["form_key"], (
+                        IllustrationVisualPartDTO(("upper",), "Invented cloak", "design_assumption", (), "Плащ"),
+                    ))
+                    for c in cards
+                ))
+            # Second 2-card half succeeds directly as contract_version=3!
+            return IllustrationDesignBatchV2Response(tuple(
+                IllustrationDesignBatchItemDTO(c["card_id"], c["form_key"], (
+                    IllustrationVisualPartDTO(("silhouette",), f"Build for {c['form_class_en']}", "design_assumption", (), "Силуэт"),
+                ))
+                for c in cards
+            ))
+        design_events.append((req.contract_version, 1))
+        return IllustrationDesignV2Response(data["form_key"], (
+            IllustrationVisualPartDTO(("silhouette",), f"Single build for {data['form_class_en']}", "design_assumption", (), "Силуэт"),
+        ))
+
+    harness = _seed_book_with_narrative(
+        tmp_path, sections_blocks=sections, handler=_handler,
+        policy=IllustrationPolicy(max_repair_turns=1, max_calls_per_scope_activation=3),
+        book_id="book-mr3-split",
+    )
+    ref, gen_id = _create_and_plan(harness)
+    await _drain_ref_tasks(harness, ref)
+
+    assert (3, 4) in design_events
+    assert (3, 2) in design_events
+    assert design_events.count((2, 1)) == 2
+
+    with harness.uow.read_transaction() as tx:
+        gen = tx.illustrations.get_generation(harness.book_id, gen_id)
+        assert gen is not None and gen.registry_sha256 is not None and gen.calls_reserved == 0
+        all_design = tx.illustrations.list_scopes(gen_id, stage=IllustrationScopeStage.DESIGN)
+        assert sum(1 for s in all_design if s.state is IllustrationScopeState.SPLIT) == 2
+        leaves = [s for s in all_design if s.state is not IllustrationScopeState.SPLIT]
+        assert len(leaves) == 3 and all(s.state is IllustrationScopeState.ACCEPTED for s in leaves)
+        cards, total = tx.illustrations.query_registry_items(gen_id, kind=IllustrationRegistryKind.DESIGN)
+        assert total == 4 and len(cards) == 4
+        assert all(c.raw_payload()["schema_version"] == 2 and c.item_key.startswith("card:") for c in cards)
+
+    # Also verify splitting a 3-card batch produces 1 single scope (contract_version=2) + 1 two-card batch (contract_version=3).
+    from dataclasses import replace as dc_replace
+    from linguary.application.illustration_reference import _build_design_batch_scope_spec
+    from linguary.domain.book_conditions import thaw
+
+    with harness.uow.read_transaction() as tx:
+        rev = tx.illustrations.get_head(harness.book_id).settings_revision
+        assert rev is not None
+        parent_b = next(s for s in tx.illustrations.list_scopes(gen_id, stage=IllustrationScopeStage.DESIGN) if s.scope_key == "design:b0000")
+        three_entries = list(parent_b.summary["cards"][:3])
+        batch3_spec = _build_design_batch_scope_spec(scope_key="design:b3", entries=three_entries, depth=0, revision=rev, route_id="test-route")
+        batch3_scope = dc_replace(parent_b, scope_key=batch3_spec.scope_key, summary=batch3_spec.summary, input_sha256=batch3_spec.input_sha256)
+        split3 = ref._split_children_for_scope(batch3_scope, rev, 0)
+        assert split3 is not None and len(split3) == 2
+        assert split3[0].summary["is_composite"] is False and "cards" not in split3[0].summary["request_input"]
+        assert split3[0].scope_key == three_entries[0]["card_key"]
+        assert split3[1].summary["is_composite"] is True and len(split3[1].summary["request_input"]["cards"]) == 2
+        assert [c["card_id"] for c in split3[1].summary["request_input"]["cards"]] == ["c1", "c2"]
+        assert thaw(split3[1].summary["cards"][0])["card_key"] == three_entries[1]["card_key"]
+
+
+async def test_mr3_design_batch_per_card_cache_reuse_full_partial_and_legacy_single_retry(tmp_path: Path) -> None:
+    """MR 3: warm full cache (0 LLM calls), partial cache (3 cached -> immediate RegistryItem + 1 single v2), and legacy single v2 retry."""
+    from linguary.adapters.db.illustration_models import IllustrationScopeRow
+    from linguary.application.illustrations import revoke_active_in_transaction
+    from linguary.domain.glossary import ConceptType, TermConcept, TermStatus, TermVariant
+
+    design_calls: list[tuple[int, int]] = []
+    sections = [
+        (f"sec-{i}", f"Ch {i}", [(f"b-{i}", f"Persona{i}, a steady adult, walked. Persona{i} smiled.")])
+        for i in range(1, 5)
+    ]
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            u, = data["units"]
+            b, = u["blocks"]
+            idx = int(b["block_id"].split("-")[1])
+            nm = f"Persona{idx}"
+            return IllustrationExtractV2Response(
+                mentions=(
+                    IllustrationMentionV2DTO("m1", nm, "person", None, _evidence(b, nm), IllustrationFormEvidenceDTO("human", f"kind{idx}", "adult", _evidence(b, "a steady adult"))),
+                    IllustrationMentionV2DTO("m2", nm, "person", None, _evidence(b, nm, 2), None),
+                ),
+                facts=(), covered_source_unit_ids=(u["source_unit_id"],), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return _same_entity_aliases(data)
+        assert req.kind is LLMResponseKind.ILLUSTRATION_DESIGN
+        if "cards" in data:
+            design_calls.append((req.contract_version, len(data["cards"])))
+            return IllustrationDesignBatchV2Response(tuple(
+                IllustrationDesignBatchItemDTO(c["card_id"], c["form_key"], (
+                    IllustrationVisualPartDTO(("silhouette",), f"Steady build {c['form_class_en']}", "design_assumption", (), "Силуэт"),
+                ))
+                for c in data["cards"]
+            ))
+        design_calls.append((req.contract_version, 1))
+        return IllustrationDesignV2Response(data["form_key"], (
+            IllustrationVisualPartDTO(("silhouette",), f"Steady build {data['form_class_en']}", "design_assumption", (), "Силуэт"),
+        ))
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    harness = _seed_book_with_narrative(cache_dir, sections_blocks=sections, handler=_handler, book_id="book-mr3-cache")
+    with harness.uow.transaction() as tx:
+        tx.glossary.save(TermConcept(
+            id="c-p4", book_id=harness.book_id, type=ConceptType.PERSON, canonical_source_text="Persona4",
+            status=TermStatus.APPROVED, variants=(TermVariant("c-p4", "ru", "Персона4", status=TermStatus.APPROVED),),
+        ))
+    ref, gen1_id = _create_and_plan(harness)
+    await _drain_ref_tasks(harness, ref)
+    assert design_calls == [(3, 4)]
+
+    with harness.uow.read_transaction() as tx:
+        gen1 = tx.illustrations.get_generation(harness.book_id, gen1_id)
+        assert gen1 is not None and gen1.registry_sha256 is not None
+        gen1_reg_sha = gen1.registry_sha256
+        gen1_batch_scope = tx.illustrations.list_scopes(gen1_id, stage=IllustrationScopeStage.DESIGN)[0]
+
+    def _start_next_gen(req_key: str) -> str:
+        with harness.uow.transaction() as tx:
+            head = tx.illustrations.get_head(harness.book_id)
+            snap = harness.source.snapshot(tx, harness.book_id)
+            assert head.settings_id and snap.source_sha256 and snap.manifest and snap.manifest_sha256
+            revoke_active_in_transaction(tx, harness.book_id, reason_code="force_new")
+            gen, _ = tx.illustrations.create_or_get_generation(
+                harness.book_id, settings_id=head.settings_id, request_key=req_key,
+                source_sha256=snap.source_sha256, source_authority=snap.source_authority or {},
+                requested_sections=snap.content_section_ids,
+            )
+            gen = tx.illustrations.seal_manifest(harness.book_id, gen.id, manifest=snap.manifest, manifest_sha256=snap.manifest_sha256)
+            ref.plan_scopes(tx, gen, snap)
+            return gen.id
+
+    # 1. Warm Gen 2 (all 4 cards cached in Gen 1's batch scope) -> 0 new DESIGN calls and identical registry_sha256!
+    gen2_id = _start_next_gen("req-warm-full")
+    await _drain_ref_tasks(harness, ref)
+    assert design_calls == [(3, 4)]
+    with harness.uow.read_transaction() as tx:
+        gen2 = tx.illustrations.get_generation(harness.book_id, gen2_id)
+        assert gen2 is not None and gen2.registry_sha256 == gen1_reg_sha
+        g2_scopes = tx.illustrations.list_scopes(gen2_id, stage=IllustrationScopeStage.DESIGN)
+        assert len(g2_scopes) == 4 and all(s.summary.get("reused_from_scope_id") == gen1_batch_scope.id for s in g2_scopes)
+
+    # 2. Partial cache (3 cached + 1 invalidated via changed glossary forbidden_names) -> 3 immediately persisted as RegistryItem, 1 sent as single v2!
+    with harness.uow.transaction() as tx:
+        tx.glossary.save(TermConcept(
+            id="c-p4", book_id=harness.book_id, type=ConceptType.PERSON, canonical_source_text="Persona4",
+            status=TermStatus.APPROVED, variants=(TermVariant("c-p4", "ru", "ПерсонаЧетыре", status=TermStatus.APPROVED),),
+        ))
+    gen3_id = _start_next_gen("req-warm-partial")
+    # Before running the single pending DESIGN task, 3 reused cards are ALREADY persisted in RegistryItem!
+    with harness.uow.read_transaction() as tx:
+        pre_cards, pre_total = tx.illustrations.query_registry_items(gen3_id, kind=IllustrationRegistryKind.DESIGN)
+        assert pre_total == 3 and len(pre_cards) == 3
+        g3_pending = tx.illustrations.list_scopes(gen3_id, stage=IllustrationScopeStage.DESIGN, state=IllustrationScopeState.PENDING)
+        assert len(g3_pending) == 1 and g3_pending[0].scope_key.startswith("card:")
+    await _drain_ref_tasks(harness, ref)
+    assert design_calls == [(3, 4), (2, 1)]
+    with harness.uow.read_transaction() as tx:
+        gen3 = tx.illustrations.get_generation(harness.book_id, gen3_id)
+        assert gen3 is not None and gen3.registry_sha256 is not None
+        cards3, total3 = tx.illustrations.query_registry_items(gen3_id, kind=IllustrationRegistryKind.DESIGN)
+        assert total3 == 4 and len(cards3) == 4
+
+    # 3. Legacy single contract_version=2 DESIGN scope (failed) retries cleanly without SQLite migration!
+    with harness.uow.transaction() as tx:
+        single_scope = next(
+            s for s in tx.illustrations.list_scopes(gen3_id, stage=IllustrationScopeStage.DESIGN)
+            if "reused_from_scope_id" not in s.summary
+        )
+        row = tx.illustrations._session.get(IllustrationScopeRow, single_scope.id)
+        assert row is not None
+        row.state = IllustrationScopeState.FAILED.value
+        row.reason_code = IllustrationReasonCode.PROVIDER_ERROR.value
+        row.payload_json = None
+        row.output_sha256 = None
+        # Mutate input_sha256 so retry executes live LLM call (contract_version=2) instead of reusing itself.
+        row.input_sha256 = "9" * 64
+        gen3_row = tx.illustrations.get_generation(harness.book_id, gen3_id)
+        assert gen3_row is not None
+        tx.illustrations.update_generation_state(harness.book_id, gen3_id, state=IllustrationGenerationState.FAILED, reason_code=IllustrationReasonCode.PROVIDER_ERROR.value)
+        from linguary.adapters.db.illustration_models import IllustrationGenerationRow
+        g3_db = tx.illustrations._session.get(IllustrationGenerationRow, gen3_id)
+        assert g3_db is not None
+        g3_db.registry_sha256 = None
+        tx.illustrations._session.flush()
+    svc = IllustrationService(harness.uow, provider_ready_fn=lambda: True, source_snapshot_fn=harness.source.snapshot)
+    await svc.retry(harness.book_id, expected_revision=1, expected_generation_id=gen3_id)
+    await _drain_ref_tasks(harness, ref)
+    assert design_calls == [(3, 4), (2, 1), (2, 1)]
+    with harness.uow.read_transaction() as tx:
+        gen3_after = tx.illustrations.get_generation(harness.book_id, gen3_id)
+        assert gen3_after is not None and gen3_after.registry_sha256 is not None
+        reloaded = tx.illustrations.get_scope(single_scope.id)
+        assert reloaded is not None and reloaded.state is IllustrationScopeState.ACCEPTED
+
+
+async def test_mr3_design_batch_verbatim_source_fact_survives_appearance_surname_collision(tmp_path: Path) -> None:
+    """MR 3 regression: verbatim source_fact ('Long beard', 'Black hair') passes in 1 batch call alongside 'Mr. Long' / 'Black' without SPLIT, while leaks in design_assumption, assumption_ru, or monochrome rewrite still fail."""
+    from linguary.application.illustration_reference import _build_design_batch_scope_spec, _build_design_scope_spec
+    from linguary.domain.book_conditions import thaw
+
+    # 1. Pipeline E2E (1 batch DESIGN call, 0 SPLITs): Mr. Long + Sirius Black (alias "Black") + Elder with verbatim "Long beard" & "Black hair".
+    design_calls = 0
+    sections = [
+        ("sec-1", "Ch 1", [("b-1", "Mr. Long, a stout man, entered. Mr. Long sat.")]),
+        ("sec-2", "Ch 2", [("b-2", "Sirius Black, a lean man, watched. Black nodded.")]),
+        ("sec-3", "Ch 3", [("b-3", "Alden, a tall man with a long beard and black hair, paused. Alden spoke.")]),
+    ]
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        nonlocal design_calls
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            u, = data["units"]
+            b, = u["blocks"]
+            bid = b["block_id"]
+            if bid == "b-1":
+                return IllustrationExtractV2Response(
+                    mentions=(
+                        IllustrationMentionV2DTO("m1", "Mr. Long", "person", None, _evidence(b, "Mr. Long"),
+                                                 IllustrationFormEvidenceDTO("human", "man", "adult", _evidence(b, "a stout man"))),
+                        IllustrationMentionV2DTO("m2", "Mr. Long", "person", None, _evidence(b, "Mr. Long", 2), None),
+                    ),
+                    facts=(), covered_source_unit_ids=(u["source_unit_id"],), complete=True,
+                )
+            if bid == "b-2":
+                return IllustrationExtractV2Response(
+                    mentions=(
+                        IllustrationMentionV2DTO("m1", "Sirius Black", "person", None, _evidence(b, "Sirius Black"),
+                                                 IllustrationFormEvidenceDTO("human", "man", "adult", _evidence(b, "a lean man"))),
+                        IllustrationMentionV2DTO("m2", "Black", "person", "Sirius Black", _evidence(b, "Black", 2), None),
+                    ),
+                    facts=(), covered_source_unit_ids=(u["source_unit_id"],), complete=True,
+                )
+            return IllustrationExtractV2Response(
+                mentions=(
+                    IllustrationMentionV2DTO("m1", "Alden", "person", None, _evidence(b, "Alden"),
+                                             IllustrationFormEvidenceDTO("human", "man", "adult", _evidence(b, "a tall man with a long beard and black hair"))),
+                    IllustrationMentionV2DTO("m2", "Alden", "person", None, _evidence(b, "Alden", 2), None),
+                ),
+                facts=(
+                    IllustrationFactV2DTO("f-beard", "m1", "permanent", "Длинная борода", "Long beard", ("face",), "set", _evidence(b, "long beard")),
+                    IllustrationFactV2DTO("f-hair", "m1", "permanent", "Чёрные волосы", "Black hair", ("hair",), "set", _evidence(b, "black hair")),
+                ),
+                covered_source_unit_ids=(u["source_unit_id"],), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return IllustrationAliasResponse(decisions=tuple(
+                IllustrationAliasDecisionDTO(
+                    p["pair_id"],
+                    "same_entity" if (p["left"]["name"] == p["right"]["name"] or {p["left"]["name"], p["right"]["name"]} == {"Sirius Black", "Black"}) else "different",
+                    (),
+                )
+                for p in data["pairs"]
+            ))
+        assert req.kind is LLMResponseKind.ILLUSTRATION_DESIGN and req.contract_version == 3
+        design_calls += 1
+        items = []
+        for card in data["cards"]:
+            parts = [
+                IllustrationVisualPartDTO(tuple(f["slots"]), f["description_en"], "source_fact", (f["fact_id"],), None)
+                for f in card["facts"]
+            ]
+            parts.append(IllustrationVisualPartDTO(("silhouette",), "Upright adult posture", "design_assumption", (), "Осанка"))
+            items.append(IllustrationDesignBatchItemDTO(card["card_id"], card["form_key"], tuple(parts)))
+        return IllustrationDesignBatchV2Response(tuple(items))
+
+    harness = _seed_book_with_narrative(tmp_path, sections_blocks=sections, handler=_handler, book_id="book-mr3-surname-fact")
+    ref, gen_id = _create_and_plan(harness)
+    await _drain_ref_tasks(harness, ref)
+
+    assert design_calls == 1
+    with harness.uow.read_transaction() as tx:
+        gen = tx.illustrations.get_generation(harness.book_id, gen_id)
+        assert gen is not None and gen.registry_sha256 is not None
+        d_scopes = tx.illustrations.list_scopes(gen_id, stage=IllustrationScopeStage.DESIGN)
+        assert len(d_scopes) == 1 and d_scopes[0].state is IllustrationScopeState.ACCEPTED
+        cards, total = tx.illustrations.query_registry_items(gen_id, kind=IllustrationRegistryKind.DESIGN)
+        assert total == 3
+        assert any("Long beard" in c.raw_payload()["visual_anchor_en"] and "Black hair" in c.raw_payload()["visual_anchor_en"] for c in cards)
+
+    # 2. Direct validator checks: leaks in design_assumption, assumption_ru, OR monochrome rewrite of source_fact MUST still be rejected!
+    with harness.uow.read_transaction() as tx:
+        rev = tx.illustrations.get_head(harness.book_id).settings_revision
+        assert rev is not None
+    ent_long = {"entity_id": "ent-long", "entity_kind": "person", "canonical_name": "Mr. Long", "aliases": []}
+    ent_alden = {"entity_id": "ent-alden", "entity_kind": "person", "canonical_name": "Alden", "aliases": []}
+    req_long = {"form_key": "human:man:adult", "family": "human", "form_class_en": "man", "age_band": "adult", "style": "monochrome_ink", "facts": []}
+    req_alden = {"form_key": "human:man:adult", "family": "human", "form_class_en": "man", "age_band": "adult", "style": "monochrome_ink",
+                 "facts": [{"fact_id": "f1", "slots": ["upper"], "operation": "set", "description_en": "Emerald green cloak"}]}
+    s1 = _build_design_scope_spec(entity=ent_long, request_input=req_long, revision=rev, route_id="r", design_cutoff="000000:000000:00000001", fact_aliases={})
+    s2 = _build_design_scope_spec(entity=ent_alden, request_input=req_alden, revision=rev, route_id="r", design_cutoff="000000:000000:00000002", fact_aliases={"f1": "extract:p0000::f1"})
+    batch = _build_design_batch_scope_spec(
+        scope_key="design:b0000",
+        entries=[{**thaw(s.summary), "card_key": s.scope_key, "card_input_sha256": s.input_sha256} for s in (s1, s2)],
+        depth=0, revision=rev, route_id="r",
+    )
+    ok_c1 = IllustrationDesignBatchItemDTO("c1", "human:man:adult", (
+        IllustrationVisualPartDTO(("silhouette",), "Stout frame", "design_assumption", (), "Силуэт"),
+    ))
+    # Monochrome rewrite leaking "Long" (description != original) -> rejected!
+    rewrite_leak = IllustrationDesignBatchItemDTO("c2", "human:man:adult", (
+        IllustrationVisualPartDTO(("upper",), "Long dark cloak", "source_fact", ("c2_f1",), None),
+    ))
+    assert not ref._validate_design_batch(batch.summary, IllustrationDesignBatchV2Response((ok_c1, rewrite_leak))).ok
+    # Clean monochrome rewrite passes; adding design_assumption or assumption_ru with "Long" -> rejected!
+    clean_rewrite = IllustrationVisualPartDTO(("upper",), "Dark woven cloak", "source_fact", ("c2_f1",), None)
+    assert ref._validate_design_batch(batch.summary, IllustrationDesignBatchV2Response((
+        ok_c1, IllustrationDesignBatchItemDTO("c2", "human:man:adult", (clean_rewrite,)),
+    ))).ok
+    assert not ref._validate_design_batch(batch.summary, IllustrationDesignBatchV2Response((
+        ok_c1, IllustrationDesignBatchItemDTO("c2", "human:man:adult", (
+            clean_rewrite, IllustrationVisualPartDTO(("hair",), "Long wavy hair", "design_assumption", (), "Волосы"),
+        )),
+    ))).ok
+    assert not ref._validate_design_batch(batch.summary, IllustrationDesignBatchV2Response((
+        ok_c1, IllustrationDesignBatchItemDTO("c2", "human:man:adult", (
+            clean_rewrite, IllustrationVisualPartDTO(("hair",), "Wavy hair", "design_assumption", (), "Как у Mr Long"),
+        )),
+    ))).ok
+
+
 
 
 

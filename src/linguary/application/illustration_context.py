@@ -29,7 +29,11 @@ from linguary.application.ports.llm import (
     LLMResponseKind,
     LLMTransportError,
 )
-from linguary.application.prompts.illustrations import _STAGE_INSTRUCTIONS, _V2_STAGE_INSTRUCTIONS
+from linguary.application.prompts.illustrations import (
+    _STAGE_INSTRUCTIONS,
+    _V2_STAGE_INSTRUCTIONS,
+    _V3_DESIGN_BATCH_INSTRUCTIONS,
+)
 from linguary.domain import AnalysisPassKind, TermStatus, glossary_key
 from linguary.domain.book_conditions import thaw
 from linguary.domain.content_plan import SourceAnchor, canonical_sha
@@ -1001,6 +1005,12 @@ class IllustrationContext:
         assigned_model: str | None = None,
         ordered_block_ids: tuple[str, ...] = (),
     ) -> LLMRequest[Any]:
+        is_design_batch = (
+            policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+            and stage is IllustrationScopeStage.DESIGN
+            and isinstance(input_payload.get("cards"), Sequence)
+            and not isinstance(input_payload.get("cards"), (str, bytes))
+        )
         v2_instructions = (
             _V2_STAGE_INSTRUCTIONS.get(stage)
             if policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY else None
@@ -1050,7 +1060,12 @@ class IllustrationContext:
                     v2_prompt_payload["local_context_blocks"] = cleaned_blocks
             input_payload = v2_prompt_payload
         wire_payload, _, canonical_to_alias = encode_wire_id_aliases(stage, input_payload)
-        instructions = v2_instructions or _STAGE_INSTRUCTIONS[stage]
+        instructions = (
+            _V3_DESIGN_BATCH_INSTRUCTIONS
+            if is_design_batch
+            else (v2_instructions or _STAGE_INSTRUCTIONS[stage])
+        )
+        contract_version = 3 if is_design_batch else (2 if v2_instructions else 1)
         input_text = compact_json(wire_payload)
         repair_turns: tuple[tuple[str | None, str], ...] = ()
         if repair_summary is not None:
@@ -1091,7 +1106,7 @@ class IllustrationContext:
             input_text=input_text,
             book_id=book_id,
             stage=call_stage,
-            contract_version=2 if v2_instructions else 1,
+            contract_version=contract_version,
             repair_turns=repair_turns,
             call_context=context,
             scope_id=scope_id,
