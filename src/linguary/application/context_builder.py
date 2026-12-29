@@ -299,6 +299,8 @@ class _LazyTranslationInput:
     explained_block: str | None = None
     shape_instructions: str = ""
     previously_glossed_lemmas: frozenset[str] = frozenset()
+    book_false_friends: tuple[tuple[str, str], ...] = ()
+    prior_speech_markers: tuple[str, ...] = ()
 
     def __call__(self) -> str:
         return self.builder._translation_input(
@@ -317,6 +319,8 @@ class _LazyTranslationInput:
             explained_block=self.explained_block,
             shape_instructions=self.shape_instructions,
             previously_glossed_lemmas=self.previously_glossed_lemmas,
+            book_false_friends=self.book_false_friends,
+            prior_speech_markers=self.prior_speech_markers,
         )
 
     def _fields_tuple(self) -> tuple[object, ...]:
@@ -336,6 +340,8 @@ class _LazyTranslationInput:
             self.explained_block,
             self.shape_instructions,
             self.previously_glossed_lemmas,
+            self.book_false_friends,
+            self.prior_speech_markers,
         )
 
     def __eq__(self, other: object) -> bool:
@@ -974,9 +980,20 @@ class ContextBuilder:
             dict.fromkeys(topic.strip() for topic in prior_chapter_topics if topic and topic.strip())
         )
         if cleaned_chapter_topics:
+            has_structured_memory = any(
+                topic.casefold().startswith(("false_friend:", "speech_style:"))
+                for topic in cleaned_chapter_topics
+            )
+            topics_guidance = (
+                '(не планируй повторно без нового языкового аспекта; '
+                'для false_friend соблюдай установленное значение, '
+                'для speech_style не дублируй уже разобранные маркеры):\n'
+                if has_structured_memory
+                else '(не планируй повторно без нового языкового аспекта):\n'
+            )
             extra_sections.append(
                 '\n\nУже объяснено в предыдущих главах '
-                '(не планируй повторно без нового языкового аспекта):\n'
+                + topics_guidance
                 + '\n'.join(f'- {topic}' for topic in cleaned_chapter_topics)
             )
         cleaned_topics = tuple(
@@ -1151,6 +1168,8 @@ class ContextBuilder:
         recovery_child: bool = False,
         policy_version: str = LEGACY_TRANSLATION_POLICY,
         previously_glossed_lemmas: Collection[str] = (),
+        book_false_friends: Sequence[tuple[str, str]] = (),
+        prior_speech_markers: Sequence[str] = (),
     ) -> TranslationContext:
         """Context for processing a single block group (PRD § 10, § 13, § 19.3, ALG-04).
 
@@ -1183,6 +1202,8 @@ class ContextBuilder:
             recovery_child=recovery_child,
             policy_version=policy.version,
             previously_glossed_lemmas=previously_glossed_lemmas,
+            book_false_friends=book_false_friends,
+            prior_speech_markers=prior_speech_markers,
         )
 
     def for_block_regeneration(
@@ -1196,6 +1217,8 @@ class ContextBuilder:
         book_candidates: Iterable[GlossaryCandidate] = (),
         policy_version: str = LEGACY_TRANSLATION_POLICY,
         previously_glossed_lemmas: Collection[str] = (),
+        book_false_friends: Sequence[tuple[str, str]] = (),
+        prior_speech_markers: Sequence[str] = (),
     ) -> TranslationContext:
         """Context for regenerating a single block (PRD § 13, § 19.3, § 21.5).
 
@@ -1229,6 +1252,8 @@ class ContextBuilder:
             policy_version=policy.version,
             regeneration=True,
             previously_glossed_lemmas=previously_glossed_lemmas,
+            book_false_friends=book_false_friends,
+            prior_speech_markers=prior_speech_markers,
         )
 
     def _translation_context(
@@ -1246,6 +1271,8 @@ class ContextBuilder:
         policy_version: str = LEGACY_TRANSLATION_POLICY,
         regeneration: bool = False,
         previously_glossed_lemmas: Collection[str] = (),
+        book_false_friends: Sequence[tuple[str, str]] = (),
+        prior_speech_markers: Sequence[str] = (),
     ) -> TranslationContext:
         """Ready translation request for given blocks along with response parsing setup."""
         if analysis.content_plan is not None and self._content_plan_profile != analysis.content_plan.profile:
@@ -1343,6 +1370,8 @@ class ContextBuilder:
             for raw in previously_glossed_lemmas
             if isinstance(raw, str) and (key := vocabulary_dedup_key(raw))
         )
+        normalized_false_friends = _normalize_book_false_friends(book_false_friends)
+        normalized_speech_markers = _clean_prior_speech_markers(prior_speech_markers)
         input_text = self._translation_input(
             document=document,
             section=section,
@@ -1359,6 +1388,8 @@ class ContextBuilder:
             neighbours=neighbours,
             shape_instructions=input_shape_instructions,
             previously_glossed_lemmas=normalized_prior_lemmas,
+            book_false_friends=normalized_false_friends,
+            prior_speech_markers=normalized_speech_markers,
         )
         mandatory_input = (
             _LazyTranslationInput(
@@ -1377,6 +1408,8 @@ class ContextBuilder:
                 explained_block=explained_block,
                 shape_instructions=input_shape_instructions,
                 previously_glossed_lemmas=normalized_prior_lemmas,
+                book_false_friends=normalized_false_friends,
+                prior_speech_markers=normalized_speech_markers,
             )
             if neighbours and policy_version != LEGACY_TRANSLATION_POLICY
             else None
@@ -1439,6 +1472,8 @@ class ContextBuilder:
         explained_block: str | None = None,
         shape_instructions: str = "",
         previously_glossed_lemmas: Collection[str] = (),
+        book_false_friends: Sequence[tuple[str, str]] = (),
+        prior_speech_markers: Sequence[str] = (),
     ) -> str:
         """Processing request prompt text: header, chapter digest, glossary, and blocks.
 
@@ -1508,6 +1543,27 @@ class ContextBuilder:
             if matched_prior_lemmas
             else ""
         )
+        matched_false_friends = _matched_book_false_friends(
+            book_false_friends, unit
+        )
+        false_friends_block = (
+            "Ложные друзья переводчика по этой книге (соблюдай указанное значение во всех "
+            "блоках этого фрагмента, включая перевод и glossary_hints в GLOSSARY_ONLY):\n"
+            + "\n".join(
+                f"- {lemma}: {description}"
+                for lemma, description in matched_false_friends
+            )
+            if matched_false_friends
+            else ""
+        )
+        cleaned_speech_markers = _clean_prior_speech_markers(prior_speech_markers)
+        prior_speech_line = (
+            "Особенности разговорной речи, уже объяснённые в прошлых главах "
+            "(не объясняй эти маркеры повторно в language_notes без нового языкового аспекта): "
+            + ", ".join(cleaned_speech_markers)
+            if cleaned_speech_markers
+            else ""
+        )
         parts = [
             _chapter_header(document=document, section=section),
             _chapter_digest(analysis, glossary, candidates),
@@ -1525,6 +1581,8 @@ class ContextBuilder:
                 target_language=document.target_language,
             ),
             prior_lemmas_line,
+            false_friends_block,
+            prior_speech_line,
             _neighbour_context(neighbours),
             (
                 f"Требования к форме блоков этого запроса:\n{shape_instructions}"
@@ -3384,6 +3442,143 @@ def _pedagogical_context_facts(
 
 
 _UNIT_LEMMA_TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9]+(?:['’-][A-Za-zА-Яа-яЁё0-9]+)*")
+_FALSE_FRIEND_MATCH_WRAPPERS = frozenset(
+    {
+        "a", "an", "the", "that", "this", "so", "very", "quite", "too", "really", "just",
+        "not", "do", "does", "did", "don't", "doesn't", "didn't",
+        "am", "is", "are", "was", "were", "isn't", "aren't", "wasn't", "weren't",
+        "have", "has", "had", "haven't", "hasn't", "hadn't",
+        "i", "you", "he", "she", "it", "we", "they",
+    }
+)
+
+
+def _fold_uk_us_lemma_word(word: str) -> str:
+    """Fold UK `-ise`/`-yse`/`-isation` spellings onto `-ize`/`-yze`/`-ization` for lemma matching."""
+    if len(word) < 5 or word.startswith("pris"):
+        return word
+    for uk_suffix, us_suffix in (
+        ("isations", "izations"),
+        ("isation", "ization"),
+        ("ising", "izing"),
+        ("ised", "ized"),
+        ("ises", "izes"),
+        ("ise", "ize"),
+        ("ysing", "yzing"),
+        ("ysed", "yzed"),
+        ("yses", "yzes"),
+        ("yse", "yze"),
+    ):
+        if len(word) >= 6 and word.endswith(uk_suffix):
+            return f"{word[:-len(uk_suffix)]}{us_suffix}"
+    return word
+
+
+def _false_friend_core_lemma(lemma: str) -> str | None:
+    """Single-word core lemma for wrapper-framed false friends (e.g. `didn't realise` -> `realise`)."""
+    words = lemma.split()
+    if len(words) < 2:
+        return None
+    core_words = [
+        w for w in words if w.replace("’", "'") not in _FALSE_FRIEND_MATCH_WRAPPERS
+    ]
+    if len(core_words) != 1 or len(core_words[0]) < 4:
+        return None
+    return vocabulary_dedup_key(core_words[0]) or None
+
+
+def _normalize_book_false_friends(
+    book_false_friends: Sequence[tuple[str, str]],
+) -> tuple[tuple[str, str], ...]:
+    """Deduplicate `(lemma, raw_description)` pairs preserving reading order and raw descriptions."""
+    cleaned: list[tuple[str, str]] = []
+    seen_lemmas: set[str] = set()
+    for entry in book_false_friends:
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            continue
+        raw_lemma, raw_desc = entry
+        if not isinstance(raw_lemma, str) or not isinstance(raw_desc, str):
+            continue
+        lemma = vocabulary_dedup_key(raw_lemma)
+        desc = raw_desc.strip()
+        if not lemma or not desc:
+            continue
+        core = _false_friend_core_lemma(lemma)
+        canonical = core if core is not None else lemma
+        dedup_key = " ".join(_fold_uk_us_lemma_word(w) for w in canonical.split())
+        if dedup_key in seen_lemmas:
+            continue
+        seen_lemmas.add(dedup_key)
+        cleaned.append((lemma, desc))
+    return tuple(cleaned)
+
+
+def _clean_prior_speech_markers(
+    prior_speech_markers: Sequence[str],
+) -> tuple[str, ...]:
+    """Deduplicate prior-chapter speech markers case/apostrophe-insensitively."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in prior_speech_markers:
+        if not isinstance(raw, str):
+            continue
+        compact = " ".join(raw.split()).strip()
+        if not compact:
+            continue
+        norm = compact.replace("’", "'").replace("‘", "'").casefold()
+        if norm in seen:
+            continue
+        seen.add(norm)
+        cleaned.append(compact)
+    return tuple(cleaned)
+
+
+def _matched_book_false_friends(
+    book_false_friends: Sequence[tuple[str, str]],
+    unit: TranslationUnit,
+) -> tuple[tuple[str, str], ...]:
+    """Filter book-wide false friends down to lemmas occurring in `unit.items`."""
+    normalized = _normalize_book_false_friends(book_false_friends)
+    if not normalized:
+        return ()
+    unit_text = " ".join(item.block.text for item in unit.items)
+    tokens = _UNIT_LEMMA_TOKEN_RE.findall(unit_text)
+    if not tokens:
+        return ()
+    unit_lemmas = {
+        key for tok in tokens if (key := vocabulary_dedup_key(tok))
+    }
+    unit_folded_lemmas = {_fold_uk_us_lemma_word(lemma) for lemma in unit_lemmas}
+    unit_stems = _extract_word_stems(unit_text)
+    ngram_cache: dict[int, set[str]] = {}
+    matched: list[tuple[str, str]] = []
+    for lemma, description in normalized:
+        key_words = lemma.split()
+        is_match = False
+        if len(key_words) == 1:
+            is_match = (
+                lemma in unit_lemmas
+                or _fold_uk_us_lemma_word(lemma) in unit_folded_lemmas
+                or lemma in unit_stems
+            )
+        else:
+            width = len(key_words)
+            if width not in ngram_cache:
+                ngram_cache[width] = {
+                    vocabulary_dedup_key(" ".join(tokens[i : i + width]))
+                    for i in range(len(tokens) - width + 1)
+                }
+            if lemma in ngram_cache[width]:
+                is_match = True
+            elif (core := _false_friend_core_lemma(lemma)) is not None and (
+                core in unit_lemmas
+                or _fold_uk_us_lemma_word(core) in unit_folded_lemmas
+                or core in unit_stems
+            ):
+                is_match = True
+        if is_match:
+            matched.append((lemma, description))
+    return tuple(matched)
 
 
 def _matched_previously_glossed_lemmas(
