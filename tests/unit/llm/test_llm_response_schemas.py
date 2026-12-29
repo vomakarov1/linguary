@@ -663,23 +663,7 @@ def test_quoted_context_fact_joint_schema_validation_and_payload() -> None:
     )
     assert default_joint.joint is False
 
-    for bad_payload in (
-        {
-            "kind": "gender",
-            "anchors": [{"block_id": "b1", "quote": "he"}],
-            "subject_anchor": {"block_id": "b1", "quote": "he"},
-            "value": "male",
-            "certainty": "explicit",
-            "joint": True,
-        },
-        {
-            "kind": "pronoun_referent",
-            "anchors": [{"block_id": "b1", "quote": "he"}],
-            "subject_anchor": {"block_id": "b1", "quote": "he"},
-            "value": "Harry",
-            "certainty": "inferred",
-            "joint": True,
-        },
+    for normalized_payload in (
         {
             "kind": "speaker",
             "anchors": [{"block_id": "b1", "quote": "they said"}],
@@ -692,8 +676,69 @@ def test_quoted_context_fact_joint_schema_validation_and_payload() -> None:
             "kind": "speaker",
             "anchors": [{"block_id": "b1", "quote": "they said"}],
             "subject_anchor": {"block_id": "b1", "quote": "‘Hi,’"},
+            "value": "",
+            "certainty": "inferred",
+            "joint": True,
+        },
+        {
+            "kind": "speaker",
+            "anchors": [{"block_id": "b1", "quote": "they said"}],
+            "subject_anchor": {"block_id": "b1", "quote": "‘Hi,’"},
+            "value": "   ",
+            "certainty": "inferred",
+            "joint": True,
+        },
+    ):
+        normalized = QuotedContextFactSchema.model_validate(normalized_payload)
+        assert normalized.joint is False
+
+    for bad_payload in (
+        {
+            "kind": "gender",
+            "anchors": [{"block_id": "b1", "quote": "he"}],
+            "subject_anchor": {"block_id": "b1", "quote": "he"},
+            "value": "male",
+            "certainty": "explicit",
+            "joint": True,
+        },
+        {
+            "kind": "gender",
+            "anchors": [{"block_id": "b1", "quote": "he"}],
+            "subject_anchor": {"block_id": "b1", "quote": "he"},
+            "value": None,
+            "certainty": "unknown",
+            "joint": True,
+        },
+        {
+            "kind": "pronoun_referent",
+            "anchors": [{"block_id": "b1", "quote": "he"}],
+            "subject_anchor": {"block_id": "b1", "quote": "he"},
             "value": "Harry",
             "certainty": "inferred",
+            "joint": True,
+        },
+        {
+            "kind": "pronoun_referent",
+            "anchors": [{"block_id": "b1", "quote": "he"}],
+            "subject_anchor": {"block_id": "b1", "quote": "he"},
+            "value": None,
+            "certainty": "unknown",
+            "joint": True,
+        },
+        {
+            "kind": "speaker",
+            "anchors": [{"block_id": "b1", "quote": "they said"}],
+            "subject_anchor": {"block_id": "b1", "quote": "‘Hi,’"},
+            "value": "Harry",
+            "certainty": "inferred",
+            "joint": 1,
+        },
+        {
+            "kind": "speaker",
+            "anchors": [{"block_id": "b1", "quote": "they said"}],
+            "subject_anchor": {"block_id": "b1", "quote": "‘Hi,’"},
+            "value": None,
+            "certainty": "unknown",
             "joint": 1,
         },
     ):
@@ -713,11 +758,21 @@ def test_quoted_context_fact_joint_schema_validation_and_payload() -> None:
                     "value": "Harry Potter",
                     "certainty": "inferred",
                     "joint": True,
-                }
+                },
+                {
+                    "kind": "speaker",
+                    "anchors": [{"block_id": "b2", "quote": "voices cried out."}],
+                    "subject_anchor": {"block_id": "b2", "quote": "‘Watch out!’"},
+                    "value": None,
+                    "certainty": "unknown",
+                    "joint": True,
+                },
             ],
             "scenes": [],
         }
     )
     parsed = parse_payload(LLMResponseKind.CHAPTER_ANALYSIS_NARRATIVE, narrative_json)
-    assert parsed.context_facts[0].joint is True
+    assert [f.joint for f in parsed.context_facts] == [True, False]
+    assert parsed.context_facts[1].certainty == "unknown"
+    assert parsed.context_facts[1].value is None
 

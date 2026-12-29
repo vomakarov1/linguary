@@ -483,12 +483,11 @@ class QuotedContextFactSchema(ContextFactSchema):
 
     @model_validator(mode="after")
     def _check_joint(self):
-        if self.joint and (
-            self.kind != "speaker"
-            or self.certainty == "unknown"
-            or not (self.value and self.value.strip())
-        ):
-            raise ValueError("joint=true допустимо только для speaker с непустым значением")
+        if self.joint:
+            if self.kind != "speaker":
+                raise ValueError("joint=true допустимо только для speaker с непустым значением")
+            if self.certainty == "unknown" or not (self.value and self.value.strip()):
+                self.joint = False
         return self
 
 
