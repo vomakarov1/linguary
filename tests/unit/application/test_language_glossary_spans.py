@@ -5,15 +5,17 @@ from __future__ import annotations
 from processing_fakes import make_block, make_block_result, make_response, make_unit
 
 from linguary.application.validators.language import translation_quality_warnings
-from linguary.domain import ConceptType, GlossarySnapshotEntry, TermStatus
+from linguary.domain import BlockType, ConceptType, GlossarySnapshotEntry, TermStatus
 
 
 def _warnings(
     source: str,
     translated: str,
     glossary: tuple[GlossarySnapshotEntry, ...],
+    *,
+    block_type: BlockType = BlockType.PARAGRAPH,
 ) -> tuple[str, ...]:
-    block = make_block(order=0, text=source)
+    block = make_block(order=0, text=source, type=block_type)
     unit = make_unit((block,))
     payload = make_response((make_block_result(block, translated_text=translated),))
     return translation_quality_warnings(
@@ -207,4 +209,75 @@ def test_glossary_validator_preserves_hyphenated_terms_and_lowercase_non_proper_
     missing_vh = _warnings("Van Helsing walked in.", "Профессор вошёл в комнату.", proper_lower)
     assert any("'van Helsing'" in w for w in missing_vh)
     assert _warnings("Van Helsing walked in.", "Ван Хельсинг вошёл в комнату.", proper_lower) == ()
+
+
+def test_glossary_validator_poem_softens_multiword_spans_without_unmasking_nested_terms() -> None:
+    """MR 6: in `BlockType.POEM`, softened multi-word spans still cover nested shorter terms."""
+    glossary = (
+        GlossarySnapshotEntry(
+            source_text="Sorting",
+            translation="Распределение",
+            type=ConceptType.TERM,
+            status=TermStatus.APPROVED,
+        ),
+        GlossarySnapshotEntry(
+            source_text="The Sorting Hat",
+            translation="Распределяющая шляпа",
+            type=ConceptType.TERM,
+            status=TermStatus.APPROVED,
+        ),
+        GlossarySnapshotEntry(
+            source_text="the Great Hall",
+            translation="Большой зал",
+            type=ConceptType.PLACE,
+            status=TermStatus.APPROVED,
+        ),
+        GlossarySnapshotEntry(
+            source_text="O'Brien",
+            translation="О’Брайен",
+            type=ConceptType.PERSON,
+            status=TermStatus.APPROVED,
+        ),
+        GlossarySnapshotEntry(
+            source_text="You-Know-Who",
+            translation="Сам-Знаешь-Кто",
+            type=ConceptType.PERSON,
+            status=TermStatus.APPROVED,
+        ),
+    )
+
+    # Multi-word terms in POEM are softened and still mask nested `Sorting`.
+    assert (
+        _warnings(
+            "Inside the Great Hall sang the Sorting Hat.",
+            "Под сводом зала пел волшебный наш колпак.",
+            glossary,
+            block_type=BlockType.POEM,
+        )
+        == ()
+    )
+
+    # Same text in PARAGRAPH still warns on both multi-word terms (and still masks nested `Sorting`).
+    prose = _warnings(
+        "Inside the Great Hall sang the Sorting Hat.",
+        "Под сводом зала пел волшебный наш колпак.",
+        glossary,
+        block_type=BlockType.PARAGRAPH,
+    )
+    assert len(prose) == 2
+    assert any("'The Sorting Hat'" in w for w in prose)
+    assert any("'the Great Hall'" in w for w in prose)
+    assert not any("'Sorting'" in w for w in prose)
+
+    # Single-token apostrophe/hyphenated terms in POEM are NOT treated as multi-word and still warn.
+    poem_single = _warnings(
+        "O'Brien spoke of You-Know-Who beside the Sorting Hat.",
+        "Путник вспомнил Тёмного Лорда рядом с волшебным колпаком.",
+        glossary,
+        block_type=BlockType.POEM,
+    )
+    assert any('"O\'Brien"' in w for w in poem_single)
+    assert any("'You-Know-Who'" in w for w in poem_single)
+    assert not any("'The Sorting Hat'" in w for w in poem_single)
+    assert not any("'Sorting'" in w for w in poem_single)
 
