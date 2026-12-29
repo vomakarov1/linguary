@@ -32,6 +32,7 @@ from linguary.application.illustration_context import (
 )
 from linguary.application.illustration_dto import (
     IllustrationAliasResponse,
+    IllustrationDesignBatchV2Response,
     IllustrationDesignResponse,
     IllustrationDesignV2Response,
     IllustrationExtractResponse,
@@ -221,6 +222,8 @@ _VISUAL_SLOT_ORDER: tuple[VisualSlot, ...] = (
 )
 _EXTRACT_RULES_VERSION = 3
 _DESIGN_CARD_RULES_VERSION = 3
+_DESIGN_BATCH_MAX_CARDS = 6
+_DESIGN_REUSE_HISTORY_LIMIT = 10
 _QUOTED_SPEECH_RE = re.compile(
     r'"[^"]*"|“[^”]*”|«[^»]*»|‘(?:[^’]|(?<=\w)’(?=\w))*’|(?<!\w)\'(?:[^\']|(?<=\w)\'(?=\w))*\'(?!\w)'
 )
@@ -2076,6 +2079,57 @@ def _build_design_scope_spec(
     )
 
 
+_BATCH_CARD_META_KEYS = frozenset({"card_id", "card_key", "card_input_sha256", "batch_fact_aliases"})
+
+
+def _single_design_scope_spec_from_entry(entry: Mapping[str, Any], *, depth: int = 0) -> IllustrationScopeSpec:
+    summary = {k: thaw(v) for k, v in entry.items() if k not in _BATCH_CARD_META_KEYS}
+    summary.setdefault("allowed_traits", list(closed_traits_for_kind(str(entry["entity_kind"]))))
+    summary.setdefault("card_rules_version", _DESIGN_CARD_RULES_VERSION)
+    return IllustrationScopeSpec(
+        stage=IllustrationScopeStage.DESIGN, scope_key=str(entry["card_key"]),
+        input_sha256=str(entry["card_input_sha256"]), summary={**summary, "depth": depth, "is_composite": False},
+    )
+
+
+def _build_design_batch_wire_cards(
+    entries: Sequence[Mapping[str, Any]], *, style: str
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    wire_cards, summary_cards = [], []
+    for idx, entry in enumerate(entries, start=1):
+        cid, req, orig = f"c{idx}", entry["request_input"], entry.get("fact_aliases") or {}
+        wire_cards.append({
+            "card_id": cid, **{k: req[k] for k in ("form_key", "family", "form_class_en", "age_band")},
+            "facts": [{**thaw(f), "fact_id": f"{cid}_{f['fact_id']}"} for f in req.get("facts", ())],
+        })
+        summary_cards.append({
+            **thaw(entry), "card_id": cid, "style": str(entry.get("style", style)),
+            "card_rules_version": entry.get("card_rules_version", _DESIGN_CARD_RULES_VERSION),
+            "fact_aliases": dict(orig), "batch_fact_aliases": {f"{cid}_{a}": str(fid) for a, fid in orig.items()},
+        })
+    return {"style": style, "cards": wire_cards}, summary_cards
+
+
+def _build_design_batch_scope_spec(
+    *, scope_key: str, entries: Sequence[Mapping[str, Any]], depth: int,
+    revision: IllustrationSettingsRevision, route_id: str,
+) -> IllustrationScopeSpec:
+    style = revision.settings.style
+    request_input, summary_cards = _build_design_batch_wire_cards(entries, style=style)
+    input_sha256 = canonical_sha({
+        "stage": IllustrationScopeStage.DESIGN.value, "contract_version": 3, "card_rules_version": _DESIGN_CARD_RULES_VERSION,
+        "cards": [{k: c[k] for k in ("card_id", "card_key", "card_input_sha256")} for c in summary_cards],
+        "request_input": request_input, "style": style, "route_id": route_id,
+        "model_reference": revision.settings.model_for_stage(IllustrationScopeStage.DESIGN),
+        "policy": revision.settings.policy.to_payload(),
+    })
+    return IllustrationScopeSpec(
+        stage=IllustrationScopeStage.DESIGN, scope_key=scope_key, input_sha256=input_sha256,
+        summary={"depth": depth, "is_composite": len(summary_cards) > 1, "style": style,
+                 "card_rules_version": _DESIGN_CARD_RULES_VERSION, "cards": summary_cards, "request_input": request_input},
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _ValidationResult:
     ok: bool
@@ -2648,7 +2702,7 @@ class IllustrationReference:
                         repairs_used += 1
                         repair_summary = err_detail
                         continue
-                    if scope.stage is IllustrationScopeStage.EXTRACT and is_composite:
+                    if scope.stage in {IllustrationScopeStage.EXTRACT, IllustrationScopeStage.DESIGN} and is_composite:
                         notify_after = self._handle_post_send_split(
                             book_id=book_id,
                             generation_id=generation_id,
@@ -2743,7 +2797,7 @@ class IllustrationReference:
                     repairs_used += 1
                     repair_summary = detail_text
                     continue
-                if scope.stage is IllustrationScopeStage.EXTRACT and is_composite:
+                if scope.stage in {IllustrationScopeStage.EXTRACT, IllustrationScopeStage.DESIGN} and is_composite:
                     notify_after = self._handle_post_send_split(
                         book_id=book_id,
                         generation_id=generation_id,
@@ -2908,6 +2962,8 @@ class IllustrationReference:
                 return _ValidationResult(ok=False, repair_reason="ожидался ответ сверки имён")
             return self._validate_alias(scope, payload)
         if scope.stage is IllustrationScopeStage.DESIGN:
+            if isinstance(payload, IllustrationDesignBatchV2Response):
+                return self._validate_design_batch(scope, payload)
             if isinstance(payload, IllustrationDesignV2Response):
                 return self._validate_card(scope, payload)
             if not isinstance(payload, IllustrationDesignResponse):
@@ -3149,12 +3205,14 @@ class IllustrationReference:
                 and reusable.summary.get("instructions_sha256") == target.get("instructions_sha256")
             )
         req = target.get("request_input")
-        if stage is not IllustrationScopeStage.DESIGN or not (isinstance(req, Mapping) and req.get("form_key")):
+        is_batch = isinstance(req, Mapping) and isinstance(req.get("cards"), (list, tuple))
+        if stage is not IllustrationScopeStage.DESIGN or not (is_batch or (isinstance(req, Mapping) and req.get("form_key"))):
             return True
+        validator = self._validate_design_batch if is_batch else self._validate_card
         return (
             reusable.payload is not None and target.get("card_rules_version") == _DESIGN_CARD_RULES_VERSION
             and reusable.summary.get("card_rules_version") == _DESIGN_CARD_RULES_VERSION
-            and self._validate_card(target, reusable.payload).ok
+            and validator(target, reusable.payload).ok
         )
 
     @staticmethod
@@ -3189,6 +3247,8 @@ class IllustrationReference:
         self,
         scope: IllustrationScope | Mapping[str, Any],
         dto: IllustrationDesignV2Response | Mapping[str, Any],
+        *,
+        extra_forbidden_names: Sequence[str] = (),
     ) -> _ValidationResult:
         summary = scope.summary if isinstance(scope, IllustrationScope) else scope
         persisted_payload = dto if isinstance(dto, Mapping) else None
@@ -3208,6 +3268,8 @@ class IllustrationReference:
         is_monochrome = style == ILLUSTRATION_STYLE_MONOCHROME_INK
         raw_names = summary.get("entity_names")
         names = _card_forbidden_names(tuple(raw_names) if isinstance(raw_names, (list, tuple, set)) else ())
+        extra_forbidden = tuple(dict.fromkeys(n for n in extra_forbidden_names if n))
+        all_forbidden_names = tuple(dict.fromkeys((*names, *extra_forbidden))) if extra_forbidden else names
         facts = {fact["fact_id"]: fact for fact in request["facts"]}
         required_facts = {
             fact_id for fact_id, fact in facts.items()
@@ -3227,7 +3289,7 @@ class IllustrationReference:
             description = part.description_en.strip()
             if (not description or len(part.description_en) > 120 or has_cyrillic(description)
                     or _contains_entity_name(description, names)
-                    or _contains_entity_name(part.assumption_ru or "", names)):
+                    or _contains_entity_name(part.assumption_ru or "", all_forbidden_names)):
                 return _ValidationResult(ok=False, repair_reason="используй визуальное описание на английском без имён")
             if is_monochrome and find_monochrome_color_word(description, allowed_names=(), strict_palette=False):
                 return _ValidationResult(ok=False, repair_reason="описывай светлоту, контраст и фактуру без названий цветов")
@@ -3235,6 +3297,8 @@ class IllustrationReference:
                 return _ValidationResult(ok=False, repair_reason="части карточки пересекаются по слотам")
             seen_slots.update(part.slots)
             if part.origin == "design_assumption":
+                if extra_forbidden and _contains_entity_name(description, extra_forbidden):
+                    return _ValidationResult(ok=False, repair_reason="используй визуальное описание на английском без имён")
                 if part.fact_ids or not isinstance(part.assumption_ru, str) or not part.assumption_ru.strip() or len(part.assumption_ru) > 600:
                     return _ValidationResult(ok=False, repair_reason="для допущения требуется пояснение без ссылок на факты")
                 if BASIC_CLOTHING_SLOTS.intersection(part.slots):
@@ -3264,6 +3328,8 @@ class IllustrationReference:
                                 else "копируй описание исходного факта дословно"
                             ),
                         )
+                    if extra_forbidden and description != original and _contains_entity_name(description, extra_forbidden):
+                        return _ValidationResult(ok=False, repair_reason="используй визуальное описание на английском без имён")
                     seen_facts.add(fact_id)
             else:
                 return _ValidationResult(ok=False, repair_reason="недопустимый источник части карточки")
@@ -3287,6 +3353,58 @@ class IllustrationReference:
                 for part in parts
             ],
             "visual_anchor_en": anchor,
+        })
+
+    def _validate_design_batch(
+        self, scope: IllustrationScope | Mapping[str, Any], dto: IllustrationDesignBatchV2Response | Mapping[str, Any],
+    ) -> _ValidationResult:
+        summary = scope.summary if isinstance(scope, IllustrationScope) else scope
+        summary_cards = summary.get("cards")
+        if not isinstance(summary_cards, (list, tuple)) or not summary_cards:
+            return _ValidationResult(ok=False, repair_reason="ожидался пакет карточек")
+        expected_by_id = {str(e["card_id"]): e for e in summary_cards if isinstance(e, Mapping) and e.get("card_id")}
+        if len(expected_by_id) != len(summary_cards):
+            return _ValidationResult(ok=False, repair_reason="некорректное описание пакета карточек")
+        batch_forbidden = _card_forbidden_names([
+            str(n) for e in summary_cards if isinstance(e, Mapping) and isinstance(e.get("entity_names"), (list, tuple, set))
+            for n in e["entity_names"]
+        ])
+        validated: dict[str, Mapping[str, Any]] = {}
+        if isinstance(dto, Mapping):
+            raw_cards = dto.get("cards")
+            if type(dto.get("schema_version")) is not int or dto.get("schema_version") != 3 or not isinstance(raw_cards, (list, tuple)):
+                return _ValidationResult(ok=False, repair_reason="сохранённый пакет карточек не соответствует контракту")
+            for raw in raw_cards:
+                cid = str(raw.get("card_id") or "") if isinstance(raw, Mapping) else ""
+                entry, card_pay = expected_by_id.get(cid), raw.get("card") if isinstance(raw, Mapping) else None
+                if (entry is None or cid in validated or not isinstance(card_pay, Mapping)
+                        or raw.get("card_key") != entry.get("card_key") or raw.get("card_input_sha256") != entry.get("card_input_sha256")):
+                    return _ValidationResult(ok=False, repair_reason="сохранённый пакет карточек не соответствует контракту")
+                res = self._validate_card(entry, card_pay, extra_forbidden_names=batch_forbidden)
+                if not res.ok or res.payload is None:
+                    return res
+                validated[cid] = res.payload
+        else:
+            for item in dto.cards:
+                if (entry := expected_by_id.get(item.card_id)) is None:
+                    return _ValidationResult(ok=False, repair_reason=f"неизвестный card_id {item.card_id}")
+                if item.card_id in validated:
+                    return _ValidationResult(ok=False, repair_reason=f"дублируется card_id {item.card_id}")
+                req = entry["request_input"]
+                wire_req = {**thaw(req), "facts": [{**thaw(f), "fact_id": f"{item.card_id}_{f['fact_id']}"} for f in req.get("facts", ())]}
+                card_summary = {
+                    **thaw(entry), "style": entry.get("style", summary.get("style", ILLUSTRATION_STYLE_MONOCHROME_INK)),
+                    "fact_aliases": entry.get("batch_fact_aliases") or {}, "request_input": wire_req,
+                }
+                res = self._validate_card(card_summary, IllustrationDesignV2Response(item.form_key, item.parts), extra_forbidden_names=batch_forbidden)
+                if not res.ok or res.payload is None:
+                    return _ValidationResult(ok=False, reason_code=res.reason_code, repair_reason=f"карточка {item.card_id}: {res.repair_reason}", repair_details=res.repair_details)
+                validated[item.card_id] = res.payload
+        if set(validated) != set(expected_by_id):
+            return _ValidationResult(ok=False, repair_reason=f"отсутствуют карточки для card_id: {', '.join(sorted(set(expected_by_id) - set(validated)))}")
+        return _ValidationResult(ok=True, payload={
+            "schema_version": 3,
+            "cards": [{"card_id": str(e["card_id"]), "card_key": str(e["card_key"]), "card_input_sha256": str(e["card_input_sha256"]), "card": validated[str(e["card_id"])]} for e in summary_cards],
         })
 
     def _validate_design(
@@ -3442,6 +3560,17 @@ class IllustrationReference:
                     route_id=route_id,
                 )
                 for idx, half in enumerate(halves)
+            ]
+
+        if scope.stage is IllustrationScopeStage.DESIGN:
+            cards = scope.summary.get("cards")
+            if not isinstance(cards, (list, tuple)) or len(cards) <= 1:
+                return None
+            mid = len(cards) // 2
+            return [
+                _single_design_scope_spec_from_entry(half[0], depth=depth + 1) if len(half) == 1
+                else _build_design_batch_scope_spec(scope_key=f"{scope.scope_key}.d{depth + 1}.{idx}", entries=half, depth=depth + 1, revision=revision, route_id=route_id)
+                for idx, half in enumerate((cards[:mid], cards[mid:]))
             ]
 
         return None
@@ -3746,7 +3875,10 @@ class IllustrationReference:
 
         design_scopes = [s for s in all_scopes if s.stage is IllustrationScopeStage.DESIGN]
         if design_scopes:
-            return self._finalize_design_and_seal(tx, generation, snapshot, design_scopes, anchored=anchored, id_factory=id_factory)
+            design_leaves = [s for s in design_scopes if s.state is not IllustrationScopeState.SPLIT]
+            return self._finalize_design_and_seal(
+                tx, generation, snapshot, design_leaves, anchored=anchored, id_factory=id_factory
+            )
 
         # Collect all extracted mentions and facts deterministically.
         mentions: list[dict[str, Any]] = []
@@ -4255,27 +4387,20 @@ class IllustrationReference:
                 )
                 design_specs.append(draft)
 
-            for index, draft in enumerate(design_specs):
-                reusable = tx.illustrations.find_reusable_scope(
-                    generation.book_id, stage=IllustrationScopeStage.DESIGN, input_sha256=draft.input_sha256,
+            if anchored:
+                design_specs = self._plan_anchored_design_specs(
+                    tx, generation, revision, snapshot, design_specs, sizer=sizer, route_id=route_id,
                 )
-                if reusable is not None and reusable.payload is not None and reusable.output_sha256 is not None and self._can_reuse_scope_payload(IllustrationScopeStage.DESIGN, draft.summary, reusable):
-                    design_specs[index] = replace(
-                        draft, state=IllustrationScopeState.ACCEPTED, payload=reusable.payload,
-                        output_sha256=reusable.output_sha256,
-                        summary={**draft.summary, "reused_from_scope_id": reusable.id},
+            else:
+                for index, draft in enumerate(design_specs):
+                    reusable = tx.illustrations.find_reusable_scope(
+                        generation.book_id, stage=IllustrationScopeStage.DESIGN, input_sha256=draft.input_sha256,
                     )
-                elif anchored:
-                    probe = IllustrationContext.build_for_kind(
-                        kind=LLMResponseKind.ILLUSTRATION_DESIGN,
-                        stage=IllustrationScopeStage.DESIGN,
-                        input_payload=draft.summary["request_input"],
-                        book_id=snapshot.book_id, conditions_id=snapshot.conditions_id, policy=policy,
-                    )
-                    if sizer.measure(probe).size_bytes > policy.initial_target_bytes:
+                    if reusable is not None and reusable.payload is not None and reusable.output_sha256 is not None and self._can_reuse_scope_payload(IllustrationScopeStage.DESIGN, draft.summary, reusable):
                         design_specs[index] = replace(
-                            draft, state=IllustrationScopeState.FAILED,
-                            reason_code=IllustrationReasonCode.ATOMIC_INPUT_TOO_LARGE.value,
+                            draft, state=IllustrationScopeState.ACCEPTED, payload=reusable.payload,
+                            output_sha256=reusable.output_sha256,
+                            summary={**draft.summary, "reused_from_scope_id": reusable.id},
                         )
 
             created = tx.illustrations.upsert_scopes(generation.id, design_specs)
@@ -4293,31 +4418,139 @@ class IllustrationReference:
                     dispatched = True
             if dispatched:
                 return True
-            design_scopes = list(created)
+            design_scopes = [s for s in created if s.state is not IllustrationScopeState.SPLIT]
             if anchored and any(scope.state is IllustrationScopeState.FAILED for scope in design_scopes):
                 finalize_generation_state_in_tx(tx, generation.book_id, generation.id)
 
         return self._finalize_design_and_seal(tx, generation, snapshot, design_scopes, anchored=anchored, id_factory=id_factory)
 
+    def _plan_anchored_design_specs(
+        self, tx: UnitOfWork, generation: IllustrationGeneration, revision: IllustrationSettingsRevision,
+        snapshot: IllustrationSourceSnapshot, card_specs: Sequence[IllustrationScopeSpec], *,
+        sizer: RequestWireSizer, route_id: str,
+    ) -> list[IllustrationScopeSpec]:
+        if not card_specs:
+            return []
+        policy = revision.settings.policy
+        cached = self._find_reusable_design_cards(tx, generation, revision, card_specs)
+        reused_specs, reused_items, missing = [], [], []
+        for spec in card_specs:
+            if (hit := cached.get(spec.input_sha256)) is not None:
+                src_id, pay = hit
+                reused_specs.append(replace(
+                    spec, state=IllustrationScopeState.ACCEPTED, payload=pay, output_sha256=canonical_sha(thaw(pay)),
+                    summary={**thaw(spec.summary), "reused_from_scope_id": src_id},
+                ))
+                reused_items.append(self._design_registry_item_from_card(generation.id, pay))
+            else:
+                missing.append(spec)
+        if reused_items:
+            tx.illustrations.upsert_registry_items(generation.id, reused_items)
+        if not missing:
+            return reused_specs
+        entries = [{**thaw(s.summary), "card_key": s.scope_key, "card_input_sha256": s.input_sha256} for s in missing]
+
+        def _probe(batch: Sequence[Mapping[str, Any]]) -> LLMRequest[Any]:
+            req_in: Mapping[str, Any] = batch[0]["request_input"] if len(batch) == 1 else _build_design_batch_wire_cards(batch, style=revision.settings.style)[0]
+            return IllustrationContext.build_for_kind(
+                kind=LLMResponseKind.ILLUSTRATION_DESIGN, stage=IllustrationScopeStage.DESIGN,
+                input_payload=req_in, book_id=snapshot.book_id, conditions_id=snapshot.conditions_id, policy=policy,
+            )
+
+        pages = (tuple(entries),) if len(entries) == 1 else pack_items_by_wire_budget(
+            entries, build_request=_probe, sizer=sizer, target_bytes=policy.initial_target_bytes, max_items=_DESIGN_BATCH_MAX_CARDS,
+        )
+        packed, batch_idx = [], 0
+        for page in pages:
+            if len(page) == 1:
+                single = _single_design_scope_spec_from_entry(page[0], depth=0)
+                if sizer.measure(_probe(page)).size_bytes > policy.initial_target_bytes:
+                    single = replace(single, state=IllustrationScopeState.FAILED, reason_code=IllustrationReasonCode.ATOMIC_INPUT_TOO_LARGE.value)
+                packed.append(single)
+            else:
+                packed.append(_build_design_batch_scope_spec(scope_key=f"design:b{batch_idx:04d}", entries=page, depth=0, revision=revision, route_id=route_id))
+                batch_idx += 1
+        return [*reused_specs, *packed]
+
+    def _find_reusable_design_cards(
+        self, tx: UnitOfWork, generation: IllustrationGeneration, revision: IllustrationSettingsRevision,
+        card_specs: Sequence[IllustrationScopeSpec],
+    ) -> dict[str, tuple[str, Mapping[str, Any]]]:
+        hits: dict[str, tuple[str, Mapping[str, Any]]] = {}
+        missing: dict[str, IllustrationScopeSpec] = {}
+        for spec in card_specs:
+            reusable = tx.illustrations.find_reusable_scope(
+                generation.book_id, stage=IllustrationScopeStage.DESIGN, input_sha256=spec.input_sha256,
+            )
+            if (reusable is not None and reusable.payload is not None and reusable.output_sha256 is not None
+                    and self._can_reuse_scope_payload(IllustrationScopeStage.DESIGN, spec.summary, reusable)):
+                hits[spec.input_sha256] = (reusable.id, reusable.payload)
+            else:
+                missing[spec.input_sha256] = spec
+        list_history = getattr(tx.illustrations, "list_history", None)
+        get_policy = getattr(tx.illustrations, "get_generation_policy_version", None)
+        if not missing or not callable(list_history):
+            return hits
+        target_policy = revision.settings.policy.policy_version
+        for hist in list_history(generation.book_id, limit=_DESIGN_REUSE_HISTORY_LIMIT):
+            if hist.generation_id == generation.id or (callable(get_policy) and get_policy(generation.book_id, hist.generation_id) != target_policy):
+                continue
+            for sc in tx.illustrations.list_scopes(hist.generation_id, stage=IllustrationScopeStage.DESIGN, state=IllustrationScopeState.ACCEPTED):
+                if sc.payload is None or sc.summary.get("card_rules_version") != _DESIGN_CARD_RULES_VERSION or sc.payload.get("schema_version") != 3:
+                    continue
+                s_cards, p_cards = sc.summary.get("cards"), sc.payload.get("cards")
+                if not isinstance(s_cards, (list, tuple)) or not isinstance(p_cards, (list, tuple)):
+                    continue
+                sha_by_id = {str(c["card_id"]): str(c["card_input_sha256"]) for c in s_cards if isinstance(c, Mapping) and c.get("card_id") and c.get("card_input_sha256")}
+                for item in p_cards:
+                    if not isinstance(item, Mapping):
+                        continue
+                    card_sha = sha_by_id.get(str(item.get("card_id") or ""))
+                    card_pay = item.get("card")
+                    if card_sha and card_sha in missing and item.get("card_input_sha256") == card_sha and isinstance(card_pay, Mapping) and self._validate_card(missing[card_sha].summary, card_pay).ok:
+                        hits[card_sha] = (sc.id, card_pay)
+                        del missing[card_sha]
+                        if not missing:
+                            return hits
+        return hits
+
+    @staticmethod
+    def _design_registry_item_from_card(
+        generation_id: str, card_payload: Mapping[str, Any], *, fallback_item_key: str | None = None,
+    ) -> RegistryItem:
+        eid, fk = str(card_payload.get("entity_id", "")), card_payload.get("form_key")
+        return RegistryItem(
+            generation_id=generation_id, kind=IllustrationRegistryKind.DESIGN,
+            item_key=f"card:{eid}:{fk}" if fk else (fallback_item_key or f"design:{eid}"),
+            entity_id=eid, position_key=str(card_payload["design_cutoff_position_key"]),
+            is_back_applicable=False, payload_sha256=canonical_sha(thaw(card_payload)), payload=card_payload,
+        )
+
     def _finalize_design_and_seal(
         self, tx: UnitOfWork, generation: IllustrationGeneration, snapshot: IllustrationSourceSnapshot,
         design_scopes: Sequence[IllustrationScope], *, anchored: bool, id_factory: Callable[[], str],
     ) -> bool:
-        if design_scopes and any(s.state is not IllustrationScopeState.ACCEPTED for s in design_scopes):
+        design_leaves = [s for s in design_scopes if s.state is not IllustrationScopeState.SPLIT]
+        if design_scopes and not design_leaves:
+            return False
+        if design_leaves and any(s.state is not IllustrationScopeState.ACCEPTED for s in design_leaves):
             return False
 
         # Persist DESIGN items and seal registry deterministically without any whole-book LLM merge!
         design_items: list[RegistryItem] = []
-        for s in sorted(design_scopes, key=lambda sc: sc.scope_key):
+        for s in sorted(design_leaves, key=lambda sc: sc.scope_key):
             payload = s.payload or {}
-            eid = str(payload.get("entity_id", ""))
             if anchored:
-                design_items.append(RegistryItem(
-                    generation_id=generation.id, kind=IllustrationRegistryKind.DESIGN,
-                    item_key=s.scope_key, entity_id=eid, position_key=str(payload["design_cutoff_position_key"]),
-                    is_back_applicable=False, payload_sha256=canonical_sha(thaw(payload)), payload=payload,
-                ))
+                if payload.get("schema_version") == 3 and isinstance(payload.get("cards"), (list, tuple)):
+                    design_items.extend(
+                        self._design_registry_item_from_card(generation.id, item["card"])
+                        for item in payload["cards"]
+                        if isinstance(item, Mapping) and isinstance(item.get("card"), Mapping)
+                    )
+                else:
+                    design_items.append(self._design_registry_item_from_card(generation.id, payload, fallback_item_key=s.scope_key))
                 continue
+            eid = str(payload.get("entity_id", ""))
             for trait_obj in payload.get("traits", ()):
                 trait_name = str(trait_obj["trait"])
                 item_key = f"{eid}:{trait_name}"

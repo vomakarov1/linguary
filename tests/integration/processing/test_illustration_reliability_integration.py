@@ -27,6 +27,8 @@ from linguary.application.illustration_dto import (
     IllustrationAliasResponse,
     IllustrationCandidateEventV2DTO,
     IllustrationCandidatesV2Response,
+    IllustrationDesignBatchItemDTO,
+    IllustrationDesignBatchV2Response,
     IllustrationDesignV2Response,
     IllustrationExtractV2Response,
     IllustrationFactV2DTO,
@@ -164,7 +166,12 @@ class _LoggedStubRuntime(IllustrationRuntimePort):
                 expected_contract = (
                     1
                     if request.kind in {LLMResponseKind.ILLUSTRATION_ALIAS, LLMResponseKind.ILLUSTRATION_SELECTION}
-                    else 2
+                    else (
+                        3
+                        if request.kind is LLMResponseKind.ILLUSTRATION_DESIGN
+                        and "cards" in json.loads(request.input_text)
+                        else 2
+                    )
                 )
                 assert request.contract_version == expected_contract
                 parent.calls += 1
@@ -1204,16 +1211,17 @@ async def test_wp4_end_to_end_state_change_locations_anchored_participants_and_p
                 )
             return IllustrationAliasResponse(decisions=tuple(decisions))
         if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            part = (
-                IllustrationVisualPartDTO(
-                    ("silhouette",), "Small feline silhouette", "design_assumption", (), "Деталь силуэта",
+            def _part(card: dict[str, Any]) -> tuple[IllustrationVisualPartDTO, ...]:
+                return (
+                    IllustrationVisualPartDTO(("silhouette",), "Small feline silhouette", "design_assumption", (), "Деталь силуэта")
+                    if card["family"] == "nonhuman"
+                    else IllustrationVisualPartDTO(("face",), "Angular facial contours", "design_assumption", (), "Деталь лица"),
                 )
-                if data["family"] == "nonhuman"
-                else IllustrationVisualPartDTO(
-                    ("face",), "Angular facial contours", "design_assumption", (), "Деталь лица",
-                )
-            )
-            return IllustrationDesignV2Response(form_key=data["form_key"], parts=(part,))
+            if "cards" in data:
+                return IllustrationDesignBatchV2Response(tuple(
+                    IllustrationDesignBatchItemDTO(c["card_id"], c["form_key"], _part(c)) for c in data["cards"]
+                ))
+            return IllustrationDesignV2Response(form_key=data["form_key"], parts=_part(data))
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             candidate_repairs.append(bool(req.repair_turns))
             block = next(b for b in data["blocks"] if b["block_id"] == "b-2")
@@ -2134,10 +2142,12 @@ async def test_mr3a_six_chapter_v2_call_reduction_ge_2x_and_glossary_compliance(
                 decisions.append(IllustrationAliasDecisionDTO(p["pair_id"], verdict, ()))
             return IllustrationAliasResponse(decisions=tuple(decisions))
         if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            return IllustrationDesignV2Response(
-                data["form_key"],
-                (IllustrationVisualPartDTO(("silhouette",), "Crisp dark coat", "design_assumption", (), "Силуэт"),),
-            )
+            part = (IllustrationVisualPartDTO(("silhouette",), "Crisp dark coat", "design_assumption", (), "Силуэт"),)
+            if "cards" in data:
+                return IllustrationDesignBatchV2Response(tuple(
+                    IllustrationDesignBatchItemDTO(c["card_id"], c["form_key"], part) for c in data["cards"]
+                ))
+            return IllustrationDesignV2Response(data["form_key"], part)
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             cand_wire_inputs.append(data)
             gloss = data.get("glossary_terms_ru", {})
@@ -3671,15 +3681,19 @@ async def test_mr2_alias_reduction_preserves_participants_hot_retry_and_reused_d
                 decisions.append(IllustrationAliasDecisionDTO(p["pair_id"], verdict, ()))
             return IllustrationAliasResponse(decisions=tuple(decisions))
         if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            req_facts = data.get("facts", ())
-            parts: list[IllustrationVisualPartDTO] = [
-                IllustrationVisualPartDTO(tuple(f["slots"]), f["description_en"], "source_fact", (f["fact_id"],), None)
-                for f in req_facts if f.get("operation") == "set" and f.get("description_en")
-            ]
-            occupied = {s for p in parts for s in p.slots}
-            if "silhouette" not in occupied:
-                parts.append(IllustrationVisualPartDTO(("silhouette",), "Clear silhouette", "design_assumption", (), "Силуэт"))
-            return IllustrationDesignV2Response(data["form_key"], tuple(parts))
+            def _card_parts(card: dict[str, Any]) -> tuple[IllustrationVisualPartDTO, ...]:
+                parts: list[IllustrationVisualPartDTO] = [
+                    IllustrationVisualPartDTO(tuple(f["slots"]), f["description_en"], "source_fact", (f["fact_id"],), None)
+                    for f in card.get("facts", ()) if f.get("operation") == "set" and f.get("description_en")
+                ]
+                if "silhouette" not in {s for p in parts for s in p.slots}:
+                    parts.append(IllustrationVisualPartDTO(("silhouette",), "Clear silhouette", "design_assumption", (), "Силуэт"))
+                return tuple(parts)
+            if "cards" in data:
+                return IllustrationDesignBatchV2Response(tuple(
+                    IllustrationDesignBatchItemDTO(c["card_id"], c["form_key"], _card_parts(c)) for c in data["cards"]
+                ))
+            return IllustrationDesignV2Response(data["form_key"], _card_parts(data))
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             blk = data["blocks"][0]
             text = str(blk["text"])
@@ -3888,6 +3902,14 @@ async def test_mr3_end_to_end_two_characters_adjacent_scenes_clothing_and_reuse(
             )
         if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
             design_calls += 1
+            if "cards" in data:
+                return IllustrationDesignBatchV2Response(tuple(
+                    IllustrationDesignBatchItemDTO(
+                        c["card_id"], c["form_key"],
+                        (IllustrationVisualPartDTO(("silhouette",), "Slender boy frame" if c.get("form_class_en") == "boy" else "Tall girl frame", "design_assumption", (), "Силуэт"),),
+                    )
+                    for c in data["cards"]
+                ))
             desc = "Slender boy frame" if data.get("form_class_en") == "boy" else "Tall girl frame"
             return IllustrationDesignV2Response(
                 data["form_key"],
@@ -3949,7 +3971,7 @@ async def test_mr3_end_to_end_two_characters_adjacent_scenes_clothing_and_reuse(
     assert "Subject 1 (boy, child): Slender boy frame, Black school robe. Subject 2 (girl, child): Tall girl frame." in ch1.moments[0].prompt_en
     assert "Striped pyjamas" not in ch1.moments[0].prompt_en
     assert "Subject 2 in black robes" not in ch1.moments[0].prompt_en
-    assert design_calls == 2
+    assert design_calls == 1
     assert prompt_calls == 3  # 1 for ch0 + 2 for ch1 (attempt 1 rejected clothing leak, attempt 2 accepted!)
 
     # Gen 2 (warm run via force_new_generation): reuses EXTRACT, DESIGN cards, CHAPTER/PROMPT with 0 new DESIGN or PROMPT calls!
@@ -3960,7 +3982,7 @@ async def test_mr3_end_to_end_two_characters_adjacent_scenes_clothing_and_reuse(
     assert gen2_id is not None and gen2_id != gen1_id
     await _drain(uow, book_id, ref, ch)
     assert svc.get(book_id).state == "ready"
-    assert design_calls == 2
+    assert design_calls == 1
     assert prompt_calls == 3
     with uow.read_transaction() as tx:
         g2_design = tx.illustrations.list_scopes(gen2_id, stage=IllustrationScopeStage.DESIGN)
@@ -4428,17 +4450,23 @@ async def test_mr9b_age_change_and_time_jump_chains_end_to_end(
                 for p in data["pairs"]
             ))
         if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            age = data.get("age_band")
-            sil = "Compact infant frame" if age == "infant" else ("Slender boy frame" if age == "child" else ("Tall upright woman" if data.get("form_class_en") == "woman" else "Stout build"))
-            parts: list[IllustrationVisualPartDTO] = [
-                IllustrationVisualPartDTO(("silhouette",), sil, "design_assumption", (), "Силуэт"),
-            ]
-            for f in data.get("facts", ()):
-                if f.get("operation") == "set" and f.get("description_en") and "silhouette" not in f["slots"]:
-                    parts.append(IllustrationVisualPartDTO(tuple(f["slots"]), f["description_en"], "source_fact", (f["fact_id"],), None))
-                elif f.get("operation") == "set" and f.get("description_en") and "silhouette" in f["slots"]:
-                    parts[0] = IllustrationVisualPartDTO(tuple(f["slots"]), f["description_en"], "source_fact", (f["fact_id"],), None)
-            return IllustrationDesignV2Response(data["form_key"], tuple(parts))
+            def _age_parts(card: dict[str, Any]) -> tuple[IllustrationVisualPartDTO, ...]:
+                age = card.get("age_band")
+                sil = "Compact infant frame" if age == "infant" else ("Slender boy frame" if age == "child" else ("Tall upright woman" if card.get("form_class_en") == "woman" else "Stout build"))
+                parts: list[IllustrationVisualPartDTO] = [
+                    IllustrationVisualPartDTO(("silhouette",), sil, "design_assumption", (), "Силуэт"),
+                ]
+                for f in card.get("facts", ()):
+                    if f.get("operation") == "set" and f.get("description_en") and "silhouette" not in f["slots"]:
+                        parts.append(IllustrationVisualPartDTO(tuple(f["slots"]), f["description_en"], "source_fact", (f["fact_id"],), None))
+                    elif f.get("operation") == "set" and f.get("description_en") and "silhouette" in f["slots"]:
+                        parts[0] = IllustrationVisualPartDTO(tuple(f["slots"]), f["description_en"], "source_fact", (f["fact_id"],), None)
+                return tuple(parts)
+            if "cards" in data:
+                return IllustrationDesignBatchV2Response(tuple(
+                    IllustrationDesignBatchItemDTO(c["card_id"], c["form_key"], _age_parts(c)) for c in data["cards"]
+                ))
+            return IllustrationDesignV2Response(data["form_key"], _age_parts(data))
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             blk = data["blocks"][0]
             return IllustrationCandidatesV2Response(
@@ -4667,14 +4695,20 @@ async def test_mr25_e2e_anchor_hint_aggregation_and_nonhuman_form_consolidation_
                 decisions.append(IllustrationAliasDecisionDTO(p["pair_id"], verdict, ()))
             return IllustrationAliasResponse(decisions=tuple(decisions))
         if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-            design_forms_seen.append((data["form_key"], data.get("form_class_en")))
-            parts = [
-                IllustrationVisualPartDTO(tuple(f["slots"]), f["description_en"], "source_fact", (f["fact_id"],), None)
-                for f in data.get("facts", ()) if f.get("operation") == "set" and f.get("description_en")
-            ]
-            if not any("silhouette" in p.slots for p in parts):
-                parts.append(IllustrationVisualPartDTO(("silhouette",), "Alert lean silhouette", "design_assumption", (), "Силуэт"))
-            return IllustrationDesignV2Response(data["form_key"], tuple(parts))
+            def _mr25_parts(card: dict[str, Any]) -> tuple[IllustrationVisualPartDTO, ...]:
+                design_forms_seen.append((card["form_key"], card.get("form_class_en")))
+                parts = [
+                    IllustrationVisualPartDTO(tuple(f["slots"]), f["description_en"], "source_fact", (f["fact_id"],), None)
+                    for f in card.get("facts", ()) if f.get("operation") == "set" and f.get("description_en")
+                ]
+                if not any("silhouette" in p.slots for p in parts):
+                    parts.append(IllustrationVisualPartDTO(("silhouette",), "Alert lean silhouette", "design_assumption", (), "Силуэт"))
+                return tuple(parts)
+            if "cards" in data:
+                return IllustrationDesignBatchV2Response(tuple(
+                    IllustrationDesignBatchItemDTO(c["card_id"], c["form_key"], _mr25_parts(c)) for c in data["cards"]
+                ))
+            return IllustrationDesignV2Response(data["form_key"], _mr25_parts(data))
         if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             blk = data["blocks"][0]
             if blk["block_id"] == "sec0-b0":
@@ -4771,6 +4805,141 @@ async def test_mr25_e2e_anchor_hint_aggregation_and_nonhuman_form_consolidation_
     await _drain(uow, book_id, ref, ch)
     assert svc.get(book_id).state == "ready"
     assert extract_calls == extract_before
+
+
+async def test_mr3_batch_design_e2e_split_retry_partial_cache_and_chapter_prompts(tmp_path: Path) -> None:
+    """MR 3 E2E: batch DESIGN (v3) -> cross-card name leak -> SPLIT to single leaves (v2) -> retry -> seal -> CHAPTER/PROMPT -> warm reuse (0 DESIGN calls)."""
+    from linguary.domain.illustrations import IllustrationRegistryKind
+
+    sec0_text = "Clara, a tall woman, greeted Marcus, a short man, in the hall."
+    sec1_text = "Clara and Marcus crossed the courtyard together."
+    design_calls: list[tuple[int, int]] = []
+    fail_marcus_once = {"flag": True}
+
+    def _ev(blk: Mapping[str, Any], excerpt: str, occ: int = 1) -> TextEvidenceDTO:
+        return TextEvidenceDTO(str(blk["block_id"]), str(blk["text"]), excerpt, occ)
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            mentions: list[IllustrationMentionV2DTO] = []
+            for u in data["units"]:
+                for blk in u["blocks"]:
+                    bid = str(blk["block_id"])
+                    if bid == "sec0-b0":
+                        mentions.extend([
+                            IllustrationMentionV2DTO("m-c0", "Clara", "person", None, _ev(blk, "Clara"),
+                                                     IllustrationFormEvidenceDTO("human", "woman", "adult", _ev(blk, "a tall woman"))),
+                            IllustrationMentionV2DTO("m-m0", "Marcus", "person", None, _ev(blk, "Marcus"),
+                                                     IllustrationFormEvidenceDTO("human", "man", "adult", _ev(blk, "a short man"))),
+                        ])
+                    else:
+                        mentions.extend([
+                            IllustrationMentionV2DTO("m-c1", "Clara", "person", None, _ev(blk, "Clara"), None),
+                            IllustrationMentionV2DTO("m-m1", "Marcus", "person", None, _ev(blk, "Marcus"), None),
+                        ])
+            return IllustrationExtractV2Response(
+                mentions=tuple(mentions), facts=(),
+                covered_source_unit_ids=tuple(u["source_unit_id"] for u in data["units"]), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return IllustrationAliasResponse(decisions=tuple(
+                IllustrationAliasDecisionDTO(p["pair_id"], "same_entity" if p["left"]["name"] == p["right"]["name"] else "different", ())
+                for p in data["pairs"]
+            ))
+        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
+            if "cards" in data:
+                design_calls.append((req.contract_version, len(data["cards"])))
+                # Leak Clara's name into Marcus's card -> rejected across repairs -> SPLIT into single v2 leaves!
+                return IllustrationDesignBatchV2Response(tuple(
+                    IllustrationDesignBatchItemDTO(
+                        c["card_id"], c["form_key"],
+                        (IllustrationVisualPartDTO(
+                            ("silhouette",),
+                            "Standing beside Clara" if c["form_class_en"] == "man" else "Tall upright woman",
+                            "design_assumption", (), "Силуэт",
+                        ),),
+                    )
+                    for c in data["cards"]
+                ))
+            design_calls.append((req.contract_version, 1))
+            if data["form_class_en"] == "man" and fail_marcus_once["flag"]:
+                return IllustrationDesignV2Response(
+                    data["form_key"],
+                    (IllustrationVisualPartDTO(("upper",), "Invented jacket", "design_assumption", (), "Куртка"),),
+                )
+            desc = "Tall upright woman" if data["form_class_en"] == "woman" else "Compact sturdy man"
+            return IllustrationDesignV2Response(
+                data["form_key"],
+                (IllustrationVisualPartDTO(("silhouette",), desc, "design_assumption", (), "Силуэт"),),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            blk = data["blocks"][0]
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"],
+                events=(IllustrationCandidateEventV2DTO(
+                    event_id=f"ev-{blk['block_id']}", title_ru="Встреча", event_ru="Клара и Маркус рядом.",
+                    significance_ru="Ключевая сцена", event_kind="action",
+                    action=_ev(blk, str(blk["text"])),
+                    participants=(_ev(blk, "Clara"), _ev(blk, "Marcus")),
+                    location_names=(), insert_after_block_id=str(blk["block_id"]),
+                ),),
+                zero_reason_ru=None, covered_source_unit_ids=(str(blk["source_unit_id"]),), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse(selected_candidate_ids=(cid,), selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Кадр"),))
+        assert req.kind is LLMResponseKind.ILLUSTRATION_PROMPT
+        return IllustrationPromptV2Response(
+            "Subject 1 greets Subject 2 in the hall", "Side by side", "Stone hall",
+            "Medium shot", "Soft ink light", caption_en="Two figures meet in the hall",
+        )
+
+    _e, uow, _src, _rt, ref, ch, _coord, svc, book_id, rev = _setup_two_chapter_app(
+        tmp_path, _handler,
+        policy=IllustrationPolicy(max_repair_turns=1, max_calls_per_scope_activation=2),
+        sec0_text=sec0_text, sec1_text=sec1_text,
+        sec0_participants=("Clara", "Marcus"), sec1_participants=("Clara", "Marcus"),
+    )
+
+    v1 = await svc.prepare(book_id, expected_revision=rev.revision)
+    gen1_id = v1.active_generation_id
+    assert gen1_id is not None
+    await _drain(uow, book_id, ref, ch)
+
+    # Batch split into 2 singletons: Clara accepted, Marcus failed -> generation FAILED and retryable!
+    failed_view = svc.get(book_id)
+    assert failed_view.state == "failed" and "retry" in failed_view.allowed_actions
+    assert (3, 2) in design_calls and (2, 1) in design_calls
+
+    fail_marcus_once["flag"] = False
+    await svc.retry(book_id, expected_revision=rev.revision, expected_generation_id=gen1_id)
+    await _drain(uow, book_id, ref, ch)
+
+    ready_view = svc.get(book_id, section_id="sec-0")
+    assert ready_view.state == "ready"
+    assert ready_view.selected_chapter is not None and ready_view.selected_chapter.state == "ready"
+    prompt_en = ready_view.selected_chapter.moments[0].prompt_en
+    assert "Tall upright woman" in prompt_en and "Compact sturdy man" in prompt_en
+
+    with uow.read_transaction() as tx:
+        gen1 = tx.illustrations.get_generation(book_id, gen1_id)
+        assert gen1 is not None and gen1.registry_sha256 is not None
+        cards1, total1 = tx.illustrations.query_registry_items(gen1_id, kind=IllustrationRegistryKind.DESIGN)
+        assert total1 == 2 and all(c.raw_payload()["schema_version"] == 2 for c in cards1)
+
+    # Warm Gen 2 reuses both accepted cards with 0 new DESIGN calls and produces identical registry_sha256!
+    calls_before_gen2 = len(design_calls)
+    v2 = await svc.prepare(book_id, expected_revision=rev.revision, expected_generation_id=gen1_id, force_new_generation=True)
+    gen2_id = v2.active_generation_id
+    assert gen2_id is not None and gen2_id != gen1_id
+    await _drain(uow, book_id, ref, ch)
+    assert svc.get(book_id).state == "ready"
+    assert len(design_calls) == calls_before_gen2
+    with uow.read_transaction() as tx:
+        gen2 = tx.illustrations.get_generation(book_id, gen2_id)
+        assert gen2 is not None and gen2.registry_sha256 == gen1.registry_sha256
+
 
 
 

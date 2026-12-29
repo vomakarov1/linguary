@@ -599,6 +599,8 @@ def test_v2_character_anchors_end_to_end_forms_override_unresolved_participant_b
 ) -> None:
     from linguary.application.illustration_dto import (
         IllustrationCandidateEventV2DTO,
+        IllustrationDesignBatchItemDTO,
+        IllustrationDesignBatchV2Response,
         IllustrationDesignV2Response,
         IllustrationFactV2DTO,
         IllustrationFormEvidenceDTO,
@@ -789,46 +791,35 @@ def test_v2_character_anchors_end_to_end_forms_override_unresolved_participant_b
                 )
 
             if request.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
-                form_key = str(data["form_key"])
-                family = str(data["family"])
-                req_facts = data.get("facts", ())
-                parts: list[IllustrationVisualPartDTO] = []
-                for f in req_facts:
-                    parts.append(
+                def _v2_parts(card: dict[str, Any]) -> tuple[IllustrationVisualPartDTO, ...]:
+                    family = str(card["family"])
+                    parts = [
                         IllustrationVisualPartDTO(
-                            tuple(f["slots"]),
-                            str(f["description_en"]),
-                            "source_fact",
-                            (str(f["fact_id"]),),
-                            None,
+                            tuple(f["slots"]), str(f["description_en"]), "source_fact", (str(f["fact_id"]),), None,
                         )
-                    )
-                if family == "nonhuman":
-                    parts.append(
-                        IllustrationVisualPartDTO(
-                            ("surface",),
-                            "striped tabby coat",
-                            "design_assumption",
-                            (),
+                        for f in card.get("facts", ())
+                    ]
+                    if family == "nonhuman":
+                        parts.append(IllustrationVisualPartDTO(
+                            ("surface",), "striped tabby coat", "design_assumption", (),
                             "Полосатый окрас шерсти кошки по умолчанию",
-                        )
-                    )
-                else:
-                    parts.append(
-                        IllustrationVisualPartDTO(
-                            ("silhouette",),
-                            "tall upright posture",
-                            "design_assumption",
-                            (),
+                        ))
+                    else:
+                        parts.append(IllustrationVisualPartDTO(
+                            ("silhouette",), "tall upright posture", "design_assumption", (),
                             "Выбрана строгая осанка по умолчанию",
-                        )
-                    )
-                return LLMResponse(
-                    payload=IllustrationDesignV2Response(form_key=form_key, parts=tuple(parts)),
-                    provider="fake",
-                    model="gpt-5-mini",
-                    usage=usage,
+                        ))
+                    return tuple(parts)
+
+                payload = (
+                    IllustrationDesignBatchV2Response(tuple(
+                        IllustrationDesignBatchItemDTO(str(c["card_id"]), str(c["form_key"]), _v2_parts(c))
+                        for c in data["cards"]
+                    ))
+                    if "cards" in data
+                    else IllustrationDesignV2Response(form_key=str(data["form_key"]), parts=_v2_parts(data))
                 )
+                return LLMResponse(payload=payload, provider="fake", model="gpt-5-mini", usage=usage)
 
             if request.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
                 scene_id = str(data["scene_id"])
@@ -1261,6 +1252,8 @@ def test_style_switch_monochrome_and_ink_watercolor_reuses_extract_preserves_col
         IllustrationAliasResponse,
         IllustrationCandidateEventV2DTO,
         IllustrationCandidatesV2Response,
+        IllustrationDesignBatchItemDTO,
+        IllustrationDesignBatchV2Response,
         IllustrationDesignV2Response,
         IllustrationExtractV2Response,
         IllustrationFactV2DTO,
@@ -1456,36 +1449,38 @@ def test_style_switch_monochrome_and_ink_watercolor_reuses_extract_preserves_col
 
             if request.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
                 style = str(data["style"])
-                form_key = str(data["form_key"])
-                family = str(data["family"])
-                parts: list[IllustrationVisualPartDTO] = []
-                for f in data.get("facts", ()):
-                    raw_desc = str(f["description_en"])
-                    if style == ILLUSTRATION_STYLE_MONOCHROME_INK and "emerald-green" in raw_desc:
-                        desc = "heavy dark woven cloak"
-                    else:
-                        desc = raw_desc
-                    parts.append(
-                        IllustrationVisualPartDTO(tuple(f["slots"]), desc, "source_fact", (str(f["fact_id"]),), None)
-                    )
-                if family == "nonhuman":
-                    parts.append(
+
+                def _style_parts(card: dict[str, Any]) -> tuple[IllustrationVisualPartDTO, ...]:
+                    family = str(card["family"])
+                    parts = [
                         IllustrationVisualPartDTO(
+                            tuple(f["slots"]),
+                            "heavy dark woven cloak" if (style == ILLUSTRATION_STYLE_MONOCHROME_INK and "emerald-green" in str(f["description_en"])) else str(f["description_en"]),
+                            "source_fact", (str(f["fact_id"]),), None,
+                        )
+                        for f in card.get("facts", ())
+                    ]
+                    if family == "nonhuman":
+                        parts.append(IllustrationVisualPartDTO(
                             ("silhouette",),
                             "slender grey-brown tabby silhouette" if style == ILLUSTRATION_STYLE_INK_WATERCOLOR else "slender tabby silhouette",
                             "design_assumption", (), "Силуэт кошки по умолчанию",
-                        )
-                    )
-                else:
-                    parts.append(
-                        IllustrationVisualPartDTO(
+                        ))
+                    else:
+                        parts.append(IllustrationVisualPartDTO(
                             ("silhouette",), "tall upright silhouette", "design_assumption", (), "Стройный силуэт",
-                        )
-                    )
-                return LLMResponse(
-                    payload=IllustrationDesignV2Response(form_key=form_key, parts=tuple(parts)),
-                    provider="fake", model="gpt-5-mini", usage=usage,
+                        ))
+                    return tuple(parts)
+
+                payload = (
+                    IllustrationDesignBatchV2Response(tuple(
+                        IllustrationDesignBatchItemDTO(str(c["card_id"]), str(c["form_key"]), _style_parts(c))
+                        for c in data["cards"]
+                    ))
+                    if "cards" in data
+                    else IllustrationDesignV2Response(form_key=str(data["form_key"]), parts=_style_parts(data))
                 )
+                return LLMResponse(payload=payload, provider="fake", model="gpt-5-mini", usage=usage)
 
             if request.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
                 b0 = data["blocks"][0]

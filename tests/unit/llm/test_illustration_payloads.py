@@ -205,8 +205,13 @@ def test_quote_whitespace_preserved_and_bool_rejected_on_contract_version_litera
 def test_schema_for_illustration_kinds_rejects_invalid_versions_with_format_error() -> None:
     for kind in _ALL_ILLUSTRATION_KINDS:
         assert schema_for(kind, contract_version=1) is not None
+        invalid_versions = (
+            [{"contract_version": 4}]
+            if kind is LLMResponseKind.ILLUSTRATION_DESIGN
+            else [{"contract_version": 3}]
+        )
         for kwargs in (
-            {"contract_version": 3},
+            *invalid_versions,
             {"contract_version": True},
             {"contract_version": 1, "name_translation_policy_version": 1},
             {"contract_version": 1, "pronunciation_candidates_version": 1},
@@ -979,3 +984,117 @@ def test_mr1a_raised_alias_extract_caps_and_prompt_caption_en_schema() -> None:
     missing_caption = {k: v for k, v in prompt_body.items() if k != "caption_en"}
     with pytest.raises(LLMResponseFormatError):
         parse_payload(prompt_kind, json.dumps({"contract_version": 2, **missing_caption}), contract_version=2)
+
+
+async def test_mr3_design_batch_v3_schema_dispatch_wire_roundtrip_and_limits() -> None:
+    """MR 3: contract_version=3 strict schema, HTTP/Fake round-trip, min/max card bounds, context dispatch & neutrality."""
+    from linguary.adapters.llm.illustration_payloads import IllustrationDesignBatchV2Schema
+    from linguary.application.illustration_context import IllustrationContext
+    from linguary.application.illustration_dto import IllustrationDesignBatchV2Response
+    from linguary.application.prompts.illustrations import (
+        _STAGE_INSTRUCTIONS,
+        _V2_STAGE_INSTRUCTIONS,
+        _V3_DESIGN_BATCH_INSTRUCTIONS,
+    )
+    from linguary.domain.illustrations import (
+        ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
+        LEGACY_ILLUSTRATION_POLICY_VERSION,
+        IllustrationScopeStage,
+    )
+
+    assert schema_for(LLMResponseKind.ILLUSTRATION_DESIGN, contract_version=3) is IllustrationDesignBatchV2Schema
+    strict = strict_json_schema(IllustrationDesignBatchV2Schema)
+    assert strict["properties"]["contract_version"]["const"] == 3
+    assert strict["additionalProperties"] is False
+    assert set(strict["required"]) == {"contract_version", "cards"}
+
+    base_card = {
+        "card_id": "c1",
+        "form_key": "human:boy:child",
+        "parts": [{
+            "slots": ["silhouette"],
+            "description_en": "Slender boy frame",
+            "origin": "design_assumption",
+            "fact_ids": [],
+            "assumption_ru": "Силуэт",
+        }],
+    }
+    raw_batch = {"contract_version": 3, "cards": [base_card, {**base_card, "card_id": "c2", "form_key": "nonhuman:cat"}]}
+    policy = IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY)
+
+    # 1. Context dispatch selects contract_version=3 for batch, 2 for single card, 1 for legacy v1.
+    batch_req = IllustrationContext.build_for_kind(
+        kind=LLMResponseKind.ILLUSTRATION_DESIGN,
+        stage=IllustrationScopeStage.DESIGN,
+        input_payload={"style": "monochrome_ink", "cards": [{"card_id": "c1", "form_key": "human:boy:child", "facts": []}]},
+        book_id="b1",
+        conditions_id=None,
+        policy=policy,
+    )
+    assert batch_req.contract_version == 3
+    assert batch_req.instructions == _V3_DESIGN_BATCH_INSTRUCTIONS
+    single_req = IllustrationContext.build_for_kind(
+        kind=LLMResponseKind.ILLUSTRATION_DESIGN,
+        stage=IllustrationScopeStage.DESIGN,
+        input_payload={"form_key": "human:boy:child", "facts": []},
+        book_id="b1",
+        conditions_id=None,
+        policy=policy,
+    )
+    assert single_req.contract_version == 2
+    assert single_req.instructions == _V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.DESIGN]
+    legacy_req = IllustrationContext.build_for_kind(
+        kind=LLMResponseKind.ILLUSTRATION_DESIGN,
+        stage=IllustrationScopeStage.DESIGN,
+        input_payload={"entity_id": "e1", "facts": []},
+        book_id="b1",
+        conditions_id=None,
+        policy=IllustrationPolicy(policy_version=LEGACY_ILLUSTRATION_POLICY_VERSION),
+    )
+    assert legacy_req.contract_version == 1
+    assert legacy_req.instructions == _STAGE_INSTRUCTIONS[IllustrationScopeStage.DESIGN]
+
+    # Prompt neutrality & required rules check.
+    for token in ("Harry", "Dumbledore", "Petunia", "Dursley", "Hogwarts", "McGonagall", "Гарри", "Хогвартс"):
+        assert token not in _V3_DESIGN_BATCH_INSTRUCTIONS
+    for marker in ("card_id", "form_key", "fact_id", "upper", "lower", "footwear"):
+        assert marker in _V3_DESIGN_BATCH_INSTRUCTIONS
+
+    # 2. FakeLLMClient + OpenAICompatibleLLMClient wire round-trip without modifying openai_compatible.py.
+    fake = FakeLLMClient.always(FakeReply.of_payload(raw_batch))
+    fake_resp = await fake.generate(batch_req)
+    assert isinstance(fake_resp.payload, IllustrationDesignBatchV2Response)
+    assert json.loads(json.dumps(asdict(fake_resp.payload))) == raw_batch
+
+    def _respond(http_request: httpx.Request) -> httpx.Response:
+        schema = json.loads(http_request.content)["response_format"]["json_schema"]["schema"]
+        assert schema["properties"]["contract_version"]["const"] == 3
+        assert len(http_request.content) <= policy.max_request_bytes
+        return httpx.Response(200, json={
+            "model": "gpt-5-mini",
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(raw_batch)}}],
+        })
+
+    settings = LLMSettings(provider="openai_compatible", base_url="https://api.openai.com/v1", model="gpt-5-mini", api_key="k")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_respond)) as http:
+        live_client = OpenAICompatibleLLMClient(settings=settings, http_client=http, allow_explicit_prompt_cache=False)
+        assert (await live_client.generate(batch_req)).payload == fake_resp.payload
+
+    # 3. Bounds (min_length=1, max_length=8), strict contract_version, and truncation rejection.
+    ok_8 = {"contract_version": 3, "cards": [{**base_card, "card_id": f"c{i}"} for i in range(1, 9)]}
+    assert len(parse_payload(LLMResponseKind.ILLUSTRATION_DESIGN, json.dumps(ok_8), contract_version=3).cards) == 8
+    for bad in (
+        {"contract_version": 3, "cards": []},
+        {"contract_version": 3, "cards": [{**base_card, "card_id": f"c{i}"} for i in range(1, 10)]},
+        {"contract_version": 2, "cards": [base_card]},
+        {"contract_version": True, "cards": [base_card]},
+        {"contract_version": 3.0, "cards": [base_card]},
+        {"contract_version": "3", "cards": [base_card]},
+        {"cards": [base_card]},
+        {**raw_batch, "extra_field": 1},
+    ):
+        with pytest.raises(LLMResponseFormatError):
+            parse_payload(LLMResponseKind.ILLUSTRATION_DESIGN, json.dumps(bad), contract_version=3)
+    with pytest.raises(LLMResponseFormatError) as trunc_err:
+        parse_payload(LLMResponseKind.ILLUSTRATION_DESIGN, json.dumps(raw_batch), contract_version=3, truncated=True)
+    assert trunc_err.value.truncated is True

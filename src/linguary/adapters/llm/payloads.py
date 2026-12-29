@@ -24,6 +24,7 @@ from linguary.adapters.llm.illustration_payloads import (
     IllustrationAliasSchema,
     IllustrationCandidatesSchema,
     IllustrationCandidatesV2Schema,
+    IllustrationDesignBatchV2Schema,
     IllustrationDesignSchema,
     IllustrationDesignV2Schema,
     IllustrationExtractSchema,
@@ -130,6 +131,9 @@ _ILLUSTRATION_V2_SCHEMAS: Mapping[LLMResponseKind, type[BaseModel]] = {
     LLMResponseKind.ILLUSTRATION_FACT_SCOPE: IllustrationFactScopeV2Schema,
     LLMResponseKind.ILLUSTRATION_PROMPT: IllustrationPromptV2Schema,
 }
+_ILLUSTRATION_V3_SCHEMAS: Mapping[LLMResponseKind, type[BaseModel]] = {
+    LLMResponseKind.ILLUSTRATION_DESIGN: IllustrationDesignBatchV2Schema,
+}
 _ILLUSTRATION_KINDS = frozenset(_ILLUSTRATION_SCHEMAS)
 
 #: Response schema for each request kind.
@@ -160,6 +164,8 @@ def schema_for(
                 return _ILLUSTRATION_SCHEMAS[kind]
             if contract_version == 2 and kind in _ILLUSTRATION_V2_SCHEMAS:
                 return _ILLUSTRATION_V2_SCHEMAS[kind]
+            if contract_version == 3 and kind in _ILLUSTRATION_V3_SCHEMAS:
+                return _ILLUSTRATION_V3_SCHEMAS[kind]
         raise LLMResponseFormatError("неизвестная версия контракта подготовки иллюстраций")
     if kind in {LLMResponseKind.CHAPTER_CORRECTION, LLMResponseKind.CHAPTER_CORRECTION_REVIEW}:
         if (type(contract_version) is not int or contract_version not in {1, 2}
@@ -487,6 +493,7 @@ def _to_dto(validated: BaseModel) -> LLMPayload:
             IllustrationAliasSchema,
             IllustrationDesignSchema,
             IllustrationDesignV2Schema,
+            IllustrationDesignBatchV2Schema,
             IllustrationFactScopeSchema,
             IllustrationFactScopeV2Schema,
             IllustrationCandidatesSchema,

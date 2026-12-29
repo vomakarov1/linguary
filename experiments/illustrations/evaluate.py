@@ -25,6 +25,8 @@ from linguary.application.illustration_dto import (
     IllustrationAliasResponse,
     IllustrationCandidateEventV2DTO,
     IllustrationCandidatesV2Response,
+    IllustrationDesignBatchItemDTO,
+    IllustrationDesignBatchV2Response,
     IllustrationDesignV2Response,
     IllustrationExtractV2Response,
     IllustrationFactV2DTO,
@@ -252,23 +254,30 @@ class SyntheticEvalLLMClient:
 
         if request.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
             data = _extract_json_block(request.input_text)
-            parts = [
-                IllustrationVisualPartDTO(
-                    tuple(fact["slots"]), fact["description_en"], "source_fact", (fact["fact_id"],), None,
-                )
-                for fact in data["facts"] if fact["operation"] == "set" and fact.get("description_en")
-            ]
-            if all("silhouette" not in fact["slots"] for fact in data["facts"]):
-                parts.append(IllustrationVisualPartDTO(
-                    ("silhouette",), "Lean maritime silhouette", "design_assumption", (),
-                    "Уточнено для цельной графики тушью.",
+
+            def _eval_card_parts(card: dict[str, Any]) -> tuple[IllustrationVisualPartDTO, ...]:
+                parts = [
+                    IllustrationVisualPartDTO(
+                        tuple(fact["slots"]), fact["description_en"], "source_fact", (fact["fact_id"],), None,
+                    )
+                    for fact in card["facts"] if fact["operation"] == "set" and fact.get("description_en")
+                ]
+                if all("silhouette" not in fact["slots"] for fact in card["facts"]):
+                    parts.append(IllustrationVisualPartDTO(
+                        ("silhouette",), "Lean maritime silhouette", "design_assumption", (),
+                        "Уточнено для цельной графики тушью.",
+                    ))
+                return tuple(parts)
+
+            payload = (
+                IllustrationDesignBatchV2Response(tuple(
+                    IllustrationDesignBatchItemDTO(str(card["card_id"]), str(card["form_key"]), _eval_card_parts(card))
+                    for card in data["cards"]
                 ))
-            return LLMResponse(
-                payload=IllustrationDesignV2Response(data["form_key"], tuple(parts)),
-                provider="synthetic_fake",
-                model="fake-eval",
-                usage=usage,
+                if "cards" in data
+                else IllustrationDesignV2Response(data["form_key"], _eval_card_parts(data))
             )
+            return LLMResponse(payload=payload, provider="synthetic_fake", model="fake-eval", usage=usage)
 
         if request.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
             data = _extract_json_block(request.input_text)

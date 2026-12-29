@@ -36,6 +36,7 @@ from linguary.application.illustration_dto import (
     IllustrationAliasResponse,
     IllustrationCandidatesResponse,
     IllustrationCandidatesV2Response,
+    IllustrationDesignBatchV2Response,
     IllustrationDesignResponse,
     IllustrationDesignV2Response,
     IllustrationExtractResponse,
@@ -68,6 +69,7 @@ type LLMPayload = (
     | IllustrationAliasResponse
     | IllustrationDesignResponse
     | IllustrationDesignV2Response
+    | IllustrationDesignBatchV2Response
     | IllustrationFactScopeResponse
     | IllustrationFactScopeV2Response
     | IllustrationCandidatesResponse
