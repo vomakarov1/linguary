@@ -553,6 +553,20 @@ def test_wp6_correction_prompts_guard_free_indirect_speech_and_expand_calque_che
     assert "условия книги" not in CORRECTION_PROMPT_V2
     assert "proposal_sha256" not in CORRECTION_REVIEW_PROMPT
 
+    # MR 5: synchronized aspect conflict & extra negation rules without version bump or literal backslash-n.
+    for prompt in (CORRECTION_PROMPT_V2, CORRECTION_REVIEW_PROMPT):
+        assert "видовой конфликт наречий длительности с совершенным видом" in prompt
+        assert "по-прежнему + сов. вид" in prompt
+        assert "лишнее отрицание после «дождался, пока»" in prompt
+        assert "\\n" not in prompt
+    assert CORRECTION_VERSIONS_V3 == {
+        "context": 2,
+        "schema": 2,
+        "validation": 3,
+        "grouping": 1,
+        "review_schema": 1,
+    }
+
 
 @pytest.mark.asyncio
 async def test_correction_review_model_settings_snapshot_routing_and_legacy_binding(

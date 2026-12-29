@@ -678,3 +678,238 @@ def test_mr5_a2_simple_word_in_sparse_quintile_does_not_steal_slot_from_harder_q
     }
     assert chosen == {word for word, _ in non_core_words}
     assert "appear" not in chosen
+
+
+def test_mr5_titled_speaker_names_from_concept_note_and_cumulative_narrative_turn_reset() -> None:
+    """MR 5: `_speaker_index` resolves Uncle/Aunt/Auntie from approved concept `note`, and
+    `SpeakerTurnTracker` accumulates narrative sentences across blocks before resetting."""
+    from linguary.domain import ConceptType, TermConcept, TermStatus, TermVariant
+
+    c_mr = TermConcept(
+        id="c-mr",
+        book_id=_BOOK_ID,
+        type=ConceptType.PERSON,
+        canonical_source_text="Mr Dursley",
+        status=TermStatus.APPROVED,
+        variants=(TermVariant("c-mr", "ru", "мистер Дёрсли", TermStatus.APPROVED),),
+        note="Мужской род; Vernon → «Вернон»; полное имя Vernon Dursley → «Вернон Дёрсли».",
+    )
+    c_mrs = TermConcept(
+        id="c-mrs",
+        book_id=_BOOK_ID,
+        type=ConceptType.PERSON,
+        canonical_source_text="Mrs Dursley",
+        status=TermStatus.APPROVED,
+        variants=(TermVariant("c-mrs", "ru", "миссис Дёрсли", TermStatus.APPROVED),),
+        note="Женский род; Petunia → Петуния; фамилия не склоняется.",
+    )
+    c_marge = TermConcept(
+        id="c-marge",
+        book_id=_BOOK_ID,
+        type=ConceptType.PERSON,
+        canonical_source_text="Mrs Marge",
+        status=TermStatus.APPROVED,
+        variants=(TermVariant("c-marge", "ru", "миссис Мардж", TermStatus.APPROVED),),
+        note="В семье: Auntie Marge → «Тётя Мардж».",
+    )
+    c_harry = TermConcept(
+        id="c-harry",
+        book_id=_BOOK_ID,
+        type=ConceptType.PERSON,
+        canonical_source_text="Harry",
+        status=TermStatus.APPROVED,
+        variants=(TermVariant("c-harry", "ru", "Гарри", TermStatus.APPROVED),),
+    )
+    concepts = (c_mr, c_mrs, c_marge, c_harry)
+
+    # 1. Direct `_speaker_name` resolution for Uncle/Aunt/Auntie without polluting shared surname `Dursley`.
+    assert _speaker_name("Uncle Vernon", concepts, (), "ru") == "дядя Вернон"
+    assert _speaker_name("Aunt Petunia", concepts, (), "ru") == "тётя Петуния"
+    assert _speaker_name("Auntie Marge", concepts, (), "ru") == "тётя Мардж"
+    assert _speaker_name("Auntie Petunia", concepts, (), "ru") == "тётя Петуния"
+    assert _speaker_name("Dursley", concepts, (), "ru") is None
+
+    # 2. Layout: titled speakers + cumulative 2 + 1 narrative reset vs 1 + 1 suppression.
+    b_vern = _block("ch2", 0, "‘Get in the car!’")
+    b_pet = _block("ch2", 1, "‘Comb your hair!’")
+    b_h1 = _block("ch2", 2, "‘Hello,’ said Harry.")
+    b_nar_2 = _block("ch2", 3, "The snake jabbed its tail at a little sign next to the glass. Harry peered at it.")
+    b_nar_1 = _block("ch2", 4, "Boa Constrictor, Brazil.")
+    b_h2 = _block("ch2", 5, "‘Was it nice there?’")
+    b_short_1 = _block("ch2", 6, "The snake blinked.")
+    b_short_2 = _block("ch2", 7, "It looked back.")
+    b_h3 = _block("ch2", 8, "‘I see.’")
+
+    doc = _document(
+        (_section("ch2", 0, "Chapter 2", (b_vern, b_pet, b_h1, b_nar_2, b_nar_1, b_h2, b_short_1, b_short_2, b_h3)),)
+    )
+    facts = (
+        _fact("f-v", b_vern, b_vern.text, "Uncle Vernon"),
+        _fact("f-p", b_pet, b_pet.text, "Aunt Petunia"),
+        _fact("f-h2", b_h2, b_h2.text, "Harry"),
+        _fact("f-h3", b_h3, b_h3.text, "Harry"),
+    )
+    layout = build_book_layout(
+        LayoutInputs(doc, {}, (_analysis("a-ch2", "ch2", facts=facts),), concepts, reader_level="a2")
+    )
+    units = layout.chapters["ch2"].units
+
+    assert units[b_vern.id][0].speaker == "дядя Вернон"
+    assert units[b_vern.id][0].notes[0].note.body == ("Говорит дядя Вернон",)
+    assert units[b_pet.id][0].speaker == "тётя Петуния"
+    assert units[b_pet.id][0].notes[0].note.body == ("Говорит тётя Петуния",)
+    # After 2 + 1 = 3 (> 2) narrative sentences, `last_speaker` resets -> `Говорит Гарри` is restored!
+    assert units[b_h2.id][0].speaker == "Гарри"
+    assert units[b_h2.id][0].notes[0].note.body == ("Говорит Гарри",)
+    # After 1 + 1 = 2 (<= 2) narrative sentences, same speaker stays suppressed (no blinking)!
+    assert units[b_h3.id][0].speaker is None
+    assert units[b_h3.id][0].notes == ()
+
+    # 3. Surname declension notes on titled concepts must NEVER leak shared surname `Dursley` into `_speaker_name`.
+    surname_concepts = (
+        TermConcept(
+            id="c-mr-s",
+            book_id=_BOOK_ID,
+            type=ConceptType.PERSON,
+            canonical_source_text="Mr Dursley",
+            status=TermStatus.APPROVED,
+            variants=(TermVariant("c-mr-s", "ru", "мистер Дёрсли", TermStatus.APPROVED),),
+            note="Мужской род; фамилия Dursley (Дёрсли) не склоняется; Dursley → «Дёрсли»; Vernon → «Вернон».",
+        ),
+        TermConcept(
+            id="c-mrs-s",
+            book_id=_BOOK_ID,
+            type=ConceptType.PERSON,
+            canonical_source_text="Mrs Dursley",
+            status=TermStatus.APPROVED,
+            variants=(TermVariant("c-mrs-s", "ru", "миссис Дёрсли", TermStatus.APPROVED),),
+            note="Женский род; Dursley — Дёрсли; Дёрсли (Dursley); Petunia → «Петуния».",
+        ),
+        TermConcept(
+            id="c-unc-s",
+            book_id=_BOOK_ID,
+            type=ConceptType.PERSON,
+            canonical_source_text="Uncle Vernon",
+            status=TermStatus.APPROVED,
+            variants=(TermVariant("c-unc-s", "ru", "дядя Вернон", TermStatus.APPROVED),),
+            note="Фамилия Dursley (Дёрсли) не склоняется; Dursley → «Дёрсли».",
+        ),
+        TermConcept(
+            id="c-vern-s",
+            book_id=_BOOK_ID,
+            type=ConceptType.PERSON,
+            canonical_source_text="Vernon Dursley",
+            status=TermStatus.APPROVED,
+            variants=(TermVariant("c-vern-s", "ru", "Вернон Дёрсли", TermStatus.APPROVED),),
+            note="Фамилия Dursley (Дёрсли) не склоняется.",
+        ),
+    )
+    assert _speaker_name("Dursley", surname_concepts, (), "ru") is None
+    assert _speaker_name("Дёрсли", surname_concepts, (), "ru") is None
+    assert _speaker_name("Uncle Vernon", surname_concepts, (), "ru") == "дядя Вернон"
+    assert _speaker_name("Aunt Petunia", surname_concepts, (), "ru") == "тётя Петуния"
+
+    # 4. Precision boundaries for `shared_surnames` vs `household_surname_keys`:
+    # (a) Full name + titled single person (`Albus Dumbledore` + `Professor Dumbledore`,
+    # `Severus Snape (Snape)` + `Professor Snape`) keep their standalone short surname.
+    dumbledore_concepts = (
+        TermConcept(
+            id="c-albus",
+            book_id=_BOOK_ID,
+            type=ConceptType.PERSON,
+            canonical_source_text="Albus Dumbledore",
+            status=TermStatus.APPROVED,
+            variants=(TermVariant("c-albus", "ru", "Альбус Дамблдор", TermStatus.APPROVED),),
+            note="Dumbledore (Дамблдор).",
+        ),
+        TermConcept(
+            id="c-prof-d",
+            book_id=_BOOK_ID,
+            type=ConceptType.PERSON,
+            canonical_source_text="Professor Dumbledore",
+            status=TermStatus.APPROVED,
+            variants=(TermVariant("c-prof-d", "ru", "профессор Дамблдор", TermStatus.APPROVED),),
+        ),
+        TermConcept(
+            id="c-severus",
+            book_id=_BOOK_ID,
+            type=ConceptType.PERSON,
+            canonical_source_text="Severus Snape (Snape)",
+            status=TermStatus.APPROVED,
+            variants=(TermVariant("c-severus", "ru", "Северус Снейп (Снейп)", TermStatus.APPROVED),),
+        ),
+        TermConcept(
+            id="c-prof-s",
+            book_id=_BOOK_ID,
+            type=ConceptType.PERSON,
+            canonical_source_text="Professor Snape",
+            status=TermStatus.APPROVED,
+            variants=(TermVariant("c-prof-s", "ru", "профессор Снейп", TermStatus.APPROVED),),
+        ),
+    )
+    assert _speaker_name("Dumbledore", dumbledore_concepts, (), "ru") == "Дамблдор"
+    assert _speaker_name("Snape", dumbledore_concepts, (), "ru") == "Снейп"
+
+    # (b) 3-word household title (`Mr Vernon Dursley`) blocks only trailing surname `Dursley`, not given name `Vernon`.
+    three_word_mr = (
+        TermConcept(
+            id="c-mr-vd",
+            book_id=_BOOK_ID,
+            type=ConceptType.PERSON,
+            canonical_source_text="Mr Vernon Dursley",
+            status=TermStatus.APPROVED,
+            variants=(TermVariant("c-mr-vd", "ru", "мистер Вернон Дёрсли", TermStatus.APPROVED),),
+            note="Vernon → «Вернон»; Dursley (Дёрсли).",
+        ),
+    )
+    assert _speaker_name("Uncle Vernon", three_word_mr, (), "ru") == "дядя Вернон"
+    assert _speaker_name("Dursley", three_word_mr, (), "ru") is None
+
+    # (c) Single `Mr Dursley` (household title) blocks `Dursley`; single `Professor Dumbledore` allows `Dumbledore`.
+    single_mr = (
+        TermConcept(
+            id="c-mr-only",
+            book_id=_BOOK_ID,
+            type=ConceptType.PERSON,
+            canonical_source_text="Mr Dursley",
+            status=TermStatus.APPROVED,
+            variants=(TermVariant("c-mr-only", "ru", "мистер Дёрсли", TermStatus.APPROVED),),
+            note="Dursley (Дёрсли); фамилия Dursley (Дёрсли) не склоняется.",
+        ),
+    )
+    assert _speaker_name("Dursley", single_mr, (), "ru") is None
+    single_prof = (
+        TermConcept(
+            id="c-prof-only",
+            book_id=_BOOK_ID,
+            type=ConceptType.PERSON,
+            canonical_source_text="Professor Dumbledore",
+            status=TermStatus.APPROVED,
+            variants=(TermVariant("c-prof-only", "ru", "профессор Дамблдор", TermStatus.APPROVED),),
+            note="Dumbledore → «Дамблдор».",
+        ),
+    )
+    assert _speaker_name("Dumbledore", single_prof, (), "ru") == "Дамблдор"
+
+    # (d) Single `Draco Malfoy` resolves `Malfoy`, while `Draco Malfoy` + `Lucius Malfoy` blocks shared `Malfoy`.
+    c_draco = TermConcept(
+        id="c-draco",
+        book_id=_BOOK_ID,
+        type=ConceptType.PERSON,
+        canonical_source_text="Draco Malfoy",
+        status=TermStatus.APPROVED,
+        variants=(TermVariant("c-draco", "ru", "Драко Малфой", TermStatus.APPROVED),),
+        note="Malfoy (Малфой).",
+    )
+    c_lucius = TermConcept(
+        id="c-lucius",
+        book_id=_BOOK_ID,
+        type=ConceptType.PERSON,
+        canonical_source_text="Lucius Malfoy",
+        status=TermStatus.APPROVED,
+        variants=(TermVariant("c-lucius", "ru", "Люциус Малфой", TermStatus.APPROVED),),
+    )
+    assert _speaker_name("Malfoy", (c_draco,), (), "ru") == "Малфой"
+    assert _speaker_name("Malfoy", (c_draco, c_lucius), (), "ru") is None
+
+

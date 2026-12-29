@@ -230,3 +230,43 @@ def test_ws4_prompt_rules_dynamic_verse_and_synchronized_correction_checklists()
         assert "лишни" in prompt and "многоточ" in prompt
         assert "громоздкого термина глоссария" in prompt
 
+
+def test_mr5_analysis_prompts_subject_accuracy_a2_first_occurrence_and_budget_headroom() -> None:
+    """MR 5: subject verification in both summaries, A2 first-occurrence/anti-spoiler rules, and budget headroom."""
+    from linguary.application.prompts.analysis import pedagogical_english_help_prompt
+
+    sound = NameTranslationPolicy(version=1, strategy=NameTranslationStrategy.SOUND)
+    narr = narrative_prompt("en", "ru", sound)
+    ped_a2 = pedagogical_prompt("en", "ru", "a2")
+    ped_eh_a2 = pedagogical_english_help_prompt("en", "a2")
+    mono_a2 = monolithic_v5_prompt("en", "ru", "a2", scope="chapter", name_policy=sound)
+    mono_a2_frag = monolithic_v5_prompt("en", "ru", "a2", scope="fragment", name_policy=sound)
+
+    # Budget holds with comfortable headroom for downstream MR 7.
+    assert len(mono_a2_frag) <= 14_700
+    assert len(mono_a2) <= 14_700
+    assert len(ped_eh_a2) <= 3_800
+
+    # Both narrative chapter_summary and reader_chapter_summary enforce factual subject checks.
+    for text in (narr, ped_a2, ped_eh_a2, mono_a2, mono_a2_frag):
+        assert "фактического субъекта каждого события" in text
+        assert "не приписывай герою то, чего он не видел" in text
+
+    # A2 pedagogical instructions cover first-occurrence traps (incl. TRANSLATE), first-occurrence term, anti-spoiler.
+    for text in (ped_a2, mono_a2, mono_a2_frag):
+        assert "вкл. TRANSLATE" in text
+        assert "must have + V3" in text
+        assert "tag question" in text
+        assert "couldn't help + -ing" in text
+        assert "новый термин при первом вхождении" in text
+        assert "не спойлери слова и факты" in text
+
+    # Synchronized Russian correction rules without backslash-n or book tokens.
+    for prompt in (CORRECTION_PROMPT_V2, CORRECTION_REVIEW_PROMPT):
+        assert "\\n" not in prompt
+        assert "по-прежнему + сов. вид" in prompt
+        assert "дождался, пока" in prompt
+        for token in _AUDIT_BOOK_SPECIFIC_FORBIDDEN_TOKENS:
+            assert token not in prompt
+
+

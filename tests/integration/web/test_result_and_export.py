@@ -3422,3 +3422,155 @@ async def test_mr5_persisted_uk_ipa_projection_and_a2_priority_match_across_web_
     assert "слабый безударный звук между «а» и «э» (как первое «о» в «молоко»)" in ipa_key_tree.text_content()
 
 
+@pytest.mark.asyncio
+async def test_mr5_web_and_epub_parity_for_titled_speakers_cumulative_pause_false_friend_and_aspect_dedup(
+    client: TestClient, application: Application
+) -> None:
+    """MR 5: Web and EPUB match for Uncle/Aunt speakers from note, 2+1 pause reset, `Ложный друг.` on GlossaryHint, and aspect dedup."""
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    from linguary.domain import (
+        ConceptType,
+        GlossaryHint,
+        TermConcept,
+        TermStatus,
+        TermVariant,
+    )
+    from linguary.domain.content_plan import ContentEvidence, ContentPlan, ContextFact, SourceAnchor
+
+    t0 = "‘Get inside!’"
+    t1 = "‘Hello,’ said Harry."
+    t2 = "The snake jabbed its tail at a sign. Harry peered at it."
+    t3 = "Boa Constrictor, Brazil."
+    t4 = "‘Was it nice there?’"
+    t5 = "She adjusted her spectacles and began to whisper."
+    t6 = "He whispered near the cauldron."
+    t7 = "They kept whispering."
+
+    scenario = store_book(
+        application,
+        book_id="book-mr5-a2-parity",
+        status=BookStatus.READY_TO_EXPORT,
+        chapters=((t0, t1, t2, t3, t4, t5, t6, t7),),
+        treatments={
+            0: (
+                BlockTreatment.READ_AS_IS,
+                BlockTreatment.READ_AS_IS,
+                BlockTreatment.READ_AS_IS,
+                BlockTreatment.READ_AS_IS,
+                BlockTreatment.READ_AS_IS,
+                BlockTreatment.GLOSSARY_ONLY,
+                BlockTreatment.GLOSSARY_ONLY,
+                BlockTreatment.GLOSSARY_ONLY,
+            ),
+        },
+    )
+    b0, b1, b2, b3, b4, b5, b6, b7 = scenario.block_ids(0)
+    plan = ContentPlan(
+        version=3,
+        profile="content-plan-v3",
+        context_facts=(
+            ContextFact("f-vern", "speaker", (SourceAnchor(b0, 0, len(t0), t0),), SourceAnchor(b0, 0, len(t0), t0), "Uncle Vernon", "inferred"),
+            ContextFact("f-h4", "speaker", (SourceAnchor(b4, 0, len(t4), t4),), SourceAnchor(b4, 0, len(t4), t4), "Harry", "inferred"),
+        ),
+    )
+    concepts = (
+        TermConcept(
+            id="c-mr-d",
+            book_id=scenario.book_id,
+            type=ConceptType.PERSON,
+            canonical_source_text="Mr Dursley",
+            status=TermStatus.APPROVED,
+            variants=(TermVariant("c-mr-d", "ru", "мистер Дёрсли", TermStatus.APPROVED),),
+            note="Мужской род; Vernon → «Вернон».",
+        ),
+        TermConcept(
+            id="c-harry",
+            book_id=scenario.book_id,
+            type=ConceptType.PERSON,
+            canonical_source_text="Harry",
+            status=TermStatus.APPROVED,
+            variants=(TermVariant("c-harry", "ru", "Гарри", TermStatus.APPROVED),),
+        ),
+    )
+    with application.unit_of_work.transaction() as uow:
+        book = uow.books.get(scenario.book_id)
+        assert book is not None
+        application.book_conditions.create(
+            uow, book, application.runtime_settings.revision, reader_level="a2",
+        )
+        for analysis in uow.analyses.list_for_book(scenario.book_id):
+            uow.analyses.save(scenario.book_id, replace(analysis, content_plan=plan))
+        for concept in concepts:
+            uow.glossary.save(concept)
+
+    ev = ContentEvidence(plan.sha256, (), version=plan.version)
+    start_run(
+        application,
+        scenario,
+        results=(
+            BlockProcessingResult(b0, BlockTreatment.READ_AS_IS, content_evidence=ev),
+            BlockProcessingResult(b1, BlockTreatment.READ_AS_IS, content_evidence=ev),
+            BlockProcessingResult(b2, BlockTreatment.READ_AS_IS, content_evidence=ev),
+            BlockProcessingResult(b3, BlockTreatment.READ_AS_IS, content_evidence=ev),
+            BlockProcessingResult(b4, BlockTreatment.READ_AS_IS, content_evidence=ev),
+            BlockProcessingResult(
+                b5,
+                BlockTreatment.GLOSSARY_ONLY,
+                glossary_hints=(
+                    GlossaryHint("spectacles", "очки", "Не путайте с русским «спектакль»."),
+                    GlossaryHint("to whisper", "шептать"),
+                ),
+                content_evidence=ev,
+            ),
+            BlockProcessingResult(
+                b6,
+                BlockTreatment.GLOSSARY_ONLY,
+                glossary_hints=(
+                    GlossaryHint("whispered", "прошептать"),
+                    GlossaryHint("cauldron", "котёл"),
+                ),
+                content_evidence=ev,
+            ),
+            BlockProcessingResult(
+                b7,
+                BlockTreatment.GLOSSARY_ONLY,
+                glossary_hints=(GlossaryHint("whispering", "перешёптываться"),),
+                content_evidence=ev,
+            ),
+        ),
+    )
+
+    pin_conditions(application, scenario.book_id)
+    web_body = client.get(f"/books/{scenario.book_id}/result").json()
+    web_blocks = {b["block_id"]: b for ch in web_body["chapters"] for b in ch["blocks"]}
+
+    assert web_blocks[b0]["units"][0]["speaker"] == "дядя Вернон"
+    assert web_blocks[b4]["units"][0]["speaker"] == "Гарри"
+    spec_note = next(n for n in web_blocks[b5]["units"][0]["notes"] if n["term"] == "spectacles")
+    assert spec_note["labels"] == ["Ложный друг."]
+    assert [n["term"] for n in web_blocks[b6]["units"][0]["notes"]] == ["cauldron"]
+    assert [(n["term"], n["body"]) for n in web_blocks[b7]["units"][0]["notes"]] == [
+        ("whispering", ["перешёптываться"]),
+    ]
+
+    export_resp = client.post(f"/books/{scenario.book_id}/export")
+    assert export_resp.status_code == 202, export_resp.text
+    assert all(t.status is TaskStatus.SUCCEEDED for t in await drain_tasks(application))
+    dl = client.get(f"/books/{scenario.book_id}/download")
+    assert dl.status_code == 200
+    with ZipFile(BytesIO(dl.content)) as zf:
+        sec_path = scenario.document.ordered_sections[0].source_resource_path
+        ch_text = html.fromstring(
+            zf.read(next(n for n in zf.namelist() if n.endswith(sec_path)))
+        ).text_content()
+
+    assert "Говорит дядя Вернон" in ch_text
+    assert "Говорит Гарри" in ch_text
+    assert "Ложный друг." in ch_text
+    assert "прошептать" not in ch_text
+    assert "перешёптываться" in ch_text
+
+
+

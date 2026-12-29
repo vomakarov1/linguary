@@ -383,6 +383,7 @@ _TITLE_TRANSLATIONS = {
     "ms": "мис",
     "uncle": "дядя",
     "aunt": "тётя",
+    "auntie": "тётя",
     "professor": "профессор",
     "prof": "профессор",
     "dr": "доктор",
@@ -416,6 +417,7 @@ _SHORT_NAME_SKIP_PREFIXES = frozenset(
         "professor",
         "uncle",
         "aunt",
+        "auntie",
         "sir",
         "lady",
         "lord",
@@ -462,6 +464,7 @@ _SELF_ID_STOPWORDS = frozenset(
         "professor",
         "uncle",
         "aunt",
+        "auntie",
     }
 )
 _LATIN_SHORT_NAME_RE = re.compile(r"\b([A-Z][a-z]+(?:[-'][A-Za-z]+)?)\b")
@@ -475,6 +478,13 @@ _NOTE_RU_PAREN_EN_RE = re.compile(
 _NOTE_EN_DASH_RU_RE = re.compile(
     r"[«\"']?\b([A-Z][a-z]+(?:[-'][A-Za-z]+)?)\b[»\"']?\s*[—–-]\s*(?:сокр(?:ащ(?:[её]нно)?)?\.?\s+)?[«\"']?([А-ЯЁ][а-яё-]+(?:\s+[А-ЯЁ][а-яё-]+)?)[»\"']?"
 )
+_NOTE_EN_ARROW_RU_RE = re.compile(
+    r"[«\"']?\b([A-Z][a-z]+(?:[-'][A-Za-z]+)?(?:\.?\s+[A-Z][a-z]+(?:[-'][A-Za-z]+)?)?)\b[»\"']?\s*(?:→|->)\s*"
+    r"[«\"']?([А-ЯЁа-яё][а-яё-]+(?:\s+[А-ЯЁ][а-яё-]+)?)[»\"']?"
+)
+_KINSHIP_TITLES = frozenset({"uncle", "aunt", "auntie"})
+_HOUSEHOLD_TITLES = frozenset({"mr", "mrs", "miss", "ms", "мистер", "миссис", "мисс"})
+_NOTE_SURNAME_MARKER_RE = re.compile(r"\bфамили\w*[\s:«\"'—–-]{0,6}$", re.IGNORECASE)
 _SPEECH_STYLE_FIRST_SCENE_KEEP = 1
 _SPEECH_STYLE_BOOK_CAP = 2
 _SPEECH_STYLE_APOSTROPHES = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "`": "'"})
@@ -638,6 +648,7 @@ class _GrammarSeen:
     seen_excerpt_stems: set[str] = field(default_factory=set)
     last_block_seq: int | None = None
     note_sense_stems: set[str] = field(default_factory=set)
+    note_verb_words: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1342,11 +1353,15 @@ def _extract_short_name_pair(
     if note:
         for pattern in (_NOTE_EN_PAREN_RU_RE, _NOTE_EN_DASH_RU_RE):
             for match in pattern.finditer(note):
+                if _NOTE_SURNAME_MARKER_RE.search(note[: match.start()]) is not None:
+                    continue
                 short_en = match.group(1).strip()
                 short_ru = match.group(2).strip()
                 if _is_valid_short_en(short_en, canonical_keys) and _valid_target(short_ru):
                     return (short_en, short_ru)
         for match in _NOTE_RU_PAREN_EN_RE.finditer(note):
+            if _NOTE_SURNAME_MARKER_RE.search(note[: match.start()]) is not None:
+                continue
             short_ru = match.group(1).strip()
             short_en = match.group(2).strip()
             if _is_valid_short_en(short_en, canonical_keys) and _valid_target(short_ru):
@@ -1360,6 +1375,61 @@ def _extract_short_name_pair(
             if found_cand is not None:
                 return (word, found_cand)
     return None
+
+
+def _extract_note_name_pairs(concept: TermConcept, language: str) -> tuple[tuple[str, str], ...]:
+    """Extract personal/kinship name translations (`X → «Y»`, `Uncle X → «дядя Y»`) from concept note."""
+    note = concept.note.strip()
+    if not note or _normalized_language(language) != "ru":
+        return ()
+    pairs: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    canonical = concept.canonical_source_text.strip()
+    canonical_base = canonical.partition("(")[0].strip() or canonical
+    c_keys = {k for k in (glossary_key(canonical), glossary_key(canonical_base)) if k}
+    base_tokens = _WORD_TOKEN_RE.findall(canonical_base)
+    first_tok = glossary_key(base_tokens[0]) if base_tokens else ""
+    if len(base_tokens) >= 2 and first_tok in _HOUSEHOLD_TITLES:
+        last_key = glossary_key(base_tokens[-1])
+        if last_key and last_key not in _SHORT_NAME_STOPWORDS:
+            c_keys.add(last_key)
+
+    def _add(en_name: str, ru_name: str) -> None:
+        key = glossary_key(en_name)
+        if key and key not in seen and _CYRILLIC.search(ru_name) is not None:
+            seen.add(key)
+            pairs.append((en_name, ru_name))
+
+    def _is_surname_context(pos: int) -> bool:
+        return _NOTE_SURNAME_MARKER_RE.search(note[:pos]) is not None
+
+    for m in _NOTE_EN_ARROW_RU_RE.finditer(note):
+        en_raw, ru_raw = m.group(1).strip(), m.group(2).strip()
+        en_parts, ru_parts = en_raw.split(), ru_raw.split()
+        if len(en_parts) == 2 and len(ru_parts) == 2:
+            en_head = glossary_key(en_parts[0])
+            ru_head_mapped = _RUSSIAN_TITLES.get(glossary_key(ru_parts[0]))
+            if en_head in _KINSHIP_TITLES and ru_head_mapped is not None:
+                _add(en_raw, f"{ru_head_mapped} {ru_parts[1]}")
+                if _is_valid_short_en(en_parts[1], set()):
+                    _add(en_parts[1], ru_parts[1])
+            elif concept.type is ConceptType.PERSON and ru_parts[0][0].isupper():
+                _add(en_raw, ru_raw)
+                if en_head not in _SHORT_NAME_SKIP_PREFIXES and _is_valid_short_en(en_parts[0], c_keys):
+                    _add(en_parts[0], ru_parts[0])
+        elif concept.type is ConceptType.PERSON and len(en_parts) == 1 and len(ru_parts) == 1:
+            if not _is_surname_context(m.start()) and ru_raw[0].isupper() and _is_valid_short_en(en_raw, c_keys):
+                _add(en_raw, ru_raw)
+
+    if concept.type is ConceptType.PERSON and (first_tok in _SHORT_NAME_SKIP_PREFIXES or first_tok in _RUSSIAN_TITLES):
+        for pattern in (_NOTE_EN_PAREN_RU_RE, _NOTE_EN_DASH_RU_RE):
+            for m in pattern.finditer(note):
+                if not _is_surname_context(m.start()) and _is_valid_short_en(m.group(1), c_keys):
+                    _add(m.group(1).strip(), m.group(2).strip())
+        for m in _NOTE_RU_PAREN_EN_RE.finditer(note):
+            if not _is_surname_context(m.start()) and _is_valid_short_en(m.group(2), c_keys):
+                _add(m.group(2).strip(), m.group(1).strip())
+    return tuple(pairs)
 
 
 def _counts_at(index: _SpeakerIndex, section_order: int | None) -> Mapping[str, int]:
@@ -1388,6 +1458,10 @@ def _speaker_index(
     short_name_by_key: dict[str, _ShortNameSpec] = {}
     source_names_sets: dict[str, set[str]] = {}
     deferred_shorts: list[tuple[str, str, set[str]]] = []
+    note_deferred: list[tuple[str, str, set[str]]] = []
+    household_surname_keys: set[str] = set()
+    non_titled_surname_owners: dict[str, set[str]] = {}
+    titled_surname_owners: dict[str, set[str]] = {}
     for concept in concepts:
         key = glossary_key(concept.canonical_source_text)
         if not key or key in user_by_key:
@@ -1404,6 +1478,30 @@ def _speaker_index(
                 or concept.canonical_source_text.strip()
             )
             base_key = glossary_key(canonical_base)
+            if concept.type is ConceptType.PERSON:
+                en_toks = _WORD_TOKEN_RE.findall(canonical_base)
+                if len(en_toks) >= 2:
+                    en_head = glossary_key(en_toks[0])
+                    last_en = glossary_key(en_toks[-1])
+                    is_en_titled = en_head in _SHORT_NAME_SKIP_PREFIXES or en_head in _RUSSIAN_TITLES
+                    if en_head not in _KINSHIP_TITLES and last_en and last_en not in _SHORT_NAME_STOPWORDS:
+                        (titled_surname_owners if is_en_titled else non_titled_surname_owners).setdefault(
+                            last_en, set()
+                        ).add(base_key)
+                    if en_head in _HOUSEHOLD_TITLES and last_en and last_en not in _SHORT_NAME_STOPWORDS:
+                        household_surname_keys.add(last_en)
+                ru_base = chosen_text.partition("(")[0].strip() or chosen_text
+                ru_toks = _WORD_TOKEN_RE.findall(ru_base)
+                if len(ru_toks) >= 2:
+                    ru_head = glossary_key(ru_toks[0])
+                    last_ru = glossary_key(ru_toks[-1])
+                    is_ru_titled = ru_head in _RUSSIAN_TITLES
+                    if ru_head not in {"дядя", "тётя", "тетя"} and last_ru and last_ru not in _RUSSIAN_TITLES:
+                        (titled_surname_owners if is_ru_titled else non_titled_surname_owners).setdefault(
+                            last_ru, set()
+                        ).add(base_key)
+                    if ru_head in _HOUSEHOLD_TITLES and last_ru and last_ru not in _RUSSIAN_TITLES:
+                        household_surname_keys.add(last_ru)
             if (
                 "(" in concept.canonical_source_text
                 and base_key
@@ -1428,10 +1526,33 @@ def _speaker_index(
                 short_ru_key = glossary_key(short_ru)
                 if short_ru_key:
                     deferred_shorts.append((short_ru_key, short_ru, names_for_concept))
+            for note_en, note_ru in _extract_note_name_pairs(concept, language):
+                note_en_key = glossary_key(note_en)
+                if note_en_key:
+                    note_deferred.append((note_en_key, note_ru, {note_en}))
+                note_ru_key = glossary_key(note_ru)
+                if note_ru_key:
+                    note_deferred.append((note_ru_key, note_ru, {note_en}))
             for lookup_key in lookup_keys:
                 if lookup_key:
                     source_names_sets.setdefault(lookup_key, set()).update(names_for_concept)
+    shared_surnames = {
+        tok
+        for tok in (non_titled_surname_owners.keys() | titled_surname_owners.keys())
+        if len(non_titled_surname_owners.get(tok, ())) > 1 or len(titled_surname_owners.get(tok, ())) > 1
+    }
+    for spec_key in [k for k, spec in short_name_by_key.items() if glossary_key(spec.short_en) in shared_surnames]:
+        short_name_by_key.pop(spec_key, None)
     for deferred_key, deferred_ru, deferred_names in deferred_shorts:
+        if " " not in deferred_key and deferred_key in shared_surnames:
+            continue
+        if deferred_key not in user_by_key:
+            user_by_key[deferred_key] = deferred_ru
+            source_names_sets.setdefault(deferred_key, set()).update(deferred_names)
+    note_blocked_surnames = shared_surnames | household_surname_keys
+    for deferred_key, deferred_ru, deferred_names in note_deferred:
+        if " " not in deferred_key and deferred_key in note_blocked_surnames:
+            continue
         if deferred_key not in user_by_key:
             user_by_key[deferred_key] = deferred_ru
             source_names_sets.setdefault(deferred_key, set()).update(deferred_names)
@@ -2124,11 +2245,13 @@ class SpeakerTurnTracker:
     last_speaker: str | None = None
     pair: tuple[str, str] | None = None
     pair_turns: int = 0
+    narrative_sentences: int = 0
 
     def reset(self) -> None:
         self.last_speaker = None
         self.pair = None
         self.pair_turns = 0
+        self.narrative_sentences = 0
 
     def process_block(
         self,
@@ -2145,6 +2268,7 @@ class SpeakerTurnTracker:
     ) -> dict[tuple[int, int], str | tuple[str, ...]]:
         """Suppress repeated labels on consecutive same-speaker or alternating 2-speaker short turns."""
         if speakers:
+            self.narrative_sentences = 0
             unique_values = set(speakers.values())
             sole = next(iter(unique_values)) if len(unique_values) == 1 else None
             if not isinstance(sole, str):
@@ -2195,6 +2319,7 @@ class SpeakerTurnTracker:
             return speakers
 
         if _block_has_dialogue(block.text):
+            self.narrative_sentences = 0
             resolved_names: set[str] = set()
             if block_all_facts:
                 resolved_names = {
@@ -2234,7 +2359,8 @@ class SpeakerTurnTracker:
             self.reset()
             return speakers
 
-        if _narrative_sentence_count(block.text) > _SPEAKER_RESET_NARRATIVE_SENTENCES:
+        self.narrative_sentences += _narrative_sentence_count(block.text)
+        if self.narrative_sentences > _SPEAKER_RESET_NARRATIVE_SENTENCES:
             self.reset()
         return speakers
 
@@ -3242,7 +3368,67 @@ def _matches_approved_proper_name(
     return bool(actual) and any(_proper_name_ru_matches(target, actual, allow_filler=as_note) for target in targets)
 
 
-def _sense_clauses_match(left: str, right: str) -> bool:
+_RU_ASPECT_PREFIXES: tuple[str, ...] = ("про", "по", "вз", "вс", "у", "с")
+_RU_TWO_PREFIX_ASPECT_PREFIXES: tuple[str, ...] = ("про", "по", "вз", "вс")
+_RU_REFL_ASPECT_PREFIXES: tuple[str, ...] = ("пере", "на")
+_RU_VERB_ASPECT_ENDINGS: tuple[str, ...] = (
+    "ывать", "ивать", "овать", "евать", "ывала", "ивала", "ывало", "ивало",
+    "ывали", "ивали", "ывает", "ивает", "ывают", "ивают", "ывал", "ивал",
+    "нуть", "нула", "нуло", "нули", "нул", "ать", "ять", "еть", "ить", "уть", "оть", "ыть",
+    "ала", "яла", "ела", "ила", "ула", "ало", "яло", "ело", "ило", "уло",
+    "али", "яли", "ели", "или", "ули", "ает", "яет", "еет", "ует",
+    "ают", "яют", "еют", "уют", "чет", "чут", "ал", "ял", "ел", "ил", "ул",
+)
+
+
+def _ru_verb_stem_and_refl(word: str) -> tuple[str, bool] | None:
+    """Return `(stem, is_reflexive)` strictly for confirmed Russian verb forms, else `None`."""
+    norm = word.casefold().replace("ё", "е")
+    is_refl = norm.endswith(("ся", "сь")) and len(norm) > 6
+    if is_refl:
+        norm = norm[:-2]
+    stem = next((norm[: -len(e)] for e in _RU_VERB_ASPECT_ENDINGS if norm.endswith(e) and len(norm) - len(e) >= 4), None)
+    return None if stem is None else (stem, is_refl)
+
+
+def _ru_allowed_aspect_prefixes(is_refl: bool) -> tuple[str, ...]:
+    return (*_RU_ASPECT_PREFIXES, *_RU_REFL_ASPECT_PREFIXES) if is_refl else _RU_ASPECT_PREFIXES
+
+
+def _ru_words_aspect_related(left: str, right: str) -> bool:
+    """True when two confirmed Russian verb forms belong to one narrow aspectual/reciprocal family."""
+    va, vb = _ru_verb_stem_and_refl(left), _ru_verb_stem_and_refl(right)
+    if va is None or vb is None:
+        return False
+    (sa, ra), (sb, rb) = va, vb
+    if sa == sb:
+        return True
+    # Pairwise base-vs-prefixed check preserves root-initial `с-` (`смотреть`/`посмотреть`, `скрипеть`/`проскрипеть`).
+    (short_s, _short_r), (long_s, long_r) = ((sa, ra), (sb, rb)) if len(sa) <= len(sb) else ((sb, rb), (sa, ra))
+    if len(short_s) >= 4 and long_s.endswith(short_s):
+        if long_s[: -len(short_s)] in _ru_allowed_aspect_prefixes(long_r):
+            return True
+    # Two prefixed forms sharing a >=4-char root (`прошептать` vs `перешёптываться`);
+    # single-letter `с-`/`у-` are excluded here so `спросить`/`попросить` and `уступить`/`поступить` never collide.
+    two_a = (*_RU_TWO_PREFIX_ASPECT_PREFIXES, *_RU_REFL_ASPECT_PREFIXES) if ra else _RU_TWO_PREFIX_ASPECT_PREFIXES
+    two_b = (*_RU_TWO_PREFIX_ASPECT_PREFIXES, *_RU_REFL_ASPECT_PREFIXES) if rb else _RU_TWO_PREFIX_ASPECT_PREFIXES
+    roots_a = {sa[len(p) :] for p in two_a if sa.startswith(p) and len(sa) - len(p) >= 4}
+    roots_b = {sb[len(p) :] for p in two_b if sb.startswith(p) and len(sb) - len(p) >= 4}
+    return bool(roots_a & roots_b)
+
+
+def _ru_note_verb_words(text: str | None) -> frozenset[str]:
+    """Confirmed Russian verb tokens extracted from a note/gloss for aspect-pair matching."""
+    if not text or not text.strip():
+        return frozenset()
+    cleaned = _RU_CONTRAST_CLAUSE_RE.sub(" ", text).casefold().replace("ё", "е")
+    return frozenset(
+        w for w in _RU_WORD_RE.findall(cleaned)
+        if len(w) >= 5 and w not in _RU_NOTE_SENSE_STOPWORDS and _ru_verb_stem_and_refl(w) is not None
+    )
+
+
+def _sense_clauses_match(left: str, right: str, *, allow_aspect_pair: bool = False) -> bool:
     nl = left.casefold().replace("ё", "е")
     nr = right.casefold().replace("ё", "е")
     if nl == nr:
@@ -3254,7 +3440,13 @@ def _sense_clauses_match(left: str, right: str) -> bool:
     short, long = (lw, rw) if len(lw) <= len(rw) else (rw, lw)
     used: set[int] = set()
     for sw in short:
-        idx = next((i for i, lw_tok in enumerate(long) if i not in used and ru_words_same_lexeme(sw, lw_tok)), None)
+        idx = next(
+            (
+                i for i, lw_tok in enumerate(long)
+                if i not in used and (ru_words_same_lexeme(sw, lw_tok) or (allow_aspect_pair and _ru_words_aspect_related(sw, lw_tok)))
+            ),
+            None,
+        )
         if idx is None:
             return False
         used.add(idx)
@@ -3670,7 +3862,21 @@ def _deduplicate_glossary_hints(
             if term_state is not None and (term_state.last_block_seq is None or term_state.last_block_seq < block_seq):
                 ch_gap = chapter_num - term_state.last_chapter
                 same_note_sense = not tr_senses or not term_state.note_sense_stems or any(
-                    any(ru_words_same_lexeme(s_stem, n_stem) for s_stem in _ru_note_excerpt_stems(s) for n_stem in term_state.note_sense_stems)
+                    any(
+                        ru_words_same_lexeme(s_stem, n_stem)
+                        for s_stem in _ru_note_excerpt_stems(s)
+                        for n_stem in term_state.note_sense_stems
+                    )
+                    or (
+                        ch_gap == 0
+                        and is_pure
+                        and bool(term_state.note_verb_words)
+                        and any(
+                            _ru_words_aspect_related(s_verb, n_verb)
+                            for s_verb in _ru_note_verb_words(s)
+                            for n_verb in term_state.note_verb_words
+                        )
+                    )
                     for s in tr_senses
                 )
                 if (ch_gap == 0 and same_note_sense) or (
@@ -3693,7 +3899,12 @@ def _deduplicate_glossary_hints(
             )
             continue
         matched_chs = [
-            ch for seen_s, ch in state.seen_translations.items() if any(_sense_clauses_match(s, seen_s) for s in tr_senses)
+            ch
+            for seen_s, ch in state.seen_translations.items()
+            if any(
+                _sense_clauses_match(s, seen_s, allow_aspect_pair=(is_pure and ch == chapter_num))
+                for s in tr_senses
+            )
         ]
         if tr_senses and state.seen_translations and not matched_chs:
             state.seen_translations.update({s: chapter_num for s in tr_senses})
@@ -3764,7 +3975,15 @@ def _deduplicate_glossary_hints(
             rescued_hint.translation, rescued_hint.original
         )
         state = history.get(rescue_key)
-        if state is None or not rescue_senses or any(_sense_clauses_match(a, b) for a in rescue_senses for b in state.seen_translations):
+        if (
+            state is None
+            or not rescue_senses
+            or any(
+                _sense_clauses_match(a, b, allow_aspect_pair=(seen_ch == chapter_num))
+                for a in rescue_senses
+                for b, seen_ch in state.seen_translations.items()
+            )
+        ):
             stripped.add(rescue_index)
         if state is not None:
             state.seen_translations.update({s: chapter_num for s in rescue_senses})
@@ -4071,6 +4290,7 @@ def _deduplicate_grammar_notes(
         is_critical = _note_is_critical(note, evidences, known, dropped_difficulty_ids)
         allow_sense_shift = False
         note_sense_stems: frozenset[str] = frozenset()
+        note_verb_words: frozenset[str] = frozenset()
         matched = _grammar_note_rule(note)
         if matched is not None:
             key, cap, min_gap = matched
@@ -4110,6 +4330,10 @@ def _deduplicate_grammar_notes(
             note_sense_stems = (
                 _ru_note_excerpt_stems(note.translated_excerpt)
                 or _ru_note_excerpt_stems(note.note)
+            )
+            note_verb_words = (
+                _ru_note_verb_words(note.translated_excerpt)
+                or _ru_note_verb_words(note.note)
             )
             if chapter_num > 0 and hint_history is not None and linked_kinds <= {"vocabulary"}:
                 hint_state = hint_history.get(raw_term_key) or hint_history.get(exact_term_key)
@@ -4156,6 +4380,7 @@ def _deduplicate_grammar_notes(
                 seen_excerpt_stems=set(excerpt_stems),
                 last_block_seq=block_seq,
                 note_sense_stems=set(note_sense_stems),
+                note_verb_words=set(note_verb_words),
             )
             continue
         sense_shift = (
@@ -4193,6 +4418,8 @@ def _deduplicate_grammar_notes(
             state.seen_excerpt_stems.update(excerpt_stems)
         if note_sense_stems:
             state.note_sense_stems.update(note_sense_stems)
+        if note_verb_words:
+            state.note_verb_words.update(note_verb_words)
     return frozenset(suppressed)
 
 

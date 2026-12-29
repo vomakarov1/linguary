@@ -740,7 +740,7 @@ bake count hurt invite join kick lock pull shout throw
 
 _A1_NOUNS: frozenset[str] = _words("""
 air airport animal apple arm
-baby back bacon bag ball bathroom beach bed bedroom beer bicycle bike bird birthday boat book
+baby back bacon bag ball bathroom beach bed bedroom beer bicycle bike bird birthday blanket boat book
 bookshop bookstore box boy bread breakfast brother bus butter
 cake car cat chair cheese chicken child church city classroom clothes cloud coat
 color colour country course cow cup
@@ -1173,8 +1173,16 @@ _A1_TRIVIAL_PHRASES: frozenset[str] = frozenset(
         "thank you",
         "excuse me",
         "no problem",
+        "for ever",
     }
 )
+
+_A1_BASIC_CONTRACTIONS: frozenset[str] = _words("""
+cannot can't couldn't don't doesn't didn't isn't aren't wasn't weren't won't
+i'm you're he's she's it's we're they're that's there's here's
+what's who's where's when's why's how's
+i'll you'll he'll she'll it'll we'll they'll that'll there'll let's
+""")
 
 
 def is_trivial_a1_hint(original: str) -> bool:
@@ -1416,6 +1424,29 @@ def _is_title_case_phrase_token(
     if has_minor_word:
         return capitalized_count >= 3
     return capitalized_count >= 2
+
+
+def is_all_trivial_a1_text(text: str, *, known_names: Sequence[str] = ()) -> bool:
+    """Return True if every non-name lexical token in `text` is trivial A1 or a basic A1 contraction."""
+    matches = tuple(_TOKEN_RE.finditer(text))
+    if not matches:
+        return False
+    known_tokens = _known_name_tokens(known_names)
+    for idx, match in enumerate(matches):
+        raw, norm = match.group(0), _normalize_token(match.group(0))
+        if _is_trivial_token(raw, norm) or _is_known_name(norm, known_tokens) or norm in _A1_BASIC_CONTRACTIONS:
+            continue
+        if (
+            raw[0].isupper()
+            and not (len(raw) > 1 and raw.isupper())
+            and not _is_sentence_or_speech_start(text, match.start())
+            and not _is_title_case_phrase_token(text, matches, idx, known_tokens)
+        ):
+            continue
+        target = norm[:-2] if norm.endswith("'s") and len(norm) > 2 else norm
+        if not is_trivial_a1_hint(target):
+            return False
+    return True
 
 
 def non_core_a2_word_spans(

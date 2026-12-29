@@ -2569,6 +2569,70 @@ def test_ws4_tautological_gloss_and_selective_body1_casing() -> None:
     assert appositive[0].body == ("сказка", "история")
 
 
+def test_mr5_false_friend_tag_promoted_from_glossary_hint_body1_and_suppressed_in_english_help() -> None:
+    """MR 5: `Ложный друг.` detects warnings in `body[1]` of `GlossaryHint`, never on `english_help` EN bodies."""
+    # 1. GlossaryHint with warning phrasing in `body[1]` (no difficulty link) gets `Ложный друг.` badge.
+    block = _block("She adjusted her spectacles carefully.")
+    for warning_text in (
+        "Не путайте с русским словом «спектакль».",
+        "Не путайте со словом «спектакль».",
+        "Не путайте с «спектакль».",
+        "Не путайте с русским «спектакль».",
+    ):
+        hint_warn = GlossaryHint("spectacles", "очки", warning_text)
+        notes_warn = block_notes(block, _result(block, treatment=BlockTreatment.GLOSSARY_ONLY, hints=(hint_warn,)), None, ())
+        assert len(notes_warn) == 1
+        assert notes_warn[0].labels == ("Ложный друг.",), warning_text
+        assert notes_warn[0].body == ("очки", warning_text)
+
+    # 2. GlossaryHint with explicit `Ложный друг переводчика:` prefix in `body[1]` strips prefix & promotes label.
+    hint_pref = GlossaryHint("spectacles", "очки", "Ложный друг переводчика: не путайте со «спектакль».")
+    notes_pref = block_notes(block, _result(block, treatment=BlockTreatment.GLOSSARY_ONLY, hints=(hint_pref,)), None, ())
+    assert notes_pref[0].labels == ("Ложный друг.",)
+    assert notes_pref[0].body == ("очки", "Не путайте со «спектакль».")
+
+    # 3. `english_help` (`body_language == source_language`): MUST NOT attach Russian `Ложный друг.`.
+    eh_block = _block("She wore spectacles in the hall.")
+    diff = _difficulty(eh_block.id, (_anchor(eh_block, "spectacles"),), "vocabulary", difficulty_id="d-eh")
+    assist_en = FragmentAssistance(
+        diff.id,
+        (diff.required_points[0].id,),
+        "lexical_hint",
+        "Ложный друг: glasses; не путайте с «спектакль».",
+        diff.anchors,
+    )
+    eh_notes = block_notes(
+        eh_block,
+        _result(eh_block, treatment=BlockTreatment.READ_AS_IS, assistances=(assist_en,)),
+        _plan(diff),
+        (),
+        english_help=True,
+        source_language="en",
+        target_language="ru",
+    )
+    assert len(eh_notes) == 1
+    assert eh_notes[0].body_language == "en"
+    assert "Ложный друг." not in eh_notes[0].labels
+
+    # 4. Non-false-friend polysemy, English-word, and grammar notes MUST NOT get `Ложный друг.`.
+    gram_block = _block("He lay down beside the trunk for hours.")
+    non_ff_notes = (
+        LanguageNote("n-1", gram_block.id, "trunk", "Не путайте со стволом дерева."),
+        LanguageNote("n-2", gram_block.id, "trunk", "Не путайте со значением «глупец»."),
+        LanguageNote("n-3", gram_block.id, "lay", "Не путайте с «to lay» (класть)."),
+        LanguageNote("n-4", gram_block.id, "lay", "Не путайте с «Past Perfect»."),
+        LanguageNote("n-5", gram_block.id, "lay", "Не путайте со словом «to lie»."),
+        LanguageNote("n-6", gram_block.id, "lay", "Не путайте с прошедшим временем."),
+        LanguageNote("n-7", gram_block.id, "for", "Не путайте с предлогом «for»."),
+        LanguageNote("n-8", gram_block.id, "lay", "Не путайте с выражением «used to»."),
+        LanguageNote("n-9", gram_block.id, "trunk", "«trunk» — сундук (не путать со стволом дерева)."),
+    )
+    gram_notes = block_notes(gram_block, _result(gram_block, notes=non_ff_notes), None, ())
+    assert len(gram_notes) == len(non_ff_notes)
+    assert all("Ложный друг." not in note.labels for note in gram_notes)
+
+
+
 
 
 

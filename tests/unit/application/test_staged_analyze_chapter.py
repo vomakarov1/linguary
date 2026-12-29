@@ -1517,7 +1517,7 @@ async def test_a2_promoted_glossary_only_dialogue_switches_lexical_hint_to_expla
     _, uow, _ = stored_book
     promoted = _block(0, _LONG_QUOTE)
     covered = _block(1, _LONG_CRATE)
-    kept = _block(2, '‘Go now!’ he said loudly.')
+    kept = _block(2, '‘Go alone!’ he said loudly.')
     _store(uow, (promoted, covered, kept))
     explanation = 'Это слово называет ящик, а не животное.'
     taught = pedagogical(summary=A2_SUMMARY, treatment_plan=_plan((
@@ -1525,7 +1525,7 @@ async def test_a2_promoted_glossary_only_dialogue_switches_lexical_hint_to_expla
     )), difficulties=[
         _vocab('b1', 'box', 'd-box'),
         _vocab('b2', 'crate', 'd-crate'),
-        _vocab('b3', 'Go', 'd-go'),
+        _vocab('b3', 'alone', 'd-alone'),
     ], before_you_read=[dict(expression='crate', explanation=explanation)],
         before_you_read_evidence=[dict(difficulty_id='d-crate', point_id='p1',
             artifact_kind='before_you_read.explanation', source_block_id='b2', artifact_index=0,
@@ -1537,7 +1537,7 @@ async def test_a2_promoted_glossary_only_dialogue_switches_lexical_hint_to_expla
     assert plan.treatment_for(covered.id) is BlockTreatment.TRANSLATE
     assert plan.treatment_for(kept.id) is BlockTreatment.GLOSSARY_ONLY
     by_quote = {item.anchors[0].quote: item.help_kind for item in result.analysis.content_plan.difficulties}
-    assert by_quote == {'crate': 'lexical_hint', 'Go': 'lexical_hint'}
+    assert by_quote == {'crate': 'lexical_hint', 'alone': 'lexical_hint'}
     with uow.transaction() as tx:
         saved = tx.analyses.get_pass(BOOK_ID, COMMAND.section_id, AnalysisPassKind.PEDAGOGICAL)
     saved_help = {item['anchors'][0]['quote']: item['help_kind']
@@ -1580,10 +1580,11 @@ async def test_a2_elementary_short_dialogues_and_non_dialogue_lines_keep_mode(st
     aliases = _aliases(len(blocks))
     original = _plan(zip(aliases, (case[1] for case in cases), strict=True))
     expected = {block.text: BlockTreatment(case[1]) for block, case in zip(blocks, cases, strict=True)}
+    expected_a2 = {**expected, '‘Up now!’': BlockTreatment.READ_AS_IS}
     result = await scenario(uow, FakeLLMClient([
         narrative(aliases), pedagogical(summary=A2_SUMMARY, treatment_plan=original),
     ]), context=builder('a2'))(COMMAND)
-    assert _modes(result.analysis, blocks) == expected
+    assert _modes(result.analysis, blocks) == expected_a2
 
     kept = await scenario(uow, FakeLLMClient([pedagogical(treatment_plan=original)]),
                           context=builder('b1'))(COMMAND)
@@ -1994,13 +1995,14 @@ def test_cried_and_shouted_stay_glossary_only_like_other_basic_speech_verbs():
     )
     from linguary.domain.content_plan import RequiredPoint
 
+    cried_gl = '‘Stay alone,’ he cried.'
+    shouted_gl = '‘Stay alone,’ he shouted.'
     cried = '‘Yes,’ he cried.'
-    shouted = '‘Yes,’ he shouted.'
     demanded = '‘Are you up yet?’ she demanded.'
     long_reply = '‘Please bring the small red wooden box from the front hall to the kitchen table,’ she said.'
     blocks = (
-        _block(0, cried),
-        _block(1, shouted),
+        _block(0, cried_gl),
+        _block(1, shouted_gl),
         _block(2, cried),
         _block(3, cried),
         _block(4, demanded),
@@ -3036,7 +3038,7 @@ def test_a2_thresholds_allow_15_word_dialogue_and_45_word_simple_narrative_in_gl
     from linguary.domain.content_plan import RequiredPoint
 
     # 15 words total, no dialect/idioms/subordinators/tags -> stays GLOSSARY_ONLY
-    dialogue_15 = '‘Please put the small green cup on the table near the kitchen window,’ she said.'
+    dialogue_15 = '‘Please put the small green saucer on the table near the kitchen window,’ she said.'
     # 16 words total -> promotes to TRANSLATE
     dialogue_16 = '‘Please put the small green cup on the round table near the kitchen window,’ she said.'
     # 12 words with dialect -> promotes to TRANSLATE
