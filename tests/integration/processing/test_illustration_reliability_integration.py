@@ -200,6 +200,14 @@ def _setup_two_chapter_app(
     policy: IllustrationPolicy | None = None,
     sec0_scenes: int = 1,
     debug_payloads: bool = False,
+    sec0_text: str | None = None,
+    sec1_text: str | None = None,
+    narr0_candidates: tuple[Any, ...] = (),
+    narr1_candidates: tuple[Any, ...] = (),
+    sec0_participants: tuple[str, ...] = ("Alice",),
+    sec1_participants: tuple[str, ...] = ("Alice",),
+    sec0_summary: str = "Alice crosses the courtyard.",
+    sec1_summary: str = "Alice reaches the river bank.",
 ):
     tmp_path.mkdir(parents=True, exist_ok=True)
     db = tmp_path / "integ.db"
@@ -215,7 +223,7 @@ def _setup_two_chapter_app(
             section_id="sec-0",
             type=BlockType.PARAGRAPH,
             order=i,
-            text=f"Alice, a young woman, walks through courtyard scene {i}.",
+            text=sec0_text if (sec0_text is not None and i == 0) else f"Alice, a young woman, walks through courtyard scene {i}.",
             source_reference=SourceReference("Text/ch1.xhtml", f"p[{i}]"),
             support_status=SupportStatus.SUPPORTED,
         )
@@ -227,7 +235,7 @@ def _setup_two_chapter_app(
             section_id="sec-1",
             type=BlockType.PARAGRAPH,
             order=0,
-            text="Alice, a young woman, reaches the calm river bank.",
+            text=sec1_text if sec1_text is not None else "Alice, a young woman, reaches the calm river bank.",
             source_reference=SourceReference("Text/ch2.xhtml", "p[0]"),
             support_status=SupportStatus.SUPPORTED,
         ),
@@ -308,8 +316,8 @@ def _setup_two_chapter_app(
         )
         narr0 = NarrativeAnalysisResponse(
             translation_instructions="Сохраняй стиль.",
-            chapter_summary="Alice crosses the courtyard.",
-            glossary_candidates=(),
+            chapter_summary=sec0_summary,
+            glossary_candidates=narr0_candidates,
             context_facts=(),
             scenes=tuple(
                 QuotedSceneResponse(
@@ -317,7 +325,7 @@ def _setup_two_chapter_app(
                     end_block_id=f"sec0-b{i}",
                     summary=f"Сцена {i}",
                     location="Двор",
-                    participants=("Alice",),
+                    participants=sec0_participants,
                     visual_facts=(),
                     visual_assumptions=(),
                     continues_previous_scene=False,
@@ -327,8 +335,8 @@ def _setup_two_chapter_app(
         )
         narr1 = NarrativeAnalysisResponse(
             translation_instructions="Сохраняй стиль.",
-            chapter_summary="Alice reaches the river bank.",
-            glossary_candidates=(),
+            chapter_summary=sec1_summary,
+            glossary_candidates=narr1_candidates,
             context_facts=(),
             scenes=(
                 QuotedSceneResponse(
@@ -336,7 +344,7 @@ def _setup_two_chapter_app(
                     end_block_id="sec1-b0",
                     summary="Берег реки",
                     location="Река",
-                    participants=("Alice",),
+                    participants=sec1_participants,
                     visual_facts=(),
                     visual_assumptions=(),
                     continues_previous_scene=False,
@@ -349,7 +357,7 @@ def _setup_two_chapter_app(
             encoded["input_context"] = {
                 "schema_version": 1,
                 "sequential_analysis": False,
-                "parallel_batch": False,
+                "parallel_batch": bool(narr0_candidates),
                 "seed_active": False,
                 "user_decisions": [],
                 "nonbinding_suggestions": [],
@@ -3552,4 +3560,271 @@ async def test_mr1_design_fingerprint_reuses_warm_card_and_matches_cold_after_gl
     assert warm_after.reason_code == cold_after.reason_code == IllustrationReasonCode.MODEL_OUTPUT_INVALID.value
     assert warm_after.registry_progress.state == cold_after.registry_progress.state == "failed"
     assert len(warm_design_calls) == len(cold_design_calls) == 2  # 1 initial + max_repair_turns=1
+
+
+async def test_mr2_alias_reduction_preserves_participants_hot_retry_and_reused_different_verdicts(
+    tmp_path: Path,
+) -> None:
+    """MR 2 E2E: verified narrative PERSON pre-merge + generic cross-chapter pruning preserves participants, hot retry, and reused different verdicts."""
+    from linguary.application.illustration_dto import (
+        IllustrationAliasDecisionDTO,
+        IllustrationAliasResponse,
+        IllustrationCandidateEventV2DTO,
+        IllustrationCandidatesV2Response,
+        IllustrationDesignV2Response,
+        IllustrationExtractV2Response,
+        IllustrationFactV2DTO,
+        IllustrationFormEvidenceDTO,
+        IllustrationMentionV2DTO,
+        IllustrationPromptV2Response,
+        IllustrationSelectionReasonDTO,
+        IllustrationSelectionResponse,
+        IllustrationVisualPartDTO,
+        TextEvidenceDTO,
+    )
+    from linguary.application.llm_dto import GlossaryCandidateResponse
+    from linguary.application.ports.llm import LLMProviderError
+    from linguary.domain.glossary import ConceptType, TermConcept, TermStatus, TermVariant
+    from linguary.domain.illustrations import IllustrationRegistryKind
+
+    alias_pairs_seen: list[tuple[str, str]] = []
+    alias_calls = 0
+    fail_alias = True  # Exhaust first activation so svc.retry() exercises explicit hot retry!
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        nonlocal alias_calls
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            mentions: list[IllustrationMentionV2DTO] = []
+            facts: list[IllustrationFactV2DTO] = []
+            for u in data["units"]:
+                for blk in u["blocks"]:
+                    bid, text = str(blk["block_id"]), str(blk["text"])
+                    if "Professor McGonagall" in text:
+                        mentions.append(IllustrationMentionV2DTO(
+                            f"m-pm-{bid}", "Professor McGonagall", "person", None,
+                            TextEvidenceDTO(bid, text, "Professor McGonagall", 1),
+                            IllustrationFormEvidenceDTO("human", "woman", "adult", TextEvidenceDTO(bid, text, "Professor McGonagall", 1)),
+                        ))
+                        facts.append(IllustrationFactV2DTO(
+                            f"f-pm-{bid}", f"m-pm-{bid}", "permanent", "Тугой пучок чёрных волос", "Black hair in a tight bun",
+                            ("hair",), "set", TextEvidenceDTO(bid, text, "tight bun", 1),
+                        ))
+                    elif "McGonagall" in text:
+                        mentions.append(IllustrationMentionV2DTO(
+                            f"m-m-{bid}", "McGonagall", "person", None, TextEvidenceDTO(bid, text, "McGonagall", 1), None,
+                        ))
+                    if "Vernon Dursley" in text:
+                        mentions.append(IllustrationMentionV2DTO(
+                            f"m-vd-{bid}", "Vernon Dursley", "person", None,
+                            TextEvidenceDTO(bid, text, "Vernon Dursley", 1),
+                            IllustrationFormEvidenceDTO("human", "man", "adult", TextEvidenceDTO(bid, text, "Vernon Dursley", 1)),
+                        ))
+                    if "Uncle Vernon" in text:
+                        mentions.append(IllustrationMentionV2DTO(
+                            f"m-uv-{bid}", "Uncle Vernon", "person", None, TextEvidenceDTO(bid, text, "Uncle Vernon", 1), None,
+                        ))
+                    if "Mr Dursley" in text:
+                        mentions.append(IllustrationMentionV2DTO(
+                            f"m-mr-{bid}", "Mr Dursley", "person", None, TextEvidenceDTO(bid, text, "Mr Dursley", 1), None,
+                        ))
+                    if "Mrs Dursley" in text:
+                        mentions.append(IllustrationMentionV2DTO(
+                            f"m-mrs-{bid}", "Mrs Dursley", "person", None, TextEvidenceDTO(bid, text, "Mrs Dursley", 1), None,
+                        ))
+                    if "the boy" in text:
+                        mentions.append(IllustrationMentionV2DTO(
+                            f"m-boy-{bid}", "the boy", "person", None, TextEvidenceDTO(bid, text, "the boy", 1), None,
+                        ))
+                    if "Harry Potter" in text:
+                        mentions.append(IllustrationMentionV2DTO(
+                            f"m-hp-{bid}", "Harry Potter", "person", None,
+                            TextEvidenceDTO(bid, text, "Harry Potter", 1),
+                            IllustrationFormEvidenceDTO("human", "boy", "child", TextEvidenceDTO(bid, text, "Harry Potter", 1)),
+                        ))
+                        facts.append(IllustrationFactV2DTO(
+                            f"f-hp-{bid}", f"m-hp-{bid}", "permanent", "Растрёпанные тёмные волосы", "Untidy dark hair",
+                            ("hair",), "set", TextEvidenceDTO(bid, text, "untidy dark hair", 1),
+                        ))
+                    elif "Harry" in text:
+                        mentions.append(IllustrationMentionV2DTO(
+                            f"m-h-{bid}", "Harry", "person", None, TextEvidenceDTO(bid, text, "Harry", 1), None,
+                        ))
+                    if "John" in text:
+                        mentions.append(IllustrationMentionV2DTO(
+                            f"m-j-{bid}", "John", "person", None, TextEvidenceDTO(bid, text, "John", 1), None,
+                        ))
+            return IllustrationExtractV2Response(
+                mentions=tuple(mentions), facts=tuple(facts),
+                covered_source_unit_ids=tuple(u["source_unit_id"] for u in data["units"]), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            alias_calls += 1
+            if fail_alias:
+                raise LLMProviderError("temporary 503", status_code=503)
+            decisions = []
+            for p in data["pairs"]:
+                ln, rn = p["left"]["name"], p["right"]["name"]
+                alias_pairs_seen.append((ln, rn))
+                verdict = "same_entity" if {ln, rn} == {"the boy", "Harry Potter"} else "different"
+                decisions.append(IllustrationAliasDecisionDTO(p["pair_id"], verdict, ()))
+            return IllustrationAliasResponse(decisions=tuple(decisions))
+        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
+            req_facts = data.get("facts", ())
+            parts: list[IllustrationVisualPartDTO] = [
+                IllustrationVisualPartDTO(tuple(f["slots"]), f["description_en"], "source_fact", (f["fact_id"],), None)
+                for f in req_facts if f.get("operation") == "set" and f.get("description_en")
+            ]
+            occupied = {s for p in parts for s in p.slots}
+            if "silhouette" not in occupied:
+                parts.append(IllustrationVisualPartDTO(("silhouette",), "Clear silhouette", "design_assumption", (), "Силуэт"))
+            return IllustrationDesignV2Response(data["form_key"], tuple(parts))
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            blk = data["blocks"][0]
+            text = str(blk["text"])
+            if "McGonagall spoke to Harry" in text:
+                return IllustrationCandidatesV2Response(
+                    scene_id=data["scene_id"],
+                    events=(
+                        IllustrationCandidateEventV2DTO(
+                            event_id="ev-1", title_ru="Встреча", event_ru="Макгонагалл и Гарри у двери",
+                            significance_ru="Ключевой момент", event_kind="action",
+                            action=TextEvidenceDTO(blk["block_id"], text, "McGonagall spoke to Harry as the boy listened", 1),
+                            participants=(
+                                TextEvidenceDTO(blk["block_id"], text, "McGonagall", 1),
+                                TextEvidenceDTO(blk["block_id"], text, "Harry", 1),
+                                TextEvidenceDTO(blk["block_id"], text, "the boy", 1),
+                            ),
+                            location_names=(), insert_after_block_id=blk["block_id"],
+                        ),
+                    ),
+                    zero_reason_ru=None,
+                    covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]), complete=True,
+                )
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"], events=(), zero_reason_ru="Тихо.",
+                covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cands = data["candidates"]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=tuple(c["candidate_id"] for c in cands[:1]),
+                selection_reasons_ru=tuple(IllustrationSelectionReasonDTO(c["candidate_id"], "Важный момент.") for c in cands[:1]),
+                rejected_reasons_ru=(), zero_reason_ru=None,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
+            return IllustrationPromptV2Response(
+                action_en="Subject 1 speaks with Subject 2 in the hall.",
+                staging_en="Two figures facing each other in the foreground.",
+                setting_en="Stone corridor with tall arched windows.",
+                camera_en="Medium eye-level shot.",
+                lighting_en="Crisp ink crosshatching from window light.",
+                caption_en="A teacher speaks with a boy",
+            )
+        raise AssertionError(req.kind)
+
+    narr0_cands = (
+        GlossaryCandidateResponse("Harry Potter", ConceptType.PERSON, "Гарри Поттер", 0.95, False),
+        GlossaryCandidateResponse("Professor McGonagall", ConceptType.PERSON, "Профессор Макгонагалл", 0.95, False),
+        GlossaryCandidateResponse("Vernon Dursley", ConceptType.PERSON, "Вернон Дурсль", 0.95, False),
+        GlossaryCandidateResponse("Petunia Dursley", ConceptType.PERSON, "Петуния Дурсль", 0.95, False),
+    )
+    narr1_cands = (
+        GlossaryCandidateResponse("Harry", ConceptType.PERSON, "Гарри", 0.95, False),
+        GlossaryCandidateResponse("McGonagall", ConceptType.PERSON, "Макгонагалл", 0.95, False),
+        GlossaryCandidateResponse("Uncle Vernon", ConceptType.PERSON, "Дядя Вернон", 0.95, False),
+    )
+    _e, uow, _src, _rt, ref, ch, _coord, svc, book_id, rev = _setup_two_chapter_app(
+        tmp_path,
+        _handler,
+        sec0_text="Harry Potter had untidy dark hair while Professor McGonagall wore a tight bun near Vernon Dursley, Petunia Dursley, Mr Dursley, Mrs Dursley, John, and the boy.",
+        sec1_text="McGonagall spoke to Harry as the boy listened near Uncle Vernon, Mr Dursley, Mrs Dursley, and John.",
+        narr0_candidates=narr0_cands,
+        narr1_candidates=narr1_cands,
+        sec0_participants=("Harry Potter", "Professor McGonagall"),
+        sec1_participants=("McGonagall", "Harry"),
+        sec0_summary="Harry Potter meets Professor McGonagall near Vernon Dursley and Petunia Dursley.",
+        sec1_summary="McGonagall speaks to Harry near Uncle Vernon.",
+    )
+    # Seed partial TermConcept (Mr/Mrs Dursley) alongside verified narrative.glossary_candidates (PERSON).
+    with uow.transaction() as tx:
+        for cid, src, ru in (
+            ("c-mr", "Mr Dursley", "Мистер Дурсль"),
+            ("c-mrs", "Mrs Dursley", "Миссис Дурсль"),
+        ):
+            tx.glossary.save(TermConcept(
+                id=cid, book_id=book_id, type=ConceptType.PERSON, canonical_source_text=src,
+                status=TermStatus.APPROVED, variants=(TermVariant(cid, "ru", ru, status=TermStatus.APPROVED),),
+            ))
+
+    # Cold run: ALIAS fails first activation -> mutate term_concepts -> svc.retry() hot retry succeeds
+    # keeping pinned deterministic links + different verdicts + full participant resolution!
+    v1 = await svc.prepare(book_id, expected_revision=rev.revision)
+    gen1_id = v1.active_generation_id
+    assert gen1_id is not None
+    await _drain(uow, book_id, ref, ch)
+    failed_v1 = svc.get(book_id)
+    assert failed_v1.state == "failed" and failed_v1.reason_code == IllustrationReasonCode.PROVIDER_ERROR.value
+
+    # Mutate term_concepts before hot retry: add "John" as PERSON (must NOT merge John#1 and John#2!).
+    with uow.transaction() as tx:
+        tx.glossary.save(TermConcept(
+            id="c-john", book_id=book_id, type=ConceptType.PERSON, canonical_source_text="John",
+            status=TermStatus.APPROVED, variants=(TermVariant("c-john", "ru", "Джон", status=TermStatus.APPROVED),),
+        ))
+
+    fail_alias = False
+    await svc.retry(book_id, expected_revision=rev.revision, expected_generation_id=gen1_id)
+    await _drain(uow, book_id, ref, ch)
+
+    final_v1 = svc.get(book_id, section_id="sec-1")
+    assert final_v1.state == "ready"
+    assert final_v1.selected_chapter is not None and final_v1.selected_chapter.state == "ready"
+    assert len(final_v1.selected_chapter.moments) == 1  # McGonagall, Harry, and "the boy" all resolved without participant_unresolved!
+
+    # Verify ALIAS never got consolidated pairs or cross-chapter generic "the boy <-> the boy",
+    # while Mr vs Mrs Dursley and John vs John went to ALIAS and stayed distinct via "different"!
+    assert not any({ln, rn} == {"Professor McGonagall", "McGonagall"} for ln, rn in alias_pairs_seen)
+    assert not any({ln, rn} == {"Harry Potter", "Harry"} for ln, rn in alias_pairs_seen)
+    assert not any({ln, rn} == {"Vernon Dursley", "Uncle Vernon"} for ln, rn in alias_pairs_seen)
+    assert not any(ln == rn == "the boy" for ln, rn in alias_pairs_seen)
+    assert any({ln, rn} == {"Mr Dursley", "Mrs Dursley"} for ln, rn in alias_pairs_seen)
+    assert any(ln == rn == "John" for ln, rn in alias_pairs_seen)
+    with uow.read_transaction() as tx:
+        ents1, _ = tx.illustrations.query_registry_items(gen1_id, kind=IllustrationRegistryKind.ENTITY)
+        p1 = [item.raw_payload() for item in ents1]
+        assert sum(1 for p in p1 if p["canonical_name"] == "John") == 2
+        assert sum(1 for p in p1 if p["canonical_name"] == "Mr Dursley") == 1
+        assert sum(1 for p in p1 if p["canonical_name"] == "Mrs Dursley") == 1
+        assert sum(1 for p in p1 if p["canonical_name"] == "Professor McGonagall" and p["mention_count"] == 2) == 1
+        assert sum(1 for p in p1 if p["canonical_name"] == "Vernon Dursley" and p["mention_count"] == 2) == 1
+
+    # Remove the extra "John" TermConcept so Gen 2 produces the exact same ALIAS batch input_sha256 and reuses Gen 1's accepted ALIAS scope!
+    with uow.transaction() as tx:
+        from sqlalchemy import delete
+        from linguary.adapters.db.models import TermConceptRow
+        tx.illustrations._session.execute(delete(TermConceptRow).where(TermConceptRow.id == "c-john"))
+        tx.illustrations._session.flush()
+
+    # Warm Gen 2 (force_new_generation): reuses Gen 1's accepted ALIAS scope via find_reusable_scope with 0 new ALIAS calls
+    # AND preserves all "different" verdicts (John != John, Mr Dursley != Mrs Dursley)!
+    alias_calls_before_gen2 = alias_calls
+    v2 = await svc.prepare(
+        book_id, expected_revision=rev.revision, expected_generation_id=gen1_id, force_new_generation=True,
+    )
+    gen2_id = v2.active_generation_id
+    assert gen2_id is not None and gen2_id != gen1_id
+    await _drain(uow, book_id, ref, ch)
+    assert svc.get(book_id).state == "ready"
+    assert alias_calls == alias_calls_before_gen2  # 0 new ALIAS LLM calls!
+    with uow.read_transaction() as tx:
+        g2_alias = tx.illustrations.list_scopes(gen2_id, stage=IllustrationScopeStage.ALIAS)
+        assert g2_alias and all("reused_from_scope_id" in s.summary for s in g2_alias)
+        ents2, _ = tx.illustrations.query_registry_items(gen2_id, kind=IllustrationRegistryKind.ENTITY)
+        p2 = [item.raw_payload() for item in ents2]
+        assert sum(1 for p in p2 if p["canonical_name"] == "John") == 2
+        assert sum(1 for p in p2 if p["canonical_name"] == "Mr Dursley") == 1
+        assert sum(1 for p in p2 if p["canonical_name"] == "Mrs Dursley") == 1
+        assert sum(1 for p in p2 if p["canonical_name"] == "Professor McGonagall" and p["mention_count"] == 2) == 1
+
 
