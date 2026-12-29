@@ -2765,5 +2765,105 @@ async def test_mr2_consolidated_person_aliases_resolve_participants_without_part
         assert scope.payload.get("dropped_events", []) == []
 
 
+async def test_mr4_stepped_cap_to_5_and_unified_effective_min_block_gap(tmp_path: Path) -> None:
+    """MR 4: stepped effective_chapter_illustration_cap (1..5), effective_min_block_gap, and long-chapter 5-moment selection."""
+    from linguary.application.illustration_selection import (
+        effective_chapter_illustration_cap,
+        effective_min_block_gap,
+    )
+
+    # All 5 tiers with max_per_chapter=5:
+    assert effective_chapter_illustration_cap(5, 2, 1) == 1
+    assert effective_chapter_illustration_cap(5, 8, 2) == 2
+    assert effective_chapter_illustration_cap(5, 2, 2) == 2
+    assert effective_chapter_illustration_cap(5, 25, 4) == 3
+    assert effective_chapter_illustration_cap(5, 30, 3) == 3
+    assert effective_chapter_illustration_cap(5, 26, 4) == 4
+    assert effective_chapter_illustration_cap(5, 55, 6) == 4
+    assert effective_chapter_illustration_cap(5, 60, 5) == 4
+    assert effective_chapter_illustration_cap(5, 56, 6) == 5
+    assert effective_chapter_illustration_cap(5, 110, 7) == 5
+    # Respects user max_per_chapter when smaller than tier:
+    assert effective_chapter_illustration_cap(3, 110, 7) == 3
+    assert effective_chapter_illustration_cap(4, 110, 7) == 4
+
+    # Unified effective_min_block_gap formula:
+    assert effective_min_block_gap(11, 5) == 0
+    assert effective_min_block_gap(12, 5) == 2
+    assert effective_min_block_gap(60, 5) == 3
+    assert effective_min_block_gap(100, 5) == 5
+    assert effective_min_block_gap(110, 3) == 8
+    assert effective_min_block_gap(200, 5) == 8
+
+    # End-to-end selection on a 60-block, 6-scene chapter with max_per_chapter=5:
+    # cap=5, effective_min_block_gap(60, 5)=3.
+    # Candidates at blocks 5, 7 (too close to 5: |7-5|=2 < 3!), 15, 25, 35, 45, 55:
+    # Selection picks [5, 7, 15, 25, 35] with runner-up 45 -> diversity replaces 7 with 45!
+    scenes_spec = [
+        (f"Сцена {s}", [(f"b-{s * 10 + i}", f"Action {s * 10 + i} happens in scene {s}.") for i in range(10)])
+        for s in range(6)
+    ]
+    target_blocks = {5, 7, 15, 25, 35, 45, 55}
+    seen_group_caps: list[int] = []
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            events = []
+            for blk in data["blocks"]:
+                b_idx = int(str(blk["block_id"]).split("-", 1)[1])
+                if b_idx in target_blocks:
+                    events.append(
+                        IllustrationCandidateEventV2DTO(
+                            event_id=f"ev-{b_idx}",
+                            title_ru=f"Событие {b_idx}",
+                            event_ru=f"Событие на блоке {b_idx}.",
+                            significance_ru=f"Значимость {b_idx}",
+                            event_kind=f"kind-{b_idx}",
+                            action=_text_evidence(blk["block_id"], f"Action {b_idx} happens"),
+                            participants=(),
+                            location_names=(),
+                            insert_after_block_id=blk["block_id"],
+                        )
+                    )
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"],
+                events=tuple(events),
+                zero_reason_ru=None if events else "Пусто",
+                covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]),
+                complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            seen_group_caps.append(int(data["group_cap"]))
+            # Pick first `group_cap` candidates (so 5 and 7 both get picked, putting 45/55 into shortlist).
+            chosen = [c["candidate_id"] for c in data["candidates"][: data["group_cap"]]]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=tuple(chosen),
+                selection_reasons_ru=tuple(
+                    IllustrationSelectionReasonDTO(candidate_id=cid, reason_ru="Яркий момент")
+                    for cid in chosen
+                ),
+            )
+        raise AssertionError(req.kind)
+
+    h = _setup_chapter(
+        tmp_path,
+        scenes_spec=scenes_spec,
+        handler=_handler,
+        max_per_chapter=5,
+        book_id="book-mr4-long-cap5",
+    )
+    await _drain_selection_tasks(h)
+
+    assert 5 in seen_group_caps
+    selected = h.selection.selected_moments(h.generation_id, h.section_id)
+    assert len(selected.winners) == 5
+    winner_blocks = [w.insert_after_block_id for w in selected.winners]
+    assert "b-7" not in winner_blocks
+    assert "b-45" in winner_blocks
+    orders = [int(str(bid).split("-", 1)[1]) for bid in winner_blocks]
+    assert all(orders[i + 1] - orders[i] >= 3 for i in range(len(orders) - 1))
+
+
 
 

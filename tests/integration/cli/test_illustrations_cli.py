@@ -1020,3 +1020,45 @@ def test_cli_illustrations_settings_stage_model_flags_preserve_clear_and_validat
     assert captured.out == ""
     assert json.loads(captured.err) == {"detail": {"reason_code": "invalid_request"}}
 
+
+def test_mr4_cli_max_per_chapter_default_3_accepts_5_rejects_0_and_6(
+    tmp_path: Path, capsys: Any
+) -> None:
+    """MR 4: CLI keeps default 3 when flag omitted, accepts --max-per-chapter 5, rejects 0 and 6."""
+    cfg, data_root = _write_config(tmp_path)
+    _seed_cli_book(tmp_path, data_root, "book-cli-mr4")
+
+    # Omitting --max-per-chapter preserves default 3.
+    rc = main(
+        [
+            "--config", str(cfg), "illustrations", "settings", "book-cli-mr4",
+            "--expected-revision", "0", "--enable",
+            "--model-reference", "gpt-5-mini", "--model-prompts", "gpt-5-mini", "--json",
+        ]
+    )
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)["settings"]["max_per_chapter"] == 3
+
+    # Setting --max-per-chapter 5 succeeds.
+    rc = main(
+        [
+            "--config", str(cfg), "illustrations", "settings", "book-cli-mr4",
+            "--expected-revision", "1", "--max-per-chapter", "5", "--json",
+        ]
+    )
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)["settings"]["max_per_chapter"] == 5
+
+    # Rejecting 0 and 6 with rc=1 and safe invalid_request error.
+    for bad in ("0", "6"):
+        rc = main(
+            [
+                "--config", str(cfg), "illustrations", "settings", "book-cli-mr4",
+                "--expected-revision", "2", "--max-per-chapter", bad, "--json",
+            ]
+        )
+        assert rc == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert json.loads(captured.err) == {"detail": {"reason_code": "invalid_request"}}
+

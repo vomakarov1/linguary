@@ -1037,12 +1037,23 @@ class IllustrationContext:
                 "participants": {
                     f"Subject {index}": {
                         "source_name": app["name_en"],
+                        **(
+                            {"caption_name": cap_name}
+                            if isinstance(app.get("caption_name"), str)
+                            and (cap_name := app["caption_name"].strip())
+                            else {}
+                        ),
                         "appearance_en": app["description_en"],
                     }
                     for index, app in enumerate(input_payload["characters"], start=1)
                 },
                 "style": input_payload.get("style", ILLUSTRATION_STYLE_MONOCHROME_INK),
             }
+            raw_variant = input_payload.get("source_variant")
+            if isinstance(raw_variant, str) and (
+                cleaned_variant := raw_variant.strip().casefold()
+            ) in {"uk", "us"}:
+                v2_prompt_payload["source_variant"] = cleaned_variant
             for opt_key in ("event_ru", "scene_location_ru", "scene_summary"):
                 val = input_payload.get(opt_key)
                 if isinstance(val, str) and val.strip():

@@ -1775,3 +1775,56 @@ def test_illustrations_stage_models_details_form_preserve_clear_conflict_and_jso
     finally:
         asyncio.run(app.aclose())
 
+
+def test_mr4_html_max_per_chapter_options_1_to_5_persist_and_reject_6(tmp_path: Path) -> None:
+    """MR 4: HTML renders (1–5) label and options 1..5, saves 5 via form, rejects 6 with 422."""
+    app = _make_v3_app(tmp_path)
+    try:
+        _seed_v3_book(app, tmp_path, "book-mr4-html", chapter_count=1)
+        web = create_app(application=app, run_background_worker=False)
+        with TestClient(web, base_url="http://127.0.0.1:8000") as client:
+            r0 = client.get("/books/book-mr4-html/illustrations", headers=HTML_HEADERS)
+            assert r0.status_code == 200
+            assert "Максимум промтов на главу (1–5)" in r0.text
+            tree0 = html.fromstring(r0.text)
+            opts = tree0.xpath('//select[@id="ill-max-per-chapter"]/option/@value')
+            assert opts == ["1", "2", "3", "4", "5"]
+            selected0 = tree0.xpath('//select[@id="ill-max-per-chapter"]/option[@selected]/@value')
+            assert selected0 == ["3"]
+
+            r_save = client.post(
+                "/books/book-mr4-html/illustrations/settings",
+                data={
+                    "expected_revision": "0",
+                    "enabled": "true",
+                    "max_per_chapter": "5",
+                    "model_reference": "gpt-5-mini",
+                    "model_prompts": "gpt-5-mini",
+                },
+                headers=HTML_HEADERS,
+                follow_redirects=False,
+            )
+            assert r_save.status_code == 303
+
+            r1 = client.get("/books/book-mr4-html/illustrations", headers=HTML_HEADERS)
+            assert r1.status_code == 200
+            tree1 = html.fromstring(r1.text)
+            assert tree1.xpath('//select[@id="ill-max-per-chapter"]/option[@selected]/@value') == ["5"]
+
+            r_bad = client.post(
+                "/books/book-mr4-html/illustrations/settings",
+                data={
+                    "expected_revision": "1",
+                    "enabled": "true",
+                    "max_per_chapter": "6",
+                    "model_reference": "gpt-5-mini",
+                    "model_prompts": "gpt-5-mini",
+                },
+                headers=HTML_HEADERS,
+                follow_redirects=False,
+            )
+            assert r_bad.status_code == 422
+            assert app.illustrations.get("book-mr4-html").settings.max_per_chapter == 5
+    finally:
+        asyncio.run(app.aclose())
+

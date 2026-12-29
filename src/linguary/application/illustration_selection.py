@@ -505,12 +505,23 @@ def effective_chapter_illustration_cap(
     content_block_count: int,
     scene_count: int,
 ) -> int:
-    """Scale chapter illustration cap down for very short chapters."""
+    """Scale chapter illustration cap smoothly by chapter length and scene count."""
     if content_block_count <= 2 and scene_count <= 1:
         return min(max_per_chapter, 1)
-    if 3 <= content_block_count <= 8 and scene_count <= 2:
+    if content_block_count <= 8 and scene_count <= 2:
         return min(max_per_chapter, 2)
+    if content_block_count <= 25 or scene_count <= 3:
+        return min(max_per_chapter, 3)
+    if content_block_count <= 55 or scene_count <= 5:
+        return min(max_per_chapter, 4)
     return max_per_chapter
+
+
+def effective_min_block_gap(block_count: int, target_cap: int) -> int:
+    """Compute minimum block distance between chosen moments in one chapter."""
+    if block_count < 12:
+        return 0
+    return min(8, max(2, block_count // max(target_cap * 4, 1)))
 
 
 def _moment_block_position(
@@ -581,7 +592,11 @@ def enforce_intra_chapter_diversity(
     - Final winners and rejected duplicate beats are stripped from the returned `shortlist`.
     """
     if min_block_gap is None:
-        effective_gap = 2 if (block_order_by_id is not None and len(block_order_by_id) >= 12) else 0
+        effective_gap = (
+            effective_min_block_gap(len(block_order_by_id), max(len(winners), 1))
+            if block_order_by_id is not None
+            else 0
+        )
     else:
         effective_gap = min_block_gap if block_order_by_id is not None else 0
 
@@ -2645,7 +2660,7 @@ class IllustrationSelection:
             updated_shortlist,
             zero_reason_ru=consolidated_zero,
             block_order_by_id=block_order_by_id,
-            min_block_gap=2 if len(entry.block_digests) >= 12 else 0,
+            min_block_gap=effective_min_block_gap(len(entry.block_digests), max_per_chapter),
         )
         self._persist_final_selection(
             tx,
@@ -3491,6 +3506,7 @@ __all__ = [
     "SelectedMoments",
     "deduplicate_candidates",
     "effective_chapter_illustration_cap",
+    "effective_min_block_gap",
     "enforce_intra_chapter_diversity",
     "moments_conflict_diversity",
 ]

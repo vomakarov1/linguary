@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, replace
 from typing import Any
 from uuid import uuid4
@@ -44,6 +44,8 @@ from linguary.application.illustration_selection import (
     IllustrationSelection,
     SelectedMomentCard,
     SelectedMoments,
+    effective_chapter_illustration_cap,
+    effective_min_block_gap,
     moments_conflict_diversity,
 )
 from linguary.application.illustration_source import (
@@ -94,6 +96,7 @@ from linguary.domain import (
     ProcessingTask,
     TaskError,
     TaskType,
+    detect_english_variant,
     glossary_key,
 )
 from linguary.domain.book_conditions import thaw
@@ -151,6 +154,113 @@ _DYNAMIC_EYE_EXPRESSION_RE = re.compile(
     r"shocked|tearful|frightened|bright|shining|gleaming|narrowed|closed|shut)\s+eyes\b",
     re.IGNORECASE,
 )
+_DIRECT_SPEECH_START_RE = re.compile(r'^(?:["\u201c\u2018\'\u00ab]|[\u2014\u2013]\s*\w)')
+_DIALOGUE_QUOTE_RE = re.compile(
+    r'["\u201c\u201d\u00ab\u00bb]|(?:^|\s)[\'\u2018]|[,!?.…\u2014\u2013][\'\u2019](?=\s|$)|[\'\u2019](?=[,!?])'
+)
+_SENTENCE_BREAK_RE = re.compile(r"([.!?])\s+")
+_ABBREV_BEFORE_DOT_RE = re.compile(
+    r"(?:^|[\s\"'\u201c\u2018\u00ab(])(?:Mr|Mrs|Ms|Dr|Prof|St|Sr|Jr|Rev|[A-Z])$"
+)
+_SPEECH_LEAD_IN_END_RE = re.compile(
+    r"\b(?:say|says|said|ask|asks|asked|reply|replies|replied|answer|answers|answered|"
+    r"whisper|whispers|whispered|murmur|murmurs|murmured|mutter|mutters|muttered|"
+    r"shout|shouts|shouted|yell|yells|yelled|cry|cries|cried|call|calls|called|"
+    r"exclaim|exclaims|exclaimed|speak|speaks|spoke|declare|declares|declared|"
+    r"announce|announces|announced|add|adds|added|continue|continues|continued|"
+    r"hiss|hisses|hissed|snap|snaps|snapped|bark|barks|barked|roar|roars|roared|"
+    r"growl|growls|growled|stammer|stammers|stammered|breathe|breathes|breathed|"
+    r"read|reads|explain|explains|explained|warn|warns|warned|repeat|repeats|repeated|"
+    r"remark|remarks|remarked|demand|demands|demanded|insist|insists|insisted|"
+    r"respond|responds|responded|utter|utters|uttered)\b"
+    r"(?:\s+(?:out|up|back|in|on|again|aloud|at\s+last|at\s+once|"
+    r"softly|quietly|loudly|gently|sharply|coldly|warmly|angrily|sadly|slowly|quickly|"
+    r"calmly|nervously|eagerly|hoarsely|firmly|politely|gravely|grimly|sternly|suddenly|"
+    r"(?:to|at)\s+(?:him|her|them|me|us|the\s+[\w-]+|[A-Z][\w-]+(?:\s+[A-Z][\w-]+)?)|"
+    r"in\s+a\s+(?:[\w-]+\s+){0,2}(?:voice|whisper|tone|murmur)))*"
+    r"\s*\.$",
+    re.IGNORECASE,
+)
+
+
+def _resolve_safe_insert_after(
+    requested_block_id: str | None, *, anchors: Sequence[SourceAnchor], scene_end_block_id: str, section: Any,
+) -> str:
+    try:
+        return resolve_insert_after_block_id(requested_block_id, anchors=anchors, scene_end_block_id=scene_end_block_id, section=section)
+    except IllustrationValidationError:
+        return resolve_insert_after_block_id(None, anchors=anchors, scene_end_block_id=scene_end_block_id, section=section)
+
+
+def _resolve_source_variant(tx: UnitOfWork, book_id: str, document: Any) -> str | None:
+    """Resolve `uk`/`us` English variant from book conditions with fallback to `document.source_language`."""
+    conditions = tx.work.latest_conditions(book_id)
+    raw_variant = conditions.pronunciation_variant if conditions is not None else None
+    if isinstance(raw_variant, str) and (cleaned := raw_variant.strip().casefold()) in {"uk", "us"}:
+        return cleaned
+    raw_lang = getattr(document, "source_language", None)
+    return detect_english_variant(raw_lang if isinstance(raw_lang, str) else None)
+
+
+def _last_sentence(body: str) -> str:
+    last_break = 0
+    for match in _SENTENCE_BREAK_RE.finditer(body):
+        if match.group(1) == ".":
+            dot_pos = match.start(1)
+            if (dot_pos > 0 and body[dot_pos - 1] == ".") or _ABBREV_BEFORE_DOT_RE.search(body[:dot_pos]) is not None:
+                continue
+        last_break = match.end()
+    return body[last_break:] + "."
+
+
+def _is_dialogue_lead_in_block(ordered_textual: Sequence[Any], pos: int) -> bool:
+    """Return True if block `pos` introduces a following line/speech (`:` or speech verb before direct speech)."""
+    if pos < 0 or pos + 1 >= len(ordered_textual):
+        return False
+    cur_text = source_text_for_model(ordered_textual[pos]).rstrip()
+    if not cur_text:
+        return False
+    if cur_text.endswith(":"):
+        return True
+    next_text = source_text_for_model(ordered_textual[pos + 1]).lstrip()
+    if not next_text or not _DIRECT_SPEECH_START_RE.match(next_text):
+        return False
+    if cur_text.endswith(","):
+        return True
+    if not cur_text.endswith(".") or not (body := cur_text[:-1].strip()):
+        return False
+    last_sentence = _last_sentence(body)
+    return _DIALOGUE_QUOTE_RE.search(last_sentence) is None and _SPEECH_LEAD_IN_END_RE.search(last_sentence) is not None
+
+
+def _adjust_insert_after_block_id(
+    resolved_block_id: str, *, anchors: Sequence[SourceAnchor], scene_end_block_id: str, section: Any,
+    occupied_positions: AbstractSet[int] = frozenset(), min_block_gap: int = 0,
+) -> str:
+    """Avoid splitting a dialogue lead-in from its reply strictly within `[last_evidence_pos, scene_end_pos]`."""
+    ordered_textual = textual_blocks(section)
+    pos_by_id = {b.id: idx for idx, b in enumerate(ordered_textual)}
+    cand_pos = pos_by_id.get(resolved_block_id)
+    if cand_pos is None or not _is_dialogue_lead_in_block(ordered_textual, cand_pos):
+        return resolved_block_id
+    base_pos: int = cand_pos
+    last_evidence_pos = max(pos_by_id[a.block_id] for a in anchors if a.block_id in pos_by_id)
+    scene_end_pos = pos_by_id.get(scene_end_block_id, len(ordered_textual) - 1)
+
+    def _safe(pos: int) -> bool:
+        return pos not in occupied_positions and (
+            min_block_gap <= 0
+            or all(abs(base_pos - o) < min_block_gap or abs(pos - o) >= min_block_gap for o in occupied_positions)
+        )
+
+    if cand_pos > last_evidence_pos:
+        for prev_pos in range(cand_pos - 1, last_evidence_pos - 1, -1):
+            if not _is_dialogue_lead_in_block(ordered_textual, prev_pos) and _safe(prev_pos):
+                return ordered_textual[prev_pos].id
+        if cand_pos + 1 <= scene_end_pos and not _is_dialogue_lead_in_block(ordered_textual, cand_pos + 1) and _safe(cand_pos + 1):
+            return ordered_textual[cand_pos + 1].id
+        return resolved_block_id
+    return ordered_textual[cand_pos + 1].id if (cand_pos + 1 <= scene_end_pos and _safe(cand_pos + 1)) else resolved_block_id
 
 
 def find_disallowed_appearance_in_composition(text: str) -> str | None:
@@ -978,6 +1088,8 @@ def _build_prompt_scope_spec(
     anchor_quotes: Sequence[str] | None = None,
     local_context_blocks: Sequence[str] | None = None,
     glossary_terms_ru: Mapping[str, str] | None = None,
+    caption_names: Mapping[str, str] | None = None,
+    source_variant: str | None = None,
     revision: IllustrationSettingsRevision,
     route_id: str,
     reusable: IllustrationScope | None = None,
@@ -991,6 +1103,13 @@ def _build_prompt_scope_spec(
                 "entity_id": c.entity_id,
                 "name_en": c.name_en,
                 "description_en": c.description_en,
+                **(
+                    {"caption_name": cap_name}
+                    if caption_names is not None
+                    and (cap_name := str(caption_names.get(c.entity_id) or "").strip())
+                    and not has_cyrillic(cap_name)
+                    else {}
+                ),
             }
             for c in characters
         ]
@@ -1010,6 +1129,8 @@ def _build_prompt_scope_spec(
         "allowed_design_keys": list(allowed_design_keys),
         "available_design_traits": thawed_design_traits,
     }
+    if source_variant is not None and (cleaned_variant := source_variant.strip().casefold()) in {"uk", "us"}:
+        request_input["source_variant"] = cleaned_variant
     if not locations and scene_location_ru and scene_location_ru.strip():
         request_input["scene_location_ru"] = scene_location_ru.strip()[:240]
     if scene_summary and scene_summary.strip():
@@ -1439,6 +1560,7 @@ class IllustrationChapter:
                 tx, generation, revision, snapshot, section_id,
                 chapter_scope=chapter_scope, entry=entry, section=section,
                 selected=selected, entities=entities, id_factory=id_factory,
+                document=document,
             )
         bound_moments, zero_reason = resolve_moments_with_shortlist_fallback(selected, entities=entities)
 
@@ -2323,20 +2445,17 @@ class IllustrationChapter:
                 )
                 for a in card.anchors
             )
-            try:
-                insert_after = resolve_insert_after_block_id(
+            insert_after = _adjust_insert_after_block_id(
+                _resolve_safe_insert_after(
                     card.insert_after_block_id,
                     anchors=anchors,
                     scene_end_block_id=card.scene_end_block_id,
                     section=section,
-                )
-            except IllustrationValidationError:
-                insert_after = resolve_insert_after_block_id(
-                    None,
-                    anchors=anchors,
-                    scene_end_block_id=card.scene_end_block_id,
-                    section=section,
-                )
+                ),
+                anchors=anchors,
+                scene_end_block_id=card.scene_end_block_id,
+                section=section,
+            )
 
             used_design_keys = [str(k) for k in p_pay.get("used_design_keys", ())]
             depicted_raw = p_pay.get("depicted_entity_ids")
@@ -2431,6 +2550,7 @@ class IllustrationChapter:
         snapshot: IllustrationSourceSnapshot, section_id: str, *, chapter_scope: IllustrationScope,
         entry: SectionManifestEntry, section: Any, selected: SelectedMoments,
         entities: Sequence[Mapping[str, Any]], id_factory: Callable[[], str],
+        document: Any = None,
     ) -> bool:
         """Advance v2 anchored rendering with shortlist fallback and partial-moment degradation."""
         if not selected.winners:
@@ -2455,7 +2575,14 @@ class IllustrationChapter:
 
         section_blocks = textual_blocks(section)
         block_order_by_id = {b.id: idx for idx, b in enumerate(section_blocks)}
-        min_block_gap = 2 if len(entry.block_digests) >= 12 else 0
+        target_cap = effective_chapter_illustration_cap(
+            revision.settings.max_per_chapter,
+            len(entry.block_digests),
+            len(entry.scenes),
+        )
+        min_block_gap = effective_min_block_gap(len(entry.block_digests), target_cap)
+        resolved_doc = document if document is not None else tx.documents.get(generation.book_id)
+        source_variant = _resolve_source_variant(tx, generation.book_id, resolved_doc)
         prompt_by_key = {
             s.scope_key: s
             for s in tx.illustrations.list_scopes(generation.id, stage=IllustrationScopeStage.PROMPT, section_id=section_id)
@@ -2509,6 +2636,12 @@ class IllustrationChapter:
 
                 scene_loc_ru, scene_summary = _resolve_scene_context(entry, section_id, card.scene_id)
                 anchor_quotes = [a.quote for a in card.anchors if a.quote and a.quote.strip()][:3]
+                caption_names = {
+                    str(ent["entity_id"]): cap_name
+                    for ent in participants.values()
+                    if (cap_name := _display_name_at_position(ent, card.event_position_key).strip())
+                    and not has_cyrillic(cap_name)
+                }
 
                 def _build_and_measure(ctx_blocks: Sequence[str]) -> tuple[IllustrationScopeSpec, int]:
                     spec = _build_prompt_scope_spec(
@@ -2520,6 +2653,8 @@ class IllustrationChapter:
                         scene_summary=scene_summary,
                         anchor_quotes=anchor_quotes,
                         local_context_blocks=ctx_blocks,
+                        caption_names=caption_names,
+                        source_variant=source_variant,
                         revision=revision, route_id=route_id,
                     )
                     probe = IllustrationContext.build_for_kind(
@@ -2655,6 +2790,24 @@ class IllustrationChapter:
             return dispatched
 
         active_entries.sort(key=lambda item: (item[0].event_position_key, item[0].candidate_id))
+        resolved_anchors_list = [
+            tuple(SourceAnchor(block_id=a.block_id, start=a.start, end=a.end, quote=a.quote) for a in card.anchors)
+            for card, _ in active_entries
+        ]
+        base_inserts = [
+            _resolve_safe_insert_after(card.insert_after_block_id, anchors=a, scene_end_block_id=card.scene_end_block_id, section=section)
+            for (card, _), a in zip(active_entries, resolved_anchors_list, strict=True)
+        ]
+        cur_pos = [block_order_by_id[ins] for ins in base_inserts]
+        adjusted_inserts: list[str] = []
+        for idx, ((card, _), card_anchors, base_ins) in enumerate(zip(active_entries, resolved_anchors_list, base_inserts, strict=True)):
+            adj = _adjust_insert_after_block_id(
+                base_ins, anchors=card_anchors, scene_end_block_id=card.scene_end_block_id, section=section,
+                occupied_positions=frozenset(p for j, p in enumerate(cur_pos) if j != idx), min_block_gap=min_block_gap,
+            )
+            cur_pos[idx] = block_order_by_id[adj]
+            adjusted_inserts.append(adj)
+
         validated_moments = [
             self._build_validated_moment(
                 card=card,
@@ -2668,9 +2821,13 @@ class IllustrationChapter:
                 section=section,
                 registry=all_registry_facts,
                 anchored_appearances=True,
+                anchors=card_anchors,
+                insert_after=adj_insert,
                 style_profile=revision.settings.style,
             )
-            for card, existing_p in active_entries
+            for (card, existing_p), card_anchors, adj_insert in zip(
+                active_entries, resolved_anchors_list, adjusted_inserts, strict=True
+            )
             for final_chars in (tuple(IllustrationAppearance.from_dict(c) for c in existing_p.summary.get("characters", ())),)
         ]
         plan = ChapterIllustrationPlan(
@@ -2704,20 +2861,17 @@ class IllustrationChapter:
             else tuple(SourceAnchor(block_id=a.block_id, start=a.start, end=a.end, quote=a.quote) for a in card.anchors)
         )
         if insert_after is None:
-            try:
-                insert_after = resolve_insert_after_block_id(
+            insert_after = _adjust_insert_after_block_id(
+                _resolve_safe_insert_after(
                     card.insert_after_block_id,
                     anchors=resolved_anchors,
                     scene_end_block_id=card.scene_end_block_id,
                     section=section,
-                )
-            except IllustrationValidationError:
-                insert_after = resolve_insert_after_block_id(
-                    None,
-                    anchors=resolved_anchors,
-                    scene_end_block_id=card.scene_end_block_id,
-                    section=section,
-                )
+                ),
+                anchors=resolved_anchors,
+                scene_end_block_id=card.scene_end_block_id,
+                section=section,
+            )
         assumptions = filter_non_assumption_placeholders(
             [*extra_assumptions, *(a for app in (*final_chars, *final_locs) for a in app.assumptions_ru)]
         )
