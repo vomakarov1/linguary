@@ -2652,4 +2652,118 @@ async def test_mr1a_candidates_fallback_prefers_unique_rich_entity_over_zero_fac
     assert st4 is IllustrationScopeState.FAILED
 
 
+async def test_mr2_consolidated_person_aliases_resolve_participants_without_participant_unresolved(
+    tmp_path: Path,
+) -> None:
+    """MR 2: deterministically consolidated titled/short aliases resolve participants in CANDIDATES without participant_unresolved."""
+    from dataclasses import replace
+
+    from linguary.domain.illustrations import (
+        IllustrationGenerationState,
+        IllustrationRegistryKind,
+        RegistryItem,
+    )
+
+    block_text = "McGonagall and Uncle Vernon watched Harry step across the doorway."
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            blk = next(b for b in data["blocks"] if b["block_id"] == "b-scene")
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"],
+                events=(
+                    IllustrationCandidateEventV2DTO(
+                        event_id="ev-1",
+                        title_ru="Встреча у двери",
+                        event_ru="Макгонагалл и дядя Вернон наблюдают за Гарри",
+                        significance_ru="Ключевая встреча",
+                        event_kind="action",
+                        action=TextEvidenceDTO(blk["block_id"], block_text, "McGonagall and Uncle Vernon watched Harry step", 1),
+                        participants=(
+                            TextEvidenceDTO(blk["block_id"], block_text, "McGonagall", 1),
+                            TextEvidenceDTO(blk["block_id"], block_text, "Uncle Vernon", 1),
+                            TextEvidenceDTO(blk["block_id"], block_text, "Harry", 1),
+                        ),
+                        location_names=(),
+                        insert_after_block_id=blk["block_id"],
+                    ),
+                ),
+                zero_reason_ru=None,
+                covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]),
+                complete=True,
+            )
+        raise AssertionError(req.kind)
+
+    h = _setup_chapter(
+        tmp_path,
+        scenes_spec=[("Сцена 1", [("b-intro", "Earlier introduction."), ("b-scene", block_text)])],
+        handler=_handler,
+        max_per_chapter=1,
+        book_id="book-mr2-sel-participants",
+    )
+
+    def _consolidated_entity(eid: str, canonical: str, aliases: list[str], occ_key: str) -> RegistryItem:
+        pos0 = format_position_key(0, 0, 0)
+        pay: dict[str, Any] = {
+            "schema_version": 2,
+            "entity_id": eid,
+            "entity_kind": "person",
+            "canonical_name": canonical,
+            "aliases": aliases,
+            "alias_first_positions": {canonical: pos0, **{a: pos0 for a in aliases}},
+            "mention_count": len(aliases) + 1,
+            "fact_count": 1,
+            "first_position_key": pos0,
+            "occurrences": [{"occurrence_key": occ_key, "block_id": "b-intro", "char_start": 0, "char_end": len(canonical)}],
+            "forms": [{"form_key": f"fk-{eid}", "family": "human", "age_band": "adult"}],
+        }
+        return RegistryItem(
+            generation_id="gen-placeholder",
+            kind=IllustrationRegistryKind.ENTITY,
+            item_key=eid,
+            entity_id=eid,
+            position_key="000000:000000:00000000",
+            is_back_applicable=False,
+            payload_sha256=canonical_sha(pay),
+            payload=pay,
+        )
+
+    items = [
+        _consolidated_entity("ent-mcg", "Minerva McGonagall", ["Professor McGonagall", "McGonagall"], "occ-mcg"),
+        _consolidated_entity("ent-vernon", "Vernon Dursley", ["Uncle Vernon"], "occ-vernon"),
+        _consolidated_entity("ent-harry", "Harry Potter", ["Harry"], "occ-harry"),
+    ]
+    with h.uow.transaction() as tx:
+        gen = tx.illustrations.get_generation(h.book_id, h.generation_id)
+        assert gen is not None
+        snap = h.source.snapshot(tx, h.book_id)
+        head = tx.illustrations.get_head(h.book_id)
+        assert head.settings_id is not None and snap.manifest is not None and snap.manifest_sha256 is not None
+        tx.illustrations.revoke_generation(h.book_id, gen.id, reason_code="settings_changed")
+        gen2, _ = tx.illustrations.create_or_get_generation(
+            h.book_id,
+            settings_id=head.settings_id,
+            request_key="req-mr2-sel-2",
+            source_sha256=gen.source_sha256,
+            source_authority=gen.source_authority,
+            requested_sections=(h.section_id,),
+        )
+        gen2 = tx.illustrations.seal_manifest(h.book_id, gen2.id, manifest=snap.manifest, manifest_sha256=snap.manifest_sha256)
+        tx.illustrations.upsert_registry_items(gen2.id, [replace(it, generation_id=gen2.id) for it in items])
+        tx.illustrations.seal_registry(h.book_id, gen2.id, registry_sha256="d" * 64)
+        tx.illustrations.update_generation_state(h.book_id, gen2.id, state=IllustrationGenerationState.QUEUED)
+        gen2_id = gen2.id
+
+    h.selection.plan_scopes(gen2_id, h.section_id)
+    await _drain_selection_tasks(h)
+    with h.uow.read_transaction() as tx:
+        scope, = tx.illustrations.list_scopes(gen2_id, stage=IllustrationScopeStage.CANDIDATES)
+        assert scope.state is IllustrationScopeState.ACCEPTED and scope.payload is not None
+        assert len(scope.payload["cards"]) == 1
+        assert list(scope.payload["cards"][0]["participant_occurrence_keys"]) == ["occ-mcg", "occ-vernon", "occ-harry"]
+        assert scope.payload.get("dropped_events", []) == []
+
+
+
 

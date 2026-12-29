@@ -287,32 +287,37 @@ def _strip_honorifics(normalized: str) -> str:
     return " ".join(tokens)
 
 
-def _add_token_blocking_keys(keys: set[str], kind: str, stripped: str) -> None:
+def _add_token_blocking_keys(
+    keys: set[str], kind: str, stripped: str, *, stopwords: AbstractSet[str] = _BLOCKING_STOPWORDS,
+) -> None:
     for tok in stripped.split():
-        if len(tok) >= 3 and tok not in _BLOCKING_STOPWORDS:
+        if len(tok) >= 3 and tok not in stopwords:
             keys.add(f"{kind}:tok:{tok}")
             if len(tok) >= 4 and tok.endswith("s") and not tok.endswith(("ss", "us", "is")):
                 singular = tok[:-1]
-                if len(singular) >= 3 and singular not in _BLOCKING_STOPWORDS:
+                if len(singular) >= 3 and singular not in stopwords:
                     keys.add(f"{kind}:tok:{singular}")
 
 
 def _blocking_keys_for_mention(
-    mention: Mapping[str, Any],
-    *,
-    glossary_links: Mapping[str, str],
+    mention: Mapping[str, Any], *, glossary_links: Mapping[str, str], exclude_generic_person_tokens: bool = True,
 ) -> set[str]:
     """Build deterministic blocking keys for one mention (same kind only)."""
-    kind = str(mention["entity_kind"])
-    norm = normalize_name_token(str(mention["name"]))
+    kind, raw_name = str(mention["entity_kind"]), str(mention["name"])
+    norm = normalize_name_token(raw_name)
+    stopwords = (
+        _BLOCKING_STOPWORDS | _PERSON_GENERIC_TOKENS
+        if exclude_generic_person_tokens and kind == "person"
+        else _BLOCKING_STOPWORDS
+    )
     keys: set[str] = set()
-    if norm:
+    if norm and not (exclude_generic_person_tokens and kind == "person" and _is_generic_person_descriptor(raw_name)):
         keys.add(f"{kind}:exact:{norm}")
         stripped = _strip_honorifics(norm)
         if stripped:
             keys.add(f"{kind}:stripped:{stripped}")
-        _add_token_blocking_keys(keys, kind, stripped)
-        gkey = glossary_links.get(glossary_key(str(mention["name"])))
+        _add_token_blocking_keys(keys, kind, stripped, stopwords=stopwords)
+        gkey = glossary_links.get(glossary_key(raw_name))
         if gkey:
             keys.add(f"{kind}:gloss:{gkey}")
     hint = mention.get("alias_of_hint")
@@ -323,7 +328,7 @@ def _blocking_keys_for_mention(
             hint_stripped = _strip_honorifics(hint_norm)
             if hint_stripped:
                 keys.add(f"{kind}:stripped:{hint_stripped}")
-            _add_token_blocking_keys(keys, kind, hint_stripped)
+            _add_token_blocking_keys(keys, kind, hint_stripped, stopwords=stopwords)
             gkey_hint = glossary_links.get(glossary_key(hint))
             if gkey_hint:
                 keys.add(f"{kind}:gloss:{gkey_hint}")
@@ -331,8 +336,58 @@ def _blocking_keys_for_mention(
 
 
 MAX_CONTEXT_ALIAS_NEIGHBORS = 8
+_V2_CONTEXT_BLOCK_WINDOW = 30
+_V2_LOW_SIGNAL_CONTEXT_NEIGHBORS = 4
 _EXACT_GROUP_CLIQUE_MAX = 4
 _CROSS_GROUP_REPS_MAX = 2
+_HONORIFIC_CANONICAL: Mapping[str, str] = {
+    "prof": "professor", "capt": "captain", "st": "saint", "madam": "madame", "тётя": "тетя",
+}
+_HOUSEHOLD_TITLES = frozenset({
+    "mr", "mrs", "miss", "ms", "lady", "madam", "madame", "monsieur", "master",
+    "mother", "father", "brother", "sister", "king", "queen", "prince", "princess",
+    "мистер", "миссис", "мисс", "леди", "господин", "госпожа", "мать", "отец", "брат", "сестра",
+})
+_KINSHIP_GIVEN_TITLES = frozenset({"uncle", "aunt", "дядя", "тетя"})
+_PERSON_TITLES = _HONORIFICS | _HOUSEHOLD_TITLES
+_POSSESSIVE_RE = re.compile(r"(?:['’]s\b|s['’](?!\w))", re.IGNORECASE)
+
+
+def _person_norm(text: str) -> str:
+    return normalize_name_token(text).replace("ё", "е")
+
+
+def _given_tokens_from_links(glossary_links: Mapping[str, str]) -> set[str]:
+    return {
+        proper[0] for toks in (_person_norm(k).split() for k in glossary_links)
+        if not any(t in _HOUSEHOLD_TITLES for t in toks)
+        and len(proper := [t for t in toks if len(t) >= 2 and t not in _PERSON_TITLES and t not in _PERSON_GENERIC_TOKENS]) >= 2
+    }
+
+
+def _legacy_pre_mr2_person_index(term_concepts: Sequence[Any]) -> tuple[dict[str, str], set[str], dict[str, set[str]]]:
+    """Exact flat pre-MR2 `TermConcept`-only person index for legacy `ALIAS` scope fallback."""
+    links: dict[str, str] = {}
+    amb: set[str] = set()
+    tok_map: dict[str, set[str]] = defaultdict(set)
+    for c in term_concepts:
+        if _enum_str(getattr(c, "type", None)).casefold() != "person" or not (ck := glossary_key(c.canonical_source_text)):
+            continue
+        if ck in links and links[ck] != c.id:
+            amb.add(ck)
+        links[ck] = c.id
+        for tok in normalize_name_token(c.canonical_source_text).split():
+            tok_map[tok].add(c.id)
+    for tok, cids in tok_map.items():
+        if len(tok) < 3 or tok in _HONORIFICS or tok in _BLOCKING_STOPWORDS or not (tg := glossary_key(tok)):
+            continue
+        only_cid = next(iter(cids)) if len(cids) == 1 else None
+        if only_cid is None or ((ex := links.get(tg)) is not None and ex != only_cid):
+            amb.add(tg)
+            links.pop(tg, None)
+        elif tg not in amb:
+            links[tg] = only_cid
+    return links, amb, tok_map
 
 
 def _parse_section_block_order(position_key: Any) -> tuple[int, int] | None:
@@ -359,55 +414,265 @@ def _is_anonymous_person_descriptor(name: str) -> bool:
     return True
 
 
+def _is_generic_person_descriptor(name: str) -> bool:
+    if _is_anonymous_person_descriptor(name):
+        return True
+    tokens = _person_norm(name).split()
+    return bool(tokens) and all(tok in _PERSON_GENERIC_TOKENS for tok in tokens)
+
+
+def _parse_person_name_parts(raw_name: str) -> tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    norm = _person_norm(raw_name)
+    tokens = tuple(norm.split())
+    hons = tuple(_HONORIFIC_CANONICAL.get(t, t) for t in tokens if t in _PERSON_TITLES)
+    stripped = tuple(t for t in tokens if t not in _PERSON_TITLES)
+    raw_words = _NAME_WORD_RE.findall(raw_name)
+    proper = (
+        tuple(
+            tok for w in raw_words if w[0].isupper()
+            for tok in _person_norm(w).split()
+            if len(tok) >= 2 and tok not in _PERSON_TITLES and tok not in _PERSON_GENERIC_TOKENS
+        )
+        if any(w[0].isupper() for w in raw_words)
+        else tuple(t for t in stripped if len(t) >= 2 and t not in _PERSON_GENERIC_TOKENS)
+    )
+    return norm, hons, stripped, proper
+
+
+def _enum_str(value: Any) -> str:
+    return str(getattr(value, "value", value) or "")
+
+
+def _build_person_glossary_index(
+    term_concepts: Sequence[Any], entries: Sequence[SectionManifestEntry], mentions: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, str], set[str], set[str], dict[str, set[str]]]:
+    """Consolidate `TermConcept` + verified `snapshot.entries[].narrative.glossary_candidates` (`PERSON`)."""
+    non_person_terms: set[str] = set()
+    raw_entries: dict[str, tuple[str, str, str, bool, bool]] = {}
+    ambiguous_norms: set[str] = set()
+    for concept in term_concepts:
+        ckey, norm = glossary_key(concept.canonical_source_text), _person_norm(concept.canonical_source_text)
+        if not ckey or not norm:
+            continue
+        if _enum_str(getattr(concept, "type", None)).casefold() != "person":
+            non_person_terms.update((ckey, norm))
+            continue
+        ru_var = concept.variant_for("ru")
+        approved = _enum_str(getattr(concept, "status", None)) in {"approved", "locked"} or (
+            ru_var is not None and _enum_str(getattr(ru_var, "status", None)) in {"approved", "locked"}
+        )
+        if norm in raw_entries and raw_entries[norm][0] != concept.id:
+            ambiguous_norms.add(norm)
+        else:
+            raw_entries[norm] = (concept.id, concept.canonical_source_text, ckey, approved, True)
+
+    cand_non_person: set[str] = set()
+    cand_persons: dict[str, str] = {}
+    for entry in entries:
+        if not entry.skipped and entry.narrative is not None:
+            for cand in entry.narrative.glossary_candidates:
+                src = str(getattr(cand, "source_text", "") or "").strip()
+                if not (ckey := glossary_key(src)):
+                    continue
+                if _enum_str(getattr(cand, "type", None)).casefold() != "person":
+                    cand_non_person.add(ckey)
+                elif not _is_generic_person_descriptor(src) and not _POSSESSIVE_RE.search(src):
+                    cand_persons.setdefault(ckey, src)
+    for ckey, src in sorted(cand_persons.items()):
+        norm = _person_norm(src)
+        if norm and not ({ckey, norm} & non_person_terms) and norm not in raw_entries and norm not in ambiguous_norms and ckey not in cand_non_person:
+            raw_entries[norm] = (f"cand:person:{ckey}", src, ckey, False, False)
+
+    parsed = {n: _parse_person_name_parts(e[1]) for n, e in raw_entries.items() if n not in ambiguous_norms}
+    full_by_tok: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    hon_by_stripped: dict[str, set[tuple[str, ...]]] = defaultdict(set)
+    household_single_tokens: set[str] = set()
+    kinship_single_tokens: set[str] = set()
+    for _, hons, stripped_toks, proper_toks in (
+        *(parts for n, parts in parsed.items() if not _POSSESSIVE_RE.search(raw_entries[n][1])),
+        *(_parse_person_name_parts(raw) for m in mentions
+          if str(m.get("entity_kind", "")) == "person" and (raw := str(m.get("name", "")).strip())
+          and not _is_generic_person_descriptor(raw) and not _POSSESSIVE_RE.search(raw)),
+    ):
+        if hons and stripped_toks:
+            hon_by_stripped[" ".join(stripped_toks)].add(hons)
+            if len(stripped_toks) == 1:
+                if any(h in _HOUSEHOLD_TITLES for h in hons):
+                    household_single_tokens.add(stripped_toks[0])
+                elif any(h in _KINSHIP_GIVEN_TITLES for h in hons):
+                    kinship_single_tokens.add(stripped_toks[0])
+        if len(proper_toks) >= 2:
+            full_key = (proper_toks[0], proper_toks[-1])
+            for tok in proper_toks:
+                if len(tok) >= 3:
+                    full_by_tok[tok].add(full_key)
+    for tok in kinship_single_tokens:
+        matching = full_by_tok.get(tok, set())
+        if not (len(matching) == 1 and next(iter(matching))[0] == tok):
+            household_single_tokens.add(tok)
+
+    ambiguous_stripped = {s for s, hons in hon_by_stripped.items() if len(hons) > 1} | household_single_tokens
+    ambiguous_keys = {glossary_key(n) for n in ambiguous_norms if glossary_key(n)}
+    comps: dict[Any, list[str]] = defaultdict(list)
+    for norm, (_, hons, stripped_toks, proper_toks) in parsed.items():
+        if not stripped_toks:
+            continue
+        stripped = " ".join(stripped_toks)
+        has_household = any(h in _HOUSEHOLD_TITLES for h in hons)
+        has_kinship = any(h in _KINSHIP_GIVEN_TITLES for h in hons)
+        if len(proper_toks) >= 2:
+            full_key = (proper_toks[0], proper_toks[-1])
+            comp_key: Any = ("exact", hons, stripped) if (has_household or has_kinship or stripped in ambiguous_stripped) else ("full", full_key)
+        elif (
+            len(stripped_toks) == 1 and len(stripped_toks[0]) >= 3
+            and stripped_toks[0] not in _PERSON_GENERIC_TOKENS
+            and not has_household and stripped not in ambiguous_stripped
+            and len(full_by_tok.get(stripped_toks[0], ())) <= 1
+        ):
+            tok = stripped_toks[0]
+            matching = full_by_tok.get(tok, set())
+            if has_kinship:
+                comp_key = ("full", next(iter(matching))) if len(matching) == 1 and next(iter(matching))[0] == tok else ("exact", hons, stripped)
+            else:
+                comp_key = ("full", next(iter(matching))) if len(matching) == 1 else ("single", tok)
+        else:
+            comp_key = ("exact", hons, stripped)
+        comps[comp_key].append(norm)
+
+    person_links: dict[str, str] = {}
+    token_concepts: dict[str, set[str]] = defaultdict(set)
+    for comp_key, members in comps.items():
+        best_cid = raw_entries[min(members, key=lambda n: (
+            0 if raw_entries[n][3] else 1, 0 if raw_entries[n][4] else 1,
+            0 if len(parsed[n][3]) >= 2 else (1 if parsed[n][1] else 2), 0 if not parsed[n][1] else 1, raw_entries[n][0],
+        ))][0]
+        if comp_key[0] == "full":
+            first_last = f"{comp_key[1][0]} {comp_key[1][1]}"
+            if first_last not in non_person_terms and first_last not in ambiguous_keys:
+                person_links[first_last] = best_cid
+        for norm in members:
+            ckey = raw_entries[norm][2]
+            _, hons, stripped_toks, proper_toks = parsed[norm]
+            if not hons and len(stripped_toks) == 1 and (len(full_by_tok.get(stripped_toks[0], ())) > 1 or stripped_toks[0] in ambiguous_stripped):
+                ambiguous_keys.add(ckey)
+                continue
+            person_links[ckey] = best_cid
+            if norm != ckey:
+                person_links[norm] = best_cid
+            if hons and stripped_toks:
+                canon = " ".join((*hons, *stripped_toks))
+                if canon not in ambiguous_keys:
+                    person_links.setdefault(canon, best_cid)
+            for tok in proper_toks:
+                if len(tok) >= 3:
+                    token_concepts[tok].add(best_cid)
+
+    for tok in set(token_concepts) | set(full_by_tok) | {s for s in ambiguous_stripped if " " not in s}:
+        if len(tok) < 3 or tok in _PERSON_TITLES or tok in _PERSON_GENERIC_TOKENS or not (tok_gkey := glossary_key(tok)) or tok_gkey in non_person_terms:
+            continue
+        cids = token_concepts.get(tok, set())
+        if len(full_by_tok.get(tok, ())) > 1 or tok in ambiguous_stripped or len(cids) > 1:
+            ambiguous_keys.add(tok_gkey)
+            person_links.pop(tok_gkey, None)
+            person_links.pop(tok, None)
+        elif len(cids) == 1 and tok_gkey not in ambiguous_keys:
+            person_links[tok_gkey] = next(iter(cids))
+    return person_links, ambiguous_keys, ambiguous_stripped, token_concepts
+
+
+def _resolve_person_concept(
+    raw_name: str, *, glossary_links: Mapping[str, str], ambiguous_glossary_keys: AbstractSet[str],
+    ambiguous_stripped: AbstractSet[str], person_token_concepts: Mapping[str, AbstractSet[str]],
+    allow_honorific_fallback: bool = True, given_tokens: AbstractSet[str] | None = None,
+) -> str | None:
+    if not raw_name or (_is_generic_person_descriptor(raw_name) if allow_honorific_fallback else _is_anonymous_person_descriptor(raw_name)):
+        return None
+    gkey = glossary_key(raw_name)
+    norm = _person_norm(raw_name) if allow_honorific_fallback else normalize_name_token(raw_name)
+    if not gkey or not norm or gkey in ambiguous_glossary_keys or norm in ambiguous_glossary_keys:
+        return None
+    if (cid := glossary_links.get(gkey) or (glossary_links.get(norm) if allow_honorific_fallback else None)) is not None:
+        toks = norm.split()
+        return None if len(toks) == 1 and (person_token_concepts.get(toks[0], set()) - {cid}) else cid
+    if not allow_honorific_fallback or _POSSESSIVE_RE.search(raw_name):
+        return None
+    _, hons, stripped_toks, proper_toks = _parse_person_name_parts(raw_name)
+    if hons and stripped_toks:
+        canon = " ".join((*hons, *stripped_toks))
+        if glossary_key(canon) not in ambiguous_glossary_keys and (cid := glossary_links.get(glossary_key(canon)) or glossary_links.get(canon)):
+            return cid
+    has_household = any(h in _HOUSEHOLD_TITLES for h in hons)
+    has_kinship = any(h in _KINSHIP_GIVEN_TITLES for h in hons)
+    if has_household:
+        return None
+    if len(proper_toks) > 2 and not has_kinship:
+        first_last = f"{proper_toks[0]} {proper_toks[-1]}"
+        if first_last not in ambiguous_stripped and first_last not in ambiguous_glossary_keys and (cid := glossary_links.get(first_last)):
+            return cid
+    if not (hons and stripped_toks):
+        return None
+    if has_kinship:
+        if len(stripped_toks) != 1:
+            return None
+        gtoks = _given_tokens_from_links(glossary_links) if given_tokens is None else given_tokens
+        if stripped_toks[0] not in gtoks:
+            return None
+    stripped = " ".join(stripped_toks)
+    sg = glossary_key(stripped)
+    if stripped not in ambiguous_stripped and not ({stripped, sg} & ambiguous_glossary_keys) and (cid := glossary_links.get(sg) or glossary_links.get(stripped)):
+        return None if len(stripped_toks) == 1 and (person_token_concepts.get(stripped_toks[0], set()) - {cid}) else cid
+    return None
+
+
 def _deterministic_v2_person_merges(
     mentions: Sequence[Mapping[str, Any]],
     *,
     glossary_links: Mapping[str, str],
     ambiguous_glossary_keys: AbstractSet[str] = frozenset(),
+    ambiguous_stripped: AbstractSet[str] = frozenset(),
     person_token_concepts: Mapping[str, AbstractSet[str]] | None = None,
     fact_counts: Mapping[str, int] | None = None,
+    group_by_concept: bool = True,
+    skip_buckets_in_pairs: AbstractSet[tuple[str, str]] = frozenset(),
 ) -> tuple[dict[str, str], list[tuple[str, str]]]:
-    """Deterministically merge exact-name person mentions sharing an unambiguous PERSON glossary concept."""
+    """Deterministically merge person mentions sharing an unambiguous consolidated PERSON concept."""
     token_concepts: Mapping[str, AbstractSet[str]]
     if person_token_concepts is not None:
         token_concepts = person_token_concepts
     else:
         derived: dict[str, set[str]] = defaultdict(set)
         for gk, cid in glossary_links.items():
-            if not cid:
-                continue
-            for tok in normalize_name_token(gk).split():
-                derived[tok].add(cid)
+            if cid:
+                for tok in (_person_norm(gk) if group_by_concept else normalize_name_token(gk)).split():
+                    derived[tok].add(cid)
         token_concepts = derived
+    given_tokens = _given_tokens_from_links(glossary_links) if group_by_concept else frozenset()
 
-    buckets: dict[tuple[str, str], list[Mapping[str, Any]]] = defaultdict(list)
+    buckets: dict[Any, list[Mapping[str, Any]]] = defaultdict(list)
     for mention in mentions:
         if str(mention.get("entity_kind", "")) != "person":
             continue
         raw_name = str(mention.get("name", "")).strip()
-        if not raw_name or _is_anonymous_person_descriptor(raw_name):
-            continue
-        gkey = glossary_key(raw_name)
-        if not gkey or gkey in ambiguous_glossary_keys:
-            continue
-        concept_id = glossary_links.get(gkey)
+        concept_id = _resolve_person_concept(
+            raw_name, glossary_links=glossary_links, ambiguous_glossary_keys=ambiguous_glossary_keys,
+            ambiguous_stripped=ambiguous_stripped, person_token_concepts=token_concepts,
+            allow_honorific_fallback=group_by_concept, given_tokens=given_tokens,
+        )
         if not concept_id:
             continue
-        norm = normalize_name_token(raw_name)
-        if not norm:
-            continue
-        norm_tokens = norm.split()
-        if len(norm_tokens) == 1 and (token_concepts.get(norm_tokens[0], set()) - {concept_id}):
-            continue
+        norm = _person_norm(raw_name) if group_by_concept else normalize_name_token(raw_name)
         hint = mention.get("alias_of_hint")
-        if isinstance(hint, str) and hint.strip() and normalize_name_token(hint) != norm:
-            continue
-        buckets[(concept_id, norm)].append(mention)
+        if isinstance(hint, str) and hint.strip() and (_person_norm(hint) if group_by_concept else normalize_name_token(hint)) != norm:
+            if not group_by_concept or _resolve_person_concept(
+                hint.strip(), glossary_links=glossary_links, ambiguous_glossary_keys=ambiguous_glossary_keys,
+                ambiguous_stripped=ambiguous_stripped, person_token_concepts=token_concepts, given_tokens=given_tokens,
+            ) != concept_id:
+                continue
+        buckets[concept_id if group_by_concept else (concept_id, norm)].append(mention)
 
-    def _rank(m: Mapping[str, Any]) -> tuple[int, str, str]:
+    def _rank(m: Mapping[str, Any]) -> tuple[int, int, str, str]:
         mk = str(m["mention_key"])
-        cnt = fact_counts.get(mk, 0) if fact_counts else 0
-        return (-cnt, str(m.get("position_key") or ""), mk)
+        return (-(fact_counts.get(mk, 0) if fact_counts else 0), 0 if (not group_by_concept or m.get("form")) else 1, str(m.get("position_key") or ""), mk)
 
     pre_merged_anchors: dict[str, str] = {}
     same_edges: list[tuple[str, str]] = []
@@ -415,6 +680,10 @@ def _deterministic_v2_person_merges(
         members = sorted(buckets[group_key], key=_rank)
         if len(members) < 2:
             continue
+        if skip_buckets_in_pairs:
+            mkeys = {str(m["mention_key"]) for m in members}
+            if any(a in mkeys and b in mkeys for a, b in skip_buckets_in_pairs):
+                continue
         anchor = str(members[0]["mention_key"])
         pre_merged_anchors[anchor] = anchor
         for member in members[1:]:
@@ -430,6 +699,10 @@ def build_alias_candidate_pairs(
     glossary_links: Mapping[str, str] | None = None,
     fact_counts: Mapping[str, int] | None = None,
     pre_merged_anchors: Mapping[str, str] | None = None,
+    exclude_generic_cross_chapter: bool = True,
+    cluster_aware_context: bool = False,
+    context_block_window: int | None = None,
+    context_neighbors_low_signal: int = MAX_CONTEXT_ALIAS_NEIGHBORS,
 ) -> tuple[tuple[str, str], ...]:
     """Deterministically generate candidate `(mention_a, mention_b)` pairs via linear blocking.
 
@@ -442,48 +715,72 @@ def build_alias_candidate_pairs(
     pre_merged = pre_merged_anchors or {}
     sorted_mentions = sorted(mentions, key=lambda m: str(m["mention_key"]))
 
+    cluster_has_hint: set[str] = set()
+    cluster_high_signal: set[str] = set()
+    for m in sorted_mentions:
+        mk = str(m["mention_key"])
+        anc = pre_merged.get(mk, mk)
+        has_hint = isinstance(m.get("alias_of_hint"), str) and bool(m["alias_of_hint"].strip())
+        if has_hint:
+            cluster_has_hint.add(anc)
+        if has_hint or (fact_counts or {}).get(mk, 0) > 0 or bool(m.get("form")):
+            cluster_high_signal.add(anc)
+
     def _rep_rank(m: Mapping[str, Any]) -> tuple[int, str, str]:
         mk = str(m["mention_key"])
         cnt = fact_counts.get(mk, 0) if fact_counts else 0
         return (-cnt, str(m.get("position_key") or ""), mk)
 
-    groups: dict[tuple[str, str], list[Mapping[str, Any]]] = defaultdict(list)
-    bucket_groups: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    groups: dict[tuple[str, str, int | None], list[Mapping[str, Any]]] = defaultdict(list)
+    bucket_groups: dict[str, set[tuple[str, str, int | None]]] = defaultdict(set)
     for mention in sorted_mentions:
-        ekind = str(mention["entity_kind"])
-        gkey = (ekind, normalize_name_token(str(mention.get("name", ""))))
+        ekind, raw_name = str(mention["entity_kind"]), str(mention.get("name", ""))
+        sec_part: int | None = None
+        if exclude_generic_cross_chapter and ekind == "person" and _is_generic_person_descriptor(raw_name):
+            parsed = _parse_section_block_order(mention.get("position_key"))
+            sec_part = parsed[0] if parsed is not None else -1
+        gkey = (ekind, normalize_name_token(raw_name), sec_part)
         groups[gkey].append(mention)
-        for bkey in sorted(_blocking_keys_for_mention(mention, glossary_links=links)):
+        for bkey in sorted(_blocking_keys_for_mention(mention, glossary_links=links, exclude_generic_person_tokens=exclude_generic_cross_chapter)):
             bucket_groups[bkey].add(gkey)
 
     pairs: set[tuple[str, str]] = set()
-    reps: dict[tuple[str, str], list[str]] = {}
+    reps: dict[tuple[str, str, int | None], list[str]] = {}
     for gkey, members in groups.items():
         ranked = sorted(members, key=_rep_rank)
+        is_generic_group = gkey[2] is not None
         intra_keys = list(
             dict.fromkeys(pre_merged.get(str(m["mention_key"]), str(m["mention_key"])) for m in ranked)
         )
+        anchor_blk: dict[str, int | None] = {}
+        if is_generic_group and context_block_window is not None:
+            for m in ranked:
+                anc = pre_merged.get(str(m["mention_key"]), str(m["mention_key"]))
+                if anc not in anchor_blk:
+                    parsed = _parse_section_block_order(m.get("position_key"))
+                    anchor_blk[anc] = parsed[1] if parsed is not None else None
         k = len(intra_keys)
-        if k <= _EXACT_GROUP_CLIQUE_MAX:
-            for i in range(k):
-                a = intra_keys[i]
-                for j in range(i + 1, k):
-                    b = intra_keys[j]
-                    if a != b:
-                        pairs.add((a, b) if a < b else (b, a))
-        else:
-            anchor = intra_keys[0]
-            for i in range(1, k):
-                b = intra_keys[i]
-                if anchor != b:
-                    pairs.add((anchor, b) if anchor < b else (b, anchor))
-            for i in range(1, k - 1):
-                a = intra_keys[i]
-                b = intra_keys[i + 1]
-                if a != b:
-                    pairs.add((a, b) if a < b else (b, a))
+        intra_edges = (
+            ((intra_keys[i], intra_keys[j]) for i in range(k) for j in range(i + 1, k))
+            if k <= _EXACT_GROUP_CLIQUE_MAX
+            else (
+                *((intra_keys[0], intra_keys[i]) for i in range(1, k)),
+                *((intra_keys[i], intra_keys[i + 1]) for i in range(1, k - 1)),
+            )
+        )
+        for a, b in intra_edges:
+            if a == b:
+                continue
+            ba, bb = anchor_blk.get(a), anchor_blk.get(b)
+            if (
+                is_generic_group and context_block_window is not None
+                and a not in cluster_high_signal and b not in cluster_high_signal
+                and ba is not None and bb is not None and abs(ba - bb) > context_block_window
+            ):
+                continue
+            pairs.add((a, b) if a < b else (b, a))
 
-        base_reps = [
+        base_reps = [] if is_generic_group else [
             pre_merged.get(str(m["mention_key"]), str(m["mention_key"]))
             for m in ranked[:_CROSS_GROUP_REPS_MAX]
         ]
@@ -494,20 +791,27 @@ def build_alias_candidate_pairs(
         ]
         reps[gkey] = list(dict.fromkeys([*base_reps, *hint_reps]))
 
-    for members_groups in bucket_groups.values():
+    hint_linked_anchors: set[str] = set()
+    for bkey, members_groups in bucket_groups.items():
         unique_groups = sorted(members_groups)
         if len(unique_groups) < 2:
             continue
+        is_strong_bucket = bkey.partition(":")[2].startswith(("exact:", "stripped:", "gloss:"))
         for i in range(len(unique_groups)):
             g1 = unique_groups[i]
             for j in range(i + 1, len(unique_groups)):
                 g2 = unique_groups[j]
-                if g1[0] != g2[0]:
+                if g1[0] != g2[0] or (g1[2] is not None and g2[2] is not None and g1[2] != g2[2]):
                     continue
                 for a in reps[g1]:
                     for b in reps[g2]:
                         if a != b:
                             pairs.add((a, b) if a < b else (b, a))
+                            if is_strong_bucket:
+                                if a in cluster_has_hint and g2[2] is None:
+                                    hint_linked_anchors.add(a)
+                                if b in cluster_has_hint and g1[2] is None:
+                                    hint_linked_anchors.add(b)
 
     # Contextual blocking for anonymous tier-0 person descriptors with valid position_key.
     persons_by_section: dict[int, list[tuple[str, int, int, str]]] = defaultdict(list)
@@ -520,7 +824,7 @@ def build_alias_candidate_pairs(
         sec_ord, blk_ord = parsed
         mkey = str(mention["mention_key"])
         mname = str(mention.get("name", ""))
-        tier = _score_canonical_name(mname)[0]
+        tier = 0 if (exclude_generic_cross_chapter and _is_generic_person_descriptor(mname)) else _score_canonical_name(mname)[0]
         mnorm = normalize_name_token(mname)
         persons_by_section[sec_ord].append((mkey, blk_ord, tier, mnorm))
 
@@ -531,26 +835,39 @@ def build_alias_candidate_pairs(
         if parsed is None:
             continue
         mname = str(mention.get("name", ""))
-        if not _is_anonymous_person_descriptor(mname):
+        if not (_is_generic_person_descriptor(mname) if exclude_generic_cross_chapter else _is_anonymous_person_descriptor(mname)):
             continue
         sec_ord, blk_ord = parsed
         mkey = pre_merged.get(str(mention["mention_key"]), str(mention["mention_key"]))
+        if cluster_aware_context and mkey in hint_linked_anchors:
+            continue
         mnorm = normalize_name_token(mname)
-        others = [
-            (0 if o_tier >= 1 else 1, abs(o_blk - blk_ord), pre_merged.get(okey, okey), o_norm)
-            for okey, o_blk, o_tier, o_norm in persons_by_section[sec_ord]
-            if pre_merged.get(okey, okey) != mkey and (o_tier >= 1 or o_norm != mnorm)
-        ]
+        m_high = mkey in cluster_high_signal
+        max_neighbors = MAX_CONTEXT_ALIAS_NEIGHBORS if (not cluster_aware_context or m_high) else context_neighbors_low_signal
+        others: list[tuple[int, int, str, str]] = []
+        for okey_raw, o_blk, o_tier, o_norm in persons_by_section[sec_ord]:
+            okey = pre_merged.get(okey_raw, okey_raw)
+            if okey == mkey or (o_tier == 0 and o_norm == mnorm):
+                continue
+            dist = abs(o_blk - blk_ord)
+            if cluster_aware_context and (
+                (o_tier == 0 and (not (m_high and okey in cluster_high_signal) or (context_block_window is not None and dist > context_block_window)))
+                or (o_tier >= 1 and not m_high and context_block_window is not None and dist > context_block_window)
+            ):
+                continue
+            others.append((0 if o_tier >= 1 else 1, dist, okey, o_norm))
         others.sort()
         seen_neighbor_norms: set[str] = set()
+        seen_neighbor_keys: set[str] = set()
         picked = 0
         for _, _, okey, o_norm in others:
-            if o_norm in seen_neighbor_norms:
+            if okey in seen_neighbor_keys or o_norm in seen_neighbor_norms:
                 continue
+            seen_neighbor_keys.add(okey)
             seen_neighbor_norms.add(o_norm)
             pairs.add((mkey, okey) if mkey < okey else (okey, mkey))
             picked += 1
-            if picked >= MAX_CONTEXT_ALIAS_NEIGHBORS:
+            if picked >= max_neighbors:
                 break
 
     return tuple(sorted(pairs))
@@ -913,6 +1230,7 @@ def _build_alias_scope_spec(
     revision: IllustrationSettingsRevision,
     route_id: str,
     reusable: IllustrationScope | None = None,
+    deterministic_same_edges: Sequence[tuple[str, str]] | None = None,
 ) -> IllustrationScopeSpec:
     expected_pair_ids = [str(p["pair_id"]) for p in pair_entries]
     valid_fact_ids = sorted(
@@ -933,13 +1251,15 @@ def _build_alias_scope_spec(
             "policy": revision.settings.policy.to_payload(),
         }
     )
-    summary = {
+    summary: dict[str, Any] = {
         "depth": depth,
         "is_composite": len(pair_entries) > 1,
         "expected_pair_ids": expected_pair_ids,
         "valid_fact_ids": valid_fact_ids,
         "request_input": request_input,
     }
+    if deterministic_same_edges is not None:
+        summary["deterministic_same_edges"] = [[a, b] for a, b in deterministic_same_edges]
     if reusable is not None and reusable.payload is not None and reusable.output_sha256 is not None:
         return IllustrationScopeSpec(
             stage=IllustrationScopeStage.ALIAS,
@@ -957,6 +1277,15 @@ def _build_alias_scope_spec(
         summary=summary,
         state=IllustrationScopeState.PENDING,
     )
+
+
+def _extract_pinned_deterministic_edges(alias_scopes: Sequence[IllustrationScope]) -> list[tuple[str, str]] | None:
+    """Read pinned deterministic pre-links from persisted `ALIAS` scopes, or `None` for legacy scopes."""
+    for scope in sorted(alias_scopes, key=lambda sc: sc.scope_key):
+        if "deterministic_same_edges" in scope.summary:
+            raw = scope.summary.get("deterministic_same_edges")
+            return [(str(p[0]), str(p[1])) for p in raw if isinstance(p, (list, tuple)) and len(p) == 2] if isinstance(raw, (list, tuple)) else []
+    return None
 
 
 def _build_bounded_design_input(
@@ -2954,6 +3283,10 @@ class IllustrationReference:
 
         anchored = revision.settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
 
+        design_scopes = [s for s in all_scopes if s.stage is IllustrationScopeStage.DESIGN]
+        if design_scopes:
+            return self._finalize_design_and_seal(tx, generation, snapshot, design_scopes, anchored=anchored, id_factory=id_factory)
+
         # Collect all extracted mentions and facts deterministically.
         mentions: list[dict[str, Any]] = []
         facts: list[dict[str, Any]] = []
@@ -2970,52 +3303,24 @@ class IllustrationReference:
         alias_leaves = [s for s in alias_scopes if s.state is not IllustrationScopeState.SPLIT]
 
         glossary_links: dict[str, str] = {}
-        person_glossary_links: dict[str, str] = {}
-        ambiguous_person_glossary_keys: set[str] = set()
-        person_token_concepts: dict[str, set[str]] = defaultdict(set)
         glossary_source_keys: set[str] = set()
         approved_glossary_keys: set[str] = set()
         glossary_repo = getattr(tx, "glossary", None)
         list_glossary = getattr(glossary_repo, "list_for_book", None) if glossary_repo is not None else None
-        if callable(list_glossary):
-            for concept in list_glossary(generation.book_id):
-                ckey = glossary_key(concept.canonical_source_text)
-                if not ckey:
-                    continue
-                glossary_links[ckey] = concept.id
-                glossary_source_keys.add(ckey)
-                raw_type = getattr(concept, "type", None)
-                concept_type = str(getattr(raw_type, "value", raw_type) or "").casefold()
-                if concept_type == "person":
-                    if ckey in person_glossary_links and person_glossary_links[ckey] != concept.id:
-                        ambiguous_person_glossary_keys.add(ckey)
-                    person_glossary_links[ckey] = concept.id
-                    for tok in normalize_name_token(concept.canonical_source_text).split():
-                        person_token_concepts[tok].add(concept.id)
-                raw_concept_status = getattr(concept, "status", None)
-                concept_status = str(getattr(raw_concept_status, "value", raw_concept_status) or "")
-                ru_var = concept.variant_for("ru")
-                raw_ru_status = getattr(ru_var, "status", None) if ru_var is not None else None
-                ru_status = str(getattr(raw_ru_status, "value", raw_ru_status) or "")
-                if concept_status in {"approved", "locked"} or ru_status in {"approved", "locked"}:
-                    approved_glossary_keys.add(ckey)
-        for tok, cids in person_token_concepts.items():
-            if len(tok) < 3 or tok in _HONORIFICS or tok in _BLOCKING_STOPWORDS:
+        term_concepts = list(list_glossary(generation.book_id)) if callable(list_glossary) else []
+        for concept in term_concepts:
+            ckey = glossary_key(concept.canonical_source_text)
+            if not ckey:
                 continue
-            tok_gkey = glossary_key(tok)
-            if not tok_gkey:
-                continue
-            if len(cids) == 1:
-                (only_cid,) = tuple(cids)
-                existing_cid = person_glossary_links.get(tok_gkey)
-                if existing_cid is not None and existing_cid != only_cid:
-                    ambiguous_person_glossary_keys.add(tok_gkey)
-                    person_glossary_links.pop(tok_gkey, None)
-                elif tok_gkey not in ambiguous_person_glossary_keys:
-                    person_glossary_links[tok_gkey] = only_cid
-            else:
-                ambiguous_person_glossary_keys.add(tok_gkey)
-                person_glossary_links.pop(tok_gkey, None)
+            glossary_links[ckey] = concept.id
+            glossary_source_keys.add(ckey)
+            raw_concept_status = getattr(concept, "status", None)
+            concept_status = str(getattr(raw_concept_status, "value", raw_concept_status) or "")
+            ru_var = concept.variant_for("ru")
+            raw_ru_status = getattr(ru_var, "status", None) if ru_var is not None else None
+            ru_status = str(getattr(raw_ru_status, "value", raw_ru_status) or "")
+            if concept_status in {"approved", "locked"} or ru_status in {"approved", "locked"}:
+                approved_glossary_keys.add(ckey)
         glossary_source_keys_frozen = frozenset(glossary_source_keys)
         approved_glossary_keys_frozen = frozenset(approved_glossary_keys)
         glossary_ru_by_key: dict[str, str] = {
@@ -3031,28 +3336,34 @@ class IllustrationReference:
             if anchored
             else mentions
         )
-        pre_merged_anchors, deterministic_same_edges = (
-            _deterministic_v2_person_merges(
-                alias_mentions,
-                glossary_links=person_glossary_links,
-                ambiguous_glossary_keys=ambiguous_person_glossary_keys,
-                person_token_concepts=person_token_concepts,
-                fact_counts=fact_counts,
+
+        pinned_deterministic_edges = _extract_pinned_deterministic_edges(alias_scopes) if alias_scopes else None
+        pre_merged_anchors: dict[str, str] = {}
+        deterministic_same_edges: list[tuple[str, str]] = list(pinned_deterministic_edges or ())
+        candidate_pairs: tuple[tuple[str, str], ...] = ()
+        if not alias_scopes:
+            if anchored:
+                p_links, p_amb, p_amb_stripped, p_tok = _build_person_glossary_index(term_concepts, snapshot.entries, alias_mentions)
+                pre_merged_anchors, deterministic_same_edges = _deterministic_v2_person_merges(
+                    alias_mentions, glossary_links=p_links, ambiguous_glossary_keys=p_amb,
+                    ambiguous_stripped=p_amb_stripped, person_token_concepts=p_tok,
+                    fact_counts=fact_counts, group_by_concept=True,
+                )
+            else:
+                p_links = glossary_links
+            candidate_pairs = build_alias_candidate_pairs(
+                alias_mentions, glossary_links=p_links if anchored else glossary_links,
+                fact_counts=fact_counts, pre_merged_anchors=pre_merged_anchors,
+                exclude_generic_cross_chapter=True, cluster_aware_context=anchored,
+                context_block_window=_V2_CONTEXT_BLOCK_WINDOW if anchored else None,
+                context_neighbors_low_signal=_V2_LOW_SIGNAL_CONTEXT_NEIGHBORS if anchored else MAX_CONTEXT_ALIAS_NEIGHBORS,
             )
-            if anchored
-            else ({}, [])
-        )
-        candidate_pairs = build_alias_candidate_pairs(
-            alias_mentions,
-            glossary_links=person_glossary_links if anchored else glossary_links,
-            fact_counts=fact_counts,
-            pre_merged_anchors=pre_merged_anchors,
-        )
         if candidate_pairs and not alias_scopes:
             mention_by_key = {str(m["mention_key"]): m for m in mentions}
             facts_by_mention: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for f in facts:
-                facts_by_mention[str(f["subject_mention_key"])].append(
+                anc = pre_merged_anchors.get(str(f["subject_mention_key"]), str(f["subject_mention_key"]))
+                facts_by_mention[anc].append(
                     {
                         "fact_id": str(f["fact_id"]),
                         "temporal_scope": str(f["temporal_scope"]),
@@ -3133,12 +3444,14 @@ class IllustrationReference:
 
             specs: list[IllustrationScopeSpec] = []
             for idx, batch in enumerate(chunked):
+                pinned = deterministic_same_edges if idx == 0 else None
                 draft = _build_alias_scope_spec(
                     scope_key=f"alias:p{idx:04d}",
                     pair_entries=batch,
                     depth=0,
                     revision=revision,
                     route_id=route_id,
+                    deterministic_same_edges=pinned,
                 )
                 reusable = tx.illustrations.find_reusable_scope(
                     generation.book_id,
@@ -3153,6 +3466,7 @@ class IllustrationReference:
                         revision=revision,
                         route_id=route_id,
                         reusable=reusable,
+                        deterministic_same_edges=pinned,
                     )
                 specs.append(draft)
 
@@ -3173,30 +3487,38 @@ class IllustrationReference:
                 return True
             # All alias scopes were reused -> reload and continue immediately.
             all_scopes = tx.illustrations.list_scopes(generation.id)
-            alias_leaves = [
-                s
-                for s in all_scopes
-                if s.stage is IllustrationScopeStage.ALIAS
-                and s.state is not IllustrationScopeState.SPLIT
-            ]
+            alias_scopes = [s for s in all_scopes if s.stage is IllustrationScopeStage.ALIAS]
+            alias_leaves = [s for s in alias_scopes if s.state is not IllustrationScopeState.SPLIT]
+            pinned_deterministic_edges = _extract_pinned_deterministic_edges(alias_scopes)
 
         if alias_leaves and any(s.state is not IllustrationScopeState.ACCEPTED for s in alias_leaves):
             return False
 
         # All alias decisions are accepted (or none needed) -> build complete verdict graph.
         pair_meta_by_id: dict[str, tuple[str, str]] = {}
+        persisted_pairs: set[tuple[str, str]] = set()
+        for s in sorted(alias_leaves, key=lambda sc: sc.scope_key):
+            req_in = s.summary.get("request_input", {})
+            if isinstance(req_in, Mapping):
+                for p in req_in.get("pairs", ()):
+                    lk, rk = str(p["left"]["mention_key"]), str(p["right"]["mention_key"])
+                    pair_meta_by_id[str(p["pair_id"])] = (lk, rk)
+                    persisted_pairs.add((lk, rk) if lk < rk else (rk, lk))
+
+        if alias_scopes and pinned_deterministic_edges is None and anchored:
+            # Backwards-compatible fallback for legacy pre-MR2 ALIAS scopes without pinned edges.
+            leg_links, leg_amb, leg_tok = _legacy_pre_mr2_person_index(term_concepts)
+            _, deterministic_same_edges = _deterministic_v2_person_merges(
+                alias_mentions, glossary_links=leg_links, ambiguous_glossary_keys=leg_amb,
+                person_token_concepts=leg_tok, fact_counts=fact_counts,
+                group_by_concept=False, skip_buckets_in_pairs=persisted_pairs,
+            )
+
         same_edges: list[tuple[str, str]] = list(deterministic_same_edges)
         diff_edges: list[tuple[str, str]] = []
         alias_decision_items: list[RegistryItem] = []
 
         for s in sorted(alias_leaves, key=lambda sc: sc.scope_key):
-            req_in = s.summary.get("request_input", {})
-            if isinstance(req_in, Mapping):
-                for p in req_in.get("pairs", ()):
-                    pair_meta_by_id[str(p["pair_id"])] = (
-                        str(p["left"]["mention_key"]),
-                        str(p["right"]["mention_key"]),
-                    )
             payload = s.payload or {}
             for dec in payload.get("decisions", ()):
                 pid = str(dec["pair_id"])
@@ -3499,6 +3821,12 @@ class IllustrationReference:
             if anchored and any(scope.state is IllustrationScopeState.FAILED for scope in design_scopes):
                 finalize_generation_state_in_tx(tx, generation.book_id, generation.id)
 
+        return self._finalize_design_and_seal(tx, generation, snapshot, design_scopes, anchored=anchored, id_factory=id_factory)
+
+    def _finalize_design_and_seal(
+        self, tx: UnitOfWork, generation: IllustrationGeneration, snapshot: IllustrationSourceSnapshot,
+        design_scopes: Sequence[IllustrationScope], *, anchored: bool, id_factory: Callable[[], str],
+    ) -> bool:
         if design_scopes and any(s.state is not IllustrationScopeState.ACCEPTED for s in design_scopes):
             return False
 
@@ -3703,6 +4031,13 @@ _INNER_CONNECTOR_WORDS = frozenset(
         "la",
         "le",
         "du",
+    }
+)
+_PERSON_GENERIC_TOKENS = (
+    (_BLOCKING_STOPWORDS | _LEADING_GENERIC_WORDS | _INNER_CONNECTOR_WORDS | _CARD_EXTRA_GENERIC_TOKENS)
+    - {
+        "keeper", "cat", "owl", "dog", "house", "room", "street", "road", "door", "building", "place",
+        "кот", "кошка", "сова", "дом", "комната", "улица", "дорога", "дверь", "здание", "место",
     }
 )
 _NAME_WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9'-]+")
