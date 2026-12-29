@@ -128,8 +128,10 @@ _V2_STAGE_INSTRUCTIONS: Mapping[IllustrationScopeStage, str] = {
         "короткая процитированная диегетическая надпись на сюжетном предмете (≤5 слов; в "
         "monochrome_ink без цветовых слов). В camera_en задавай горизонтальный кадр 4:3 без "
         'рамок ("hand-inked framing", "bordered frame" запрещены). Заполни caption_en: 5–8 простых английских слов уровня A2 о сцене, '
-        "без точки в конце; используй caption_name уже представленных участников (избегая "
-        "обезличенных шаблонов вроде «A man leaves a letter with a child») и придерживайся "
+        "без точки в конце; опирайся строго на caption_name участников (никогда не используй имена из "
+        "forbidden_caption_names, если поле задано, и избегай обезличенных шаблонов вроде «A man leaves "
+        "a letter with a child»), пиши естественным английским без кальки «Adj/Participle + Name» без "
+        "артикля (не «Surprised Tom», а «Tom looks surprised» или «A surprised Tom») и придерживайся "
         "лексики варианта source_variant (uk/us), если он задан."
     ),
     IllustrationScopeStage.DESIGN: (

@@ -2070,7 +2070,13 @@ async def test_display_name_at_position_prevents_name_spoilers_in_prompt_and_app
     early_in = by_action["A tabby cat sat"]
     late_in = by_action["Professor McGonagall spoke"]
     assert early_in["participants"]["Subject 1"]["source_name"] == "tabby cat"
-    assert "McGonagall" not in json.dumps(early_in)
+    assert early_in["participants"]["Subject 1"]["caption_name"] == "tabby cat"
+    assert "McGonagall" in early_in["forbidden_caption_names"]
+    assert "scene_summary" not in early_in
+    assert "prior_environment_context" not in early_in
+    assert "McGonagall" not in json.dumps(
+        {k: v for k, v in early_in.items() if k != "forbidden_caption_names"}
+    )
     assert late_in["participants"]["Subject 1"]["source_name"] == "Professor McGonagall"
 
     with harness.uow.transaction() as tx:
@@ -5804,7 +5810,17 @@ async def test_mr4_source_variant_caption_name_prompt_instructions_and_cache_inv
                 selection_reasons_ru=tuple(IllustrationSelectionReasonDTO(cid, "Ключевой кадр") for cid in cids),
             )
         seen_prompts.append(data)
-        return _chapter_prompt_v2(req, "Subject 1 stands on the stone pavement", caption_en="Albus lifts a brass lantern on the pavement")
+        if "A hooded stranger walked" in data["action_evidence"][0]:
+            return _chapter_prompt_v2(
+                req,
+                "Subject 1 stands on the stone pavement",
+                caption_en="A hooded stranger walks down the stone lane",
+            )
+        return _chapter_prompt_v2(
+            req,
+            "Subject 1 stands on the stone pavement",
+            caption_en="Albus lifts a brass lantern on the pavement",
+        )
 
     harness = _seed_book_with_registry(
         tmp_path, sections_spec=sections, registry_items_spec=[albus_ent, albus_card],
@@ -5834,15 +5850,21 @@ async def test_mr4_source_variant_caption_name_prompt_instructions_and_cache_inv
     by_action = {p["action_evidence"][0]: p for p in seen_prompts}
     early_p = by_action["A hooded stranger walked"]
     late_p = by_action["The hooded stranger lifted a brass lantern"]
-    # Before introduction: caption_name is spoiler-free ("hooded stranger"), no leak of "Albus".
+    # Before introduction: caption_name is spoiler-free ("hooded stranger"), no leak of "Albus" outside forbidden_caption_names.
     assert early_p["source_variant"] == "uk"
     assert early_p["participants"]["Subject 1"]["source_name"] == "hooded stranger"
     assert early_p["participants"]["Subject 1"]["caption_name"] == "hooded stranger"
-    assert "Albus" not in json.dumps(early_p)
+    assert early_p["forbidden_caption_names"] == ["Albus"]
+    assert "scene_summary" not in early_p
+    assert "prior_environment_context" not in early_p
+    assert "Albus" not in json.dumps(
+        {k: v for k, v in early_p.items() if k != "forbidden_caption_names"}
+    )
     # After introduction: source_name stays surface mention ("hooded stranger"), caption_name is "Albus".
     assert late_p["source_variant"] == "uk"
     assert late_p["participants"]["Subject 1"]["source_name"] == "hooded stranger"
     assert late_p["participants"]["Subject 1"]["caption_name"] == "Albus"
+    assert "forbidden_caption_names" not in late_p
     # caption_name MUST NOT leak into prompt_en (only appears in caption_en).
     with harness.uow.read_transaction() as tx:
         ch = tx.illustrations.list_scopes(harness.generation_id, stage=IllustrationScopeStage.CHAPTER, section_id="sec-0")[0]
