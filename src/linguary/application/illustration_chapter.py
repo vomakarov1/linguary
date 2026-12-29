@@ -96,6 +96,7 @@ from linguary.domain import (
 from linguary.domain.book_conditions import thaw
 from linguary.domain.content_plan import SourceAnchor, canonical_sha
 from linguary.domain.illustration_appearance import (
+    BASIC_CLOTHING_SLOTS,
     CharacterCard,
     FormEvidence,
     VisualPart,
@@ -125,10 +126,15 @@ from linguary.domain.illustrations import (
 )
 from linguary.domain.llm_log import LLMCallStage
 
-_OUTFIT_SLOTS = frozenset({"upper", "lower", "footwear", "headwear", "accessory"})
-_TRANSIENT_STATE_CHANGE_SLOTS = _OUTFIT_SLOTS | frozenset({"face", "surface"})
+_CLOTHING_STATE_CHANGE_SLOTS = frozenset({"upper", "lower", "footwear", "headwear"})
+_TRANSIENT_STATE_CHANGE_SLOTS = frozenset({"accessory", "face", "surface"})
+_CLOTHING_EXTRACT_RULES_VERSION = 2
 _APPEARANCE_IN_COMPOSITION_RE = re.compile(
-    r"\b(?:wears?|wearing|dressed in|haired"
+    r"\b(?:wears?|wearing|dressed in|clad in|clothed in|attired in|garbed in|haired"
+    r"|(?:subjects?\s+\d+(?:\s+and\s+(?:subject\s+)?\d+)?|both\s+subjects?),?\s+in\s+"
+    r"(?:(?:a|an|the|his|her|their)\s+)?(?:(?!(?:a|an|the|in|on|at|to|of|by|for|from|with|and|or)\b)[\w-]+\s+){0,2}"
+    r"(?:robes?|cloaks?|coats?|jackets?|shirts?|trousers|pants|dresses?|gowns?|uniforms?|suits?|"
+    r"pyjamas|pajamas|boots?|shoes?|tunics?|sweaters?|jumpers?|capes?|vests?)"
     r"|(?:blue|green|brown|hazel|grey|gray|dark|pale|almond|beetle|black|red|amber|emerald|silver|gold(?:en)?)-eyed"
     r"|fur[- ]covered"
     r"|(?:has|with) (?:[\w-]+ ){1,3}(?:hair|eyes|fur|skin|beard|scar|freckles)"
@@ -481,6 +487,28 @@ def _load_all_registry_items(
     return tuple(items)
 
 
+def _has_confirmed_clothing_duration(fact: Mapping[str, Any]) -> bool:
+    version = fact.get("extract_rules_version")
+    return type(version) is int and version >= _CLOTHING_EXTRACT_RULES_VERSION
+
+
+def _can_reuse_render_scope_payload(
+    stage: IllustrationScopeStage,
+    policy: IllustrationPolicy,
+    reusable: IllustrationScope,
+) -> bool:
+    if reusable.payload is None or reusable.output_sha256 is None:
+        return False
+    if (
+        stage is IllustrationScopeStage.PROMPT
+        and policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+    ):
+        comp = reusable.payload.get("scene_composition_en")
+        if isinstance(comp, str) and find_disallowed_appearance_in_composition(comp) is not None:
+            return False
+    return True
+
+
 def _resolve_anchored_appearance(
     tx: UnitOfWork,
     generation_id: str,
@@ -539,9 +567,16 @@ def _resolve_anchored_appearance(
         if fact.get("schema_version") != 2 or not fact["slots"]:
             continue
         temporal_scope = fact["temporal_scope"]
+        slots = fact["slots"]
         scene_only = temporal_scope == "episodic" or (
             temporal_scope == "state_change"
-            and _TRANSIENT_STATE_CHANGE_SLOTS.intersection(fact["slots"])
+            and (
+                bool(_TRANSIENT_STATE_CHANGE_SLOTS.intersection(slots))
+                or (
+                    bool(_CLOTHING_STATE_CHANGE_SLOTS.intersection(slots))
+                    and not _has_confirmed_clothing_duration(fact)
+                )
+            )
         )
         if scene_only and item.position_key < scene_start:
             continue
@@ -559,7 +594,13 @@ def _resolve_anchored_appearance(
         registry[item.item_key] = fact
         facts.append((
             item.position_key, fact["form_key"],
-            VisualPart(tuple(fact["slots"]), desc_en, "source_fact", (item.item_key,)),
+            VisualPart(
+                tuple(slots),
+                desc_en,
+                "source_fact",
+                (item.item_key,),
+                temporal_scope=temporal_scope,
+            ),
         ))
     resolved = resolve_character_appearance(forms, cards, facts, event_position=position)
     description = resolved.visual_anchor_en
@@ -999,6 +1040,13 @@ def _chapter_payload_has_anchored_parts(payload: Mapping[str, Any]) -> bool:
             if isinstance(char, Mapping):
                 parts = char.get("parts")
                 if not isinstance(parts, (list, tuple)) or not parts:
+                    return False
+                if any(
+                    isinstance(part, Mapping)
+                    and part.get("origin") == "design_assumption"
+                    and BASIC_CLOTHING_SLOTS.intersection(part.get("slots") or ())
+                    for part in parts
+                ):
                     return False
     return True
 
@@ -2420,6 +2468,10 @@ class IllustrationChapter:
                 reusable = tx.illustrations.find_reusable_scope(
                     generation.book_id, stage=IllustrationScopeStage.PROMPT, input_sha256=draft.input_sha256
                 )
+                if reusable is not None and not _can_reuse_render_scope_payload(
+                    IllustrationScopeStage.PROMPT, policy, reusable
+                ):
+                    reusable = None
                 if reusable is None and not allow_new_dispatch:
                     return None, IllustrationReasonCode.CALL_LIMIT_EXHAUSTED.value
                 if reusable is not None and reusable.payload is not None and reusable.output_sha256 is not None:
@@ -2759,9 +2811,11 @@ class IllustrationChapter:
                     )
                     if (
                         reusable is not None
-                        and reusable.payload is not None
-                        and reusable.output_sha256 is not None
+                        and _can_reuse_render_scope_payload(
+                            scope.stage, revision.settings.policy, reusable
+                        )
                     ):
+                        assert reusable.payload is not None and reusable.output_sha256 is not None
                         tx.illustrations.accept_scope(
                             scope.id,
                             attempt_id=None,

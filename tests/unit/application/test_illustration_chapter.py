@@ -4515,3 +4515,326 @@ async def test_mr1a_caption_en_persisted_end_to_end_and_backward_compatible(tmp_
     view = build_illustration_view(harness.uow, harness.book_id, section_id="sec-0")
     assert view.selected_chapter is not None
     assert view.selected_chapter.moments[0].caption_en == "Alice opens the heavy oak door"
+
+
+async def test_mr3_adjacent_scenes_two_characters_clothing_lifecycle_and_isolation(
+    tmp_path: Path,
+) -> None:
+    """MR 3: two characters across 4 adjacent scenes verify (a) before putting on, (b) putting on,
+    (c) next scene persistence for confirmed state_change vs expiry for episodic and legacy unconfirmed,
+    (d) after replacement/removal, plus empty clothing slots and strict per-subject isolation in prompt_en."""
+    sections = [
+        ("sec-0", "Scene 1: Departure", 0, [("b-0", "Leo and Maya waited on the misty station platform.")]),
+        ("sec-1", "Scene 2: Putting On", 1, [("b-1", "Leo pulled on a black school robe and heavy boots while Maya wore striped pyjamas.")]),
+        ("sec-2", "Scene 3: Next Scene", 2, [("b-2", "Leo and Maya stepped into the vaulted stone hall together.")]),
+        ("sec-3", "Scene 4: Removal & Replacement", 3, [("b-3", "Leo switched to a grey travelling coat without boots while Maya waved.")]),
+    ]
+
+    # Seed Leo with an ALREADY ACCEPTED legacy card containing invented upper+lower and footwear assumptions
+    # plus a permanent accessory; seed Maya with silhouette + permanent hair and NO clothing facts.
+    leo_ent, leo_base_card = _anchored_character_items(
+        _entity_item("ent-leo", "Leo"), sections, appearance_en="Slender boy silhouette"
+    )
+    leo_card_payload = {
+        **leo_base_card.raw_payload(),
+        "visual_anchor_en": "Slender boy silhouette, Plain dark tunic, Worn brown shoes, Round glasses.",
+        "parts": [
+            {
+                "slots": ["silhouette"], "description_en": "Slender boy silhouette",
+                "origin": "design_assumption", "fact_ids": [], "assumption_ru": "Силуэт мальчика",
+            },
+            {
+                "slots": ["upper", "lower"], "description_en": "Plain dark tunic",
+                "origin": "design_assumption", "fact_ids": [], "assumption_ru": "Выдуманная одежда",
+            },
+            {
+                "slots": ["footwear"], "description_en": "Worn brown shoes",
+                "origin": "design_assumption", "fact_ids": [], "assumption_ru": "Выдуманная обувь",
+            },
+            {
+                "slots": ["accessory"], "description_en": "Round glasses",
+                "origin": "source_fact", "fact_ids": ["f-leo-glasses"], "assumption_ru": None,
+            },
+        ],
+    }
+    leo_card = replace(leo_base_card, payload=leo_card_payload, payload_sha256=canonical_sha(leo_card_payload))
+    maya_ent, maya_card = _anchored_character_items(
+        _entity_item("ent-maya", "Maya"), sections, appearance_en="Tall girl silhouette"
+    )
+
+    def _v2_fact(
+        fid: str, eid: str, sec: int, char: int, scope: str, slots: list[str], desc_en: str,
+        *, operation: str = "set", extract_rules_version: int | None = 2,
+    ) -> RegistryItem:
+        base = _fact_item(fid, eid, section_order=sec, char_start=char, temporal_scope=scope, desc_ru="Деталь", desc_en=desc_en)
+        pay = {
+            **base.raw_payload(), "schema_version": 2, "slots": slots, "operation": operation,
+            "known_at_position_key": base.position_key, "form_key": "human",
+        }
+        if extract_rules_version is not None:
+            pay["extract_rules_version"] = extract_rules_version
+        return replace(base, payload=pay, payload_sha256=canonical_sha(pay))
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            blk = data["blocks"][0]
+            return _chapter_candidates_v2(
+                req,
+                _chapter_event_v2(blk, action=blk["text"], participants=("Leo", "Maya")),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=(cid,),
+                selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Ключевой кадр"),),
+            )
+        assert req.kind is LLMResponseKind.ILLUSTRATION_PROMPT
+        return _chapter_prompt_v2(
+            req,
+            "Subject 1 and Subject 2 stand side by side",
+            caption_en="Two young travellers stand together",
+        )
+
+    harness = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=sections,
+        registry_items_spec=[
+            leo_ent, leo_card, maya_ent, maya_card,
+            _v2_fact("f-leo-glasses", "ent-leo", 0, 1, "permanent", ["accessory"], "Round glasses"),
+            _v2_fact("f-maya-hair", "ent-maya", 0, 1, "permanent", ["hair"], "Long dark braid"),
+            # Scene 1: Leo puts on confirmed long-term school robe + boots (extract_rules_version=2);
+            # Maya has episodic pyjamas AND legacy unconfirmed state_change cape (no extract_rules_version)!
+            _v2_fact("f-leo-robe", "ent-leo", 1, 1, "state_change", ["upper", "lower"], "Black school robe", extract_rules_version=2),
+            _v2_fact("f-leo-boots", "ent-leo", 1, 2, "state_change", ["footwear"], "Heavy leather boots", extract_rules_version=2),
+            _v2_fact("f-maya-pyjamas", "ent-maya", 1, 1, "episodic", ["upper", "lower"], "Striped nightgown", extract_rules_version=2),
+            _v2_fact("f-maya-legacy-hat", "ent-maya", 1, 2, "state_change", ["headwear"], "Legacy wool hood", extract_rules_version=None),
+            # Scene 3: Leo replaces school robe with travelling coat and removes boots (confirmed state_change).
+            _v2_fact("f-leo-coat", "ent-leo", 3, 1, "state_change", ["upper"], "Grey travelling coat", extract_rules_version=2),
+            _v2_fact("f-leo-boots-off", "ent-leo", 3, 2, "state_change", ["footwear"], "", operation="clear", extract_rules_version=2),
+        ],
+        handler=_handler,
+        book_id="book-mr3-4moments",
+    )
+    await _drain_chapter_tasks(harness)
+
+    # (a) Before putting clothing on (sec-0): legacy invented tunic/shoes excluded, confirmed traits kept, Maya has empty clothing slot!
+    m0 = _fact_test_moment(harness, "sec-0")
+    assert "Subject 1: Slender boy silhouette, Round glasses. Subject 2: Tall girl silhouette, Long dark braid." in m0["prompt_en"]
+    assert "Plain dark tunic" not in m0["prompt_en"]
+    assert "Worn brown shoes" not in m0["prompt_en"]
+    assert "Black school robe" not in m0["prompt_en"]
+    assert "Выдуманная одежда" not in m0["assumptions_ru"]
+    assert "Выдуманная обувь" not in m0["assumptions_ru"]
+
+    # (b) In the putting-on scene (sec-1): Leo gets confirmed robe + boots; Maya gets episodic nightgown + legacy hood (same scene).
+    m1 = _fact_test_moment(harness, "sec-1")
+    assert "Subject 1: Slender boy silhouette, Black school robe, Heavy leather boots, Round glasses." in m1["prompt_en"]
+    assert "Subject 2: Tall girl silhouette, Long dark braid, Striped nightgown, Legacy wool hood." in m1["prompt_en"]
+
+    # (c) In the NEXT scene (sec-2): Leo's confirmed state_change robe + boots PERSIST;
+    # Maya's episodic nightgown AND legacy unconfirmed hood DISAPPEAR, leaving an empty clothing slot with zero bleed from Leo!
+    m2 = _fact_test_moment(harness, "sec-2")
+    assert "Subject 1: Slender boy silhouette, Black school robe, Heavy leather boots, Round glasses." in m2["prompt_en"]
+    assert "Subject 2: Tall girl silhouette, Long dark braid." in m2["prompt_en"]
+    assert "Striped nightgown" not in m2["prompt_en"]
+    assert "Legacy wool hood" not in m2["prompt_en"]
+    # Verify per-subject isolation in character_descriptions too.
+    m2_by_id = {c["entity_id"]: c for c in m2["character_descriptions"]}
+    assert "Black school robe" in m2_by_id["ent-leo"]["description_en"]
+    assert "Black school robe" not in m2_by_id["ent-maya"]["description_en"]
+    assert "Heavy leather boots" not in m2_by_id["ent-maya"]["description_en"]
+
+    # (d) After replacement & removal (sec-3): Leo's robe is atomically replaced by coat and boots are removed!
+    m3 = _fact_test_moment(harness, "sec-3")
+    assert "Subject 1: Slender boy silhouette, Grey travelling coat, Round glasses." in m3["prompt_en"]
+    assert "Black school robe" not in m3["prompt_en"]
+    assert "Heavy leather boots" not in m3["prompt_en"]
+    assert "Subject 2: Tall girl silhouette, Long dark braid." in m3["prompt_en"]
+
+
+async def test_mr3_accepted_card_keeps_confirmed_clothing_drops_invented_and_rebuilds_stale_chapter_cache(
+    tmp_path: Path,
+) -> None:
+    """MR 3: accepted card preserves confirmed source_fact clothing while dropping invented basic clothing,
+    invalidates stale CHAPTER cache with invented clothing parts, and reuses clean PROMPT on warm run."""
+    from sqlalchemy import update
+    from linguary.adapters.db.illustration_models import IllustrationScopeRow
+    from linguary.application.illustrations import revoke_active_in_transaction
+    from linguary.domain.book_conditions import thaw
+
+    sections = [("sec-0", "Chapter 1", 0, [("b-0", "Mara stepped into the quiet archway.")])]
+    mara_ent, mara_base_card = _anchored_character_items(
+        _entity_item("ent-mara", "Mara"), sections, appearance_en="Tall upright posture"
+    )
+    mara_card_payload = {
+        **mara_base_card.raw_payload(),
+        "visual_anchor_en": "Tall upright posture, Tight dark bun, Wool travelling cloak, Plain dark skirt, Worn leather boots.",
+        "parts": [
+            {"slots": ["silhouette"], "description_en": "Tall upright posture", "origin": "design_assumption", "fact_ids": [], "assumption_ru": "Силуэт"},
+            {"slots": ["hair"], "description_en": "Tight dark bun", "origin": "source_fact", "fact_ids": ["f-bun"], "assumption_ru": None},
+            {"slots": ["upper"], "description_en": "Wool travelling cloak", "origin": "source_fact", "fact_ids": ["f-cloak"], "assumption_ru": None},
+            {"slots": ["lower"], "description_en": "Plain dark skirt", "origin": "design_assumption", "fact_ids": [], "assumption_ru": "Выдуманная юбка"},
+            {"slots": ["footwear"], "description_en": "Worn leather boots", "origin": "design_assumption", "fact_ids": [], "assumption_ru": "Выдуманная обувь"},
+        ],
+    }
+    mara_card = replace(mara_base_card, payload=mara_card_payload, payload_sha256=canonical_sha(mara_card_payload))
+
+    prompt_calls = 0
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        nonlocal prompt_calls
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            return _chapter_candidates_v2(req, _chapter_event_v2(data["blocks"][0], action="Mara stepped", participants=("Mara",)))
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=(cid,),
+                selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Ключевой кадр"),),
+            )
+        assert req.kind is LLMResponseKind.ILLUSTRATION_PROMPT
+        prompt_calls += 1
+        return _chapter_prompt_v2(req, "Subject 1 steps into the stone archway", caption_en="Mara enters the stone archway")
+
+    harness = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=sections,
+        registry_items_spec=[
+            mara_ent, mara_card,
+            _anchored_fact_item(_fact_item("f-bun", "ent-mara", section_order=0, char_start=1, temporal_scope="permanent", desc_ru="Пучок", desc_en="Tight dark bun"), "hair"),
+            _anchored_fact_item(_fact_item("f-cloak", "ent-mara", section_order=0, char_start=2, temporal_scope="permanent", desc_ru="Плащ", desc_en="Wool travelling cloak"), "upper"),
+        ],
+        handler=_handler,
+        book_id="book-mr3-card-cache",
+    )
+    await _drain_chapter_tasks(harness)
+    assert prompt_calls == 1
+
+    m0 = _fact_test_moment(harness, "sec-0")
+    assert "Subject 1: Tall upright posture, Tight dark bun, Wool travelling cloak." in m0["prompt_en"]
+    assert "Plain dark skirt" not in m0["prompt_en"]
+    assert "Worn leather boots" not in m0["prompt_en"]
+    assert "Выдуманная юбка" not in m0["assumptions_ru"]
+    assert "Выдуманная обувь" not in m0["assumptions_ru"]
+
+    # Simulate a stale pre-MR3 cached CHAPTER scope that still contained an invented lower design_assumption in parts.
+    with harness.uow.read_transaction() as tx:
+        ch_scope = tx.illustrations.list_scopes(harness.generation_id, stage=IllustrationScopeStage.CHAPTER, section_id="sec-0")[0]
+        reg_items, _ = tx.illustrations.query_registry_items(harness.generation_id)
+        gen1 = tx.illustrations.get_generation(harness.book_id, harness.generation_id)
+        assert ch_scope.payload is not None and gen1 is not None and gen1.registry_sha256 is not None
+        stale_ch_payload = thaw(ch_scope.payload)
+        stale_ch_payload["moments"][0]["character_descriptions"][0]["parts"].append({
+            "slots": ["lower"], "description_en": "Plain dark skirt", "origin": "design_assumption",
+            "fact_ids": [], "assumption_ru": "Выдуманная юбка", "sources": [],
+        })
+        stale_ch_payload["moments"][0]["prompt_en"] += " Plain dark skirt."
+    with harness.uow._session_factory() as session:
+        session.execute(
+            update(IllustrationScopeRow)
+            .where(IllustrationScopeRow.id == ch_scope.id)
+            .values(payload_json=stale_ch_payload)
+        )
+        session.commit()
+
+    # Gen 2 with the exact same registry_sha256 MUST reject stale CHAPTER cache, rebuild clean projection,
+    # and REUSE the clean PROMPT scope (0 extra PROMPT LLM calls)!
+    with harness.uow.transaction() as tx:
+        head = tx.illustrations.get_head(harness.book_id)
+        snap = harness.source.snapshot(tx, harness.book_id)
+        assert head.settings_id is not None and snap.source_sha256 is not None and snap.manifest is not None and snap.manifest_sha256 is not None
+        revoke_active_in_transaction(tx, harness.book_id, reason_code="force_new")
+        gen2, _ = tx.illustrations.create_or_get_generation(
+            harness.book_id, settings_id=head.settings_id, request_key="req-mr3-ch-rebuild",
+            source_sha256=snap.source_sha256, source_authority=snap.source_authority or {},
+            requested_sections=snap.content_section_ids,
+        )
+        gen2 = tx.illustrations.seal_manifest(harness.book_id, gen2.id, manifest=snap.manifest, manifest_sha256=snap.manifest_sha256)
+        tx.illustrations.upsert_registry_items(gen2.id, [replace(item, generation_id=gen2.id) for item in reg_items])
+        gen2 = tx.illustrations.seal_registry(harness.book_id, gen2.id, registry_sha256=gen1.registry_sha256)
+        gen2 = tx.illustrations.update_generation_state(harness.book_id, gen2.id, state=IllustrationGenerationState.QUEUED, reason_code=None)
+        harness.generation_id = gen2.id
+        harness.chapter.plan_chapter_scopes(tx, gen2, snap)
+    await _drain_chapter_tasks(harness)
+
+    assert prompt_calls == 1  # clean PROMPT reused by fingerprint!
+    rebuilt = _fact_test_moment(harness, "sec-0")
+    assert "Plain dark skirt" not in rebuilt["prompt_en"]
+    assert "Wool travelling cloak" in rebuilt["prompt_en"]
+
+    # Pre-MR3 PROMPT whose characters[].description_en included invented skirt produces a different input_sha256.
+    with harness.uow.read_transaction() as tx:
+        p_scope = tx.illustrations.list_scopes(harness.generation_id, stage=IllustrationScopeStage.PROMPT, section_id="sec-0")[0]
+        p_req = thaw(p_scope.summary["request_input"])
+        old_p_req = {
+            **p_req,
+            "characters": [
+                {
+                    **p_req["characters"][0],
+                    "description_en": "Tall upright posture, Tight dark bun, Wool travelling cloak, Plain dark skirt.",
+                }
+            ],
+        }
+        assert canonical_sha(old_p_req) != canonical_sha(p_req)
+        assert p_scope.summary.get("reused_from_scope_id") is not None
+
+
+def test_mr3_composition_blocks_free_clothing_leak_and_prompts_enforce_mr3_rules() -> None:
+    """MR 3: free clothing descriptions leaking onto another subject are blocked, putting-on actions pass, and V2 prompts stay book-neutral."""
+    from linguary.application.illustration_chapter import (
+        _can_reuse_render_scope_payload,
+        find_disallowed_appearance_in_composition,
+    )
+    from linguary.application.prompts.illustrations import _V2_STAGE_INSTRUCTIONS
+    from linguary.domain.illustrations import IllustrationScope
+
+    for bad_comp in (
+        "Subject 2 in black robes sits opposite Subject 1.",
+        "Subject 2, in a black school robe, watches silently.",
+        "Subject 1 and Subject 2 in school robes lean forward.",
+        "Both subjects in matching robes look at the door.",
+        "Subject 2 clad in dark wool stands beside the bench.",
+        "Subject 2 is dressed in a uniform.",
+        "Subject 2 wears a travelling cloak.",
+    ):
+        assert find_disallowed_appearance_in_composition(bad_comp) is not None, bad_comp
+
+    for allowed_comp in (
+        "Subject 1 pulls on a heavy cloak while Subject 2 watches from the bench.",
+        "Subject 1 takes off a wool cloak near the doorway.",
+        "Subject 1 in the compartment holds a folded cloak.",
+        "Subject 1 hangs a cloak on the wooden peg beside Subject 2.",
+        "Subject 1 and Subject 2 sit opposite each other in the dim train compartment.",
+    ):
+        assert find_disallowed_appearance_in_composition(allowed_comp) is None, allowed_comp
+
+    now = datetime(2026, 12, 29, tzinfo=UTC)
+    policy = IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY)
+    leaked_prompt_scope = IllustrationScope(
+        id="sc-p-leak", generation_id="g1", parent_scope_id=None,
+        stage=IllustrationScopeStage.PROMPT, scope_key="prompt:sec-0:ev1",
+        section_id="sec-0", section_order=0, section_title="Ch 1",
+        input_sha256="a" * 64, state=IllustrationScopeState.ACCEPTED,
+        task_id=None, reason_code=None, attempt_id=None, output_sha256="b" * 64,
+        payload={"schema_version": 2, "scene_composition_en": "Subject 2 in black robes watches Subject 1."},
+        summary={}, created_at=now, updated_at=now,
+    )
+    clean_prompt_scope = replace(
+        leaked_prompt_scope,
+        id="sc-p-clean",
+        payload={"schema_version": 2, "scene_composition_en": "Subject 2 watches Subject 1 across the table."},
+    )
+    assert not _can_reuse_render_scope_payload(IllustrationScopeStage.PROMPT, policy, leaked_prompt_scope)
+    assert _can_reuse_render_scope_payload(IllustrationScopeStage.PROMPT, policy, clean_prompt_scope)
+
+    extract_instr = _V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.EXTRACT]
+    design_instr = _V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.DESIGN]
+    prompt_instr = _V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.PROMPT]
+    assert "state_change" in extract_instr and "episodic" in extract_instr and "пижама" in extract_instr
+    assert "upper, lower, footwear" in design_instr and "source_fact" in design_instr
+    assert "не переноси костюм другого участника" in prompt_instr
+    combined = "\n".join(_V2_STAGE_INSTRUCTIONS.values())
+    for forbidden in ("Dursley", "Petunia", "Potter", "Privet Drive", "McGonagall", "Гарри", "Хогвартс", "Дурсль"):
+        assert forbidden not in combined
+

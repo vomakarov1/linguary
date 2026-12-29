@@ -3828,3 +3828,142 @@ async def test_mr2_alias_reduction_preserves_participants_hot_retry_and_reused_d
         assert sum(1 for p in p2 if p["canonical_name"] == "Professor McGonagall" and p["mention_count"] == 2) == 1
 
 
+async def test_mr3_end_to_end_two_characters_adjacent_scenes_clothing_and_reuse(
+    tmp_path: Path,
+) -> None:
+    """MR 3 E2E via IllustrationService.prepare + worker: cold run confirms state_change clothing persists across
+    scenes while episodic expires, empty clothing slots stay isolated across two subjects, and warm run reuses
+    verified card + PROMPT scopes by fingerprint."""
+    sec0_text = "Leo put on a black school robe while Maya wore striped pyjamas in the compartment."
+    sec1_text = "Leo and Maya stepped onto the stone platform side by side."
+
+    prompt_calls = 0
+    design_calls = 0
+
+    def _ev(blk: Mapping[str, Any], excerpt: str) -> TextEvidenceDTO:
+        return TextEvidenceDTO(str(blk["block_id"]), str(blk["text"]), excerpt, 1)
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        nonlocal prompt_calls, design_calls
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            mentions: list[IllustrationMentionV2DTO] = []
+            facts: list[IllustrationFactV2DTO] = []
+            for u in data["units"]:
+                for blk in u["blocks"]:
+                    bid = str(blk["block_id"])
+                    if bid == "sec0-b0":
+                        mentions.extend([
+                            IllustrationMentionV2DTO("m-l0", "Leo", "person", None, _ev(blk, "Leo"),
+                                                     IllustrationFormEvidenceDTO("human", "boy", "child", _ev(blk, "Leo"))),
+                            IllustrationMentionV2DTO("m-m0", "Maya", "person", None, _ev(blk, "Maya"),
+                                                     IllustrationFormEvidenceDTO("human", "girl", "child", _ev(blk, "Maya"))),
+                        ])
+                        facts.extend([
+                            IllustrationFactV2DTO("f-l-robe", "m-l0", "state_change", "Чёрная школьная мантия",
+                                                  "Black school robe", ("upper", "lower"), "set", _ev(blk, "black school robe")),
+                            IllustrationFactV2DTO("f-m-pj", "m-m0", "episodic", "Полосатая пижама",
+                                                  "Striped pyjamas", ("upper", "lower"), "set", _ev(blk, "striped pyjamas")),
+                        ])
+                    elif bid == "sec1-b0":
+                        mentions.extend([
+                            IllustrationMentionV2DTO("m-l1", "Leo", "person", None, _ev(blk, "Leo"), None),
+                            IllustrationMentionV2DTO("m-m1", "Maya", "person", None, _ev(blk, "Maya"), None),
+                        ])
+            return IllustrationExtractV2Response(
+                mentions=tuple(mentions), facts=tuple(facts),
+                covered_source_unit_ids=tuple(u["source_unit_id"] for u in data["units"]), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            return IllustrationAliasResponse(
+                decisions=tuple(
+                    IllustrationAliasDecisionDTO(
+                        p["pair_id"],
+                        "same_entity" if p["left"]["name"] == p["right"]["name"] else "different",
+                        (),
+                    )
+                    for p in data["pairs"]
+                )
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
+            design_calls += 1
+            desc = "Slender boy frame" if data.get("form_class_en") == "boy" else "Tall girl frame"
+            return IllustrationDesignV2Response(
+                data["form_key"],
+                (IllustrationVisualPartDTO(("silhouette",), desc, "design_assumption", (), "Силуэт"),),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            blk = data["blocks"][0]
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"],
+                events=(IllustrationCandidateEventV2DTO(
+                    event_id=f"ev-{blk['block_id']}", title_ru="Сцена", event_ru="Лео и Майя рядом.",
+                    significance_ru="Ключевой кадр", event_kind="action",
+                    action=_ev(blk, str(blk["text"])),
+                    participants=(_ev(blk, "Leo"), _ev(blk, "Maya")),
+                    location_names=(), insert_after_block_id=str(blk["block_id"]),
+                ),),
+                zero_reason_ru=None,
+                covered_source_unit_ids=(str(blk["source_unit_id"]),),
+                complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=(cid,),
+                selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Кадр"),),
+            )
+        assert req.kind is LLMResponseKind.ILLUSTRATION_PROMPT
+        prompt_calls += 1
+        # Verify composition repair triggers if model leaks clothing onto empty-slot Subject 2!
+        if not req.repair_turns and prompt_calls == 2:
+            return IllustrationPromptV2Response(
+                "Subject 2 in black robes walks beside Subject 1", "Side by side",
+                "Stone platform", "Medium shot", "Evening lantern light",
+                caption_en="Two children walk along the platform",
+            )
+        return IllustrationPromptV2Response(
+            "Subject 1 and Subject 2 step forward together", "Side by side",
+            "Stone platform", "Medium shot", "Evening lantern light",
+            caption_en="Two children walk along the platform",
+        )
+
+    _e, uow, _src, _rt, ref, ch, _coord, svc, book_id, rev = _setup_two_chapter_app(
+        tmp_path, _handler,
+        sec0_text=sec0_text, sec1_text=sec1_text,
+        sec0_participants=("Leo", "Maya"), sec1_participants=("Leo", "Maya"),
+    )
+
+    # Gen 1 (cold run): full pipeline EXTRACT -> ALIAS -> DESIGN -> CHAPTER -> PROMPT.
+    v1 = await svc.prepare(book_id, expected_revision=rev.revision)
+    gen1_id = v1.active_generation_id
+    assert gen1_id is not None
+    await _drain(uow, book_id, ref, ch)
+
+    ch0 = svc.get(book_id, section_id="sec-0").selected_chapter
+    ch1 = svc.get(book_id, section_id="sec-1").selected_chapter
+    assert ch0 is not None and ch0.state == "ready"
+    assert ch1 is not None and ch1.state == "ready"
+    assert "Subject 1: Slender boy frame, Black school robe. Subject 2: Tall girl frame, Striped pyjamas." in ch0.moments[0].prompt_en
+    assert "Subject 1: Slender boy frame, Black school robe. Subject 2: Tall girl frame." in ch1.moments[0].prompt_en
+    assert "Striped pyjamas" not in ch1.moments[0].prompt_en
+    assert "Subject 2 in black robes" not in ch1.moments[0].prompt_en
+    assert design_calls == 2
+    assert prompt_calls == 3  # 1 for ch0 + 2 for ch1 (attempt 1 rejected clothing leak, attempt 2 accepted!)
+
+    # Gen 2 (warm run via force_new_generation): reuses EXTRACT, DESIGN cards, CHAPTER/PROMPT with 0 new DESIGN or PROMPT calls!
+    v2 = await svc.prepare(
+        book_id, expected_revision=rev.revision, expected_generation_id=gen1_id, force_new_generation=True,
+    )
+    gen2_id = v2.active_generation_id
+    assert gen2_id is not None and gen2_id != gen1_id
+    await _drain(uow, book_id, ref, ch)
+    assert svc.get(book_id).state == "ready"
+    assert design_calls == 2
+    assert prompt_calls == 3
+    with uow.read_transaction() as tx:
+        g2_design = tx.illustrations.list_scopes(gen2_id, stage=IllustrationScopeStage.DESIGN)
+        assert g2_design and all("reused_from_scope_id" in s.summary for s in g2_design)
+
+
+

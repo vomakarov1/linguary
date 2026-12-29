@@ -11,10 +11,10 @@ from linguary.domain.illustration_appearance import (
 def test_atomic_clothing_part_is_removed_when_a_single_slot_changes() -> None:
     human = FormEvidence("human", "human", "adult", "01")
     face = VisualPart(("face",), "Round face", "design_assumption")
-    outfit = VisualPart(("upper", "lower"), "Long dress", "design_assumption")
+    outfit = VisualPart(("upper", "lower"), "Long dress", "source_fact", ("dress",))
     card = CharacterCard(human, (face, outfit))
     jacket = VisualPart(("upper",), "Short jacket", "source_fact", ("jacket",))
-    facts = [("02", "human", jacket)]
+    facts = [("01", "human", outfit), ("02", "human", jacket)]
 
     before = resolve_character_appearance((human,), (card,), facts, event_position="01")
     after = resolve_character_appearance((human,), (card,), facts, event_position="02")
@@ -51,9 +51,10 @@ def test_nonhuman_cat_form_uses_only_cat_card_and_reports_cat_form_key() -> None
     human = FormEvidence("8692ca455d3bcfaf", "human", "adult", "02", form_class_en="woman")
     cat_part = VisualPart(("surface",), "Tabby fur with square markings", "source_fact", ("f-cat",))
     human_part = VisualPart(("hair",), "Tight dark bun", "source_fact", ("f-bun",))
-    human_robe = VisualPart(("upper", "lower"), "Plain dark robe", "design_assumption", (), "Тёмная мантия")
+    human_frame = VisualPart(("silhouette",), "Tall upright posture", "design_assumption", (), "Стройный силуэт")
+    legacy_robe = VisualPart(("upper", "lower"), "Plain dark robe", "design_assumption", (), "Тёмная мантия")
     cat_card = CharacterCard(cat, (cat_part,))
-    human_card = CharacterCard(human, (human_part, human_robe))
+    human_card = CharacterCard(human, (human_frame, human_part, legacy_robe))
     facts = [("01", cat.form_key, cat_part), ("02", human.form_key, human_part)]
 
     as_cat = resolve_character_appearance((cat, human), (cat_card, human_card), facts, event_position="01")
@@ -65,7 +66,8 @@ def test_nonhuman_cat_form_uses_only_cat_card_and_reports_cat_form_key() -> None
     assert "bun" not in as_cat.visual_anchor_en and "robe" not in as_cat.visual_anchor_en
     assert as_human.form_key == human.form_key
     assert as_human.form_label == "human: woman, adult"
-    assert as_human.parts == (human_part, human_robe)
+    assert as_human.parts == (human_frame, human_part)
+    assert "robe" not in as_human.visual_anchor_en
 
 
 def test_untagged_facts_do_not_cross_form_change_boundaries() -> None:
@@ -122,31 +124,75 @@ def test_untagged_facts_do_not_cross_form_change_boundaries() -> None:
     assert single_form.parts == (human_untagged_glasses,)
 
 
-def test_local_garment_source_fact_suppresses_upper_and_lower_design_assumptions_preserving_accessory_and_anatomy() -> None:
+def test_accepted_card_projection_excludes_invented_basic_clothing_and_preserves_confirmed_parts() -> None:
     human = FormEvidence("human", "human", "child", "01", form_class_en="boy")
     hair = VisualPart(("hair",), "Untidy black hair", "source_fact", ("f-hair",))
     glasses = VisualPart(("accessory",), "Round taped glasses", "design_assumption", (), "Очки")
     face = VisualPart(("face",), "Thin face", "design_assumption", (), "Лицо")
     default_upper = VisualPart(("upper",), "Plain dark shirt", "design_assumption", (), "Верх")
     default_lower = VisualPart(("lower",), "Plain dark trousers", "design_assumption", (), "Низ")
-    card = CharacterCard(human, (hair, face, default_upper, default_lower, glasses))
+    default_boots = VisualPart(("footwear",), "Worn dark boots", "design_assumption", (), "Обувь")
+    card = CharacterCard(human, (hair, face, default_upper, default_lower, default_boots, glasses))
 
-    # No local clothing fact -> card's default upper & lower assumptions stay active.
+    # Even with NO local clothing fact, invented upper/lower/footwear design assumptions are excluded!
     base = resolve_character_appearance(
         (human,), (card,), [("01", "human", hair)], event_position="02"
     )
-    assert base.parts == (hair, face, default_upper, default_lower, glasses)
+    assert base.parts == (hair, face, glasses)
+    assert base.visual_anchor_en == "Untidy black hair, Thin face, Round taped glasses."
 
-    # Local upper fact -> suppresses BOTH upper and lower design assumptions, keeps hair/face/glasses.
+    # Confirmed source_fact clothing on the card (e.g. permanent uniform) IS strictly preserved,
+    # while invented footwear on the same card stays excluded.
+    uniform = VisualPart(("upper", "lower"), "Dark green uniform cloak", "source_fact", ("f-uni",))
+    card_with_confirmed_cloth = CharacterCard(human, (hair, face, uniform, default_boots))
+    with_confirmed = resolve_character_appearance(
+        (human,),
+        (card_with_confirmed_cloth,),
+        [("01", "human", hair), ("01", "human", uniform)],
+        event_position="02",
+    )
+    assert with_confirmed.parts == (hair, face, uniform)
+
+    # Local source_fact clothing applies cleanly on top of empty clothing slots.
     school_robe = VisualPart(("upper",), "Black school cloak", "source_fact", ("f-robe",))
     with_upper = resolve_character_appearance(
         (human,), (card,), [("01", "human", hair), ("02", "human", school_robe)], event_position="02"
     )
     assert with_upper.parts == (hair, face, school_robe, glasses)
 
-    # Local lower fact -> also suppresses BOTH upper and lower design assumptions, keeps hair/face/glasses.
     wool_trousers = VisualPart(("lower",), "Heavy wool trousers", "source_fact", ("f-trousers",))
     with_lower = resolve_character_appearance(
         (human,), (card,), [("01", "human", hair), ("02", "human", wool_trousers)], event_position="02"
     )
     assert with_lower.parts == (hair, face, wool_trousers, glasses)
+
+
+def test_state_change_clothing_resets_across_form_change_while_permanent_traits_survive() -> None:
+    human_1 = FormEvidence("human", "human", "adult", "01", form_class_en="woman")
+    cat = FormEvidence("cat", "nonhuman", None, "03", form_class_en="tabby cat")
+    human_2 = FormEvidence("human", "human", "adult", "04", form_class_en="woman")
+    scar = VisualPart(("mark",), "Thin silver scar", "source_fact", ("f-scar",), temporal_scope="permanent")
+    robe = VisualPart(
+        ("upper", "lower"), "Black school robe", "source_fact", ("f-robe",), temporal_scope="state_change",
+    )
+    cloak = VisualPart(
+        ("upper",), "Heavy travelling cloak", "source_fact", ("f-cloak",), temporal_scope="state_change",
+    )
+    facts = [
+        ("01", "human", scar),
+        ("015", "human", robe),
+        ("05", "human", cloak),
+    ]
+
+    # Same form across scenes (015 -> 02): confirmed state_change robe persists alongside permanent scar.
+    in_robe = resolve_character_appearance((human_1,), (), facts, event_position="02")
+    assert in_robe.parts == (robe, scar)
+
+    # After human -> cat -> human form change (04): state_change robe resets, permanent scar survives!
+    returned = resolve_character_appearance((human_1, cat, human_2), (), facts, event_position="04")
+    assert returned.parts == (scar,)
+    assert "Black school robe" not in returned.visual_anchor_en
+
+    # New state_change clothing after returning to human (05) applies normally.
+    new_cloak = resolve_character_appearance((human_1, cat, human_2), (), facts, event_position="05")
+    assert new_cloak.parts == (cloak, scar)
