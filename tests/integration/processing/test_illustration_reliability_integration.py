@@ -2274,9 +2274,9 @@ async def test_mr3a_six_chapter_v2_call_reduction_ge_2x_and_glossary_compliance(
     assert calls_by_kind[LLMResponseKind.ILLUSTRATION_CANDIDATES] == 6  # 1 batched call per chapter (was 42!)
     assert calls_by_kind[LLMResponseKind.ILLUSTRATION_EXTRACT] == 6     # 1 page/ch (12-scene / 64-block v2 cap; was 24!)
 
-    # 2. ALIAS skipped all locations and exact-name glossary person pairs, kept title conflicts & anonymous!
+    # 2. ALIAS skipped all locations, exact-name glossary person pairs, and polar Mr vs Mrs conflicts, while keeping anonymous!
     assert all(kind == "person" for kind, _, _ in alias_pairs_seen)
-    assert any({ln, rn} == {"Mr Dursley", "Mrs Dursley"} for _, ln, rn in alias_pairs_seen)
+    assert not any({ln, rn} == {"Mr Dursley", "Mrs Dursley"} for _, ln, rn in alias_pairs_seen)
     assert any({ln, rn} == {"the boy", "Harry Potter"} for _, ln, rn in alias_pairs_seen)
 
     # 3. CANDIDATES and SELECTION both received glossary_terms_ru + scene context, and moments obey glossary 100%!
@@ -3783,13 +3783,13 @@ async def test_mr2_alias_reduction_preserves_participants_hot_retry_and_reused_d
     assert final_v1.selected_chapter is not None and final_v1.selected_chapter.state == "ready"
     assert len(final_v1.selected_chapter.moments) == 1  # McGonagall, Harry, and "the boy" all resolved without participant_unresolved!
 
-    # Verify ALIAS never got consolidated pairs or cross-chapter generic "the boy <-> the boy",
-    # while Mr vs Mrs Dursley and John vs John went to ALIAS and stayed distinct via "different"!
+    # Verify ALIAS never got consolidated pairs, cross-chapter generic "the boy <-> the boy", or polar Mr vs Mrs conflicts,
+    # while John vs John went to ALIAS and stayed distinct via "different"!
     assert not any({ln, rn} == {"Professor McGonagall", "McGonagall"} for ln, rn in alias_pairs_seen)
     assert not any({ln, rn} == {"Harry Potter", "Harry"} for ln, rn in alias_pairs_seen)
     assert not any({ln, rn} == {"Vernon Dursley", "Uncle Vernon"} for ln, rn in alias_pairs_seen)
     assert not any(ln == rn == "the boy" for ln, rn in alias_pairs_seen)
-    assert any({ln, rn} == {"Mr Dursley", "Mrs Dursley"} for ln, rn in alias_pairs_seen)
+    assert not any({ln, rn} == {"Mr Dursley", "Mrs Dursley"} for ln, rn in alias_pairs_seen)
     assert any(ln == rn == "John" for ln, rn in alias_pairs_seen)
     with uow.read_transaction() as tx:
         ents1, _ = tx.illustrations.query_registry_items(gen1_id, kind=IllustrationRegistryKind.ENTITY)
@@ -4592,6 +4592,186 @@ async def test_mr9b_age_change_and_time_jump_chains_end_to_end(
     ]
     resolved_empty = resolve_character_appearance(sam_forms, sam_cards, (), event_position=format_position_key(1, 0, len(sec1_text)))
     assert resolved_empty.parts == () and resolved_empty.visual_anchor_en == ""
+
+
+async def test_mr25_e2e_anchor_hint_aggregation_and_nonhuman_form_consolidation_without_extract_reset(
+    tmp_path: Path,
+) -> None:
+    """MR 2.5 E2E: Mr Dursley anchor aggregates Uncle Vernon hint for ALIAS, You-Know-Who/Uncle Vernon have 0 dup pairs,
+    tabby cat + cat consolidate to 1 nonhuman DESIGN card keeping tabby markings in prompt, and warm Gen 2 reuses EXTRACT."""
+    from linguary.domain.glossary import ConceptType, TermConcept, TermStatus, TermVariant
+    from linguary.domain.illustration_appearance import FORM_KEY_RULES_VERSION, build_form_key
+    from linguary.domain.illustrations import IllustrationRegistryKind
+
+    assert FORM_KEY_RULES_VERSION == 2
+    sec0_text = (
+        "Mr Dursley spotted a tabby cat with square markings around its eyes while worrying about You-Know-Who. "
+        "Later Mr Dursley saw the cat leap down and become Professor McGonagall."
+    )
+    sec1_text = (
+        "Uncle Vernon shouted at the kitchen table about You-Know-Who while Uncle Vernon gripped his cup."
+    )
+    alias_pairs_wire: list[dict[str, Any]] = []
+    design_forms_seen: list[tuple[str, str | None]] = []
+    extract_calls = 0
+
+    def _ev(blk: Mapping[str, Any], excerpt: str, occ: int = 1) -> TextEvidenceDTO:
+        return TextEvidenceDTO(str(blk["block_id"]), str(blk["text"]), excerpt, occ)
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        nonlocal extract_calls
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_EXTRACT:
+            extract_calls += 1
+            mentions_out: list[IllustrationMentionV2DTO] = []
+            facts_out: list[IllustrationFactV2DTO] = []
+            for u in data["units"]:
+                for blk in u["blocks"]:
+                    bid = str(blk["block_id"])
+                    if bid == "sec0-b0":
+                        mentions_out.extend([
+                            IllustrationMentionV2DTO("m-mr1", "Mr Dursley", "person", None, _ev(blk, "Mr Dursley", 1),
+                                                     IllustrationFormEvidenceDTO("human", "man", "adult", _ev(blk, "Mr Dursley", 1))),
+                            IllustrationMentionV2DTO("m-mr2", "Mr Dursley", "person", "Uncle Vernon", _ev(blk, "Mr Dursley", 2), None),
+                            IllustrationMentionV2DTO("m-ykw1", "You-Know-Who", "person", None, _ev(blk, "You-Know-Who", 1), None),
+                            IllustrationMentionV2DTO("m-tabby", "tabby cat", "person", None, _ev(blk, "tabby cat", 1),
+                                                     IllustrationFormEvidenceDTO("nonhuman", "tabby cat", None, _ev(blk, "a tabby cat", 1))),
+                            IllustrationMentionV2DTO("m-cat", "the cat", "person", None, _ev(blk, "the cat", 1),
+                                                     IllustrationFormEvidenceDTO("nonhuman", "cat", None, _ev(blk, "the cat", 1))),
+                            IllustrationMentionV2DTO("m-mcg", "Professor McGonagall", "person", None, _ev(blk, "Professor McGonagall", 1),
+                                                     IllustrationFormEvidenceDTO("human", "woman", "adult", _ev(blk, "Professor McGonagall", 1))),
+                        ])
+                        facts_out.extend([
+                            IllustrationFactV2DTO("f-mr", "m-mr1", "permanent", "Пышные усы", "Large bushy moustache", ("hair",), "set", _ev(blk, "Mr Dursley", 1)),
+                            IllustrationFactV2DTO("f-tabby", "m-tabby", "permanent", "Квадратные отметины вокруг глаз", "Square markings around eyes", ("mark",), "set", _ev(blk, "square markings around its eyes", 1)),
+                        ])
+                    elif bid == "sec1-b0":
+                        mentions_out.extend([
+                            IllustrationMentionV2DTO("m-uv1", "Uncle Vernon", "person", None, _ev(blk, "Uncle Vernon", 1), None),
+                            IllustrationMentionV2DTO("m-uv2", "Uncle Vernon", "person", None, _ev(blk, "Uncle Vernon", 2), None),
+                            IllustrationMentionV2DTO("m-ykw2", "You-Know-Who", "person", None, _ev(blk, "You-Know-Who", 1), None),
+                        ])
+            return IllustrationExtractV2Response(
+                mentions=tuple(mentions_out), facts=tuple(facts_out),
+                covered_source_unit_ids=tuple(u["source_unit_id"] for u in data["units"]), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_ALIAS:
+            decisions = []
+            for p in data["pairs"]:
+                alias_pairs_wire.append(p)
+                names = {p["left"]["name"], p["right"]["name"]}
+                if names in ({"Mr Dursley", "Uncle Vernon"}, {"tabby cat", "the cat"}, {"the cat", "Professor McGonagall"}, {"tabby cat", "Professor McGonagall"}):
+                    verdict = "same_entity"
+                else:
+                    verdict = "different"
+                decisions.append(IllustrationAliasDecisionDTO(p["pair_id"], verdict, ()))
+            return IllustrationAliasResponse(decisions=tuple(decisions))
+        if req.kind is LLMResponseKind.ILLUSTRATION_DESIGN:
+            design_forms_seen.append((data["form_key"], data.get("form_class_en")))
+            parts = [
+                IllustrationVisualPartDTO(tuple(f["slots"]), f["description_en"], "source_fact", (f["fact_id"],), None)
+                for f in data.get("facts", ()) if f.get("operation") == "set" and f.get("description_en")
+            ]
+            if not any("silhouette" in p.slots for p in parts):
+                parts.append(IllustrationVisualPartDTO(("silhouette",), "Alert lean silhouette", "design_assumption", (), "Силуэт"))
+            return IllustrationDesignV2Response(data["form_key"], tuple(parts))
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            blk = data["blocks"][0]
+            if blk["block_id"] == "sec0-b0":
+                return IllustrationCandidatesV2Response(
+                    scene_id=data["scene_id"],
+                    events=(IllustrationCandidateEventV2DTO(
+                        event_id="ev-cat", title_ru="Кошка на улице", event_ru="Кошка прыгает с ограды.",
+                        significance_ru="Превращение", event_kind="action",
+                        action=_ev(blk, "the cat leap down"),
+                        participants=(_ev(blk, "the cat"),),
+                        location_names=(), insert_after_block_id=blk["block_id"],
+                    ),),
+                    zero_reason_ru=None,
+                    covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]), complete=True,
+                )
+            return IllustrationCandidatesV2Response(
+                scene_id=data["scene_id"], events=(), zero_reason_ru="Тихо.",
+                covered_source_unit_ids=tuple(b["source_unit_id"] for b in data["blocks"]), complete=True,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cands = data["candidates"]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=tuple(c["candidate_id"] for c in cands[:1]),
+                selection_reasons_ru=tuple(IllustrationSelectionReasonDTO(c["candidate_id"], "Важный кадр.") for c in cands[:1]),
+                rejected_reasons_ru=(), zero_reason_ru=None,
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
+            return IllustrationPromptV2Response(
+                action_en="Subject 1 leaps down onto the pavement.",
+                staging_en="Single figure mid-leap.",
+                setting_en="Quiet brick street.",
+                camera_en="Medium shot.",
+                lighting_en="Soft ink crosshatching.",
+                caption_en="A tabby cat leaps down",
+            )
+        raise AssertionError(req.kind)
+
+    _e, uow, _src, _rt, ref, ch, _coord, svc, book_id, rev = _setup_two_chapter_app(
+        tmp_path, _handler, sec0_text=sec0_text, sec1_text=sec1_text,
+        sec0_participants=("Mr Dursley", "Professor McGonagall"),
+        sec1_participants=("Uncle Vernon",),
+        sec0_summary="Mr Dursley sees a tabby cat turn into Professor McGonagall.",
+        sec1_summary="Uncle Vernon shouts about You-Know-Who.",
+    )
+    with uow.transaction() as tx:
+        for cid, src, ru, ctype in (
+            ("c-mr", "Mr Dursley", "Мистер Дурсль", ConceptType.PERSON),
+            ("c-mcg", "Professor McGonagall", "Профессор Макгонагалл", ConceptType.PERSON),
+            ("c-ykw", "You-Know-Who", "Сам-Знаешь-Кто", ConceptType.FICTIONAL_CONCEPT),
+        ):
+            tx.glossary.save(TermConcept(
+                id=cid, book_id=book_id, type=ctype, canonical_source_text=src,
+                status=TermStatus.APPROVED, variants=(TermVariant(cid, "ru", ru, status=TermStatus.APPROVED),),
+            ))
+
+    v1 = await svc.prepare(book_id, expected_revision=rev.revision)
+    gen1_id = v1.active_generation_id
+    assert gen1_id is not None
+    await _drain(uow, book_id, ref, ch)
+
+    view_ch0 = svc.get(book_id, section_id="sec-0")
+    assert view_ch0.state == "ready"
+    assert view_ch0.selected_chapter is not None and len(view_ch0.selected_chapter.moments) == 1
+
+    # 1. Zero duplicate ALIAS pairs for Mr Dursley, Uncle Vernon, You-Know-Who;
+    #    Mr Dursley anchor received aggregated alias_of_hint="Uncle Vernon" in ALIAS wire payload!
+    assert not any(p["left"]["name"] == p["right"]["name"] in {"Mr Dursley", "Uncle Vernon", "You-Know-Who"} for p in alias_pairs_wire)
+    mr_uv_pairs = [p for p in alias_pairs_wire if {p["left"]["name"], p["right"]["name"]} == {"Mr Dursley", "Uncle Vernon"}]
+    assert len(mr_uv_pairs) == 1
+    mr_side = mr_uv_pairs[0]["left"] if mr_uv_pairs[0]["left"]["name"] == "Mr Dursley" else mr_uv_pairs[0]["right"]
+    assert mr_side.get("alias_of_hint") == "Uncle Vernon"
+
+    # 2. McGonagall consolidated tabby cat + cat into 1 nonhuman card (2 cards total with woman, NOT 3!),
+    #    and prompt at "the cat" preserves "(tabby cat)" + "Square markings around eyes"!
+    fk_cat = build_form_key("nonhuman", "cat", None)
+    fk_woman = build_form_key("human", "woman", "adult")
+    with uow.read_transaction() as tx:
+        ents, _ = tx.illustrations.query_registry_items(gen1_id, kind=IllustrationRegistryKind.ENTITY)
+        by_name = {item.raw_payload()["canonical_name"]: item.raw_payload() for item in ents}
+        assert by_name["Mr Dursley"]["mention_count"] == 4  # 2 Mr Dursley + 2 Uncle Vernon
+        assert by_name["You-Know-Who"]["mention_count"] == 2
+        mcg_id = by_name["Professor McGonagall"]["entity_id"]
+        mcg_cards, _ = tx.illustrations.query_registry_items(gen1_id, kind=IllustrationRegistryKind.DESIGN, entity_id=mcg_id)
+        assert {c.raw_payload()["form_key"] for c in mcg_cards} == {fk_cat, fk_woman}
+        cat_card = next(c.raw_payload() for c in mcg_cards if c.raw_payload()["form_key"] == fk_cat)
+        assert cat_card["form_class_en"] == "tabby cat"
+    prompt_en = view_ch0.selected_chapter.moments[0].prompt_en
+    assert "Subject 1 (tabby cat):" in prompt_en and "Square markings around eyes" in prompt_en
+
+    # 3. Warm Gen 2 reuses EXTRACT with 0 new EXTRACT calls!
+    extract_before = extract_calls
+    v2 = await svc.prepare(book_id, expected_revision=rev.revision, expected_generation_id=gen1_id, force_new_generation=True)
+    assert v2.active_generation_id is not None and v2.active_generation_id != gen1_id
+    await _drain(uow, book_id, ref, ch)
+    assert svc.get(book_id).state == "ready"
+    assert extract_calls == extract_before
+
 
 
 

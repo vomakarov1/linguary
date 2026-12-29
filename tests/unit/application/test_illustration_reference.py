@@ -3449,13 +3449,13 @@ async def test_v2_extract_packing_and_deterministic_glossary_person_merge(tmp_pa
     ch0_unit_counts = [len(json.loads(r.input_text)["units"]) for r in extract_reqs if "c0-b" in r.input_text]
     assert ch0_unit_counts == [12, 1]
 
-    # 2. ALIAS skipped all locations, skipped exact-name glossary intra-group pairs,
-    #    kept Mr vs Mrs Dursley, non-glossary John homonyms, and cross-chapter anonymous "the boy"!
+    # 2. ALIAS skipped all locations, exact-name glossary intra-group pairs, and polar Mr vs Mrs conflicts,
+    #    while keeping non-glossary John homonyms and cross-chapter anonymous "the boy"!
     assert all(kind == "person" for kind, _, _ in alias_pairs_seen)
     assert not any(ln == rn == "Harry Potter" for _, ln, rn in alias_pairs_seen)
     assert not any(ln == rn == "Mr Dursley" for _, ln, rn in alias_pairs_seen)
     assert not any(ln == rn == "Mrs Dursley" for _, ln, rn in alias_pairs_seen)
-    assert any({ln, rn} == {"Mr Dursley", "Mrs Dursley"} for _, ln, rn in alias_pairs_seen)
+    assert not any({ln, rn} == {"Mr Dursley", "Mrs Dursley"} for _, ln, rn in alias_pairs_seen)
     assert any(ln == rn == "John" for _, ln, rn in alias_pairs_seen)
     assert any({ln, rn} == {"the boy", "Harry Potter"} for _, ln, rn in alias_pairs_seen)
 
@@ -4747,8 +4747,8 @@ async def test_mr2_pinned_deterministic_links_prevent_mid_generation_term_drift_
     harness_leg = _seed_book_with_narrative(
         leg_dir,
         sections_blocks=[
-            ("sec-0", "Chapter 1", [("b0", "Harry Potter met Mr Dursley and Mrs Dursley.")]),
-            ("sec-1", "Chapter 2", [("b1", "Harry Potter saw Mr Dursley and Mrs Dursley.")]),
+            ("sec-0", "Chapter 1", [("b0", "Harry Potter met Mr Dursley, Mrs Dursley, and John.")]),
+            ("sec-1", "Chapter 2", [("b1", "Harry Potter saw Mr Dursley, Mrs Dursley, and John.")]),
         ],
         handler=_handler,
         policy=IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY),
@@ -4801,11 +4801,13 @@ async def test_mr2_pinned_deterministic_links_prevent_mid_generation_term_drift_
     await _drain_ref_tasks(harness_leg, ref_leg)
     with harness_leg.uow.read_transaction() as tx:
         entities, _ = tx.illustrations.query_registry_items(gen_leg, kind=IllustrationRegistryKind.ENTITY)
-        by_name = {item.raw_payload()["canonical_name"]: item.raw_payload() for item in entities}
+        payloads = [item.raw_payload() for item in entities]
+        by_name = {p["canonical_name"]: p for p in payloads if p["canonical_name"] != "John"}
         assert by_name["Harry Potter"]["mention_count"] == 2
         assert by_name["Mr Dursley"]["mention_count"] == 2
         assert by_name["Mrs Dursley"]["mention_count"] == 2
         assert by_name["Mr Dursley"]["entity_id"] != by_name["Mrs Dursley"]["entity_id"]
+        assert sum(1 for p in payloads if p["canonical_name"] == "John") == 2
 
     # Blocker #3: 5-mention "unknown"-verdict legacy pre-MR2 ALIAS bucket with TermConcept("Vernon Dursley")
     # + TermConcept("Mr. Dursley") + shifted form tie-breaker must NOT leak unpersisted intra-bucket edges
@@ -5615,6 +5617,531 @@ async def test_mr9b_extract_fingerprint_invalidates_pre_mr9b_cache_and_reuses_wa
         des2 = tx.illustrations.list_scopes(gen2.id, stage=IllustrationScopeStage.DESIGN)[0]
         assert ext2.summary.get("reused_from_scope_id") == ext1.id
         assert des2.summary.get("reused_from_scope_id") == des1.id
+
+
+def test_mr25_alias_dedup_epithets_kinship_polar_and_nonhuman_window() -> None:
+    """MR 2.5: household/kinship hint admission, epithet terms, kinship exact merges, polar cuts, and nonhuman window."""
+    from linguary.application.illustration_reference import (
+        _V2_CONTEXT_BLOCK_WINDOW,
+        _V2_LOW_SIGNAL_CONTEXT_NEIGHBORS,
+        _aggregate_cluster_hints,
+        _build_person_glossary_index,
+        _deterministic_v2_person_merges,
+    )
+    from linguary.domain.glossary import ConceptType, TermConcept, TermStatus
+
+    term_concepts = [
+        TermConcept(id="c-mr", book_id="b1", type=ConceptType.PERSON, canonical_source_text="Mr Dursley", status=TermStatus.APPROVED),
+        TermConcept(id="c-mrs", book_id="b1", type=ConceptType.PERSON, canonical_source_text="Mrs Dursley", status=TermStatus.APPROVED),
+        TermConcept(id="c-hp", book_id="b1", type=ConceptType.PERSON, canonical_source_text="Harry Potter", status=TermStatus.APPROVED),
+        TermConcept(id="c-mcg", book_id="b1", type=ConceptType.PERSON, canonical_source_text="Professor McGonagall", status=TermStatus.APPROVED),
+        TermConcept(id="c-ykw", book_id="b1", type=ConceptType.FICTIONAL_CONCEPT, canonical_source_text="You-Know-Who", status=TermStatus.APPROVED),
+        TermConcept(id="c-hwm", book_id="b1", type=ConceptType.TERM, canonical_source_text="He-Who-Must-Not-Be-Named", status=TermStatus.APPROVED),
+        TermConcept(id="c-mixed", book_id="b1", type=ConceptType.TERM, canonical_source_text="Dark-Mark-Keeper", status=TermStatus.APPROVED),
+        TermConcept(id="c-elf", book_id="b1", type=ConceptType.FICTIONAL_CONCEPT, canonical_source_text="House-Elf", status=TermStatus.APPROVED),
+        TermConcept(id="c-mug", book_id="b1", type=ConceptType.FICTIONAL_CONCEPT, canonical_source_text="Muggle", status=TermStatus.APPROVED),
+        TermConcept(id="c-pre", book_id="b1", type=ConceptType.TERM, canonical_source_text="Prefect", status=TermStatus.APPROVED),
+    ]
+    mentions = [
+        {"mention_key": "mr1", "name": "Mr Dursley", "entity_kind": "person", "position_key": format_position_key(0, 1, 0)},
+        {"mention_key": "mr2", "name": "Mr Dursley", "entity_kind": "person", "alias_of_hint": "Uncle Vernon", "position_key": format_position_key(0, 5, 0)},
+        {"mention_key": "mrs1", "name": "Mrs Dursley", "entity_kind": "person", "position_key": format_position_key(0, 2, 0)},
+        {"mention_key": "mrs2", "name": "Mrs Dursley", "entity_kind": "person", "alias_of_hint": "Aunt Petunia", "position_key": format_position_key(0, 7, 0)},
+        {"mention_key": "uv1", "name": "Uncle Vernon", "entity_kind": "person", "position_key": format_position_key(1, 1, 0)},
+        {"mention_key": "uv2", "name": "Uncle Vernon", "entity_kind": "person", "alias_of_hint": "Mr Dursley", "position_key": format_position_key(1, 8, 0)},
+        {"mention_key": "ap1", "name": "Aunt Petunia", "entity_kind": "person", "position_key": format_position_key(1, 2, 0)},
+        {"mention_key": "ap2", "name": "Aunt Petunia", "entity_kind": "person", "position_key": format_position_key(1, 9, 0)},
+        {"mention_key": "am1", "name": "Auntie Marge", "entity_kind": "person", "position_key": format_position_key(1, 3, 0)},
+        {"mention_key": "am2", "name": "Auntie Marge", "entity_kind": "person", "position_key": format_position_key(1, 12, 0)},
+        {"mention_key": "ykw1", "name": "You-Know-Who", "entity_kind": "person", "position_key": format_position_key(0, 10, 0)},
+        {"mention_key": "ykw2", "name": "You-Know-Who", "entity_kind": "person", "position_key": format_position_key(1, 10, 0)},
+        {"mention_key": "hwm1", "name": "He-Who-Must-Not-Be-Named", "entity_kind": "person", "position_key": format_position_key(0, 11, 0)},
+        {"mention_key": "hwm2", "name": "He-Who-Must-Not-Be-Named", "entity_kind": "person", "position_key": format_position_key(1, 11, 0)},
+        {"mention_key": "mix1", "name": "Dark-Mark-Keeper", "entity_kind": "person", "position_key": format_position_key(0, 12, 0)},
+        {"mention_key": "mix2", "name": "Dark-Mark-Keeper", "entity_kind": "object", "position_key": format_position_key(0, 13, 0)},
+        {"mention_key": "elf1", "name": "House-Elf", "entity_kind": "person", "position_key": format_position_key(0, 14, 0)},
+        {"mention_key": "elf2", "name": "House-Elf", "entity_kind": "person", "position_key": format_position_key(1, 14, 0)},
+        {"mention_key": "mug1", "name": "Muggle", "entity_kind": "person", "position_key": format_position_key(0, 15, 0)},
+        {"mention_key": "mug2", "name": "Muggle", "entity_kind": "person", "position_key": format_position_key(1, 15, 0)},
+        {"mention_key": "pre1", "name": "Prefect", "entity_kind": "person", "position_key": format_position_key(0, 16, 0)},
+        {"mention_key": "pre2", "name": "Prefect", "entity_kind": "person", "position_key": format_position_key(1, 16, 0)},
+        {"mention_key": "hp1", "name": "Harry Potter", "entity_kind": "person", "position_key": format_position_key(0, 20, 0)},
+        {"mention_key": "hp2", "name": "Harry", "entity_kind": "person", "alias_of_hint": "Harry Potter", "position_key": format_position_key(0, 21, 0)},
+        {"mention_key": "hp-james", "name": "Harry", "entity_kind": "person", "alias_of_hint": "James Potter", "position_key": format_position_key(0, 22, 0)},
+        {"mention_key": "mcg1", "name": "Professor McGonagall", "entity_kind": "person", "position_key": format_position_key(0, 30, 0)},
+        {"mention_key": "mcg2", "name": "Professor McGonagall", "entity_kind": "person", "alias_of_hint": "tabby cat", "position_key": format_position_key(0, 31, 0)},
+    ]
+    p_links, p_amb, p_amb_s, p_tok = _build_person_glossary_index(term_concepts, (), mentions)
+    assert p_links["you-know-who"] == "c-ykw" and p_links["he-who-must-not-be-named"] == "c-hwm"
+    assert "dark-mark-keeper" not in p_links and "house-elf" not in p_links
+    assert "muggle" not in p_links and "prefect" not in p_links
+
+    # Separate checks: conflicting kinship hints, opposite-polarity hints, and conflicting kinship_exact hints stay unmerged.
+    for guarded_pair in (
+        [
+            {"mention_key": "c1", "name": "Mr Dursley", "entity_kind": "person", "alias_of_hint": "Uncle Vernon"},
+            {"mention_key": "c2", "name": "Mr Dursley", "entity_kind": "person", "alias_of_hint": "Uncle Arthur"},
+        ],
+        [
+            {"mention_key": "p1", "name": "Mr Dursley", "entity_kind": "person"},
+            {"mention_key": "p2", "name": "Mr Dursley", "entity_kind": "person", "alias_of_hint": "Aunt Petunia"},
+        ],
+        [
+            {"mention_key": "u1", "name": "Uncle Vernon", "entity_kind": "person", "alias_of_hint": "Mr Dursley"},
+            {"mention_key": "u2", "name": "Uncle Vernon", "entity_kind": "person", "alias_of_hint": "Mr Smith"},
+        ],
+    ):
+        g_anc, _ = _deterministic_v2_person_merges(
+            guarded_pair, glossary_links=p_links, ambiguous_glossary_keys=p_amb,
+            ambiguous_stripped=p_amb_s, person_token_concepts=p_tok,
+        )
+        assert not g_anc
+
+    # Household bucket also merges Uncle Vernon hint when Uncle Vernon resolves to a separate Vernon Dursley concept!
+    mr_with_vernon_links = {**p_links, "vernon dursley": "c-vernon", "uncle vernon": "c-vernon", "vernon": "c-vernon"}
+    mr_sep_anc, _ = _deterministic_v2_person_merges(
+        [
+            {"mention_key": "m1", "name": "Mr Dursley", "entity_kind": "person"},
+            {"mention_key": "m2", "name": "Mr Dursley", "entity_kind": "person", "alias_of_hint": "Uncle Vernon"},
+        ],
+        glossary_links=mr_with_vernon_links, ambiguous_glossary_keys=p_amb,
+        ambiguous_stripped=p_amb_s, person_token_concepts={**p_tok, "vernon": {"c-vernon"}},
+    )
+    assert mr_sep_anc["m1"] == mr_sep_anc["m2"]
+
+    person_mentions = [m for m in mentions if m["entity_kind"] == "person"]
+    anchors, _edges = _deterministic_v2_person_merges(
+        person_mentions, glossary_links=p_links, ambiguous_glossary_keys=p_amb,
+        ambiguous_stripped=p_amb_s, person_token_concepts=p_tok,
+    )
+    assert anchors["mr1"] == anchors["mr2"]
+    assert anchors["mrs1"] == anchors["mrs2"]
+    assert anchors["uv1"] == anchors["uv2"] and anchors["ap1"] == anchors["ap2"] and anchors["am1"] == anchors["am2"]
+    assert anchors["ykw1"] == anchors["ykw2"] and anchors["hwm1"] == anchors["hwm2"]
+    assert anchors["hp1"] == anchors["hp2"] and "hp-james" not in anchors
+    assert anchors["mcg1"] == anchors["mcg2"]
+    for unmerged in ("mix1", "elf1", "elf2", "mug1", "mug2", "pre1", "pre2"):
+        assert unmerged not in anchors
+
+    # Aggregated hints carry member hints onto anchor without adding redundant self-hints.
+    hints = _aggregate_cluster_hints(person_mentions, anchors, {m["mention_key"]: m for m in person_mentions})
+    assert hints[anchors["mr1"]] == "Uncle Vernon"
+    assert hints[anchors["mrs1"]] == "Aunt Petunia"
+    assert hints[anchors["uv1"]] == "Mr Dursley"
+    assert hints[anchors["mcg1"]] == "tabby cat"
+    assert anchors["hp1"] not in hints
+
+    # Polar conflicts cut (Mr/Mrs, Miss/Mr, Uncle/Aunt) while same-polarity & unpolarized stay allowed.
+    polar_mentions = [
+        {"mention_key": "p-mr", "name": "Mr Potter", "entity_kind": "person", "position_key": format_position_key(0, 1, 0)},
+        {"mention_key": "p-mrs", "name": "Mrs Potter", "entity_kind": "person", "position_key": format_position_key(0, 2, 0)},
+        {"mention_key": "p-miss", "name": "Miss Potter", "entity_kind": "person", "position_key": format_position_key(0, 3, 0)},
+        {"mention_key": "p-unc", "name": "Uncle Dursley", "entity_kind": "person", "position_key": format_position_key(0, 4, 0)},
+        {"mention_key": "p-aunt", "name": "Aunt Dursley", "entity_kind": "person", "position_key": format_position_key(0, 5, 0)},
+        {"mention_key": "p-ver", "name": "Vernon Dursley", "entity_kind": "person", "position_key": format_position_key(0, 6, 0)},
+        {"mention_key": "p-mrd", "name": "Mr Dursley", "entity_kind": "person", "position_key": format_position_key(0, 7, 0)},
+    ]
+    polar_pairs = build_alias_candidate_pairs(polar_mentions)
+    assert ("p-mr", "p-mrs") not in polar_pairs
+    assert ("p-miss", "p-mr") not in polar_pairs
+    assert ("p-aunt", "p-unc") not in polar_pairs
+    assert ("p-mrd", "p-ver") in polar_pairs
+
+    # Cluster-aggregated form.family human<->nonhuman filter:
+    # - Harry Potter's cluster gets family="human" from hp-early while hp-far (form=None) is >15 blocks from tabby cat -> CUT!
+    # - Local <=15 blocks (tabby cat blk 2 <-> McGonagall blk 15) -> KEPT!
+    # - Far/cross-chapter WITH linking hint (cat-hint -> McGonagall) -> KEPT, while cat-hint <-> Harry Potter -> CUT!
+    # - Nonhuman<->nonhuman (tabby cat <-> the cat) -> KEPT!
+    nh_mentions = [
+        {"mention_key": "cat-near", "name": "tabby cat", "entity_kind": "person", "position_key": format_position_key(0, 2, 0), "form": {"form_key": "fk-t", "family": "nonhuman", "form_class_en": "tabby cat"}},
+        {"mention_key": "cat-2", "name": "the cat", "entity_kind": "person", "position_key": format_position_key(0, 10, 0), "form": {"form_key": "fk-c", "family": "nonhuman", "form_class_en": "cat"}},
+        {"mention_key": "mcg-tr", "name": "Professor McGonagall", "entity_kind": "person", "position_key": format_position_key(0, 15, 0), "form": {"form_key": "fk-w", "family": "human", "form_class_en": "woman"}},
+        {"mention_key": "hp-early", "name": "Harry Potter", "entity_kind": "person", "position_key": format_position_key(0, 50, 0), "form": {"form_key": "fk-b", "family": "human", "form_class_en": "boy"}},
+        {"mention_key": "hp-ch1", "name": "Harry Potter", "entity_kind": "person", "position_key": format_position_key(1, 2, 0)},
+        {"mention_key": "cat-hint", "name": "tabby cat", "entity_kind": "person", "alias_of_hint": "Professor McGonagall", "position_key": format_position_key(1, 60, 0), "form": {"form_key": "fk-t", "family": "nonhuman", "form_class_en": "tabby cat"}},
+    ]
+    nh_pairs = build_alias_candidate_pairs(
+        nh_mentions,
+        pre_merged_anchors={"hp-early": "hp-early", "hp-ch1": "hp-early"},
+        cluster_aware_context=True,
+        context_block_window=_V2_CONTEXT_BLOCK_WINDOW,
+        context_neighbors_low_signal=_V2_LOW_SIGNAL_CONTEXT_NEIGHBORS,
+    )
+    assert ("cat-near", "mcg-tr") in nh_pairs
+    assert ("cat-2", "mcg-tr") in nh_pairs
+    assert ("cat-2", "cat-near") in nh_pairs
+    assert ("cat-hint", "mcg-tr") in nh_pairs
+    assert ("cat-near", "hp-early") not in nh_pairs
+    assert ("cat-hint", "hp-early") not in nh_pairs
+
+
+def test_mr25_hp1_fixture_reduction_ge_35_percent_zero_dups_and_full_resolution() -> None:
+    """MR 2.5 on HP1 ch1-2 fixture: >=35% pair cut vs post-MR2 baseline, 0 target dups, 0 false merges, 100% main resolution."""
+    from collections import Counter
+
+    from linguary.application.illustration_reference import (
+        _V2_CONTEXT_BLOCK_WINDOW,
+        _V2_LOW_SIGNAL_CONTEXT_NEIGHBORS,
+        _aggregate_cluster_hints,
+        _build_person_glossary_index,
+        _deterministic_v2_person_merges,
+        _merge_zero_fact_orphan_clusters,
+    )
+    from linguary.application.illustration_source import SectionManifestEntry
+    from linguary.application.llm_dto import GlossaryCandidateResponse, NarrativeAnalysisResponse
+    from linguary.domain.glossary import ConceptType, TermConcept, TermStatus
+
+    mentions: list[dict[str, Any]] = []
+    facts: list[dict[str, Any]] = []
+    truth: dict[str, str] = {}
+    seq = 0
+
+    def _add(sec: int, blk: int, name: str, gt: str, *, hint: str | None = None, fact: str | None = None, form: dict[str, Any] | None = None) -> None:
+        nonlocal seq
+        seq += 1
+        mk = f"extract:p{sec:04d}::m-{seq:04d}"
+        m: dict[str, Any] = {
+            "mention_key": mk, "name": name, "entity_kind": "person", "alias_of_hint": hint,
+            "quote": f"{name} in ch {sec + 1} blk {blk}.", "position_key": format_position_key(sec, blk, 0),
+        }
+        if form is not None:
+            m["form"] = form
+        mentions.append(m)
+        truth[mk] = gt
+        if fact:
+            facts.append({"fact_id": f"f-{seq:04d}", "subject_mention_key": mk, "temporal_scope": "permanent", "description_ru": fact, "position_key": m["position_key"]})
+
+    h_man = {"form_key": "fk-man", "family": "human", "form_class_en": "man", "age_band": "adult"}
+    h_wom = {"form_key": "fk-wom", "family": "human", "form_class_en": "woman", "age_band": "adult"}
+    h_boy = {"form_key": "fk-boy", "family": "human", "form_class_en": "boy", "age_band": "child"}
+    h_inf = {"form_key": "fk-inf", "family": "human", "form_class_en": "baby", "age_band": "infant"}
+    nh_tabby = {"form_key": "fk-tabby", "family": "nonhuman", "form_class_en": "tabby cat", "age_band": None}
+    nh_cat = {"form_key": "fk-cat", "family": "nonhuman", "form_class_en": "cat", "age_band": None}
+    nh_snake = {"form_key": "fk-snake", "family": "nonhuman", "form_class_en": "boa constrictor", "age_band": None}
+
+    # Chapter 1 (HP1 ch1)
+    _add(0, 1, "Mr Dursley", "vernon", fact="Крупный мужчина с усами", form=h_man)
+    _add(0, 2, "Mrs Dursley", "petunia", fact="Худая блондинка", form=h_wom)
+    _add(0, 3, "Dudley", "dudley", form=h_inf)
+    _add(0, 5, "tabby cat", "mcgonagall", fact="Полосатая кошка", form=nh_tabby)
+    _add(0, 14, "Mr Dursley", "vernon", hint="Uncle Vernon")
+    _add(0, 18, "tiny old man", "tiny_old_man", fact="Фиолетовый плащ", form=h_man)
+    _add(0, 20, "Muggle", "muggle_1")
+    _add(0, 22, "You-Know-Who", "voldemort")
+    _add(0, 25, "Mr Dursley", "vernon", hint="Uncle Vernon")
+    _add(0, 30, "Mrs Dursley", "petunia", hint="Aunt Petunia")
+    _add(0, 32, "Dursley", "vernon", hint="Vernon Dursley")
+    _add(0, 36, "tabby cat", "mcgonagall", form=nh_tabby)
+    _add(0, 42, "Mr Dursley", "vernon", hint="Uncle Vernon")
+    _add(0, 44, "Mrs Dursley", "petunia")
+    _add(0, 48, "James Potter", "james")
+    _add(0, 55, "Albus Dumbledore", "dumbledore", fact="Серебристая борода", form=h_man)
+    _add(0, 58, "the old man", "dumbledore", form=h_man)
+    _add(0, 62, "the cat", "mcgonagall", form=nh_cat)
+    _add(0, 66, "Professor McGonagall", "mcgonagall", fact="Тугой пучок", form=h_wom)
+    _add(0, 72, "Dumbledore", "dumbledore")
+    _add(0, 74, "McGonagall", "mcgonagall")
+    _add(0, 76, "You-Know-Who", "voldemort")
+    _add(0, 82, "the giant", "hagrid", fact="Густая чёрная борода", form=h_man)
+    _add(0, 85, "Rubeus Hagrid", "hagrid", form=h_man)
+    _add(0, 88, "Hagrid", "hagrid")
+    _add(0, 92, "Harry Potter", "harry", fact="Шрам-молния", form=h_inf)
+    _add(0, 95, "Harry", "harry")
+    _add(0, 98, "Harry", "james", hint="James Potter")
+    _add(0, 100, "Prefect", "prefect_1")
+    # Chapter 2 (HP1 ch2)
+    _add(1, 2, "Aunt Petunia", "petunia", form=h_wom)
+    _add(1, 4, "Harry", "harry", fact="Чёрные волосы", form=h_boy)
+    _add(1, 6, "Dudley", "dudley", form=h_boy)
+    _add(1, 8, "Uncle Vernon", "vernon", form=h_man)
+    _add(1, 14, "Aunt Petunia", "petunia", hint="Mrs Dursley")
+    _add(1, 16, "Uncle Vernon", "vernon", hint="Mr Dursley")
+    _add(1, 20, "the boy", "harry", form=h_boy)
+    _add(1, 24, "Dudley Dursley", "dudley")
+    _add(1, 28, "Dursley", "dudley", hint="Dudley Dursley")
+    _add(1, 35, "Uncle Vernon", "vernon")
+    _add(1, 38, "Aunt Petunia", "petunia")
+    _add(1, 44, "Mrs Figg", "figg", form=h_wom)
+    _add(1, 50, "Piers Polkiss", "piers", form=h_boy)
+    _add(1, 55, "Muggle", "muggle_2")
+    _add(1, 58, "Prefect", "prefect_2")
+    _add(1, 64, "You-Know-Who", "voldemort")
+    _add(1, 72, "boa constrictor", "snake", fact="Огромный удав", form=nh_snake)
+    _add(1, 80, "the snake", "snake", form=nh_snake)
+    _add(1, 84, "Harry Potter", "harry")
+    _add(1, 90, "Uncle Vernon", "vernon")
+    _add(1, 95, "Aunt Petunia", "petunia")
+
+    term_concepts = [
+        TermConcept(id="c-hp", book_id="b1", type=ConceptType.PERSON, canonical_source_text="Harry Potter", status=TermStatus.APPROVED),
+        TermConcept(id="c-mr", book_id="b1", type=ConceptType.PERSON, canonical_source_text="Mr Dursley", status=TermStatus.APPROVED),
+        TermConcept(id="c-mrs", book_id="b1", type=ConceptType.PERSON, canonical_source_text="Mrs Dursley", status=TermStatus.APPROVED),
+        TermConcept(id="c-mcg", book_id="b1", type=ConceptType.PERSON, canonical_source_text="Professor McGonagall", status=TermStatus.APPROVED),
+        TermConcept(id="c-dumb", book_id="b1", type=ConceptType.PERSON, canonical_source_text="Albus Dumbledore", status=TermStatus.APPROVED),
+        TermConcept(id="c-hag", book_id="b1", type=ConceptType.PERSON, canonical_source_text="Rubeus Hagrid", status=TermStatus.APPROVED),
+        TermConcept(id="c-dud", book_id="b1", type=ConceptType.PERSON, canonical_source_text="Dudley Dursley", status=TermStatus.APPROVED),
+        TermConcept(id="c-ykw", book_id="b1", type=ConceptType.FICTIONAL_CONCEPT, canonical_source_text="You-Know-Who", status=TermStatus.APPROVED),
+        TermConcept(id="c-mug", book_id="b1", type=ConceptType.FICTIONAL_CONCEPT, canonical_source_text="Muggle", status=TermStatus.APPROVED),
+        TermConcept(id="c-pre", book_id="b1", type=ConceptType.TERM, canonical_source_text="Prefect", status=TermStatus.APPROVED),
+    ]
+    entries = (
+        SectionManifestEntry(
+            section_id="sec-0", order=0, title="Ch 1", skipped=False, skip_reason=None, block_digests={},
+            narrative=NarrativeAnalysisResponse("Style", "Summary", glossary_candidates=tuple(
+                GlossaryCandidateResponse(n, ConceptType.PERSON, n, 0.9, False)
+                for n in ("Harry", "Dumbledore", "McGonagall", "Hagrid", "Dudley")
+            )),
+        ),
+    )
+    fc = Counter(f["subject_mention_key"] for f in facts)
+    mbk = {m["mention_key"]: m for m in mentions}
+
+    p_links, p_amb, p_amb_s, p_tok = _build_person_glossary_index(term_concepts, entries, mentions)
+    pm_new, det_new = _deterministic_v2_person_merges(
+        mentions, glossary_links=p_links, ambiguous_glossary_keys=p_amb,
+        ambiguous_stripped=p_amb_s, person_token_concepts=p_tok, fact_counts=fc, group_by_concept=True,
+    )
+    pairs_new = build_alias_candidate_pairs(
+        mentions, glossary_links=p_links, fact_counts=fc, pre_merged_anchors=pm_new,
+        exclude_generic_cross_chapter=True, cluster_aware_context=True,
+        context_block_window=_V2_CONTEXT_BLOCK_WINDOW, context_neighbors_low_signal=_V2_LOW_SIGNAL_CONTEXT_NEIGHBORS,
+    )
+
+    # Pre-MR2.5 baseline on the identical fixture had 169 pairs; MR 2.5 cuts >=35% (observed 91 pairs, -46.2%).
+    assert len(pairs_new) <= int(169 * 0.65), len(pairs_new)
+    dup_names = {mbk[a]["name"] for a, b in pairs_new if mbk[a]["name"] == mbk[b]["name"]}
+    assert not (dup_names & {"Mr Dursley", "Mrs Dursley", "Uncle Vernon", "Aunt Petunia", "You-Know-Who"})
+    assert {"Muggle", "Prefect", "Dursley"} <= dup_names
+    assert not any({mbk[a]["name"], mbk[b]["name"]} == {"Mr Dursley", "Mrs Dursley"} for a, b in pairs_new)
+    assert not any({mbk[a]["name"], mbk[b]["name"]} == {"tabby cat", "Harry Potter"} for a, b in pairs_new)
+
+    hints = _aggregate_cluster_hints(mentions, pm_new, mbk)
+    mr_anc = next(k for k, m in mbk.items() if m["name"] == "Mr Dursley" and pm_new.get(k, k) == k)
+    mrs_anc = next(k for k, m in mbk.items() if m["name"] == "Mrs Dursley" and pm_new.get(k, k) == k)
+    assert hints[mr_anc] == "Uncle Vernon" and hints[mrs_anc] == "Aunt Petunia"
+
+    assert all(truth[a] == truth[b] for a, b in det_new)
+    same = list(det_new) + [(a, b) for a, b in pairs_new if truth[a] == truth[b]]
+    diff = [(a, b) for a, b in pairs_new if truth[a] != truth[b]]
+    clusters = _merge_zero_fact_orphan_clusters(
+        resolve_verdict_graph_clusters([m["mention_key"] for m in mentions], same_edges=same, diff_edges=diff),
+        mbk, fc, diff,
+    )
+    assert all(len({truth[k] for k in c}) == 1 for c in clusters)
+    for main_gt in ("harry", "vernon", "petunia", "dudley", "mcgonagall", "dumbledore", "hagrid", "voldemort", "snake"):
+        assert sum(1 for c in clusters if main_gt in {truth[k] for k in c}) == 1
+
+
+def test_mr25_nonhuman_form_consolidation_in_canonicalize_timeline_without_changing_build_form_key() -> None:
+    """MR 2.5: consolidate refined+base nonhuman forms strictly in _canonicalize_form_timeline without touching build_form_key."""
+    from linguary.application.illustration_reference import _canonicalize_form_timeline, _card_inputs
+    from linguary.domain.illustration_appearance import FORM_KEY_RULES_VERSION, build_form_key
+
+    assert FORM_KEY_RULES_VERSION == 2
+    fk_tabby = build_form_key("nonhuman", "tabby cat", None)
+    fk_large_tabby = build_form_key("nonhuman", "large tabby cat", None)
+    fk_cat = build_form_key("nonhuman", "cat", None)
+    fk_owl = build_form_key("nonhuman", "owl", None)
+    fk_sea_lion = build_form_key("nonhuman", "sea lion", None)
+    fk_large_sea_lion = build_form_key("nonhuman", "large sea lion", None)
+    fk_lion = build_form_key("nonhuman", "lion", None)
+    fk_woman = build_form_key("human", "woman", "adult")
+    assert fk_tabby != fk_cat and fk_sea_lion != fk_lion
+
+    # 1. tabby cat + cat + woman -> 2 cards (woman + cat-keyed "tabby cat"), permanent fact preserved on consolidated card.
+    norm, mkeys, _, cards, _ = _canonicalize_form_timeline([
+        ("m1", {"form_key": fk_tabby, "family": "nonhuman", "form_class_en": "tabby cat", "age_band": None, "known_at_position_key": "000000:000001:00000000"}),
+        ("m2", {"form_key": fk_cat, "family": "nonhuman", "form_class_en": "cat", "age_band": None, "known_at_position_key": "000000:000010:00000000"}),
+        ("m3", {"form_key": fk_woman, "family": "human", "form_class_en": "woman", "age_band": "adult", "known_at_position_key": "000000:000012:00000000"}),
+    ])
+    assert set(cards) == {fk_cat, fk_woman}
+    assert cards[fk_cat]["form_class_en"] == "tabby cat"
+    assert mkeys == {"m1": fk_cat, "m2": fk_cat, "m3": fk_woman}
+    assert [f["form_class_en"] for f in norm[:2]] == ["tabby cat", "tabby cat"]
+
+    # _card_inputs on legacy unconsolidated forms remaps pre-consolidation fk_tabby fact into consolidated card!
+    legacy_ent = {
+        "canonical_name": "Professor McGonagall", "aliases": [],
+        "forms": [
+            {"form_key": fk_tabby, "family": "nonhuman", "form_class_en": "tabby cat", "age_band": None, "known_at_position_key": "000000:000001:00000000"},
+            {"form_key": fk_cat, "family": "nonhuman", "form_class_en": "cat", "age_band": None, "known_at_position_key": "000000:000010:00000000"},
+        ],
+    }
+    legacy_facts = [
+        {"fact_id": "f-mark", "temporal_scope": "permanent", "form_key": fk_tabby, "position_key": "000000:000001:00000000", "slots": ["mark"], "operation": "set", "description_en": "Square markings around eyes"},
+    ]
+    card_reqs = _card_inputs(legacy_ent, legacy_facts, "ink_watercolor")
+    assert len(card_reqs) == 1
+    assert card_reqs[0][1]["form_key"] == fk_cat and card_reqs[0][1]["form_class_en"] == "tabby cat"
+    assert [f["description_en"] for f in card_reqs[0][1]["facts"]] == ["Square markings around eyes"]
+
+    # 2. Reverse order (cat before tabby cat) and 3-step chain (large tabby cat + tabby cat + cat) keep richest class & base key.
+    _, _, _, rev_cards, _ = _canonicalize_form_timeline([
+        ("m1", {"form_key": fk_cat, "family": "nonhuman", "form_class_en": "cat", "age_band": None, "known_at_position_key": "000000:000001:00000000"}),
+        ("m2", {"form_key": fk_tabby, "family": "nonhuman", "form_class_en": "tabby cat", "age_band": None, "known_at_position_key": "000000:000005:00000000"}),
+        ("m3", {"form_key": fk_large_tabby, "family": "nonhuman", "form_class_en": "large tabby cat", "age_band": None, "known_at_position_key": "000000:000008:00000000"}),
+    ])
+    assert list(rev_cards) == [fk_cat]
+    assert rev_cards[fk_cat]["form_class_en"] == "large tabby cat"
+    assert rev_cards[fk_cat]["known_at_position_key"] == "000000:000001:00000000"
+
+    # 3. Compound species (sea lion vs lion) and different species (owl vs cat) NEVER merge;
+    #    large sea lion + sea lion consolidates to sea lion without collapsing to lion.
+    _, _, _, sp_cards, _ = _canonicalize_form_timeline([
+        ("s1", {"form_key": fk_sea_lion, "family": "nonhuman", "form_class_en": "sea lion", "age_band": None, "known_at_position_key": "000000:000001:00000000"}),
+        ("s2", {"form_key": fk_large_sea_lion, "family": "nonhuman", "form_class_en": "large sea lion", "age_band": None, "known_at_position_key": "000000:000002:00000000"}),
+        ("s3", {"form_key": fk_lion, "family": "nonhuman", "form_class_en": "lion", "age_band": None, "known_at_position_key": "000000:000003:00000000"}),
+        ("s4", {"form_key": fk_owl, "family": "nonhuman", "form_class_en": "owl", "age_band": None, "known_at_position_key": "000000:000004:00000000"}),
+        ("s5", {"form_key": fk_cat, "family": "nonhuman", "form_class_en": "cat", "age_band": None, "known_at_position_key": "000000:000005:00000000"}),
+    ])
+    assert set(sp_cards) == {fk_sea_lion, fk_lion, fk_owl, fk_cat}
+    assert sp_cards[fk_sea_lion]["form_class_en"] == "large sea lion"
+
+    # 4. Single refined form without base form keeps its original form_key untouched.
+    _, _, _, single_cards, _ = _canonicalize_form_timeline([
+        ("o1", {"form_key": fk_tabby, "family": "nonhuman", "form_class_en": "tabby cat", "age_band": None, "known_at_position_key": "000000:000001:00000000"}),
+    ])
+    assert list(single_cards) == [fk_tabby] and single_cards[fk_tabby]["form_class_en"] == "tabby cat"
+
+
+def test_mr25_regression_named_animal_title_surnames_kinship_conflicts_and_foreign_household_hint() -> None:
+    """MR 2.5 review fixes: named animal form=None<->nonhuman, title surnames, kinship hint conflicts, and foreign hint_cid."""
+    from linguary.application.illustration_reference import (
+        _V2_CONTEXT_BLOCK_WINDOW,
+        _V2_LOW_SIGNAL_CONTEXT_NEIGHBORS,
+        _build_person_glossary_index,
+        _deterministic_v2_person_merges,
+        _is_titled_single_name,
+        _parse_person_name_parts,
+        _title_polarity,
+    )
+    from linguary.domain.glossary import ConceptType, TermConcept, TermStatus
+
+    # 1. Named animal with form=None <-> form=nonhuman across chapters must NOT be excluded as human<->nonhuman.
+    animal_mentions = [
+        {"mention_key": "hed-0", "name": "Hedwig", "entity_kind": "person", "position_key": format_position_key(0, 1, 0)},
+        {"mention_key": "hed-1", "name": "Hedwig the owl", "entity_kind": "person", "position_key": format_position_key(1, 50, 0),
+         "form": {"form_key": "fk-owl", "family": "nonhuman", "form_class_en": "owl"}},
+        {"mention_key": "asl-0", "name": "Aslan", "entity_kind": "person", "position_key": format_position_key(0, 2, 0)},
+        {"mention_key": "asl-1", "name": "Great Lion Aslan", "entity_kind": "person", "position_key": format_position_key(1, 60, 0),
+         "form": {"form_key": "fk-lion", "family": "nonhuman", "form_class_en": "lion"}},
+        {"mention_key": "hp-0", "name": "Harry Potter", "entity_kind": "person", "position_key": format_position_key(0, 3, 0),
+         "form": {"form_key": "fk-boy", "family": "human", "form_class_en": "boy"}},
+    ]
+    animal_pairs = build_alias_candidate_pairs(
+        animal_mentions,
+        cluster_aware_context=True,
+        context_block_window=_V2_CONTEXT_BLOCK_WINDOW,
+        context_neighbors_low_signal=_V2_LOW_SIGNAL_CONTEXT_NEIGHBORS,
+    )
+    assert ("hed-0", "hed-1") in animal_pairs
+    assert ("asl-0", "asl-1") in animal_pairs
+
+    # 2. Title-like surnames (King/Queen/Prince/Lord/Master) stay unpolarized & non-household; leading Mr/Mrs King keep polarity.
+    for surname_name in ("Mary King", "John Queen", "Alice Prince", "Sarah Lord", "Clara Master"):
+        assert _title_polarity(_parse_person_name_parts(surname_name)[1]) is None
+        assert not _is_titled_single_name(surname_name, kinship=False)
+    assert _title_polarity(_parse_person_name_parts("Mr King")[1]) == "m"
+    assert _title_polarity(_parse_person_name_parts("Mrs King")[1]) == "f"
+    assert _is_titled_single_name("Mr King", kinship=False)
+    assert _is_titled_single_name("Mrs King", kinship=False)
+    assert _title_polarity(_parse_person_name_parts("Mr and Mrs Dursley")[1]) is None
+    assert not _is_titled_single_name("Mr and Mrs Dursley", kinship=False)
+
+    surname_mentions = [
+        {"mention_key": "mk", "name": "Mary King", "entity_kind": "person", "position_key": format_position_key(0, 1, 0)},
+        {"mention_key": "am", "name": "Aunt Mary", "entity_kind": "person", "position_key": format_position_key(0, 2, 0)},
+        {"mention_key": "jq", "name": "John Queen", "entity_kind": "person", "position_key": format_position_key(0, 3, 0)},
+        {"mention_key": "uj", "name": "Uncle John", "entity_kind": "person", "position_key": format_position_key(0, 4, 0)},
+        {"mention_key": "ap", "name": "Alice Prince", "entity_kind": "person", "position_key": format_position_key(0, 5, 0)},
+        {"mention_key": "ma", "name": "Miss Alice", "entity_kind": "person", "position_key": format_position_key(0, 6, 0)},
+        {"mention_key": "mrk", "name": "Mr King", "entity_kind": "person", "alias_of_hint": "King", "position_key": format_position_key(0, 7, 0)},
+        {"mention_key": "mrsk", "name": "Mrs King", "entity_kind": "person", "alias_of_hint": "King", "position_key": format_position_key(0, 8, 0)},
+    ]
+    surname_pairs = build_alias_candidate_pairs(surname_mentions)
+    assert ("am", "mk") in surname_pairs
+    assert ("jq", "uj") in surname_pairs
+    assert ("ap", "ma") in surname_pairs
+    assert ("mrk", "mrsk") not in surname_pairs
+
+    mk_concepts = [TermConcept(id="c-mk", book_id="b1", type=ConceptType.PERSON, canonical_source_text="Mary King", status=TermStatus.APPROVED)]
+    mk_mentions = [
+        {"mention_key": "mk1", "name": "Mary King", "entity_kind": "person"},
+        {"mention_key": "mk2", "name": "Mary King", "entity_kind": "person", "alias_of_hint": "Uncle Bob"},
+    ]
+    mk_links, mk_amb, mk_amb_s, mk_tok = _build_person_glossary_index(mk_concepts, (), mk_mentions)
+    mk_anc, _ = _deterministic_v2_person_merges(
+        mk_mentions, glossary_links=mk_links, ambiguous_glossary_keys=mk_amb,
+        ambiguous_stripped=mk_amb_s, person_token_concepts=mk_tok,
+    )
+    assert not mk_anc
+
+    # 3a. Conflicting or rejected hints in a kinship bucket drop the entire bucket (including unhinted mentions).
+    for kinship_case in (
+        [
+            {"mention_key": "uj1", "name": "Uncle John", "entity_kind": "person", "alias_of_hint": "Mr Smith"},
+            {"mention_key": "uj2", "name": "Uncle John", "entity_kind": "person"},
+            {"mention_key": "uj3", "name": "Uncle John", "entity_kind": "person", "alias_of_hint": "Mr Brown"},
+            {"mention_key": "uj4", "name": "Uncle John", "entity_kind": "person"},
+        ],
+        [
+            {"mention_key": "uj1", "name": "Uncle John", "entity_kind": "person", "alias_of_hint": "Mr King"},
+            {"mention_key": "uj2", "name": "Uncle John", "entity_kind": "person"},
+            {"mention_key": "uj3", "name": "Uncle John", "entity_kind": "person", "alias_of_hint": "Mr Prince"},
+            {"mention_key": "uj4", "name": "Uncle John", "entity_kind": "person"},
+        ],
+        [
+            {"mention_key": "uj1", "name": "Uncle John", "entity_kind": "person"},
+            {"mention_key": "uj2", "name": "Uncle John", "entity_kind": "person"},
+            {"mention_key": "uj3", "name": "Uncle John", "entity_kind": "person", "alias_of_hint": "Aunt Mary"},
+        ],
+        [
+            {"mention_key": "uj1", "name": "Uncle John", "entity_kind": "person"},
+            {"mention_key": "uj2", "name": "Uncle John", "entity_kind": "person"},
+            {"mention_key": "uj3", "name": "Uncle John", "entity_kind": "person", "alias_of_hint": "Robert Brown"},
+        ],
+    ):
+        k_anc, _ = _deterministic_v2_person_merges(kinship_case, glossary_links={})
+        assert not k_anc
+
+    # Consistent kinship household hint still merges cleanly.
+    k_ok, _ = _deterministic_v2_person_merges(
+        [
+            {"mention_key": "uj1", "name": "Uncle John", "entity_kind": "person"},
+            {"mention_key": "uj2", "name": "Uncle John", "entity_kind": "person", "alias_of_hint": "Mr Smith"},
+        ],
+        glossary_links={},
+    )
+    assert k_ok["uj1"] == k_ok["uj2"]
+
+    # 3b. Household bucket rejects kinship hint resolving to a foreign concept (Arthur Weasley) while keeping Vernon Dursley.
+    hh_concepts = [
+        TermConcept(id="c-mr", book_id="b1", type=ConceptType.PERSON, canonical_source_text="Mr Dursley", status=TermStatus.APPROVED),
+        TermConcept(id="c-vernon", book_id="b1", type=ConceptType.PERSON, canonical_source_text="Vernon Dursley", status=TermStatus.APPROVED),
+        TermConcept(id="c-arthur", book_id="b1", type=ConceptType.PERSON, canonical_source_text="Arthur Weasley", status=TermStatus.APPROVED),
+    ]
+    hh_links, hh_amb, hh_amb_s, hh_tok = _build_person_glossary_index(hh_concepts, (), ())
+    foreign_anc, _ = _deterministic_v2_person_merges(
+        [
+            {"mention_key": "m1", "name": "Mr Dursley", "entity_kind": "person"},
+            {"mention_key": "m2", "name": "Mr Dursley", "entity_kind": "person", "alias_of_hint": "Uncle Arthur"},
+        ],
+        glossary_links=hh_links, ambiguous_glossary_keys=hh_amb,
+        ambiguous_stripped=hh_amb_s, person_token_concepts=hh_tok,
+    )
+    assert not foreign_anc
+
+    same_surname_anc, _ = _deterministic_v2_person_merges(
+        [
+            {"mention_key": "m1", "name": "Mr Dursley", "entity_kind": "person"},
+            {"mention_key": "m2", "name": "Mr Dursley", "entity_kind": "person", "alias_of_hint": "Uncle Vernon"},
+        ],
+        glossary_links=hh_links, ambiguous_glossary_keys=hh_amb,
+        ambiguous_stripped=hh_amb_s, person_token_concepts=hh_tok,
+    )
+    assert same_surname_anc["m1"] == same_surname_anc["m2"]
+
+
 
 
 
