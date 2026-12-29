@@ -274,6 +274,17 @@ def test_normalize_display_ipa_uk_errata_and_weak_stress(
         ("desk", "/dɛsk/", 0),
         ("lamp", "/læmp/", 0),
         ("sunset", "/ˈsʌnsɛt/", 0),
+        # Silent `mb` extends to inflected forms without touching pronounced `b`.
+        ("climb", "/klaɪm/", 3),
+        ("climbing", "/ˈklaɪmɪŋ/", 3),
+        ("climbed", "/klaɪmd/", 3),
+        ("climbs", "/klaɪmz/", 3),
+        ("combing", "/ˈkəʊmɪŋ/", 3),
+        ("lumber", "/ˈlʌmbə/", 0),
+        ("timber", "/ˈtɪmbə/", 0),
+        ("number", "/ˈnʌmbə/", 0),
+        ("member", "/ˈmɛmbə/", 0),
+        ("combine", "/kəmˈbaɪn/", 2),
     ],
 )
 def test_phonetic_difficulty_score(form: str, display_ipa: str, expected: int) -> None:
@@ -357,6 +368,8 @@ def test_uk_display_errata_audit_fixes_do_not_affect_us() -> None:
     assert normalize_display_ipa("/ɔlˈðoʊ/", variant="us", form="although") == "/ɔlˈðoʊ/"
     assert normalize_display_ipa("/ˈmɛɹi/", variant="us", form="merry") == "/ˈmɛri/"
     assert normalize_display_ipa("/ˈnɛfju/", variant="us", form="nephew") == "/ˈnɛfju/"
+    assert normalize_display_ipa("/ˈfɔɫtɝ/", variant="us", form="falter") == "/ˈfɔltɝ/"
+    assert normalize_display_ipa("/ˈfɑɫtɝd/", variant="us", form="faltered") == "/ˈfɑltɝd/"
     # Multi-alternative, multi-word, and form=None inputs bypass single-word UK errata.
     assert normalize_display_ipa("/ˈhwɪspə, ˈwɪspə/", variant="uk", form="whisper") == "/ˈhwɪspə, ˈwɪspə/"
     assert normalize_display_ipa("/ə ˈhwɪspə/", variant="uk", form="whisper") == "/ə ˈhwɪspə/"
@@ -380,6 +393,11 @@ def test_uk_display_errata_audit_fixes_do_not_affect_us() -> None:
         ("/mɑːʃˈmæləʊ/", "marshmallow", "/ˌmɑːʃˈmæləʊ/"),
         ("/mɑːʃˈmæləʊz/", "marshmallows", "/ˌmɑːʃˈmæləʊz/"),
         ("/mɑːʃˈmæləʊ/", "Marshmallow", "/ˌmɑːʃˈmæləʊ/"),
+        ("/ˈfɒltə/", "falter", "/ˈfɔːltə/"),
+        ("/ˈfɒltəz/", "falters", "/ˈfɔːltəz/"),
+        ("/ˈfɒltəd/", "faltered", "/ˈfɔːltəd/"),
+        ("/ˈfɒltəd/", "Faltered", "/ˈfɔːltəd/"),
+        ("/ˈfɒltərɪŋ/", "faltering", "/ˈfɔːltərɪŋ/"),
     ],
 )
 def test_uk_display_errata_all_entries(raw_ipa: str, form: str, expected: str) -> None:
@@ -394,6 +412,14 @@ def test_normalize_display_ipa_apply_errata_false_keeps_prefix_barriers() -> Non
         == "/ˈmɑːʃˌmæləʊ/"
     )
     assert (
+        normalize_display_ipa("/ˈfɒltəd/", variant="uk", form="faltered", apply_errata=False)
+        == "/ˈfɒltəd/"
+    )
+    assert (
+        normalize_display_ipa("/ˈfɒltə/", variant="uk", form="falter", apply_errata=False)
+        == "/ˈfɒltə/"
+    )
+    assert (
         normalize_display_ipa("/ʌnˈiːzi/", variant="uk", form="uneasy", apply_errata=False)
         == "/ʌnˈiːzi/"
     )
@@ -401,6 +427,50 @@ def test_normalize_display_ipa_apply_errata_false_keeps_prefix_barriers() -> Non
         normalize_display_ipa("/dɪsˈɒnɪst/", variant="uk", form="dishonest", apply_errata=False)
         == "/dɪsˈɒnɪst/"
     )
+
+
+@pytest.mark.parametrize(
+    ("raw_ipa", "variant", "form", "expected"),
+    [
+        # Unstressed UK happy-vowel `i` before `ə` (applied after `_shift_stress_to_onset`).
+        ("/mɪˈstɪərɪəs/", "uk", "mysterious", "/mɪˈstɪəriəs/"),
+        ("/mɪstˈɪərɪəs/", "uk", "mysterious", "/mɪˈstɪəriəs/"),
+        ("/ˈkjʊərɪəs/", "uk", "curious", "/ˈkjʊəriəs/"),
+        ("/ˈsɪərɪəs/", "uk", "serious", "/ˈsɪəriəs/"),
+        ("/pɪˈkjuːlɪə/", "uk", "peculiar", "/pɪˈkjuːliə/"),
+        # Stressed NEAR diphthong (primary, secondary, monosyllabic, pre-shift) stays `/ɪə/`.
+        ("/bˈiəd/", "uk", "beard", "/bɪəd/"),
+        ("/bɪəd/", "uk", "beard", "/bɪəd/"),
+        ("/fˈiəs/", "uk", "fierce", "/fɪəs/"),
+        ("/wˈiəd/", "uk", "weird", "/wɪəd/"),
+        ("/ˈstɪə/", "uk", "steer", "/stɪə/"),
+        ("/stˈɪə/", "uk", "steer", "/stɪə/"),
+        ("/stɪə/", "uk", "steer", "/stɪə/"),
+        ("/ˈstɪərɪŋ/", "uk", "steering", "/ˈstɪərɪŋ/"),
+        ("/ˌstɪəˈrɪŋ/", "uk", None, "/ˌstɪəˈrɪŋ/"),
+        ("/stˌɪəˈrɪŋ/", "uk", None, "/ˌstɪəˈrɪŋ/"),
+        ("/ˈætməsˌfɪə/", "uk", "atmosphere", "/ˈætməsˌfɪə/"),
+        ("/aɪˈdɪə/", "uk", "idea", "/aɪˈdɪə/"),
+        ("/ˈθɪətə/", "uk", "theatre", "/ˈθɪətə/"),
+        ("/ˈɪərɪŋ/", "uk", "earring", "/ˈɪərɪŋ/"),
+        # Triphthongs `aɪə`, `eɪə`, `ɔɪə` must keep their diphthong `ɪ`.
+        ("/ˈdʒaɪənt/", "uk", "giant", "/ˈdʒaɪənt/"),
+        ("/ˈpleɪə/", "uk", "player", "/ˈpleɪə/"),
+        ("/ˈlɔɪəl/", "uk", "loyal", "/ˈlɔɪəl/"),
+        ("/ˌpaɪəˈnɪə/", "uk", "pioneer", "/ˌpaɪəˈnɪə/"),
+        # US variant is never altered by UK prevocalic happy-vowel rule.
+        ("/mɪˈstɪɹiəs/", "us", "mysterious", "/mɪˈstɪrɪəs/"),
+        ("/ˈkjʊɹiəs/", "us", "curious", "/ˈkjʊrɪəs/"),
+        ("/mɪˈstɪərɪəs/", "us", "mysterious", "/mɪˈstɪərɪəs/"),
+    ],
+)
+def test_uk_unstressed_happy_i_before_schwa_preserves_stressed_near_triphthongs_and_us(
+    raw_ipa: str, variant: str, form: str | None, expected: str
+) -> None:
+    normalized = normalize_display_ipa(raw_ipa, variant=variant, form=form)
+    assert normalized == expected
+    assert ipa_sanity_issues(normalized, variant=variant) == ()
+    assert validate_learner_ipa(normalized, variant=variant) == normalized
 
 
 @pytest.mark.parametrize(

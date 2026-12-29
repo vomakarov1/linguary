@@ -631,6 +631,51 @@ def test_irregular_verb_hint_pairs_surface_form_without_duplicating_ipa_form() -
     assert "to cling (clung) /klʌŋ/ — цепляться" in rendered_note
     assert rendered_note.count("clung") == 1
 
+    # Base-form infinitive `to <base>` with matching `quote == <base>` sets `ipa_form="<base>"`
+    # and renders `to guess (guess /ɡɛs/)` instead of attaching `/ɡɛs/` directly after `to guess`.
+    guess_text = "Can you guess the answer?"
+    guess_block = _block(guess_text)
+    guess_notes = block_notes(
+        guess_block,
+        _result(
+            guess_block,
+            treatment=BlockTreatment.GLOSSARY_ONLY,
+            hints=(GlossaryHint("to guess", "угадать"),),
+        ),
+        None,
+        (_pron(guess_block, "guess", "/ɡɛs/", "uk"),),
+    )
+    assert len(guess_notes) == 1
+    assert (guess_notes[0].term, guess_notes[0].ipa, guess_notes[0].ipa_form) == (
+        "to guess",
+        "/ɡɛs/",
+        "guess",
+    )
+    guess_host = _element("div")
+    guess_unit = LayoutUnit(
+        block_id=guess_block.id,
+        start=0,
+        end=len(guess_text),
+        translation=None,
+        speaker=None,
+        notes=(NumberedNote(1, guess_notes[0]),),
+        continues=False,
+        ends_paragraph=True,
+        lines=False,
+    )
+    guess_section = DocumentSection(guess_block.section_id, "b1", "Ch 1", 0, "ch1.xhtml", (guess_block,))
+    render_unit(
+        guess_host,
+        guess_block,
+        guess_unit,
+        state=_SectionState(section=guess_section, href="ch1.xhtml", number=1),
+        source_language="en",
+        target_language="ru",
+        show_ipa_variant=False,
+    )
+    rendered_guess = "".join(next(el for el in guess_host.iter() if el.tag.endswith("li")).itertext())
+    assert "to guess (guess /ɡɛs/) — угадать" in rendered_guess
+
 
 def test_identical_anchor_difficulties_merge_labels() -> None:
     """Equal anchor tuples are one note. Labels follow plan order and skip vocabulary."""

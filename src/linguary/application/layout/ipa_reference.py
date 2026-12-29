@@ -65,7 +65,7 @@ IPA_REFERENCE: tuple[IpaSymbol, ...] = (
     IpaSymbol(
         "i",
         "happy /ˈhæpi/",
-        "чистое «и» (в UK безударное, обычно в конце слова; в US также долгое)",
+        "чистое «и» (в UK безударное — в конце слова и перед гласной; в US также долгое)",
         "short_vowels",
     ),
     IpaSymbol("e", "bed /bed/", "краткое «э»", "short_vowels"),
@@ -98,7 +98,7 @@ _GROUP_BY_SYMBOL: dict[str, str] = {item.symbol: item.group for item in IPA_REFE
 
 _UK_ONLY_DISPLAY: dict[str, tuple[str, str]] = {
     "əʊ": ("go /ɡəʊ/", "от слабого «э»/«а» к «у»"),
-    "i": ("happy /ˈhæpi/", "чистое безударное «и» (обычно в конце слова)"),
+    "i": ("happy /ˈhæpi/", "чистое безударное «и» (в конце слова и перед гласной)"),
     "ɒ": ("hot /hɒt/", "краткое открытое «о»"),
 }
 
