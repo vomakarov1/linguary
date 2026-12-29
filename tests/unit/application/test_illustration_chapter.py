@@ -5129,3 +5129,131 @@ async def test_mr9a_mark_and_silhouette_lifetime_episodic_clear_restore_and_form
     assert "Pale chalk mark on cheek" not in m5["prompt_en"]
     assert "Default silhouette" in m5["prompt_en"]
 
+
+async def test_mr9b_permanent_traits_survive_props_generic_mentions_and_allow_confirmed_changes(
+    tmp_path: Path,
+) -> None:
+    """MR 9B: after extraction refinement, permanent glasses survive scenes with handheld props, permanent build
+    survives generic mentions, hair + beard both survive, confirmed accessory replacement/clear and genuine
+    appearance change stay allowed, episodic invisibility/injury stays scene-scoped, and adult-role vs child
+    title yield distinct age bands."""
+    from linguary.application.prompts.illustrations import _V2_STAGE_INSTRUCTIONS
+    from linguary.domain.illustration_appearance import build_form_key
+
+    extract_instr = _V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.EXTRACT]
+    assert "реквизит в руках" in extract_instr and "носимое" in extract_instr
+    assert "ярлыков" in extract_instr and "временная невидимость" in extract_instr
+    assert "травма на сцену" in extract_instr and "титул сверяй" in extract_instr
+    assert "не-взрослого" in extract_instr and 'form_class_en="time jump"' in extract_instr
+    for forbidden in ("Dursley", "Petunia", "Potter", "Privet Drive", "McGonagall", "Flitwick", "Quirrell", "Dumbledore", "Гарри", "Хогвартс", "Дурсль"):
+        assert forbidden not in extract_instr
+
+    passages = [
+        ("sec-0", "Chapter 1", 0, [("b-0", "Alice held a carved wooden wand while wearing round taped glasses and a faded scar.")]),
+        ("sec-1", "Chapter 2", 1, [("b-1", "Alice turned briefly invisible with a scraped knee, still clutching a letter.")]),
+        ("sec-2", "Chapter 3", 2, [("b-2", "Alice swapped into dark brass goggles before taking them off by the door.")]),
+        ("sec-3", "Chapter 4", 3, [("b-3", "Alice took off her glasses in the quiet study.")]),
+    ]
+    fk_child = build_form_key("human", "girl", "child")
+    leo_ent, leo_card = _anchored_character_items(_entity_item("ent-alice", "Alice"), passages, appearance_en="Slender child frame")
+    leo_ent_pay = {**leo_ent.raw_payload(), "forms": [{**leo_ent.raw_payload()["forms"][0], "form_key": fk_child, "age_band": "child", "form_class_en": "girl"}]}
+    leo_card_pay = {**leo_card.raw_payload(), "form_key": fk_child, "age_band": "child", "form_class_en": "girl"}
+    leo_ent = replace(leo_ent, payload=leo_ent_pay, payload_sha256=canonical_sha(leo_ent_pay))
+    leo_card = replace(leo_card, payload=leo_card_pay, payload_sha256=canonical_sha(leo_card_pay))
+
+    def _f(fid: str, sec: int, ch: int, slot: str, desc_en: str, *, scope: str = "permanent", op: str = "set") -> RegistryItem:
+        base = _anchored_fact_item(
+            _fact_item(fid, "ent-alice", section_order=sec, char_start=ch, temporal_scope=scope, desc_ru="Деталь", desc_en=desc_en),
+            slot, operation=op,
+        )
+        pay = {**base.raw_payload(), "form_key": fk_child, "extract_rules_version": 3}
+        return replace(base, payload=pay, payload_sha256=canonical_sha(pay))
+
+    harness = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=passages,
+        registry_items_spec=[
+            leo_ent, leo_card,
+            # Permanent traits (handheld wand & letter are NOT extracted into accessory!).
+            _f("f-glasses", 0, 1, "accessory", "Round taped glasses", scope="permanent"),
+            _f("f-scar", 0, 2, "mark", "Faint forehead scar", scope="permanent"),
+            _f("f-turban", 0, 3, "headwear", "Wrapped dark turban", scope="permanent"),
+            # Scene 1: temporary invisibility + single-scene injury are episodic (scene-scoped only!).
+            _f("f-invis", 1, 1, "surface", "Faint translucent outline", scope="episodic"),
+            _f("f-injury", 1, 2, "mark", "Fresh scraped knee", scope="episodic"),
+            # Scene 2: confirmed accessory replacement (allowed!).
+            _f("f-goggles", 2, 1, "accessory", "Dark brass goggles", scope="episodic"),
+            # Scene 3: confirmed accessory removal (clear -> allowed, no clear text!).
+            _f("f-clear-glasses", 3, 1, "accessory", "No glasses", scope="state_change", op="clear"),
+        ],
+        handler=_fact_test_handler("Alice"),
+        book_id="book-mr9b-perm-traits",
+    )
+    await _drain_chapter_tasks(harness)
+
+    # Scene 0 & Scene 1: child with playful title keeps child label, permanent glasses & turban survive alongside
+    # handheld prop scenes, and episodic invisibility/injury stay in Scene 1 only.
+    m0 = _fact_test_moment(harness, "sec-0")
+    m1 = _fact_test_moment(harness, "sec-1")
+    m2 = _fact_test_moment(harness, "sec-2")
+    m3 = _fact_test_moment(harness, "sec-3")
+    assert m0["character_descriptions"][0]["form_label"] == "human: girl, child"
+    assert "Round taped glasses" in m0["prompt_en"] and "Wrapped dark turban" in m0["prompt_en"]
+    assert "Round taped glasses" in m1["prompt_en"] and "Faint translucent outline" in m1["prompt_en"] and "Fresh scraped knee" in m1["prompt_en"]
+    # Scene 2: episodic invisibility & injury gone; permanent scar & turban remain; confirmed goggles replace glasses for Scene 2!
+    assert "Faint translucent outline" not in m2["prompt_en"] and "Fresh scraped knee" not in m2["prompt_en"]
+    assert "Faint forehead scar" in m2["prompt_en"] and "Wrapped dark turban" in m2["prompt_en"]
+    assert "Dark brass goggles" in m2["prompt_en"] and "Round taped glasses" not in m2["prompt_en"]
+    # Scene 3: confirmed clear removes glasses cleanly without emitting "No glasses".
+    assert "Round taped glasses" not in m3["prompt_en"] and "No glasses" not in m3["prompt_en"]
+
+    # Second check: permanent build survives generic mention, separate hair + beard both survive,
+    # and short adult professor gets adult label (not child!).
+    fk_adult = build_form_key("human", "professor", "adult")
+    sec_b = [
+        ("sec-0", "Ch 1", 0, [("b-0", "Alice, a tiny professor with long silver hair, a long silver beard, and a beefy frame, stood.")]),
+        ("sec-1", "Ch 2", 1, [("b-1", "Alice, the figure in the corridor, nodded quietly.")]),
+    ]
+    elder_ent, elder_card = _anchored_character_items(_entity_item("ent-alice", "Alice"), sec_b, appearance_en="Default frame")
+    elder_ent_pay = {
+        **elder_ent.raw_payload(),
+        "aliases": ["the figure"],
+        "forms": [
+            {"form_key": fk_adult, "family": "human", "age_band": "adult", "form_class_en": "professor", "known_at_position_key": format_position_key(0, 0, 1)},
+            {"form_key": fk_adult, "family": "human", "age_band": None, "form_class_en": "person", "known_at_position_key": format_position_key(1, 0, 1)},
+        ],
+    }
+    elder_card_pay = {**elder_card.raw_payload(), "form_key": fk_adult, "age_band": "adult", "form_class_en": "professor"}
+    elder_ent = replace(elder_ent, payload=elder_ent_pay, payload_sha256=canonical_sha(elder_ent_pay))
+    elder_card = replace(elder_card, payload=elder_card_pay, payload_sha256=canonical_sha(elder_card_pay))
+
+    def _fe(fid: str, slot: str, desc_en: str) -> RegistryItem:
+        base = _anchored_fact_item(
+            _fact_item(fid, "ent-alice", section_order=0, char_start=2, temporal_scope="permanent", desc_ru="Черта", desc_en=desc_en),
+            slot,
+        )
+        pay = {**base.raw_payload(), "form_key": fk_adult, "extract_rules_version": 3}
+        return replace(base, payload=pay, payload_sha256=canonical_sha(pay))
+
+    harness_b = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=sec_b,
+        registry_items_spec=[
+            elder_ent, elder_card,
+            _fe("f-build", "silhouette", "Tiny stout adult frame"),
+            _fe("f-hair", "hair", "Long silver hair"),
+            _fe("f-beard", "hair", "Long silver beard"),
+            _fe("f-specs", "accessory", "Half-moon spectacles"),
+        ],
+        handler=_fact_test_handler("Alice"),
+        book_id="book-mr9b-elder",
+    )
+    await _drain_chapter_tasks(harness_b)
+    mb = _fact_test_moment(harness_b, "sec-1")
+    char_b = mb["character_descriptions"][0]
+    assert char_b["form_label"] == "human: professor, adult"
+    assert "Tiny stout adult frame" in mb["prompt_en"]
+    assert "Long silver hair" in mb["prompt_en"]
+    assert "Long silver beard" in mb["prompt_en"]
+    assert "Half-moon spectacles" in mb["prompt_en"]
+

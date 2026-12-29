@@ -65,6 +65,7 @@ from linguary.application.ports.llm import (
     LLMResponseKind,
 )
 from linguary.application.ports.persistence import UnitOfWork
+from linguary.application.prompts.illustrations import _V2_STAGE_INSTRUCTIONS
 from linguary.application.retry_policy import ResultValidationError, RetryPolicy
 from linguary.domain import (
     DocumentBlock,
@@ -77,7 +78,13 @@ from linguary.domain import (
 )
 from linguary.domain.book_conditions import thaw
 from linguary.domain.content_plan import canonical_sha
-from linguary.domain.illustration_appearance import BASIC_CLOTHING_SLOTS
+from linguary.domain.illustration_appearance import (
+    BASIC_CLOTHING_SLOTS,
+    FORM_KEY_RULES_VERSION,
+    LEGACY_HUMAN_FORM_KEY,
+    TIME_JUMP_FORM_KEY,
+    build_form_key,
+)
 from linguary.domain.illustrations import (
     ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
     ILLUSTRATION_POLICY_VERSION,
@@ -212,8 +219,163 @@ _BLOCKING_STOPWORDS = frozenset(
 _VISUAL_SLOT_ORDER: tuple[VisualSlot, ...] = (
     "silhouette", "hair", "face", "upper", "lower", "footwear", "headwear", "accessory", "mark", "surface",
 )
-_EXTRACT_RULES_VERSION = 2
+_EXTRACT_RULES_VERSION = 3
 _DESIGN_CARD_RULES_VERSION = 3
+_QUOTED_SPEECH_RE = re.compile(
+    r'"[^"]*"|“[^”]*”|«[^»]*»|‘(?:[^’]|(?<=\w)’(?=\w))*’|(?<!\w)\'(?:[^\']|(?<=\w)\'(?=\w))*\'(?!\w)'
+)
+_TIME_JUMP_WORDS: Mapping[str, int] = {
+    "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "twenty": 20,
+    "thirty": 30, "forty": 40, "fifty": 50, "a couple of": 2, "a few": 3, "several": 4, "many": 5,
+}
+_TIME_JUMP_RE = re.compile(
+    rf"\b(?:(?P<num>{'|'.join(k.replace(' ', r'\s+') for k in _TIME_JUMP_WORDS)}|[2-9]|[1-9]\d+)\s+(?P<unit>years|decades)"
+    r"|(?P<bare>years|a\s+decade|decades))\s+(?P<verb>(?:had\s+|have\s+)?(?:passed|elapsed)|went\s+by|had\s+gone\s+by|later)\b(?!\s+than\b)",
+    re.IGNORECASE,
+)
+_TIME_JUMP_CLASS_RE = re.compile(
+    r"\b(?:time[\s_-]*(?:jump|skip|leap|lapse|pass\w*)|years?\s+(?:later|passed)|aged?\s+unknown|unknown\s+age)\b",
+    re.IGNORECASE,
+)
+_BIO_OR_LORE_JUMP_RE = re.compile(
+    r"\b(?:born\s+in|(?:1[0-9]|20)\d{2})\b"
+    r"|\bsince\s+(?:anyone|no\s+one|nobody)\b"
+    r"|\bsince\b[^.!?]{0,60}\b(?:built|founded|constructed|erected)\b",
+    re.IGNORECASE,
+)
+_PROLEPSIS_MODAL_RE = re.compile(r"\b(?:would|might|could)\b", re.IGNORECASE)
+
+
+def _is_time_jump_form(form: Mapping[str, Any]) -> bool:
+    if form.get("family") is not None or form.get("age_band") is not None:
+        return False
+    if form.get("form_key") == TIME_JUMP_FORM_KEY:
+        return True
+    if _TIME_JUMP_CLASS_RE.search(str(form.get("form_class_en") or "")):
+        return True
+    src = form.get("source")
+    return isinstance(src, Mapping) and bool(_TIME_JUMP_RE.search(str(src.get("quote") or "")))
+
+
+def _find_confirmed_time_jumps(document: Any, snapshot: IllustrationSourceSnapshot) -> tuple[tuple[int, int, int, int], ...]:
+    """Detect unambiguous forward multi-year narrative time jumps at chapter/scene openings outside dialogue."""
+    if document is None:
+        return ()
+    entry_by_sec = {e.section_id: e for e in snapshot.entries if not e.skipped}
+    jumps: list[tuple[int, int, int, int]] = []
+    for section in document.ordered_sections:
+        if (entry := entry_by_sec.get(section.id)) is None:
+            continue
+        blocks = textual_blocks(section)
+        pos_by_id = {b.id: idx for idx, b in enumerate(blocks)}
+        opening_indices = {0, 1} | {pos_by_id[s.start_block_id] for s in entry.scenes if s.start_block_id in pos_by_id}
+        for blk_order, blk in enumerate(blocks):
+            if blk_order not in opening_indices:
+                continue
+            masked = _QUOTED_SPEECH_RE.sub(lambda m: " " * (m.end() - m.start()), source_text_for_model(blk))
+            for m in _TIME_JUMP_RE.finditer(masked):
+                sent_lo = max(masked.rfind(".", 0, m.start()), masked.rfind("!", 0, m.start()), masked.rfind("?", 0, m.start())) + 1
+                tail = re.split(r"[.!?]", masked[m.end() :], maxsplit=1)[0]
+                sentence = masked[sent_lo : m.end()] + tail
+                if _BIO_OR_LORE_JUMP_RE.search(sentence):
+                    continue
+                if m.group("verb").casefold() == "later" and _PROLEPSIS_MODAL_RE.search(tail[:90]):
+                    continue
+                unit = (m.group("unit") or m.group("bare") or "").casefold()
+                raw_num = m.group("num")
+                qty = (int(norm) if (norm := " ".join(raw_num.casefold().split())).isdigit() else _TIME_JUMP_WORDS.get(norm, 2)) if raw_num else (2 if unit == "decades" else (1 if "decade" in unit else 5))
+                jumps.append((entry.order, blk_order, m.start(), qty * (10 if "decade" in unit else 1)))
+    return tuple(jumps)
+
+
+def _canonicalize_form_timeline(
+    entries: Sequence[tuple[str | None, Mapping[str, Any]]],
+    time_jumps: Sequence[tuple[int, int, int, int]] = (),
+    *,
+    preserve_custom_keys: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, str | None], dict[str, set[str]], dict[str, dict[str, Any]], set[str]]:
+    """Normalize chronological form_keys across mentions/forms, inject time-jump barriers, and collect card forms."""
+    ordered = sorted(entries, key=lambda i: (str(i[1]["known_at_position_key"]), i[0] or ""))
+    ages_by_key: dict[str, set[str]] = defaultdict(set)
+    for _, raw in ordered:
+        if raw.get("family") == "human" and raw.get("age_band") is not None:
+            ages_by_key[str(raw["form_key"])].add(str(raw["age_band"]))
+    colliding = {k for k, ages in ages_by_key.items() if len(ages) > 1}
+    normalized: list[dict[str, Any]] = []
+    mention_keys: dict[str, str | None] = {}
+    keys_at_pos: dict[str, set[str]] = defaultdict(set)
+    card_forms: dict[str, dict[str, Any]] = {}
+    active_age: str | None = None
+    active_key: str | None = None
+    ageless_human_key: str | None = None
+    last_pos: str | None = None
+    barrier_active = False
+
+    def _maybe_jump(before_pos: str) -> None:
+        nonlocal active_age, active_key, ageless_human_key, last_pos, barrier_active
+        min_yrs = 2 if active_age == "infant" else (5 if active_age in {"child", "adolescent"} else None)
+        if min_yrs is None or last_pos is None:
+            return
+        for j_sec, j_blk, j_char, j_years in time_jumps:
+            j_pos = format_position_key(j_sec, j_blk, j_char)
+            if j_years >= min_yrs and last_pos < j_pos <= before_pos:
+                normalized.append({"form_key": TIME_JUMP_FORM_KEY, "family": None, "form_class_en": "time jump", "age_band": None, "known_at_position_key": j_pos})
+                keys_at_pos[j_pos]
+                active_age = active_key = ageless_human_key = last_pos = None
+                barrier_active = True
+                return
+
+    for mk, raw in ordered:
+        pos, family, raw_key = str(raw["known_at_position_key"]), raw.get("family"), str(raw["form_key"])
+        _maybe_jump(pos)
+        form = dict(raw)
+        if family is None:
+            if _is_time_jump_form(form):
+                if active_age == "adult":
+                    if mk is not None:
+                        mention_keys[mk] = active_key
+                    continue
+                form["form_key"] = TIME_JUMP_FORM_KEY
+                active_age = active_key = ageless_human_key = last_pos = None
+                barrier_active = True
+            keys_at_pos[pos]
+            if mk is not None:
+                mention_keys[mk] = None
+            normalized.append(form)
+            continue
+        if family == "human":
+            age = form.get("age_band")
+            if age is not None:
+                if active_age is None and not barrier_active and ageless_human_key is not None:
+                    eff_key = ageless_human_key
+                elif preserve_custom_keys and raw_key != LEGACY_HUMAN_FORM_KEY and raw_key not in colliding:
+                    eff_key = raw_key
+                else:
+                    eff_key = build_form_key("human", str(form.get("form_class_en") or "human"), age)
+                form["form_key"], active_age, active_key, last_pos, barrier_active = eff_key, age, eff_key, pos, False
+                ageless_human_key = None
+                card_forms.setdefault(eff_key, form)
+                keys_at_pos[pos].add(eff_key)
+            elif active_age is not None and active_key is not None:
+                form["form_key"], last_pos = active_key, pos
+                keys_at_pos[pos].add(active_key)
+            else:
+                eff_key = raw_key if preserve_custom_keys else build_form_key("human", str(form.get("form_class_en") or "human"), None)
+                form["form_key"] = eff_key
+                keys_at_pos[pos]
+                if not barrier_active:
+                    card_forms.setdefault(eff_key, form)
+                    keys_at_pos[pos].add(eff_key)
+                    ageless_human_key = eff_key
+        else:
+            card_forms.setdefault(raw_key, form)
+            keys_at_pos[pos].add(raw_key)
+        if mk is not None:
+            mention_keys[mk] = str(form["form_key"])
+        normalized.append(form)
+    _maybe_jump("999999:999999:99999999")
+    return normalized, mention_keys, keys_at_pos, card_forms, colliding
 _VALID_VISUAL_SLOTS: Mapping[str, VisualSlot] = {slot: slot for slot in _VISUAL_SLOT_ORDER}
 _CARD_NEUTRAL_COLOR_TOKENS = frozenset({"black", "white", "grey", "gray", "silver"})
 _CARD_EXTRA_GENERIC_TOKENS = frozenset(
@@ -1181,11 +1343,19 @@ def _build_extract_scope_spec(
         "units": [thaw(u) for u in units],
     }
     anchored = revision.settings.policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
+    extract_meta = (
+        {
+            "extract_rules_version": _EXTRACT_RULES_VERSION,
+            "form_key_rules_version": FORM_KEY_RULES_VERSION,
+            "instructions_sha256": canonical_sha(_V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.EXTRACT]),
+        }
+        if anchored
+        else {}
+    )
     input_sha256 = canonical_sha(
         {
             "stage": IllustrationScopeStage.EXTRACT.value,
-            **({"contract_version": 2, "extract_rules_version": _EXTRACT_RULES_VERSION}
-               if anchored else {}),
+            **({"contract_version": 2, **extract_meta} if anchored else {}),
             "request_input": request_input,
             "model_reference": revision.settings.model_for_stage(IllustrationScopeStage.EXTRACT),
             "route_id": route_id,
@@ -1203,7 +1373,7 @@ def _build_extract_scope_spec(
         "request_input": request_input,
         "book_id": book_id,
         "conditions_id": conditions_id,
-        **({"extract_rules_version": _EXTRACT_RULES_VERSION} if anchored else {}),
+        **extract_meta,
     }
     if reusable is not None and reusable.payload is not None and reusable.output_sha256 is not None:
         return IllustrationScopeSpec(
@@ -1527,26 +1697,20 @@ def _contains_entity_name(text: str, names: Sequence[str]) -> bool:
 def _card_inputs(
     entity: Mapping[str, Any], facts: Sequence[dict[str, Any]], style: str,
 ) -> list[tuple[str, dict[str, Any], dict[str, str]]]:
-    forms: dict[str, dict[str, Any]] = {}
-    keys_at_position: dict[str, set[str]] = defaultdict(set)
-    for form in sorted(entity["forms"], key=lambda form: form["known_at_position_key"]):
-        if form["family"] is not None:
-            forms.setdefault(form["form_key"], form)
-            keys_at_position[form["known_at_position_key"]].add(form["form_key"])
-
-    positions = list(keys_at_position)
+    _, _, keys_at_position, forms, colliding = _canonicalize_form_timeline(
+        [(None, raw) for raw in entity["forms"]], preserve_custom_keys=True,
+    )
+    positions = sorted(keys_at_position)
     names = _card_forbidden_names(_raw_entity_names(entity))
     permanent_by_form: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for fact in facts:
         if fact["temporal_scope"] != "permanent":
             continue
         form_key = fact["form_key"]
-        if form_key is None and positions:
-            # Before the first confirmation, facts can inform that first form only.
+        if positions and (form_key is None or (form_key not in forms and (form_key == LEGACY_HUMAN_FORM_KEY or form_key in colliding))):
             index = max(0, bisect_right(positions, fact["position_key"]) - 1)
             candidates = keys_at_position[positions[index]]
-            if len(candidates) == 1:
-                form_key, = candidates
+            form_key = next(iter(candidates)) if len(candidates) == 1 else None
         if form_key in forms:
             permanent_by_form[form_key].append(fact)
     inputs: list[tuple[str, dict[str, Any], dict[str, str]]] = []
@@ -2560,15 +2724,18 @@ class IllustrationReference:
                     form_class = m.form.form_class_en.strip()
                     if not form_class or has_cyrillic(form_class):
                         return _ValidationResult(ok=False, repair_reason="для облика нужен общий класс на английском")
-                    form_identity = "human" if m.form.family == "human" else normalize_name_token(form_class)
-                    mention["form"] = {
-                        "form_key": canonical_sha((m.form.family, form_identity))[:16],
+                    raw_form: dict[str, Any] = {
+                        "form_key": build_form_key(m.form.family, form_class, m.form.age_band),
                         "family": m.form.family,
                         "form_class_en": form_class,
                         "age_band": m.form.age_band,
                         "known_at_position_key": max(mention["position_key"], proof.known_at_position_key),
                         "source": asdict(proof.anchor),
                     }
+                    if _is_time_jump_form(raw_form):
+                        raw_form["form_key"] = TIME_JUMP_FORM_KEY
+                        raw_form["known_at_position_key"] = proof.known_at_position_key
+                    mention["form"] = raw_form
             resolved_mentions.append(mention)
 
         forms_by_mention_id = {m["mention_id"]: m["form"] for m in resolved_mentions if "form" in m}
@@ -2638,9 +2805,10 @@ class IllustrationReference:
                 }
             )
             if isinstance(f, IllustrationFactV2DTO):
+                subject_form = forms_by_mention_id.get(f.subject_mention_id)
                 resolved_facts[-1].update(
                     slots=list(f.slots), operation=f.operation, known_at_position_key=res.known_at_position_key,
-                    form_key=forms_by_mention_id.get(f.subject_mention_id, {}).get("form_key"),
+                    form_key=subject_form["form_key"] if subject_form and subject_form.get("family") is not None else None,
                     extract_rules_version=_EXTRACT_RULES_VERSION,
                 )
 
@@ -2704,6 +2872,8 @@ class IllustrationReference:
                 reusable.payload is not None
                 and target.get("extract_rules_version") == _EXTRACT_RULES_VERSION
                 and reusable.summary.get("extract_rules_version") == _EXTRACT_RULES_VERSION
+                and reusable.summary.get("form_key_rules_version") == target.get("form_key_rules_version")
+                and reusable.summary.get("instructions_sha256") == target.get("instructions_sha256")
             )
         req = target.get("request_input")
         if stage is not IllustrationScopeStage.DESIGN or not (isinstance(req, Mapping) and req.get("form_key")):
@@ -3582,7 +3752,13 @@ class IllustrationReference:
             diff_edges,
         )
 
+        time_jumps = (
+            _find_confirmed_time_jumps(tx.documents.get(generation.book_id), snapshot)
+            if anchored
+            else ()
+        )
         mention_to_entity: dict[str, str] = {}
+        mention_form_keys: dict[str, str | None] = {}
         entities: list[dict[str, Any]] = []
         entity_items: list[RegistryItem] = []
         for cluster in clusters:
@@ -3635,9 +3811,13 @@ class IllustrationReference:
             }
             if anchored:
                 occurrences = canonical_occurrences(members)
+                entity_forms, entity_mkeys, _, _, _ = _canonicalize_form_timeline(
+                    [(str(m["mention_key"]), m["form"]) for m in members if "form" in m], time_jumps,
+                )
+                mention_form_keys.update(entity_mkeys)
                 entity_payload.update(
                     schema_version=2, occurrences=occurrences, mention_count=len(occurrences),
-                    forms=[m["form"] for m in members if "form" in m],
+                    forms=entity_forms,
                 )
             if glossary_translation_ru:
                 entity_payload["glossary_translation_ru"] = glossary_translation_ru
@@ -3660,7 +3840,8 @@ class IllustrationReference:
         fact_items: list[RegistryItem] = []
         facts_by_entity: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for f in facts:
-            eid = mention_to_entity.get(str(f["subject_mention_key"]))
+            subject_mk = str(f["subject_mention_key"])
+            eid = mention_to_entity.get(subject_mk)
             if eid is None:
                 continue
             fact_payload = {
@@ -3680,7 +3861,8 @@ class IllustrationReference:
             }
             if anchored:
                 fact_payload.update(
-                    schema_version=2, slots=f["slots"], operation=f["operation"], form_key=f["form_key"],
+                    schema_version=2, slots=f["slots"], operation=f["operation"],
+                    form_key=mention_form_keys.get(subject_mk, f["form_key"]),
                     known_at_position_key=f["known_at_position_key"],
                 )
                 if type(f.get("extract_rules_version")) is int:

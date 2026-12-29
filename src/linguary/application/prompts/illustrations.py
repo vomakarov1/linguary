@@ -69,18 +69,19 @@ _STAGE_INSTRUCTIONS: Mapping[IllustrationScopeStage, str] = {
 
 _V2_STAGE_INSTRUCTIONS: Mapping[IllustrationScopeStage, str] = {
     IllustrationScopeStage.EXTRACT: (
-        'Извлеки упоминания персонажей (entity_kind="person"; без локаций) и их визуальные факты. '
-        "Для evidence: block_id, уникальная quote, минимальный evidence_text, номер вхождения с 1 "
-        "(упоминание — обозначение, факт — фраза целиком). name копируй из evidence_text; alias_of_hint "
-        "— по тексту. Для облика: evidence, family, класс формы без имени, известный age_band; иначе "
-        "form=null. Факт ссылается на mention_id из ответа. Описывай видимую внешность без имён, "
-        "сюжета, деталей под одеждой или волосами и метафорических сравнений; description_en компактно, "
-        'сохраняя реальные цвета, форму и фактуру. На факт — 0–1 слот (2 лишь ["upper", "lower"]). '
-        'temporal_scope: "permanent" — анатомия, возраст, телосложение, волосы/глаза, шрамы, '
-        "неизменные accessory (очки), постоянная униформа; одежда (upper, lower, footwear, headwear): "
-        'долговременная смена/снятие (форма, мантия, плащ) → "state_change" (действует дальше до '
-        'снятия, замены или смены облика), одежда эпизода (пижама, маскировка) → "episodic". '
-        "Отсутствие детали — operation=clear и непустой slots. При complete=true — все source_unit_id."
+        'Упоминания персонажей (entity_kind="person") и их визуальные факты. '
+        "evidence: block_id, quote, evidence_text, вхождение с 1. name из evidence_text; alias_of_hint по тексту. "
+        "form: evidence, family, класс без имени, age_band по тексту (взрослая роль/признак и при малом "
+        "росте; титул сверяй с контекстом — взрослый и ребёнок с шутливым титулом; скачок лет "
+        'не-взрослого с неизвестным возрастом → family=null, form_class_en="time jump", age_band=null); иначе null. '
+        "Факт (subject_mention_id из ответа): видимая внешность без имён, сюжета, деталей под одеждой или "
+        "волосами, метафорических сравнений и ярлыков (boy, man, giant, wizard → form); description_en "
+        'компактно, реальные цвета. 0–1 слот (2 лишь ["upper", "lower"]); волосы/борода → "hair"; '
+        '"accessory" — носимое (очки, шарф), не реквизит в руках (палочка, кубок, письмо, книга). '
+        'temporal_scope: "permanent" — анатомия, телосложение, волосы/глаза, неизменные accessory, '
+        'униформа, стойкий шрам/headwear; смена одежды/headwear → "state_change"; одежда эпизода '
+        '(пижама, разовый headwear), временная невидимость и травма на сцену → "episodic" '
+        "(стойкость шрама/headwear — по тексту). Нет детали → operation=clear + slots; complete=true → все source_unit_id."
     ),
     IllustrationScopeStage.CANDIDATES: (
         "Выбери зрительно выразительные действия из blocks, учитывая контекст сцены (scene_summary, "
