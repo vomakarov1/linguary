@@ -4226,6 +4226,62 @@ def test_stage3_inline_italics_per_segment_clipping_shape_rule_and_analysis_isol
     assert _ITALIC_TRANSLATION_RULE not in _shape_instructions(unit_no_tr_italic, segment_lines=True)
 
 
+def test_mr_q2_context_builder_preserves_scoped_notes_and_chapter_ty_vy_instructions() -> None:
+    """MR Q2: _with_agreed_notes and _chapter_digest keep scoped notes and asymmetric pairs while pruning conflicts."""
+    from linguary.application.context_builder import _chapter_digest, _with_agreed_notes
+    from linguary.domain import (
+        ChapterAnalysis,
+        ConceptType,
+        GlossarySnapshot,
+        GlossarySnapshotEntry,
+        TermStatus,
+        TreatmentPlan,
+    )
+
+    harry = GlossarySnapshotEntry(
+        source_text="Harry Potter",
+        translation="Гарри Поттер",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Мужской род. С близкими и старшими — на «ты».",
+    )
+    malkin = GlossarySnapshotEntry(
+        source_text="Madam Malkin",
+        translation="мадам Малкин",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Женский род. К Гарри обращается на «ты», Гарри к ней — на «вы».",
+    )
+    hagrid = GlossarySnapshotEntry(
+        source_text="Hagrid",
+        translation="Хагрид",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="В диалогах с Гарри обращение на «вы».",
+    )
+    glossary = GlossarySnapshot(entries=(harry, malkin, hagrid))
+
+    agreed = _with_agreed_notes(glossary.mandatory_entries, glossary, ())
+    by_source = {entry.source_text: entry.note for entry in agreed}
+    assert by_source["Madam Malkin"] == malkin.note
+
+    analysis = ChapterAnalysis.create(
+        id="an-q2",
+        section_id="sec-1",
+        treatment_plan=TreatmentPlan.of_treatments("sec-1", (("b-1", BlockTreatment.TRANSLATE),)),
+        translation_instructions=(
+            "1. Мадам Малкин к Гарри на «ты», Гарри к мадам Малкин — на «вы».\n"
+            "2. Хагрид обращается к Гарри на «ты»."
+        ),
+        chapter_summary="Summary.",
+        expected_block_ids=("b-1",),
+    )
+    digest = _chapter_digest(analysis, glossary, ())
+    assert "Мадам Малкин к Гарри на «ты»" in digest
+    assert "Хагрид обращается к Гарри на «ты»" not in digest
+
+
+
 
 
 

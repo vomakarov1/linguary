@@ -308,3 +308,29 @@ def test_mr7_context_facts_compact_quotes_and_certainty_split_within_budget() ->
             assert token not in text, f"Forbidden token {token!r} found in prompt"
 
 
+def test_mr_q2_directed_ty_vy_pairs_in_prompts_stay_within_budget_and_book_neutral() -> None:
+    """MR Q2: analysis, shared dialogue, and correction prompts enforce directed A→B / B→A address pairs."""
+    sound = NameTranslationPolicy(version=1, strategy=NameTranslationStrategy.SOUND)
+    narr = narrative_prompt("en", "ru", sound)
+    mono_a2 = monolithic_v5_prompt("en", "ru", "a2", scope="chapter", name_policy=sound)
+    mono_a2_frag = monolithic_v5_prompt("en", "ru", "a2", scope="fragment", name_policy=sound)
+    dialogue_ru = dialogue_and_style_rules(target_language="ru")
+
+    assert len(mono_a2_frag) <= 14_700, f"mono_a2_frag exceeded budget: {len(mono_a2_frag)}"
+    assert len(mono_a2) <= 14_700, f"mono_a2 exceeded budget: {len(mono_a2)}"
+
+    for text in (narr, mono_a2, mono_a2_frag):
+        assert "A→B и B→A" in text
+        assert "для активных пар" in text
+    assert "A→B и B→A" in dialogue_ru
+    assert "\\n" not in dialogue_ru
+
+    for prompt in (CORRECTION_PROMPT_V2, CORRECTION_REVIEW_PROMPT):
+        assert "говорящий → адресат" in prompt
+        assert "внутри сцены" in prompt
+        assert "\\n" not in prompt
+        for token in _AUDIT_BOOK_SPECIFIC_FORBIDDEN_TOKENS:
+            assert token not in prompt
+
+
+

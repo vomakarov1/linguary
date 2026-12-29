@@ -535,3 +535,216 @@ def test_instructions_keep_matching_address_register_and_case(
 ) -> None:
     instructions = f"1. Сохранять иронию рассказчика.\n{item}"
     assert kept(instructions, decision) == instructions
+
+
+def test_two_person_decisions_still_reject_real_ty_vy_conflict() -> None:
+    """Adding a second PERSON (Harry alongside Hagrid) must NOT disable address conflict detection."""
+    hagrid = GlossarySnapshotEntry(
+        source_text="Hagrid",
+        translation="Хагрид",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="В диалогах с Гарри обращение на «вы».",
+    )
+    harry = GlossarySnapshotEntry(
+        source_text="Harry Potter",
+        translation="Гарри Поттер",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Мужской род. В семье и с близкими — на «ты».",
+    )
+    instructions = (
+        "1. Сохранять иронию рассказчика.\n"
+        "2. Хагрид обращается к Гарри на «ты»."
+    )
+    assert kept(instructions, hagrid, harry) == "1. Сохранять иронию рассказчика."
+
+    # Universal conflict against a scoped rule is also dropped.
+    universal = "1. Сохранять иронию.\n2. Хагрид говорит со всеми на «ты»."
+    assert kept(universal, hagrid, harry) == "1. Сохранять иронию."
+
+    # Matching form and unrelated addressee are preserved.
+    matching = "1. Сохранять иронию.\n2. Хагрид обращается к Гарри на «вы»."
+    assert kept(matching, hagrid, harry) == matching
+    other_target = "1. Сохранять иронию.\n2. Хагрид обращается к Дёрсли на «ты»."
+    assert kept(other_target, hagrid, harry) == other_target
+
+    # Continuation line is still dropped together with a contradicting numbered item.
+    wrapped = (
+        "1. Хагрид обращается к Гарри\n"
+        "   на «ты».\n"
+        "2. Держать живой ритм."
+    )
+    assert kept(wrapped, hagrid, harry) == "2. Держать живой ритм."
+
+
+def test_scoped_address_rules_preserve_five_chapter_ty_vy_instructions_and_all_glossary_notes() -> None:
+    """MR Q2: scoped/unscoped split, directed pairs, common-noun gender, quoted case, and own-entry/nickname quotes."""
+    harry = GlossarySnapshotEntry(
+        source_text="Harry Potter",
+        translation="Гарри Поттер",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Мужской род. С близкими и старшими — на «ты».",
+    )
+    vernon = GlossarySnapshotEntry(
+        source_text="Vernon Dursley",
+        translation="Вернон Дёрсли",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Мужской род. Склоняется: «мистера Дёрсли». В семье — на «ты», с незнакомцами и коллегами — на «вы».",
+    )
+    mrs_dursley = GlossarySnapshotEntry(
+        source_text="Mrs Dursley",
+        translation="миссис Дёрсли",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Женский род. В семье — на «ты».",
+    )
+    petunia = GlossarySnapshotEntry(
+        source_text="Petunia",
+        translation="Петуния",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Женский род. Тётя Гарри Поттера; со строчной «тётя». В семье — на «ты».",
+    )
+    dudley = GlossarySnapshotEntry(
+        source_text="Dudley",
+        translation="Дадли",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Мужской род. В семье — на «ты».",
+    )
+    hagrid = GlossarySnapshotEntry(
+        source_text="Hagrid",
+        translation="Хагрид",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Мужской род. К Гарри обращается на «ты», Гарри к нему — на «вы».",
+    )
+    malkin = GlossarySnapshotEntry(
+        source_text="Madam Malkin",
+        translation="мадам Малкин",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Женский род. К Гарри обращается на «ты», Гарри к ней — на «вы».",
+    )
+    figg = GlossarySnapshotEntry(
+        source_text="Mrs Figg",
+        translation="миссис Фигг",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Женский род. К Гарри обращается на «ты», Гарри к ней — на «вы».",
+    )
+    ollivander = GlossarySnapshotEntry(
+        source_text="Mr Ollivander",
+        translation="мистер Олливандер",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Мужской род. Владелец лавки Олливандерс; титул «мистер» пишется со строчной; с посетителями на «вы».",
+    )
+    ollivanders_place = GlossarySnapshotEntry(
+        source_text="Ollivanders",
+        translation="Олливандерс",
+        type=ConceptType.PLACE,
+        status=TermStatus.APPROVED,
+        note="Лавка волшебных палочек.",
+    )
+    tom = GlossarySnapshotEntry(
+        source_text="Tom",
+        translation="Том",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Мужской род. В пабе с посетителями на «вы», с Хагридом на «ты».",
+    )
+    decisions = (
+        harry,
+        vernon,
+        mrs_dursley,
+        petunia,
+        dudley,
+        hagrid,
+        malkin,
+        figg,
+        ollivander,
+        ollivanders_place,
+        tom,
+    )
+
+    # All glossary notes survive note_respecting_glossary intact.
+    for entry in decisions:
+        assert kept_note(entry, *decisions) == entry.note
+
+    # Single-clause straight-quote and comma variants of Petunia/Ollivander also survive.
+    petunia_comma = GlossarySnapshotEntry(
+        source_text="Petunia",
+        translation="Петуния",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note='Тётя Гарри Поттера, титул "тётя" пишется со строчной.',
+    )
+    assert kept_note(petunia_comma, *decisions) == petunia_comma.note
+
+    # All 5 chapters' ты/вы instructions + Ch3 #2 nickname + common-noun genders survive.
+    chapter_items = (
+        "- Пары «ты/вы»: мистер и миссис Дёрсли между собой и с Дадли на «ты», с незнакомцами и коллегами на «вы».\n"
+        "- Обращение «ты/вы»: Гарри с тётей Петунией, дядей Верноном и Дадли — на «ты», с миссис Фигг — на «вы»; миссис Фигг к Гарри на «ты».\n"
+        "2. Ласковое прозвище и уменьшительные формы для Дадли («Дадличек-крошечка», «Дадликинс») передавать естественно.\n"
+        "- Хагрид обращается к Гарри на «ты», Гарри к Хагриду — на «вы»; Дёрсли с Хагридом — на «вы».\n"
+        "- Мадам Малкин к Гарри на «ты», Гарри к мадам Малкин — на «вы»; мистер Олливандер с Гарри на «вы».\n"
+        "- Сову Гарри («owl», «сова») передавать в женском роде.\n"
+        "- Кот миссис Фигг — мужской род."
+    )
+    assert kept(chapter_items, *decisions) == chapter_items
+
+    # Genuine conflicts are still dropped!
+    for bad_item in (
+        "2. В семье миссис Дёрсли обращается на «вы».",
+        "2. Гарри с близкими говорит на «вы».",
+        "2. Хагрид обращается к Гарри на «вы».",
+        "2. Гарри обращается к Хагриду на «ты».",
+        "2. Гарри к мадам Малкин обращается на «ты».",
+        "2. Гарри Поттер — женский род.",
+        "2. Миссис Дёрсли — мужской род.",
+        "2. У мистера Олливандера титул «мистер» писать с заглавной.",
+    ):
+        assert kept(f"1. Держи ритм.\n{bad_item}", *decisions) == "1. Держи ритм.", f"missed: {bad_item}"
+
+    # Shared-surname matching gender is kept; conflicting rejected variant in note is still dropped.
+    assert kept("2. Вернон Дёрсли — мужской род.", vernon, mrs_dursley) == "2. Вернон Дёрсли — мужской род."
+    assert kept("2. Миссис Дёрсли — женский род.", vernon, mrs_dursley) == "2. Миссис Дёрсли — женский род."
+    vernon_stale = GlossarySnapshotEntry(
+        source_text="Vernon Dursley",
+        translation="Вернон Дёрсли",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Жена — «миссис Дурсль». Склоняется: «мистера Дёрсли».",
+    )
+    reconciled_vernon = kept_note(
+        vernon_stale,
+        vernon_stale,
+        mrs_dursley,
+        candidates=(chapter_candidate("Mrs Dursley", "миссис Дурсль"),),
+    )
+    assert "Дурсль" not in reconciled_vernon
+    assert "«мистера Дёрсли»" in reconciled_vernon
+
+    # Explicitly rejected candidate for Dudley is still dropped even with a nickname marker.
+    assert (
+        kept(
+            "1. Держи тон.\n2. Прозвище Дадли — «Дудли».",
+            dudley,
+            candidates=(chapter_candidate("Dudley", "Дудли"),),
+        )
+        == "1. Держи тон."
+    )
+
+    # Manner phrase ("с оттенком уважения") must not wrongly turn an unscoped address rule into scoped.
+    hagrid_unscoped_manner = GlossarySnapshotEntry(
+        source_text="Hagrid",
+        translation="Хагрид",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Обращение на «вы», с оттенком уважения.",
+    )
+    assert kept("1. Тон.\n2. Хагрид обращается на «ты».", hagrid_unscoped_manner) == "1. Тон."

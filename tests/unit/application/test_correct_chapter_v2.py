@@ -5129,6 +5129,204 @@ def test_correct_chapter_candidates_rejects_ungrounded_glossary_hint_on_both_bra
     assert kept[1] == legacy_prev2
 
 
+def test_mr_q2_filtered_context_reconciles_glossary_notes_without_shifting_context_sha256():
+    """MR Q2: correction LLM context applies note_respecting_glossary symmetrically with translation."""
+    from linguary.application.use_cases.correct_chapter import _filtered_chapter_context
+    from linguary.domain import ConceptType, GlossaryCandidate, GlossarySnapshotEntry, TermStatus
+
+    section = make_analysis_section(
+        texts=("Harry met Madam Malkin and Mr Ollivander near the marsh gate at Duskmere.",)
+    )
+    doc = make_analysis_document((section,))
+    (b1,) = section.blocks
+    plan = TreatmentPlan.of_treatments(section.id, ((b1.id, BlockTreatment.TRANSLATE),))
+    analysis = ChapterAnalysis.create(
+        id="analysis-note-sym",
+        section_id=section.id,
+        treatment_plan=plan,
+        translation_instructions="",
+        chapter_summary="Summary.",
+        expected_block_ids=(b1.id,),
+        glossary_candidates=(
+            GlossaryCandidate.create(
+                id="cand-dusk",
+                analysis_id="analysis-note-sym",
+                source_text="Duskmere",
+                type=ConceptType.PLACE,
+                suggested_translation="Даскмир",
+                confidence=0.9,
+                model_flagged_review=False,
+                confidence_threshold=0.5,
+            ),
+        ),
+    )
+    harry = GlossarySnapshotEntry(
+        source_text="Harry Potter",
+        translation="Гарри Поттер",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Мужской род. С близкими и старшими — на «ты».",
+    )
+    malkin = GlossarySnapshotEntry(
+        source_text="Madam Malkin",
+        translation="мадам Малкин",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Женский род. К Гарри обращается на «ты», Гарри к ней — на «вы».",
+    )
+    ollivander = GlossarySnapshotEntry(
+        source_text="Mr Ollivander",
+        translation="мистер Олливандер",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Владелец лавки Олливандерс; титул «мистер» пишется со строчной.",
+    )
+    ollivanders_place = GlossarySnapshotEntry(
+        source_text="Ollivanders",
+        translation="Олливандерс",
+        type=ConceptType.PLACE,
+        status=TermStatus.APPROVED,
+    )
+    duskmere = GlossarySnapshotEntry(
+        source_text="Duskmere",
+        translation="Даскмер",
+        type=ConceptType.PLACE,
+        status=TermStatus.APPROVED,
+    )
+    marsh_gate = GlossarySnapshotEntry(
+        source_text="marsh gate",
+        translation="болотные ворота",
+        type=ConceptType.FICTIONAL_CONCEPT,
+        status=TermStatus.APPROVED,
+        note="Пост стража у въезда в Даскмир; держать единый вариант.",
+    )
+    glossary = GlossarySnapshot(
+        entries=(harry, malkin, ollivander, ollivanders_place, duskmere, marsh_gate)
+    )
+    res1 = BlockProcessingResult(
+        block_id=b1.id,
+        treatment=BlockTreatment.TRANSLATE,
+        translated_text="Гарри встретил мадам Малкин и мистера Олливандера у болотных ворот Даскмера.",
+    )
+    inputs = CorrectionInputs(
+        document=doc,
+        section=section,
+        analysis=analysis,
+        run=SimpleNamespace(id="run-1", glossary_snapshot=glossary),
+        conditions=SimpleNamespace(payload={"schema_version": 1}),
+        snapshot=SimpleNamespace(to_payload=lambda: {"model": "correction"}),
+        blocks=section.blocks,
+        results={b1.id: res1},
+        bindings={b1.id: None},
+    )
+    # Persisted CorrectionInputs.context stays untouched (zero context_sha256 drift).
+    raw_by_source = {e["source_text"]: e["note"] for e in inputs.context["run_glossary"]["entries"]}
+    assert "Даскмир" in raw_by_source["marsh gate"]
+
+    filtered = _filtered_chapter_context(inputs, (b1.id,))
+    by_source = {e["source_text"]: e.get("note") for e in filtered["run_glossary"]["entries"]}
+    assert by_source["Madam Malkin"] == malkin.note
+    assert by_source["Mr Ollivander"] == ollivander.note
+    assert "Даскмир" not in (by_source["marsh gate"] or "")
+    assert by_source["marsh gate"] == "держать единый вариант."
+
+
+def test_mr_q2_propose_input_propagates_segmented_dialogue_seam_warning_to_validator_warnings():
+    """MR Q2: glued narration on contiguous TRANSLATE segments flows into v2 validator_warnings."""
+    from linguary.application.use_cases.correct_chapter import _build_propose_input_text
+    from linguary.domain import BlockSegment, TreatmentPlanItem
+
+    parts = (
+        "‘Nah – can’t spell it.",
+        " All right – Voldemort.’",
+        " Hagrid shuddered.",
+        " ‘Don’ make me say it again.’",
+    )
+    text = "".join(parts)
+    offset = 0
+    spans = []
+    for idx, part in enumerate(parts):
+        spans.append(BlockSegment(offset, offset + len(part), idx))
+        offset += len(part)
+
+    section = make_analysis_section(texts=(text,))
+    seg_block = replace(section.blocks[0], segments=tuple(spans))
+    section = replace(section, blocks=(seg_block,))
+    doc = make_analysis_document((section,))
+    modes = (BlockTreatment.TRANSLATE,) * 4
+    plan = TreatmentPlan(
+        section_id=section.id,
+        items=(
+            TreatmentPlanItem(
+                block_id=seg_block.id,
+                treatment=BlockTreatment.TRANSLATE,
+                segment_treatments=modes,
+                sentence_indexes=(0, 1, 2, 3),
+            ),
+        ),
+    )
+    analysis = ChapterAnalysis.create(
+        id="analysis-seam",
+        section_id=section.id,
+        treatment_plan=plan,
+        translation_instructions="",
+        chapter_summary="Summary.",
+        expected_block_ids=(seg_block.id,),
+    )
+    glued_result = BlockProcessingResult(
+        block_id=seg_block.id,
+        treatment=BlockTreatment.TRANSLATE,
+        translated_text="— Не-а. Ладно — <i>Волдеморт</i>. Хагрид вздрогнул. — Не заставляй…",
+        segment_treatments=modes,
+        segment_translations=(
+            "— Не-а.",
+            "Ладно — <i>Волдеморт</i>.",
+            "Хагрид вздрогнул.",
+            "— Не заставляй…",
+        ),
+        warnings=(),
+    )
+    inputs_glued = CorrectionInputs(
+        document=doc,
+        section=section,
+        analysis=analysis,
+        run=SimpleNamespace(id="run-1", glossary_snapshot=GlossarySnapshot(entries=())),
+        conditions=SimpleNamespace(payload={"schema_version": 1}),
+        snapshot=SimpleNamespace(to_payload=lambda: {"model": "correction"}),
+        blocks=section.blocks,
+        results={seg_block.id: glued_result},
+        bindings={seg_block.id: None},
+    )
+    propose_glued = json.loads(
+        _build_propose_input_text(inputs_glued, (seg_block.id,), is_v2=True)
+    )
+    block_entry = propose_glued["blocks"][0]
+    assert block_entry["block_id"] == "b1"
+    assert "validator_warnings" in block_entry
+    assert any(
+        "b1" in msg and "слиплось" in msg and seg_block.id not in msg
+        for msg in block_entry["validator_warnings"]
+    )
+
+    # Valid inline dashed narration produces NO validator_warnings.
+    fixed_result = replace(
+        glued_result,
+        translated_text="— Не-а. Ладно — <i>Волдеморт</i>. — Хагрид вздрогнул. — Не заставляй…",
+        segment_translations=(
+            "— Не-а.",
+            "Ладно — <i>Волдеморт</i>.",
+            "— Хагрид вздрогнул.",
+            "— Не заставляй…",
+        ),
+    )
+    inputs_fixed = replace(inputs_glued, results={seg_block.id: fixed_result})
+    propose_fixed = json.loads(
+        _build_propose_input_text(inputs_fixed, (seg_block.id,), is_v2=True)
+    )
+    assert "validator_warnings" not in propose_fixed["blocks"][0]
+
+
+
 
 
 

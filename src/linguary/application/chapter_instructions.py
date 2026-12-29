@@ -41,6 +41,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 
 from linguary.domain import (
     ConceptType,
@@ -72,6 +73,10 @@ _ADDRESS_FORM = re.compile(
     r"(?![А-Яа-яЁёA-Za-z0-9_])",
     re.IGNORECASE,
 )
+_ADDRESS_PAIR_LABEL = re.compile(
+    r"[«\"„“']?(?:ты|вы)[»\"“”']?\s*/\s*[«\"„“']?(?:вы|ты)[»\"“”']?",
+    re.IGNORECASE,
+)
 
 #: Explicit capitalization directives in instructions.
 _UPPER_CASE_DIRECTIVE = re.compile(
@@ -87,12 +92,142 @@ _ALL_UPPER_DIRECTIVE = re.compile(
     re.IGNORECASE,
 )
 _NEGATED_PREFIX = re.compile(r"\bне\s+$", re.IGNORECASE)
+_UNQUOTED_TITLE_TARGET = re.compile(
+    r"\b(?:титул\w*|обращени\w*|слов\w*)\s+([А-Яа-яЁёA-Za-z]+)\b",
+    re.IGNORECASE,
+)
+
+#: Nickname / diminutive markers that exempt lookalike forms from `_other_translation`.
+_NICKNAME_MARKER = re.compile(
+    r"\b(?:прозвищ\w*|уменьшительн\w*|ласкательн\w*)",
+    re.IGNORECASE,
+)
+
+#: Indicators that a clause discusses grammatical gender of a common noun / animal / object.
+_COMMON_NOUN_GENDER_INDICATOR = re.compile(
+    r"\b(?:"
+    r"существительн\w*|нарицательн\w*|местоимени\w*|слово\b|слова\b|слову\b|словом\b"
+    r"|животн\w*|питом\w*|птиц\w*|звер\w*|существ\w*|предмет\w*|вещ\w*|артефакт\w*"
+    r"|сов[ауеыой]\w*|кот[ауео]?\w*|кошк\w*|пёс\b|пса\b|псу\b|псом\b|собак\w*"
+    r"|зме[яюиеё]\w*|жаб\w*|крыс\w*|мыш\w*|лошад\w*|кон[ьяюеё]\w*|паук\w*|дракон\w*"
+    r"|палочк\w*|метл\w*|шляп\w*|книг\w*|письм\w*|зеркал\w*|плащ\w*|манти\w*"
+    r")",
+    re.IGNORECASE,
+)
+
+#: Address scope context qualifiers (social circle / setting).
+_CONTEXT_SCOPE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "семья",
+        re.compile(
+            r"\b(?:(?:в|внутри|в\s+кругу)\s+семь\w*|дома|в\s+быту)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "между собой",
+        re.compile(
+            r"\b(?:между\s+собой|друг\s+(?:с\s+другом|к\s+другу))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "паб",
+        re.compile(r"\bв\s+(?:паб\w*|таверн\w*|трактир\w*)\b", re.IGNORECASE),
+    ),
+    (
+        "лавка",
+        re.compile(r"\bв\s+(?:лавк\w*|магазин\w*)\b", re.IGNORECASE),
+    ),
+    (
+        "школа",
+        re.compile(r"\bв\s+школ\w*\b", re.IGNORECASE),
+    ),
+    (
+        "работа",
+        re.compile(r"\bна\s+работ\w*\b", re.IGNORECASE),
+    ),
+    (
+        "письма",
+        re.compile(
+            r"\bв\s+(?:(?:официальн\w*\s+)?письм\w*|официальн\w*\s+обстановк\w*)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "публика",
+        re.compile(
+            r"\b(?:на\s+людях|в\s+обществе|при\s+(?:посторонн\w*|чуж\w*))\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+_MUTUAL_ADDRESS_RE = re.compile(
+    r"\b(?:в\s+обе\s+стороны|взаимно|между\s+собой|друг\s+(?:с\s+другом|к\s+другу))\b",
+    re.IGNORECASE,
+)
+_UNIVERSAL_ADDRESS_RE = re.compile(
+    r"\b(?:со\s+всеми|ко\s+всем|с\s+любым\w*|к\s+любом\w*)\b",
+    re.IGNORECASE,
+)
+_PREPOSITION_TARGET_RE = re.compile(r"(?<!\w)(с|со|к|ко)\s+", re.IGNORECASE)
+_CLAUSE_TOPIC_HEADER_RE = re.compile(
+    r"^\s*(?:(?:\d+[.)]|[-•*–—])\s*)?"
+    r"(?:пары|обращени\w*|регистр\w*|диалог\w*|форма\w*)[^:]{0,40}:\s*",
+    re.IGNORECASE,
+)
+_ABBREV_DOT_RE = re.compile(
+    r"(?:(?<!\w)(?:mr|mrs|ms|dr|st|prof|т|д|п|е|г|св|стр|гл)|^\s*\d+)\.$",
+    re.IGNORECASE,
+)
+
+#: Stems of Russian interlocutor / social-role words valid as scoped address targets.
+_INTERLOCUTOR_STEMS: tuple[str, ...] = (
+    "близк", "родн", "родител", "родственник", "семь", "домашн",
+    "сверстник", "ровесник", "друз", "друг", "подруг", "товарищ", "знаком", "приятел",
+    "одноклассник", "однокурсник", "ученик", "учениц", "студент", "школьник",
+    "дет", "ребён", "ребен", "мальчик", "девочк", "мальчишк", "девчонк", "малыш",
+    "младш", "старш", "взросл", "пожил", "старик", "старух",
+    "незнаком", "посторонн", "чуж", "посетител", "покупател", "клиент", "гост", "прохож",
+    "коллег", "сослужив", "подчинён", "подчинен", "начальств", "начальник", "руководител",
+    "учител", "профессор", "преподавател", "директор", "наставник", "мастер",
+    "хозяин", "хозяйк", "слуг", "прислуг", "сосед", "собеседник", "окружающ",
+    "остальн", "проч", "люд", "человек", "мужчин", "женщин",
+    "жен", "муж", "сын", "дочер", "дочк", "племянник", "племянниц",
+    "тёт", "тет", "дяд", "кузен", "брат", "сестр", "бабушк", "дедушк", "внук",
+    "матер", "мать", "мам", "отц", "пап", "супруг",
+    "продавц", "бармен", "трактирщик", "стражник", "офицер", "солдат",
+    "врач", "доктор", "жител", "горожан", "персонаж", "геро",
+)
+_PERSON_MODIFIER_STEMS: tuple[str, ...] = (
+    "мистер", "миссис", "мисс", "мадам", "профессор", "доктор", "директор",
+    "сэр", "леди", "лорд", "тёт", "тет", "дяд", "г-н", "господ", "госпож",
+)
+_TARGET_PRONOUNS = frozenset({"ним", "ней", "ними", "нему", "себе", "собой", "него", "неё"})
+_UNIVERSAL_WORDS = frozenset({"всеми", "всем", "любым", "любыми", "каждым", "каждому"})
+_TARGET_STOP_WORDS = frozenset(
+    {
+        "на", "в", "во", "у", "от", "для", "при", "по", "о", "об", "про",
+        "без", "до", "после", "через", "между", "не", "ты", "вы",
+        "обращение", "обращения", "обращении", "обращается", "обращаются", "обращаться",
+        "говорит", "говорят", "говорить", "общается", "общаются",
+        "переходит", "переходят", "держит", "держат", "сохраняет", "сохраняют",
+        "использует", "используют", "пишется", "писать",
+        "всегда", "обычно", "строго", "только",
+    }
+)
+_RUSSIAN_OBLIQUE_ENDINGS: tuple[str, ...] = (
+    "ами", "ями", "ому", "ему", "ыми", "ими", "ого", "его",
+    "ом", "ем", "ём", "ой", "ей", "ёй", "ам", "ям", "ах", "ях",
+    "ых", "их", "ым", "им", "ов", "ев", "ми",
+    "у", "ю", "е", "и", "ы", "а", "я", "ь",
+)
 
 #: Salutations and honorifics not considered part of a name.
 _TITLES = frozenset(
     {
-        *("mr", "mrs", "ms", "dr", "st", "sir", "lady", "lord", "miss"),
-        *("мистер", "миссис", "мисс", "доктор", "сэр", "леди", "лорд"),
+        *("mr", "mrs", "ms", "dr", "st", "sir", "lady", "lord", "miss", "madam"),
+        *("мистер", "миссис", "мисс", "мадам", "доктор", "сэр", "леди", "лорд", "профессор"),
     }
 )
 
@@ -106,6 +241,28 @@ _MIN_SHARED_PREFIX = 3
 
 
 @dataclass(frozen=True, slots=True)
+class _AddressRule:
+    """Single address-register rule parsed from a decision note."""
+
+    form: str
+    targets: frozenset[str]
+    direction: str  # "from_owner" | "to_owner" | "both"
+
+    @property
+    def is_scoped(self) -> bool:
+        return bool(self.targets)
+
+
+@dataclass(frozen=True, slots=True)
+class _OwnEntry:
+    """Entry whose own note is being reconciled against other decisions."""
+
+    source_key: str
+    translation: tuple[str, ...]
+    mentions: tuple[tuple[str, ...], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _Decision:
     """User decision as formatted for instruction comparison."""
 
@@ -113,10 +270,12 @@ class _Decision:
     translation: tuple[str, ...]
     raw_translation: tuple[str, ...]
     source_key: str
+    concept_type: ConceptType
     rejected: frozenset[str]
     rejected_words: tuple[tuple[str, ...], ...]
     genders: frozenset[str]
     address_forms: frozenset[str]
+    address_rules: tuple[_AddressRule, ...]
 
 
 def instructions_respecting_glossary(
@@ -168,15 +327,48 @@ def note_respecting_glossary(
     if not others or not note:
         return note
     prepared = _prepare(others, chapter_candidates)
+    own_entry = _build_own_entry(entry)
     items = _items(note)
     kept = [
         item
         for item in items
-        if not _contradicts(item, prepared) and not _names_rejected(item, prepared)
+        if not _contradicts(
+            item,
+            prepared,
+            own_entry=own_entry,
+            skip_scoped_address=True,
+        )
+        and not _names_rejected(item, prepared)
     ]
     if len(kept) == len(items):
         return note
     return " ".join(line.strip() for item in kept for line in item.splitlines()).strip()
+
+
+def _build_own_entry(entry: GlossarySnapshotEntry | GlossaryCandidate) -> _OwnEntry:
+    raw_translation = (
+        getattr(entry, "translation", None)
+        or getattr(entry, "suggested_translation", None)
+        or ""
+    )
+    forms = [entry.source_text, raw_translation]
+    mentions = {_words(form) for form in forms if form}
+    entry_type = getattr(entry, "type", None)
+    if entry_type is ConceptType.PERSON or entry_type == ConceptType.PERSON.value:
+        mentions.update(
+            (part,)
+            for form in forms
+            if form
+            for part, original in zip(_words(form), _WORD.findall(form), strict=True)
+            if original[:1].isupper()
+            and len(part) >= _MIN_NAME_PART
+            and part not in _TITLES
+        )
+    return _OwnEntry(
+        source_key=glossary_key(entry.source_text),
+        translation=_words(raw_translation) if raw_translation else (),
+        mentions=tuple(mention for mention in mentions if mention),
+    )
 
 
 def replace_rejected_glossary_variants(
@@ -227,13 +419,13 @@ def _prepare(
     decisions: Sequence[GlossarySnapshotEntry],
     chapter_candidates: Iterable[GlossaryCandidate],
 ) -> tuple[_Decision, ...]:
-    """Decisions with mention forms, rejected variants, and grammatical gender."""
+    """Decisions with mention forms, rejected variants, gender, and scoped/unscoped address rules."""
     suggested: dict[str, set[str]] = {}
     for candidate in chapter_candidates:
         suggested.setdefault(glossary_key(candidate.source_text), set()).add(
             candidate.suggested_translation
         )
-    prepared = []
+    prepared: list[_Decision] = []
     for entry in decisions:
         key = glossary_key(entry.source_text)
         translation_key = glossary_key(entry.translation)
@@ -253,12 +445,15 @@ def _prepare(
                 and len(part) >= _MIN_NAME_PART
                 and part not in _TITLES
             )
+        rules = _parse_address_rules(entry.note)
+        unscoped_forms = frozenset(rule.form for rule in rules if not rule.is_scoped)
         prepared.append(
             _Decision(
                 mentions=tuple(mention for mention in mentions if mention),
                 translation=_words(entry.translation),
                 raw_translation=tuple(_WORD.findall(entry.translation)),
                 source_key=key,
+                concept_type=entry.type,
                 rejected=frozenset(rejected),
                 rejected_words=tuple(
                     words
@@ -268,7 +463,8 @@ def _prepare(
                     and not _is_form_of(words, _words(entry.translation))
                 ),
                 genders=_genders(entry.note),
-                address_forms=_address_forms(entry.note),
+                address_forms=unscoped_forms,
+                address_rules=rules,
             )
         )
     return tuple(prepared)
@@ -293,30 +489,751 @@ def _items(instructions: str) -> list[str]:
     return [sentence for sentence in _SENTENCE_END.split(items[0]) if sentence.strip()]
 
 
-def _contradicts(item: str, decisions: Sequence[_Decision]) -> bool:
+def _contradicts(
+    item: str,
+    decisions: Sequence[_Decision],
+    *,
+    own_entry: _OwnEntry | None = None,
+    skip_scoped_address: bool = False,
+) -> bool:
     """Whether an instruction item contradicts any user decision."""
-    words = _words(item)
-    genders = _genders(item)
-    address_forms = _address_forms(item)
-    quoted = tuple(
-        next(group for group in match.groups() if group is not None)
-        for match in _QUOTED.finditer(item)
-    )
-    for decision in decisions:
-        if not any(_contains(words, mention) for mention in decision.mentions):
+    clauses = _split_sentence_clauses(item)
+    if _contradicts_address(
+        clauses,
+        decisions,
+        own_entry=own_entry,
+        skip_scoped_address=skip_scoped_address,
+    ):
+        return True
+    for clause in clauses:
+        clause_words = _words(clause)
+        clause_genders = _genders(clause)
+        quoted = tuple(
+            next(group for group in match.groups() if group is not None)
+            for match in _QUOTED.finditer(clause)
+        )
+        for decision in decisions:
+            if not _clause_mentions_decision(
+                clause_words, decision, all_decisions=decisions, own_entry=own_entry
+            ):
+                continue
+            if (
+                decision.genders
+                and clause_genders
+                and not clause_genders <= decision.genders
+                and not _gender_targets_common_noun(clause, decision)
+            ):
+                return True
+            if _contradicts_case(clause, decision):
+                return True
+            if any(
+                _other_translation(text, decision, clause=clause, own_entry=own_entry)
+                for text in quoted
+            ):
+                return True
+    return False
+
+
+def _mention_token_ranges(
+    clause_words: Sequence[str], mentions: Sequence[tuple[str, ...]]
+) -> list[tuple[int, int]]:
+    """Token index ranges `(start, end_exclusive)` where any mention occurs in `clause_words`."""
+    ranges: list[tuple[int, int]] = []
+    for mention in mentions:
+        size = len(mention)
+        for start in range(len(clause_words) - size + 1):
+            if all(
+                _same_word(word, expected)
+                for word, expected in zip(clause_words[start : start + size], mention, strict=True)
+            ):
+                ranges.append((start, start + size))
+    return ranges
+
+
+def _clause_mentions_decision(
+    clause_words: Sequence[str],
+    decision: _Decision,
+    *,
+    all_decisions: Sequence[_Decision] = (),
+    own_entry: _OwnEntry | None = None,
+) -> bool:
+    """Whether `clause_words` genuinely refers to `decision` (ignoring shadowed shared-surname hits)."""
+    ranges = _mention_token_ranges(clause_words, decision.mentions)
+    if not ranges:
+        return False
+    # Collect multi-word token ranges belonging to other decisions (or own_entry) so that
+    # e.g. "мистер Дёрсли" / "Вернон Дёрсли" does not falsely trigger "миссис Дёрсли" via "Дёрсли".
+    shadowing_ranges: list[tuple[int, int]] = []
+    for other in all_decisions:
+        if other is decision or other.source_key == decision.source_key:
             continue
-        if decision.genders and genders and not genders <= decision.genders:
+        for start, end in _mention_token_ranges(clause_words, other.mentions):
+            if end - start >= 2:
+                shadowing_ranges.append((start, end))
+    if own_entry is not None:
+        for start, end in _mention_token_ranges(clause_words, own_entry.mentions):
+            if end - start >= 2:
+                shadowing_ranges.append((start, end))
+
+    unshadowed = [
+        (start, end)
+        for start, end in ranges
+        if (end - start >= 2)
+        or not any(
+            s_start <= start and end <= s_end for s_start, s_end in shadowing_ranges
+        )
+    ]
+    if not unshadowed:
+        return False
+    if own_entry is None:
+        return True
+    # Any multi-word mention or mention not shared with own_entry is a genuine reference.
+    own_word_set = set(own_entry.translation) | {
+        word for m in own_entry.mentions for word in m
+    }
+    for start, end in unshadowed:
+        span_words = tuple(clause_words[start:end])
+        if end - start >= 2:
+            if not _is_own_entry_form(span_words, own_entry, decision):
+                return True
+            continue
+        word = span_words[0]
+        if not any(_same_word(word, own_word) for own_word in own_word_set):
             return True
-        if decision.address_forms and address_forms and not address_forms <= decision.address_forms:
-            return True
-        if _contradicts_case(item, decision):
-            return True
-        if any(_other_translation(text, decision) for text in quoted):
+    # All matched mentions are single words shared with own_entry (e.g. shared surname "Дёрсли").
+    # Treat as referring to `decision` only if one of `decision`'s distinguishing words also occurs.
+    distinguishing = [
+        word
+        for word in decision.translation
+        if not any(_same_word(word, own_word) for own_word in own_word_set)
+    ]
+    if not distinguishing:
+        return True
+    return any(
+        _same_word(clause_word, dist_word)
+        for clause_word in clause_words
+        for dist_word in distinguishing
+    )
+
+
+def _gender_targets_common_noun(clause: str, decision: _Decision) -> bool:
+    """Whether a gender directive in `clause` discusses a common noun / animal / object rather than a PERSON."""
+    if decision.concept_type is not ConceptType.PERSON:
+        return False
+    if _COMMON_NOUN_GENDER_INDICATOR.search(clause) is not None:
+        return True
+    for match in _QUOTED.finditer(clause):
+        quoted_text = next(group for group in match.groups() if group is not None).strip()
+        if not quoted_text or quoted_text.casefold() in {"ты", "вы"}:
+            continue
+        if _ADDRESS_PAIR_LABEL.fullmatch(quoted_text):
+            continue
+        raw_words = _WORD.findall(quoted_text)
+        if not raw_words or any(word[:1].isupper() for word in raw_words):
+            continue
+        q_words = _words(quoted_text)
+        if not any(_contains(q_words, mention) for mention in decision.mentions):
             return True
     return False
 
 
-def _other_translation(quoted: str, decision: _Decision) -> bool:
+def _mask_address_pair_labels(text: str) -> str:
+    """Mask slash-pair labels like `«ты/вы»` or `«ты»/«вы»` with spaces of equal length."""
+    return _ADDRESS_PAIR_LABEL.sub(lambda m: " " * len(m.group(0)), text)
+
+
+def _address_form_matches(text: str) -> list[tuple[int, int, str]]:
+    """Non-negated `(start, end, form)` address-register matches in `text`."""
+    masked = _mask_address_pair_labels(text)
+    found: list[tuple[int, int, str]] = []
+    for match in _ADDRESS_FORM.finditer(masked):
+        if _NEGATED_PREFIX.search(masked[: match.start()]) is not None:
+            continue
+        form = next((group for group in match.groups() if group is not None), None)
+        if form is not None:
+            found.append((match.start(), match.end(), form.casefold()))
+    return found
+
+
+def _join_wrapped_lines(text: str) -> list[str]:
+    """Group lines, rejoining soft-wrapped continuation lines while keeping distinct lines split."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) <= 1:
+        return lines
+    grouped: list[str] = [lines[0]]
+    for line in lines[1:]:
+        prev = grouped[-1]
+        if (
+            prev[-1] not in ".!?;"
+            and not _ITEM_MARKER.match(line)
+            and (line[0].islower() or not _address_form_matches(prev))
+        ):
+            grouped[-1] = f"{prev} {line}"
+        else:
+            grouped.append(line)
+    return grouped
+
+
+def _split_sentence_clauses(text: str) -> list[str]:
+    """Split an item into clauses on `;`, `.` (preserving abbreviations/list markers), and hard newlines."""
+    clauses: list[str] = []
+    for line in _join_wrapped_lines(text):
+        paren_depth = 0
+        start = 0
+        length = len(line)
+        for idx, ch in enumerate(line):
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")" and paren_depth > 0:
+                paren_depth -= 1
+            elif paren_depth == 0 and ch in ".;":
+                if ch == "." and _ABBREV_DOT_RE.search(line[start : idx + 1]) is not None:
+                    continue
+                if idx + 1 < length and not line[idx + 1].isspace():
+                    continue
+                chunk = line[start : idx + 1].strip()
+                if chunk:
+                    clauses.append(chunk)
+                start = idx + 1
+        tail = line[start:].strip()
+        if tail:
+            clauses.append(tail)
+    return clauses
+
+
+def _split_address_subclauses(clause: str) -> list[str]:
+    """Split a sentence clause into atomic address-register subclauses."""
+    cleaned = _CLAUSE_TOPIC_HEADER_RE.sub("", clause, count=1).strip()
+    if not cleaned:
+        return []
+    matches = _address_form_matches(cleaned)
+    if not matches:
+        return [cleaned]
+    cut_points: list[int] = []
+    # Split on contrastive `, а / , но / , однако` before the first address form when left has no form.
+    first_start = matches[0][0]
+    prefix = cleaned[:first_start]
+    for conj in re.finditer(r",\s+(?:но|однако|а(?!\s+также))\s+", prefix, re.IGNORECASE):
+        left = prefix[: conj.start()].strip()
+        if _in_parens(prefix, conj.start()):
+            continue
+        if len(_WORD.findall(left)) >= 2:
+            cut_points.append(conj.start() + 1)
+    # Split between consecutive address-form matches on top-level `,` or `а`/`но`/`однако`/`и`.
+    for (_, prev_end, _), (next_start, _, _) in pairwise(matches):
+        between = cleaned[prev_end:next_start]
+        comma_pos = _first_top_level_char(between, ",")
+        if comma_pos is not None:
+            cut_points.append(prev_end + comma_pos + 1)
+            continue
+        conj_matches = [
+            m
+            for m in re.finditer(r"\s+(?:а(?!\s+также)|но|однако|и)\s+", between, re.IGNORECASE)
+            if not _in_parens(between, m.start())
+        ]
+        if conj_matches:
+            cut_points.append(prev_end + conj_matches[-1].start())
+    if not cut_points:
+        return [cleaned]
+    ordered = sorted(set(cut_points))
+    parts: list[str] = []
+    prev = 0
+    for point in ordered:
+        piece = cleaned[prev:point].strip(" ,")
+        if piece:
+            parts.append(piece)
+        prev = point
+    tail = cleaned[prev:].strip(" ,")
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _in_parens(text: str, pos: int) -> bool:
+    depth = 0
+    for ch in text[:pos]:
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+    return depth > 0
+
+
+def _first_top_level_char(text: str, target: str) -> int | None:
+    depth = 0
+    for idx, ch in enumerate(text):
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif depth == 0 and ch == target:
+            return idx
+    return None
+
+
+def _normalize_target_stem(word: str) -> str:
+    """Rough case-insensitive Russian/English stem for comparing oblique interlocutor forms."""
+    folded = word.casefold().replace("’", "'")
+    for stem in _INTERLOCUTOR_STEMS:
+        if folded.startswith(stem):
+            return stem
+    for ending in _RUSSIAN_OBLIQUE_ENDINGS:
+        if folded.endswith(ending) and len(folded) - len(ending) >= _MIN_NAME_PART:
+            return folded[: -len(ending)]
+    return folded
+
+
+def _is_interlocutor_word(word_folded: str) -> bool:
+    return any(word_folded.startswith(stem) for stem in _INTERLOCUTOR_STEMS)
+
+
+def _is_person_modifier(word_folded: str) -> bool:
+    return any(word_folded.startswith(stem) for stem in _PERSON_MODIFIER_STEMS)
+
+
+def _is_title_form(word_folded: str) -> bool:
+    return any(_same_word(word_folded, title) for title in _TITLES)
+
+
+def _extract_prepositional_targets(
+    clause: str,
+    decisions: Sequence[_Decision] = (),
+) -> tuple[list[tuple[str, int, int, frozenset[str]]], bool]:
+    """Extract `(prep_kind, start, end, target_stems)` spans for `с/со`/`к/ко` interlocutors.
+
+    Returns `(spans, has_to_pronoun)` where `prep_kind` is `"to"` (`к/ко`) or `"with"` (`с/со`).
+    """
+    decision_single_words = {
+        word for decision in decisions for word in decision.translation if len(word) >= _MIN_NAME_PART
+    }
+    decision_groups: list[frozenset[str]] = [
+        frozenset(word for mention in decision.mentions for word in mention)
+        for decision in decisions
+    ]
+
+    def _same_decision_words(first: str, second: str) -> bool:
+        return any(
+            any(_same_word(first, w) for w in group)
+            and any(_same_word(second, w) for w in group)
+            for group in decision_groups
+        )
+
+    def _matches_any_decision(word: str) -> bool:
+        return any(_same_word(word, known) for known in decision_single_words)
+
+    spans: list[tuple[str, int, int, frozenset[str]]] = []
+    has_to_pronoun = False
+    for prep_match in _PREPOSITION_TARGET_RE.finditer(clause):
+        prep = prep_match.group(1).casefold()
+        prep_kind = "to" if prep in {"к", "ко"} else "with"
+        rest_start = prep_match.end()
+        # Skip `с «вы»` / `с «ты»` (transition phrase like "переход с «вы» на «ты»").
+        if rest_start < len(clause) and clause[rest_start] in "«\"„“'":
+            continue
+        cursor = rest_start
+        stems: set[str] = set()
+        span_end = rest_start
+        expecting_item = True
+        prev_was_modifier = False
+        prev_cap_word: str | None = None
+        seen_pronoun = False
+
+        while cursor < len(clause):
+            ch = clause[cursor]
+            if ch.isspace():
+                cursor += 1
+                continue
+            if ch == ",":
+                if not stems and not seen_pronoun:
+                    break
+                expecting_item = True
+                prev_was_modifier = False
+                prev_cap_word = None
+                cursor += 1
+                continue
+            if ch in "—–:;.()«»\"„“”":
+                break
+            word_match = _WORD.match(clause, cursor)
+            if word_match is None:
+                break
+            raw_word = word_match.group(0)
+            folded = raw_word.casefold().replace("’", "'")
+            if folded in {"и", "или"}:
+                if not stems and not seen_pronoun and not prev_was_modifier:
+                    break
+                expecting_item = True
+                prev_cap_word = None
+                cursor = word_match.end()
+                continue
+            if folded == "а" and clause[word_match.end() :].lstrip().casefold().startswith("также"):
+                if not stems and not seen_pronoun:
+                    break
+                takzhe = _WORD.search(clause, word_match.end())
+                if takzhe is not None:
+                    expecting_item = True
+                    prev_was_modifier = False
+                    prev_cap_word = None
+                    cursor = takzhe.end()
+                    continue
+            if folded in _TARGET_STOP_WORDS or folded in _UNIVERSAL_WORDS:
+                break
+            if folded in _TARGET_PRONOUNS:
+                if not expecting_item:
+                    break
+                seen_pronoun = True
+                if prep_kind == "to":
+                    has_to_pronoun = True
+                span_end = word_match.end()
+                expecting_item = False
+                prev_was_modifier = False
+                prev_cap_word = None
+                cursor = word_match.end()
+                continue
+            is_cap = raw_word[:1].isupper()
+            is_mod = _is_person_modifier(folded)
+            is_interloc = _is_interlocutor_word(folded)
+            is_known = _matches_any_decision(folded)
+
+            if not expecting_item:
+                if prev_was_modifier and (is_cap or is_known):
+                    pass
+                elif (
+                    prev_cap_word is not None
+                    and is_cap
+                    and (
+                        not decisions
+                        or _same_decision_words(prev_cap_word, folded)
+                        or not _matches_any_decision(folded)
+                    )
+                ):
+                    pass
+                else:
+                    break
+
+            if is_mod:
+                prev_was_modifier = True
+                prev_cap_word = None
+                if is_interloc:
+                    stems.add(_normalize_target_stem(folded))
+                span_end = word_match.end()
+                expecting_item = False
+                cursor = word_match.end()
+                continue
+            if is_cap or is_interloc or is_known:
+                stems.add(_normalize_target_stem(folded))
+                span_end = word_match.end()
+                expecting_item = False
+                prev_was_modifier = False
+                prev_cap_word = folded if is_cap else None
+                cursor = word_match.end()
+                continue
+            break
+
+        if stems or seen_pronoun:
+            spans.append((prep_kind, prep_match.start(), span_end, frozenset(stems)))
+    return spans, has_to_pronoun
+
+
+def _extract_context_targets(clause: str) -> frozenset[str]:
+    targets = {
+        label for label, pattern in _CONTEXT_SCOPE_PATTERNS if pattern.search(clause) is not None
+    }
+    return frozenset(targets)
+
+
+def _parse_address_rules(note: str) -> tuple[_AddressRule, ...]:
+    """Parse scoped and unscoped Russian address-register rules from a decision's note."""
+    if not note or not note.strip():
+        return ()
+    rules: list[_AddressRule] = []
+    for sentence in _split_sentence_clauses(note):
+        for subclause in _split_address_subclauses(sentence):
+            forms = [form for _, _, form in _address_form_matches(subclause)]
+            if not forms:
+                continue
+            prep_spans, has_to_pronoun = _extract_prepositional_targets(subclause)
+            context_targets = _extract_context_targets(subclause)
+            is_mutual = _MUTUAL_ADDRESS_RE.search(subclause) is not None
+            is_universal = _UNIVERSAL_ADDRESS_RE.search(subclause) is not None
+
+            to_stems: set[str] = set()
+            with_stems: set[str] = set()
+            to_pronoun_span_start: int | None = None
+            for kind, start, _end, stems in prep_spans:
+                if kind == "to":
+                    to_stems.update(stems)
+                    if not stems and has_to_pronoun and to_pronoun_span_start is None:
+                        to_pronoun_span_start = start
+                else:
+                    with_stems.update(stems)
+
+            direction = "from_owner"
+            targets: set[str] = set()
+            if has_to_pronoun and not to_stems:
+                direction = "to_owner"
+                if to_pronoun_span_start is not None:
+                    prefix = subclause[:to_pronoun_span_start]
+                    subj_words = [
+                        _normalize_target_stem(w)
+                        for w in _WORD.findall(prefix)
+                        if w[:1].isupper()
+                        and w.casefold() not in _TARGET_STOP_WORDS
+                        and not _is_title_form(w.casefold())
+                    ]
+                    targets.update(subj_words)
+            else:
+                if is_mutual:
+                    direction = "both"
+                if not is_universal:
+                    targets.update(to_stems)
+                    targets.update(with_stems)
+                    targets.update(context_targets)
+
+            frozen_targets = frozenset(targets)
+            for form in dict.fromkeys(forms):
+                rules.append(
+                    _AddressRule(
+                        form=form,
+                        targets=frozen_targets,
+                        direction=direction,
+                    )
+                )
+    return tuple(rules)
+
+
+def _decision_mention_spans(clause: str, decision: _Decision) -> list[tuple[int, int]]:
+    """Character spans `(start, end)` where `decision` is mentioned in `clause`."""
+    tokens = list(_WORD.finditer(clause))
+    if not tokens:
+        return []
+    folded = [m.group(0).casefold().replace("’", "'") for m in tokens]
+    spans: list[tuple[int, int]] = []
+    for mention in decision.mentions:
+        size = len(mention)
+        for start in range(len(folded) - size + 1):
+            if all(
+                _same_word(word, expected)
+                for word, expected in zip(folded[start : start + size], mention, strict=True)
+            ):
+                spans.append((tokens[start].start(), tokens[start + size - 1].end()))
+    return spans
+
+
+def _decision_target_stems(decision: _Decision) -> frozenset[str]:
+    """Normalized stems representing `decision` as an interlocutor target."""
+    stems = {
+        _normalize_target_stem(word)
+        for word in decision.translation
+        if len(word) >= _MIN_NAME_PART and not _is_title_form(word)
+    }
+    stems.update(
+        _normalize_target_stem(mention[0])
+        for mention in decision.mentions
+        if len(mention) == 1 and len(mention[0]) >= _MIN_NAME_PART and not _is_title_form(mention[0])
+    )
+    return frozenset(stems)
+
+
+def _targets_overlap(rule_targets: frozenset[str], clause_targets: frozenset[str]) -> bool:
+    for rule_t in rule_targets:
+        for clause_t in clause_targets:
+            if rule_t == clause_t or _same_word(clause_t, rule_t) or _same_word(rule_t, clause_t):
+                return True
+    return False
+
+
+def _contradicts_address(
+    sentence_clauses: Sequence[str],
+    decisions: Sequence[_Decision],
+    *,
+    own_entry: _OwnEntry | None = None,
+    skip_scoped_address: bool = False,
+) -> bool:
+    """Clause-level directed `(speaker, addressee)` address-register conflict check."""
+    if not any(decision.address_rules for decision in decisions):
+        return False
+    for sentence in sentence_clauses:
+        inherited_speakers: tuple[_Decision, ...] = ()
+        previous_speakers: tuple[_Decision, ...] = ()
+        for subclause in _split_address_subclauses(sentence):
+            forms = frozenset(form for _, _, form in _address_form_matches(subclause))
+            if not forms:
+                continue
+            clause_words = _words(subclause)
+            prep_spans, has_to_pronoun = _extract_prepositional_targets(subclause, decisions)
+            context_targets = _extract_context_targets(subclause)
+            is_mutual = _MUTUAL_ADDRESS_RE.search(subclause) is not None
+            is_universal = _UNIVERSAL_ADDRESS_RE.search(subclause) is not None
+
+            mentioned = [
+                decision
+                for decision in decisions
+                if _clause_mentions_decision(
+                    clause_words, decision, all_decisions=decisions, own_entry=own_entry
+                )
+            ]
+            explicit_speakers: list[_Decision] = []
+            addressees: list[_Decision] = []
+            for decision in mentioned:
+                m_spans = _decision_mention_spans(subclause, decision)
+                outside_prep = any(
+                    not any(p_start <= m_start and m_end <= p_end for _, p_start, p_end, _ in prep_spans)
+                    for m_start, m_end in m_spans
+                )
+                inside_prep = any(
+                    any(p_start <= m_start and m_end <= p_end for _, p_start, p_end, _ in prep_spans)
+                    for m_start, m_end in m_spans
+                )
+                if outside_prep:
+                    explicit_speakers.append(decision)
+                elif inside_prep:
+                    addressees.append(decision)
+
+            if explicit_speakers:
+                speakers = tuple(explicit_speakers)
+                previous_speakers = inherited_speakers or speakers
+                inherited_speakers = speakers
+            elif (
+                inherited_speakers
+                and (
+                    _PREPOSITION_TARGET_RE.match(subclause.lstrip()) is not None
+                    or context_targets
+                )
+            ):
+                speakers = inherited_speakers
+            else:
+                speakers = ()
+
+            if is_mutual and addressees:
+                speakers = tuple(dict.fromkeys((*speakers, *addressees)))
+                addressees = list(dict.fromkeys((*addressees, *speakers)))
+
+            clause_targets: set[str] = set(context_targets)
+            for _, _, _, stems in prep_spans:
+                clause_targets.update(stems)
+            for addr in addressees:
+                clause_targets.update(_decision_target_stems(addr))
+            if has_to_pronoun and previous_speakers:
+                for prev_spk in previous_speakers:
+                    clause_targets.update(_decision_target_stems(prev_spk))
+            frozen_targets = frozenset(clause_targets)
+
+            # 1. Check speakers' `from_owner` / `both` rules.
+            for speaker in speakers:
+                if _rules_conflict_for_direction(
+                    speaker.address_rules,
+                    directions=("from_owner", "both"),
+                    clause_forms=forms,
+                    clause_targets=frozen_targets,
+                    is_universal=is_universal,
+                    skip_scoped=skip_scoped_address,
+                ):
+                    return True
+
+            # 2. Check addressees' `to_owner` / `both` rules (plus unscoped default when no speaker is named).
+            speaker_targets = frozenset(
+                stem for spk in speakers for stem in _decision_target_stems(spk)
+            )
+            addr_directions = (
+                ("from_owner", "to_owner", "both")
+                if (not speakers and own_entry is None)
+                else ("to_owner", "both")
+            )
+            for addr in addressees:
+                if _rules_conflict_for_direction(
+                    addr.address_rules,
+                    directions=addr_directions,
+                    clause_forms=forms,
+                    clause_targets=speaker_targets | context_targets,
+                    is_universal=is_universal,
+                    skip_scoped=skip_scoped_address or (not speakers and own_entry is None),
+                ):
+                    return True
+            if has_to_pronoun and previous_speakers:
+                for prev_spk in previous_speakers:
+                    if prev_spk in speakers:
+                        continue
+                    if _rules_conflict_for_direction(
+                        prev_spk.address_rules,
+                        directions=("to_owner", "both"),
+                        clause_forms=forms,
+                        clause_targets=speaker_targets | context_targets,
+                        is_universal=is_universal,
+                        skip_scoped=skip_scoped_address,
+                    ):
+                        return True
+    return False
+
+
+def _rules_conflict_for_direction(
+    rules: Sequence[_AddressRule],
+    *,
+    directions: tuple[str, ...],
+    clause_forms: frozenset[str],
+    clause_targets: frozenset[str],
+    is_universal: bool,
+    skip_scoped: bool,
+) -> bool:
+    relevant = [rule for rule in rules if rule.direction in directions]
+    if not relevant:
+        return False
+    scoped_rules = [rule for rule in relevant if rule.is_scoped]
+    unscoped_rules = [rule for rule in relevant if not rule.is_scoped]
+
+    # If a matching scoped rule explicitly agrees with the clause, it overrides any global default.
+    if clause_targets and any(
+        _targets_overlap(rule.targets, clause_targets) and clause_forms <= {rule.form}
+        for rule in scoped_rules
+    ):
+        return False
+
+    if unscoped_rules:
+        allowed_unscoped = frozenset(rule.form for rule in unscoped_rules)
+        if not clause_forms <= allowed_unscoped:
+            return True
+
+    if not skip_scoped:
+        for rule in scoped_rules:
+            if clause_forms <= {rule.form}:
+                continue
+            if is_universal or (clause_targets and _targets_overlap(rule.targets, clause_targets)):
+                return True
+    return False
+
+
+def _is_own_entry_form(
+    words: Sequence[str],
+    own_entry: _OwnEntry,
+    decision: _Decision,
+) -> bool:
+    """Whether `words` is an inflected form (optionally with a title) of `own_entry` itself."""
+    if not words or not own_entry.translation:
+        return False
+    if _is_form_of(words, own_entry.translation):
+        return True
+    own_words = own_entry.translation
+    decision_titles = {w for w in decision.translation if _is_title_form(w)}
+    matched_own_core = False
+    for word in words:
+        if any(_same_word(word, own_word) for own_word in own_words):
+            if not _is_title_form(word):
+                matched_own_core = True
+            continue
+        if _is_title_form(word) and not any(
+            _same_word(word, dt) for dt in decision_titles
+        ):
+            continue
+        return False
+    return matched_own_core
+
+
+def _other_translation(
+    quoted: str,
+    decision: _Decision,
+    *,
+    clause: str = "",
+    own_entry: _OwnEntry | None = None,
+) -> bool:
     """Whether a quoted fragment names a translation variant differing from decision."""
     key = glossary_key(quoted)
     if key == decision.source_key:
@@ -325,6 +1242,8 @@ def _other_translation(quoted: str, decision: _Decision) -> bool:
         return True
     words = _words(quoted)
     if not words:
+        return False
+    if own_entry is not None and _is_own_entry_form(words, own_entry, decision):
         return False
     if _is_form_of(words, decision.translation):
         raw_quoted = _WORD.findall(quoted)
@@ -337,35 +1256,127 @@ def _other_translation(quoted: str, decision: _Decision) -> bool:
         ):
             return True
         return False
+    if clause and _NICKNAME_MARKER.search(clause) is not None:
+        return False
     return any(
-        _shared_prefix(word, other) >= _MIN_SHARED_PREFIX and not _same_word(word, other)
+        _shared_prefix(word, other) >= _MIN_SHARED_PREFIX
+        and not _same_word(word, other)
+        and not (_is_title_form(word) and _is_title_form(other))
         for word in words
         for other in decision.translation
     )
 
 
-def _has_positive_directive(pattern: re.Pattern[str], item: str) -> bool:
-    return any(
-        _NEGATED_PREFIX.search(item[: match.start()]) is None
-        for match in pattern.finditer(item)
-    )
+def _positive_directive_matches(
+    pattern: re.Pattern[str], clause: str
+) -> list[re.Match[str]]:
+    return [
+        match
+        for match in pattern.finditer(clause)
+        if _NEGATED_PREFIX.search(clause[: match.start()]) is None
+    ]
 
 
-def _contradicts_case(item: str, decision: _Decision) -> bool:
-    """Whether an explicit capitalization directive conflicts with decision spelling."""
+def _comma_subclause_bounds(clause: str, pos: int) -> tuple[int, int]:
+    """Bounds `(start, end)` of the top-level comma-delimited subclause containing `pos`."""
+    in_quote = False
+    paren_depth = 0
+    start = 0
+    for idx, ch in enumerate(clause):
+        if ch == '"':
+            in_quote = not in_quote
+        elif ch in "«„“":
+            in_quote = True
+        elif ch in "»”":
+            in_quote = False
+        elif not in_quote and ch == "(":
+            paren_depth += 1
+        elif not in_quote and ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+        elif not in_quote and paren_depth == 0 and ch == ",":
+            if idx < pos:
+                start = idx + 1
+            else:
+                return start, idx
+    return start, len(clause)
+
+
+def _case_directive_target_raw_words(
+    clause: str,
+    directive_match: re.Match[str],
+    decision: _Decision,
+) -> tuple[str, ...] | None:
+    """Words of `decision.raw_translation` targeted by `directive_match`, or `None` if directive targets another word."""
+    sub_start, sub_end = _comma_subclause_bounds(clause, directive_match.start())
+    subclause = clause[sub_start:sub_end]
+    non_addr_quotes = [
+        quoted
+        for m in _QUOTED.finditer(subclause)
+        if (quoted := next(g for g in m.groups() if g is not None).strip())
+        and quoted.casefold() not in {"ты", "вы"}
+        and not _ADDRESS_PAIR_LABEL.fullmatch(quoted)
+    ]
+    if non_addr_quotes:
+        matched_raw: list[str] = []
+        for quoted in non_addr_quotes:
+            if glossary_key(quoted) == decision.source_key:
+                return decision.raw_translation
+            q_words = _words(quoted)
+            if not q_words:
+                continue
+            if _is_form_of(q_words, decision.translation):
+                if len(q_words) == len(decision.raw_translation):
+                    return decision.raw_translation
+                for q_word in q_words:
+                    for raw_word, folded_word in zip(
+                        decision.raw_translation, decision.translation, strict=True
+                    ):
+                        if _same_word(q_word, folded_word) and raw_word not in matched_raw:
+                            matched_raw.append(raw_word)
+        return tuple(matched_raw) if matched_raw else None
+
+    unquoted = _UNQUOTED_TITLE_TARGET.search(subclause)
+    if unquoted is not None:
+        target_word = unquoted.group(1).casefold().replace("’", "'")
+        if _is_title_form(target_word) or target_word in {"тётя", "тетя", "дядя"}:
+            matched_raw = [
+                raw_word
+                for raw_word, folded_word in zip(
+                    decision.raw_translation, decision.translation, strict=True
+                )
+                if _same_word(target_word, folded_word)
+            ]
+            return tuple(matched_raw) if matched_raw else None
+
+    return decision.raw_translation
+
+
+def _contradicts_case(clause: str, decision: _Decision) -> bool:
+    """Whether an explicit capitalization directive in `clause` conflicts with decision spelling."""
     raw = decision.raw_translation
     if not raw:
         return False
-    if _has_positive_directive(_ALL_UPPER_DIRECTIVE, item):
-        if len(raw) >= 2 and not all(word[:1].isupper() for word in raw):
+    for match in _positive_directive_matches(_ALL_UPPER_DIRECTIVE, clause):
+        target = _case_directive_target_raw_words(clause, match, decision)
+        if target and len(target) >= 2 and not all(word[:1].isupper() for word in target):
             return True
-    has_upper_directive = _has_positive_directive(_UPPER_CASE_DIRECTIVE, item)
-    has_lower_directive = _has_positive_directive(_LOWER_CASE_DIRECTIVE, item)
-    if has_upper_directive and not has_lower_directive:
-        if not any(word[:1].isupper() for word in raw):
+
+    upper_targets: list[tuple[str, ...]] = []
+    for match in _positive_directive_matches(_UPPER_CASE_DIRECTIVE, clause):
+        target = _case_directive_target_raw_words(clause, match, decision)
+        if target:
+            upper_targets.append(target)
+    lower_targets: list[tuple[str, ...]] = []
+    for match in _positive_directive_matches(_LOWER_CASE_DIRECTIVE, clause):
+        target = _case_directive_target_raw_words(clause, match, decision)
+        if target:
+            lower_targets.append(target)
+
+    if upper_targets and not lower_targets:
+        if any(not any(word[:1].isupper() for word in target) for target in upper_targets):
             return True
-    if has_lower_directive and not has_upper_directive:
-        if raw[0][:1].isupper():
+    if lower_targets and not upper_targets:
+        if any(target[0][:1].isupper() for target in lower_targets):
             return True
     return False
 
@@ -424,12 +1435,7 @@ def _genders(text: str) -> frozenset[str]:
 
 def _address_forms(text: str) -> frozenset[str]:
     """Explicit Russian address register ('ты' / 'вы') mentioned in text."""
-    forms: set[str] = set()
-    for match in _ADDRESS_FORM.finditer(text):
-        form = next((group for group in match.groups() if group is not None), None)
-        if form is not None:
-            forms.add(form.casefold())
-    return frozenset(forms)
+    return frozenset(form for _, _, form in _address_form_matches(text))
 
 
 # Case slots recognized on rejected name stems and transferred to the approved paradigm.

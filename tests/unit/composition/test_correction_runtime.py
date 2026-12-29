@@ -558,6 +558,8 @@ def test_wp6_correction_prompts_guard_free_indirect_speech_and_expand_calque_che
         assert "видовой конфликт наречий длительности с совершенным видом" in prompt
         assert "по-прежнему + сов. вид" in prompt
         assert "лишнее отрицание после «дождался, пока»" in prompt
+        assert "говорящий → адресат" in prompt
+        assert "внутри сцены" in prompt
         assert "\\n" not in prompt
     assert CORRECTION_VERSIONS_V3 == {
         "context": 2,

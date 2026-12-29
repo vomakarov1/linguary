@@ -741,3 +741,138 @@ def test_wp6_post_quote_narrative_dash_rejected_and_newline_allowed() -> None:
     for src, good_tr in good_cases:
         assert _check(good_tr, source_text=src, strict_v3=True) is None, f"false positive: {good_tr}"
 
+
+def test_mr_q2_contiguous_translate_segment_seam_catches_glued_narration_and_allows_inline_dash() -> None:
+    """MR Q2: catches glued post-quote narration (fe908f49), allows `— … . — Автор. — …` and [T, G, T]."""
+    t, g, r = BlockTreatment.TRANSLATE, BlockTreatment.GLOSSARY_ONLY, BlockTreatment.READ_AS_IS
+
+    def _run(parts: tuple[str, ...], modes: tuple[BlockTreatment, ...], trs: tuple[str, ...], *, strict_v3: bool = True) -> str | None:
+        unit, block = _segmented_unit(parts, modes)
+        segments = tuple(
+            SegmentTranslationResponse(index=idx, translated_text=text)
+            for idx, (mode, text) in enumerate(zip(modes, trs, strict=True), start=1)
+            if mode is BlockTreatment.TRANSLATE
+        )
+        payload = make_response(
+            (
+                BlockResultResponse(
+                    source_block_id=block.id,
+                    treatment=strongest_treatment(modes),
+                    translated_text=None,
+                    segments=segments,
+                ),
+            )
+        )
+        return dialogue_violation(payload, target_language="ru", unit=unit, strict_v3=strict_v3)
+
+    # 1) 4-segment fe908f49: glued narration fails strict_v3; dashed & lowercase inline forms pass.
+    parts_4 = (
+        "‘Nah – can’t spell it.",
+        " All right – Voldemort.’",
+        " Hagrid shuddered.",
+        " ‘Don’ make me say it again.’",
+    )
+    assert (
+        _run(
+            parts_4,
+            (t, t, t, t),
+            (
+                "— Не-а, не знаю, как пишется.",
+                "Ладно — <i>Волдеморт</i>.",
+                "Хагрид вздрогнул.",
+                "— Не заставляй меня повторять это снова.",
+            ),
+        )
+        is not None
+    )
+    assert (
+        _run(
+            parts_4,
+            (t, t, t, t),
+            (
+                "— Не-а, не знаю, как пишется.",
+                "Ладно — <i>Волдеморт</i>.",
+                "— Хагрид вздрогнул.",
+                "— Не заставляй меня повторять это снова.",
+            ),
+        )
+        is None
+    )
+    assert (
+        _run(
+            parts_4,
+            (t, t, t, t),
+            (
+                "— Не-а, не знаю, как пишется.",
+                "Ладно — <i>Волдеморт</i>.",
+                "— вздрогнул Хагрид.",
+                "— Не заставляй меня повторять это снова.",
+            ),
+        )
+        is None
+    )
+
+    # 2) 3-segment fe908f49: glued narration fails; dashed inline form passes without a retry loop.
+    parts_3 = (
+        "‘All right – Voldemort.’",
+        " Hagrid shuddered.",
+        " ‘Don’ make me say it again.’",
+    )
+    assert (
+        _run(
+            parts_3,
+            (t, t, t),
+            ("— Ладно — <i>Волдеморт</i>.", "Хагрид вздрогнул.", "— Не заставляй меня повторять это снова."),
+        )
+        is not None
+    )
+    assert (
+        _run(
+            parts_3,
+            (t, t, t),
+            ("— Ладно — <i>Волдеморт</i>.", "— Хагрид вздрогнул.", "— Не заставляй меня повторять это снова."),
+        )
+        is None
+    )
+
+    # 3) 2-segment seam where closed speech + bare narration precede a resumed-speech segment.
+    parts_2 = (
+        "‘All right – Voldemort.’ Hagrid shuddered.",
+        " ‘Don’ make me say it again.’",
+    )
+    assert (
+        _run(
+            parts_2,
+            (t, t),
+            ("— Ладно — <i>Волдеморт</i>. Хагрид вздрогнул.", "— Не заставляй меня повторять это снова."),
+        )
+        is not None
+    )
+    assert (
+        _run(
+            parts_2,
+            (t, t),
+            ("— Ладно — <i>Волдеморт</i>.\nХагрид вздрогнул.", "— Не заставляй меня повторять это снова."),
+        )
+        is None
+    )
+
+    # 4) Must NOT join across G/R gaps ([T, G, T] and [T, R, T] pass).
+    assert _run(parts_3, (t, g, t), ("— Ладно — Волдеморт.", "", "— Не заставляй…")) is None
+    assert _run(parts_3, (t, r, t), ("— Ладно — Волдеморт.", "", "— Не заставляй…")) is None
+
+    # 5) Multi-sentence unbroken speech followed by a second speech (no narration in source) passes.
+    parts_no_narr = ("‘Wait here.", " Don’t move.’", " ‘Okay!’")
+    assert _run(parts_no_narr, (t, t, t), ("— Жди здесь.", "Не двигайся.", "— Ладно!")) is None
+
+    # 6) Trailing post-quote dash without resumed speech is still rejected.
+    parts_trailing = ("‘Good boy, Dudley!’", " He ruffled Dudley’s hair.")
+    assert (
+        _run(
+            parts_trailing,
+            (t, t),
+            ("— Молодчина, Дадли!", "— Он взъерошил Дадли волосы."),
+        )
+        is not None
+    )
+
