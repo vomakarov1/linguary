@@ -748,3 +748,182 @@ def test_scoped_address_rules_preserve_five_chapter_ty_vy_instructions_and_all_g
         note="Обращение на «вы», с оттенком уважения.",
     )
     assert kept("1. Тон.\n2. Хагрид обращается на «ты».", hagrid_unscoped_manner) == "1. Тон."
+
+
+def test_arrow_notation_pairs_and_cross_matching_with_prepositional_rules() -> None:
+    """Arrow notation (`A → B`, `A -> B`) is parsed as scoped directed pairs and cross-matches prepositional forms."""
+    harry = GlossarySnapshotEntry(
+        source_text="Harry Potter",
+        translation="Гарри Поттер",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Мужской род. В семье — на «ты».",
+    )
+    hagrid_one_way = GlossarySnapshotEntry(
+        source_text="Hagrid",
+        translation="Хагрид",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Хагрид → Гарри на «ты».",
+    )
+    hagrid_two_way = GlossarySnapshotEntry(
+        source_text="Hagrid",
+        translation="Хагрид",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Хагрид → Гарри: «ты», Гарри → Хагрид: «вы».",
+    )
+    hagrid_prep = GlossarySnapshotEntry(
+        source_text="Hagrid",
+        translation="Хагрид",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="К Гарри обращается на «ты».",
+    )
+
+    # Scoped one-way arrow note does not drop unrelated addressee, but drops conflicting pair in both syntaxes.
+    assert kept("2. Хагрид к незнакомцам на «вы».", hagrid_one_way, harry) == "2. Хагрид к незнакомцам на «вы»."
+    assert kept("1. Тон.\n2. Хагрид к Гарри на «вы».", hagrid_one_way, harry) == "1. Тон."
+    assert kept("1. Тон.\n2. Хагрид → Гарри на «вы».", hagrid_one_way, harry) == "1. Тон."
+    assert kept("1. Тон.\n2. Хагрид -> Гарри: «вы».", hagrid_one_way, harry) == "1. Тон."
+
+    # Bilateral arrow note parses into opposite directed scoped rules (not unscoped {'ты', 'вы'}).
+    assert kept("1. Тон.\n2. Хагрид к Гарри на «вы».", hagrid_two_way, harry) == "1. Тон."
+    assert kept("1. Тон.\n2. Гарри к Хагриду на «ты».", hagrid_two_way, harry) == "1. Тон."
+    assert kept("1. Тон.\n2. Гарри → Хагрид: «ты».", hagrid_two_way, harry) == "1. Тон."
+    bilateral_ok = "2. Хагрид → Гарри: «ты», Гарри → Хагрид: «вы»."
+    assert kept(bilateral_ok, hagrid_two_way, harry) == bilateral_ok
+
+    # Arrow instruction against prepositional note is caught.
+    assert kept("1. Тон.\n2. Хагрид → Гарри на «вы».", hagrid_prep, harry) == "1. Тон."
+    assert kept("1. Тон.\n2. Хагрид -> Гарри на «вы».", hagrid_prep, harry) == "1. Тон."
+
+
+def test_gender_clause_inheritance_to_owner_scoping_and_case_parentheses_regressions() -> None:
+    """Regressions from Round-1 review: person gender, multi-clause topic, to_owner targets, and case scope."""
+    harry = GlossarySnapshotEntry(
+        source_text="Harry Potter",
+        translation="Гарри Поттер",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Мужской род. В семье — на «ты».",
+    )
+    hagrid_vy = GlossarySnapshotEntry(
+        source_text="Hagrid",
+        translation="Хагрид",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="В диалогах с Гарри обращение на «вы».",
+    )
+    figg = GlossarySnapshotEntry(
+        source_text="Mrs Figg",
+        translation="миссис Фигг",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Женский род.",
+    )
+
+    # 1) Person gender conflicts with pronouns / "книги" / "переводе" must still be dropped.
+    for bad_gender in (
+        "2. Рен Колдер — мужской род (и в местоимениях тоже).",
+        "2. Рен Колдер — мужской род во всех книгах.",
+        "2. Рен Колдер — сохранять мужской род (переводить «он»).",
+        "2. В переводе для Рен Колдер — мужской род.",
+        "2. Рен Колдер — главный герой главы. В переводе использовать мужской род.",
+    ):
+        assert kept(f"1. Тон.\n{bad_gender}", WREN) == "1. Тон.", f"missed: {bad_gender}"
+
+    # Multi-clause possessive common-noun gender stays kept.
+    possessive_ok = "- Миссис Фигг — женский род; её кот — мужской род."
+    assert kept(possessive_ok, figg) == possessive_ok
+
+    # 2) Subject inheritance across `;` inside a single item catches address conflict.
+    assert (
+        kept(
+            "1. Тон.\n- Хагрид: просторечная речь; к Гарри обращается на «ты».",
+            hagrid_vy,
+            harry,
+        )
+        == "1. Тон."
+    )
+
+    # 3) to_owner scoping: lowercase group, anaphora, universal "Все", and sentence-initial adverb "Сначала".
+    malkin_kids = GlossarySnapshotEntry(
+        source_text="Madam Malkin",
+        translation="мадам Малкин",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="С детьми — на «ты», а дети к ней — на «вы».",
+    )
+    malkin_anaphor = GlossarySnapshotEntry(
+        source_text="Madam Malkin",
+        translation="мадам Малкин",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="К Гарри обращается на «ты», а он к ней — на «вы».",
+    )
+    molly = GlossarySnapshotEntry(
+        source_text="Molly",
+        translation="Молли",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="С детьми — на «ты», а дети к ней — на «вы».",
+    )
+    hagrid_all_to = GlossarySnapshotEntry(
+        source_text="Hagrid",
+        translation="Хагрид",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Все к нему обращаются на «вы».",
+    )
+    hagrid_first_to = GlossarySnapshotEntry(
+        source_text="Hagrid",
+        translation="Хагрид",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Сначала к нему обращаются на «вы».",
+    )
+
+    assert kept("- Подруга обращается к мадам Малкин на «ты».", malkin_kids) == "- Подруга обращается к мадам Малкин на «ты»."
+    assert kept("- Артур к Молли на «ты».", molly) == "- Артур к Молли на «ты»."
+    assert kept("- Дети обращаются к мадам Малкин на «ты».", malkin_kids) == ""
+    assert kept("- Подруга обращается к мадам Малкин на «ты».", malkin_anaphor) == "- Подруга обращается к мадам Малкин на «ты»."
+    assert kept("- Гарри обращается к мадам Малкин на «ты».", malkin_anaphor, harry) == ""
+    assert kept("- Гарри обращается к Хагриду на «ты».", hagrid_all_to, harry) == ""
+    assert kept("- Гарри обращается к Хагриду на «ты».", hagrid_first_to, harry) == ""
+
+    # 4) Case directive scoping with parentheticals and earlier gloss quotes.
+    muggle = GlossarySnapshotEntry(
+        source_text="Muggle",
+        translation="магл",
+        type=ConceptType.TERM,
+        status=TermStatus.APPROVED,
+    )
+    ollivanders = GlossarySnapshotEntry(
+        source_text="Ollivanders",
+        translation="Олливандерс",
+        type=ConceptType.PLACE,
+        status=TermStatus.APPROVED,
+    )
+    ollivander_paren = GlossarySnapshotEntry(
+        source_text="Mr Ollivander",
+        translation="мистер Олливандер",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="Владелец лавки «Олливандерс» (титул «мистер» пишется со строчной).",
+    )
+    assert (
+        kept(
+            "1. Тон.\n2. В значении «обычный человек» термин Muggle писать с заглавной буквы.",
+            muggle,
+        )
+        == "1. Тон."
+    )
+    assert (
+        kept(
+            "1. Тон.\n2. Термин «Muggle» в значении «обычный человек» писать с заглавной буквы.",
+            muggle,
+        )
+        == "1. Тон."
+    )
+    assert kept_note(ollivander_paren, ollivander_paren, ollivanders) == ollivander_paren.note

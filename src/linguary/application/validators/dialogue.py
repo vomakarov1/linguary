@@ -734,9 +734,11 @@ _GLUED_TRAILING_NARRATION = re.compile(r"([.!?…])\s+([А-ЯЁ][^—–«»\n]*
 
 
 def _ends_with_sentence_punct(text: str) -> bool:
-    if not text or text[-1] not in ".!?…":
-        return False
-    return not (text[-1] == "." and _ABBREVIATION_BEFORE_DASH.search(text) is not None)
+    return (
+        bool(text)
+        and text[-1] in ".!?…"
+        and not (text[-1] == "." and _ABBREVIATION_BEFORE_DASH.search(text) is not None)
+    )
 
 
 def _starts_with_upper_cyrillic(text: str) -> bool:
@@ -752,29 +754,26 @@ def _contiguous_translate_runs(
         return []
     spans = item.block.segment_spans
     by_index = {
-        segment.index: segment
-        for segment in block.segments
-        if 1 <= segment.index <= len(spans)
-        and strip_inline_italics(segment.translated_text).strip()
+        seg.index: seg
+        for seg in block.segments
+        if 1 <= seg.index <= len(spans) and strip_inline_italics(seg.translated_text).strip()
     }
     runs: list[list[SegmentTranslationResponse]] = []
     current: list[SegmentTranslationResponse] = []
     for index, mode in enumerate(modes, start=1):
         if mode is BlockTreatment.TRANSLATE and index in by_index:
             current.append(by_index[index])
-        else:
-            if current:
-                runs.append(current)
-                current = []
+        elif current:
+            runs.append(current)
+            current = []
     if current:
         runs.append(current)
     return runs
 
 
 def _segment_opens_direct_speech(source_text: str, start: int, end: int) -> bool:
-    seg_source = source_text[start:end]
     return (
-        has_direct_speech_quotes(seg_source)
+        has_direct_speech_quotes(source_text[start:end])
         or _outer_unclosed_open(source_text, end) is not None
     )
 
@@ -789,6 +788,21 @@ def _is_standalone_post_quote_narration_segment(
         and not has_direct_speech_quotes(seg_source)
         and bool(seg_source.lstrip()[:1].isupper())
     )
+
+
+def _has_single_trailing_post_quote_narration(seg_source: str) -> bool:
+    """Whether `seg_source` ends with a single capitalized post-quote authorial sentence."""
+    quote_spans = _top_level_quote_spans(seg_source)
+    if not quote_spans:
+        return False
+    tail = seg_source[quote_spans[-1][1] :].strip()
+    if not tail or not tail[0].isupper() or _top_level_quote_spans(tail):
+        return False
+    from linguary.application.validators.paragraphs import (
+        _count_post_speech_narrative_sentences,
+    )
+
+    return _count_post_speech_narrative_sentences(seg_source) == 1
 
 
 def _segment_precedes_resumed_speech_in_run(
@@ -812,9 +826,7 @@ def _segment_precedes_resumed_speech_in_run(
                 ):
                     cursor += 1
                     continue
-                return _segment_opens_direct_speech(
-                    source_text, cand_span.start, cand_span.end
-                )
+                return _segment_opens_direct_speech(source_text, cand_span.start, cand_span.end)
             return False
     return False
 
@@ -828,37 +840,26 @@ def _segmented_dialogue_seam_violation(
     across adjacent `TRANSLATE` segments (never joining across `G`/`R` gaps), while allowing
     valid inline Russian `«— … . — Автор. — …»`.
     """
-    if item.block.type is BlockType.POEM:
+    if item.block.type is BlockType.POEM or not has_direct_speech_quotes(item.block.text):
         return None
     source_text = item.block.text
-    if not has_direct_speech_quotes(source_text):
-        return None
-    runs = _contiguous_translate_runs(block, item=item)
-    if not runs:
-        return None
     spans = item.block.segment_spans
-    for run in runs:
+    for run in _contiguous_translate_runs(block, item=item):
         if len(run) < 2:
             continue
-        # 1) Three-or-more segment seam: closed speech | bare narration (1+ segs) | resumed speech.
+        # 1) 3+-segment seam: closed speech | bare narration (1+ segs) | resumed speech.
         for pos in range(1, len(run) - 1):
-            prev_seg = run[pos - 1]
-            curr_seg = run[pos]
-            prev_span = spans[prev_seg.index - 1]
-            curr_span = spans[curr_seg.index - 1]
+            prev_seg, curr_seg = run[pos - 1], run[pos]
+            prev_span, curr_span = spans[prev_seg.index - 1], spans[curr_seg.index - 1]
             if not _is_standalone_post_quote_narration_segment(
                 source_text, curr_span.start, curr_span.end
             ):
                 continue
             prev_source = source_text[prev_span.start : prev_span.end]
-            prev_closed_speech = (
-                _outer_unclosed_open(source_text, curr_span.start) is None
-                and (
-                    has_direct_speech_quotes(prev_source)
-                    or _outer_unclosed_open(source_text, prev_span.start) is not None
-                )
-            )
-            if not prev_closed_speech:
+            if _outer_unclosed_open(source_text, curr_span.start) is not None or not (
+                has_direct_speech_quotes(prev_source)
+                or _outer_unclosed_open(source_text, prev_span.start) is not None
+            ):
                 continue
             end_pos = pos
             while end_pos + 1 < len(run):
@@ -873,9 +874,7 @@ def _segmented_dialogue_seam_violation(
                 continue
             next_seg = run[end_pos + 1]
             next_span = spans[next_seg.index - 1]
-            if not _segment_opens_direct_speech(
-                source_text, next_span.start, next_span.end
-            ):
+            if not _segment_opens_direct_speech(source_text, next_span.start, next_span.end):
                 continue
             prev_tr = strip_inline_italics(prev_seg.translated_text).strip()
             narr_parts = [
@@ -897,36 +896,36 @@ def _segmented_dialogue_seam_violation(
                     f"(сегмент {curr_seg.index}) слиплось с репликами без вводного тире «— »: "
                     "начни авторское предложение в сегменте с «— »"
                 )
-        # 2) Two-segment seam: segment containing closed speech + trailing bare narration | resumed speech.
+        # 2) 2-segment seam: segment with closed speech + trailing narration | resumed speech.
         for pos in range(len(run) - 1):
-            curr_seg = run[pos]
-            next_seg = run[pos + 1]
-            curr_span = spans[curr_seg.index - 1]
-            next_span = spans[next_seg.index - 1]
-            if not _segment_opens_direct_speech(
-                source_text, next_span.start, next_span.end
-            ):
+            curr_seg, next_seg = run[pos], run[pos + 1]
+            curr_span, next_span = spans[curr_seg.index - 1], spans[next_seg.index - 1]
+            if not _segment_opens_direct_speech(source_text, next_span.start, next_span.end):
                 continue
             curr_source = source_text[curr_span.start : curr_span.end]
-            quote_spans = _top_level_quote_spans(curr_source)
-            if not quote_spans:
-                continue
-            tail = curr_source[quote_spans[-1][1] :].strip()
-            if not tail or not tail[0].isupper() or _top_level_quote_spans(tail):
+            if not _has_single_trailing_post_quote_narration(curr_source):
                 continue
             curr_tr = strip_inline_italics(curr_seg.translated_text).strip()
             next_tr = strip_inline_italics(next_seg.translated_text).strip()
-            if "\n" in curr_tr or _RESUMED_SPEECH_DASH_START.match(next_tr) is None:
+            if _RESUMED_SPEECH_DASH_START.match(next_tr) is None or not _ends_with_sentence_punct(
+                curr_tr
+            ):
+                continue
+            if "\n" in curr_tr:
+                last_line = curr_tr.splitlines()[-1].strip()
+                if _starts_with_upper_cyrillic(last_line) and _ends_with_sentence_punct(last_line):
+                    return (
+                        f"в переводе блока {block.source_block_id} на стыке сегментов "
+                        f"{curr_seg.index}–{next_seg.index} авторское предложение на новой строке "
+                        f"в сегменте {curr_seg.index} склеивается с «— » следующего сегмента: "
+                        "отдели авторское предложение в той же строке вводным тире «— »"
+                    )
                 continue
             match = _GLUED_TRAILING_NARRATION.search(curr_tr)
-            if match is None:
-                continue
-            if (
+            if match is not None and not (
                 match.group(1) == "."
                 and _ABBREVIATION_BEFORE_DASH.search(curr_tr[: match.start() + 1]) is not None
             ):
-                continue
-            if _ends_with_sentence_punct(curr_tr):
                 return (
                     f"в переводе блока {block.source_block_id} на стыке сегментов "
                     f"{curr_seg.index}–{next_seg.index} самостоятельное авторское предложение "
@@ -958,17 +957,20 @@ def _has_block_post_quote_narrative_dash(
     """Under strict v3: checks per segment when `block.segments` is non-empty."""
     if block is not None and block.segments and item is not None:
         spans = item.block.segment_spans
-        ordered = sorted(block.segments, key=lambda seg: seg.index)
         translate_runs = _contiguous_translate_runs(block, item=item)
-        for segment in ordered:
+        for segment in sorted(block.segments, key=lambda seg: seg.index):
             if not (1 <= segment.index <= len(spans)):
                 continue
             span = spans[segment.index - 1]
             seg_source = item.block.text[span.start : span.end]
             seg_translated = strip_inline_italics(segment.translated_text)
-            if _has_dash_before_post_quote_narration(
-                seg_translated,
-                source_text=seg_source,
+            precedes_resumed = _segment_precedes_resumed_speech_in_run(
+                segment.index, translate_runs, item=item
+            )
+            if not (
+                precedes_resumed and _has_single_trailing_post_quote_narration(seg_source)
+            ) and _has_dash_before_post_quote_narration(
+                seg_translated, source_text=seg_source
             ):
                 return True
             stripped_tr = seg_translated.lstrip()
@@ -979,15 +981,12 @@ def _has_block_post_quote_narrative_dash(
                 and seg_source.lstrip()[:1].isupper()
                 and stripped_tr.startswith(("—", "–"))
                 and bool(after_dash[:1].isupper())
+                and not precedes_resumed
             ):
                 prev_span = spans[segment.index - 2]
-                prev_source = item.block.text[prev_span.start : prev_span.end]
                 if (
-                    has_direct_speech_quotes(prev_source)
+                    has_direct_speech_quotes(item.block.text[prev_span.start : prev_span.end])
                     and _outer_unclosed_open(item.block.text, span.start) is None
-                    and not _segment_precedes_resumed_speech_in_run(
-                        segment.index, translate_runs, item=item
-                    )
                 ):
                     return True
         return False

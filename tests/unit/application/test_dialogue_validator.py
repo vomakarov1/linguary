@@ -835,7 +835,8 @@ def test_mr_q2_contiguous_translate_segment_seam_catches_glued_narration_and_all
         is None
     )
 
-    # 3) 2-segment seam where closed speech + bare narration precede a resumed-speech segment.
+    # 3) 2-segment seam where closed speech + narration precede a resumed-speech segment:
+    #    glued narration and newline-into-dash are rejected, while inline `— Автор.` passes without retry trap.
     parts_2 = (
         "‘All right – Voldemort.’ Hagrid shuddered.",
         " ‘Don’ make me say it again.’",
@@ -853,6 +854,43 @@ def test_mr_q2_contiguous_translate_segment_seam_catches_glued_narration_and_all
             parts_2,
             (t, t),
             ("— Ладно — <i>Волдеморт</i>.\nХагрид вздрогнул.", "— Не заставляй меня повторять это снова."),
+        )
+        is not None
+    )
+    assert (
+        _run(
+            parts_2,
+            (t, t),
+            ("— Ладно — <i>Волдеморт</i>. — Хагрид вздрогнул.", "— Не заставляй меня повторять это снова."),
+        )
+        is None
+    )
+    assert (
+        _run(
+            parts_2,
+            (t, t),
+            ("— Ладно — <i>Волдеморт</i>, — вздрогнул Хагрид.", "— Не заставляй меня повторять это снова."),
+        )
+        is None
+    )
+    # Without resumed speech in segment 2, inline dash before post-quote narration is still rejected.
+    parts_2_no_resume = (
+        "‘All right – Voldemort.’ Hagrid shuddered.",
+        " The room fell silent.",
+    )
+    assert (
+        _run(
+            parts_2_no_resume,
+            (t, t),
+            ("— Ладно — <i>Волдеморт</i>. — Хагрид вздрогнул.", "В комнате стало тихо."),
+        )
+        is not None
+    )
+    assert (
+        _run(
+            parts_2_no_resume,
+            (t, t),
+            ("— Ладно — <i>Волдеморт</i>.\nХагрид вздрогнул.", "В комнате стало тихо."),
         )
         is None
     )
