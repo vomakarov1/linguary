@@ -147,6 +147,7 @@ def _seed_book_with_registry(
     handler: Any,
     max_per_chapter: int = 3,
     model_prompts: str = "gpt-5-mini",
+    style: str = "monochrome_ink",
     policy: IllustrationPolicy | None = None,
     book_id: str = "book-ch",
 ) -> _Harness:
@@ -298,6 +299,7 @@ def _seed_book_with_registry(
             settings=IllustrationSettings(
                 enabled=True,
                 max_per_chapter=max_per_chapter,
+                style=style,
                 model_reference="gpt-5-mini",
                 model_prompts=model_prompts,
                 policy=policy or IllustrationPolicy(),
@@ -1746,6 +1748,52 @@ def test_compute_chapter_fingerprint_uses_v2_kind() -> None:
     )
     assert fp_overridden_a == fp_overridden_b
     assert fp_overridden_a != expected_v2
+
+    # MR 9A: appearance_rules_version=None preserves legacy SHA; explicit version invalidates pre-MR9A CHAPTER cache.
+    assert (
+        compute_chapter_fingerprint(
+            entry,
+            registry_sha256="d" * 64,
+            policy_payload={"policy_version": 1},
+            model_prompts="gpt-5-mini",
+            route_id="route-1",
+            style="monochrome_ink",
+            max_per_chapter=3,
+            appearance_rules_version=None,
+        )
+        == expected_v2
+    )
+    fp_app_v2 = compute_chapter_fingerprint(
+        entry,
+        registry_sha256="d" * 64,
+        policy_payload={"policy_version": 2},
+        model_prompts="gpt-5-mini",
+        route_id="route-1",
+        style="monochrome_ink",
+        max_per_chapter=3,
+        appearance_rules_version=2,
+    )
+    fp_app_legacy = compute_chapter_fingerprint(
+        entry,
+        registry_sha256="d" * 64,
+        policy_payload={"policy_version": 2},
+        model_prompts="gpt-5-mini",
+        route_id="route-1",
+        style="monochrome_ink",
+        max_per_chapter=3,
+    )
+    fp_app_v3 = compute_chapter_fingerprint(
+        entry,
+        registry_sha256="d" * 64,
+        policy_payload={"policy_version": 2},
+        model_prompts="gpt-5-mini",
+        route_id="route-1",
+        style="monochrome_ink",
+        max_per_chapter=3,
+        appearance_rules_version=3,
+    )
+    assert fp_app_v2 != fp_app_legacy
+    assert fp_app_v2 != fp_app_v3
 
 
 def test_resolve_entity_name_prefers_canonical_over_alias_and_preserves_ambiguous() -> None:
@@ -3699,7 +3747,8 @@ async def test_v2_chapter_grounds_participants_and_renders_their_resolved_parts(
     first, second, cat, returned = [plan["moments"][0]["prompt_en"] for plan in plans if plan is not None]
     assert "Subject 1: Even facial contours, Wide hat. Subject 2: Broad silhouette." in first
     assert "Jagged scar" not in first
-    assert "Subject 1: Even facial contours, checked coat, No hat, Jagged scar. Subject 2: Broad silhouette." in second
+    assert "Subject 1: Even facial contours, checked coat, Jagged scar. Subject 2: Broad silhouette." in second
+    assert "No hat" not in second
     assert "Wide hat" not in second
     assert "Small feline silhouette." in cat and "Even facial contours" not in cat and "Jagged scar" not in cat
     assert "Even facial contours, Wide hat, Jagged scar." in returned
@@ -4837,4 +4886,246 @@ def test_mr3_composition_blocks_free_clothing_leak_and_prompts_enforce_mr3_rules
     combined = "\n".join(_V2_STAGE_INSTRUCTIONS.values())
     for forbidden in ("Dursley", "Petunia", "Potter", "Privet Drive", "McGonagall", "Гарри", "Хогвартс", "Дурсль"):
         assert forbidden not in combined
+
+
+@pytest.mark.parametrize("style", ["monochrome_ink", "ink_watercolor"])
+async def test_mr9a_clear_suppresses_text_both_palettes_preserves_independent_lower_and_handles_only_slot(
+    tmp_path: Path, style: str,
+) -> None:
+    """MR 9A: clear closes earlier values/assumptions without emitting clear text in both palettes, preserves
+    independent lower, treats composite clothing atomically, defaults missing operation to set, restores on
+    later set, and falls back to shortlist or fails appearance_unresolved when the only slot is cleared."""
+    sections = [
+        ("sec-0", "Chapter 1", 0, [("b-0", "Alice took off her cloak beside the hearth.")]),
+        ("sec-1", "Chapter 2", 1, [("b-1", "Alice shed her robe near the archway.")]),
+        ("sec-2", "Chapter 3", 2, [("b-2", "Alice put on a dark wool coat in the courtyard.")]),
+    ]
+    alice_ent, alice_card = _anchored_character_items(
+        _entity_item("ent-alice", "Alice"), sections, appearance_en="Slender upright frame",
+    )
+
+    def _fact_with(
+        fid: str, sec: int, char: int, slots: list[str], desc_en: str,
+        *, scope: str = "state_change", operation: str | None = "set",
+    ) -> RegistryItem:
+        base = _fact_item(fid, "ent-alice", section_order=sec, char_start=char, temporal_scope=scope, desc_ru="Деталь", desc_en=desc_en)
+        pay: dict[str, Any] = {
+            **base.raw_payload(), "schema_version": 2, "slots": slots,
+            "known_at_position_key": base.position_key, "form_key": "human",
+            "extract_rules_version": 2,
+        }
+        if operation is not None:
+            pay["operation"] = operation
+        return replace(base, payload=pay, payload_sha256=canonical_sha(pay))
+
+    harness = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=sections,
+        registry_items_spec=[
+            alice_ent, alice_card,
+            # Legacy fact WITHOUT explicit "operation" key must default to "set".
+            _fact_with("f-legacy-hair", 0, 1, ["hair"], "Neat auburn braid", scope="permanent", operation=None),
+            _fact_with("f-upper-1", 0, 2, ["upper"], "Crimson wool cloak", scope="state_change", operation="set"),
+            _fact_with("f-lower-1", 0, 3, ["lower"], "Navy wool trousers", scope="state_change", operation="set"),
+            _fact_with("f-clear-upper-1", 0, 4, ["upper"], "Removed crimson cloak", scope="state_change", operation="clear"),
+            # Chapter 2: composite ("upper", "lower") then clear upper -> composite removed atomically, no clear text!
+            _fact_with("f-robe-2", 1, 1, ["upper", "lower"], "Long emerald velvet robe", scope="state_change", operation="set"),
+            _fact_with("f-clear-upper-2", 1, 2, ["upper"], "No upper garment", scope="state_change", operation="clear"),
+            # Chapter 3: later set upper restores upper cleanly.
+            _fact_with("f-coat-3", 2, 1, ["upper"], "Dark travelling coat", scope="state_change", operation="set"),
+        ],
+        handler=_fact_test_handler("Alice"),
+        style=style,
+        book_id=f"book-mr9a-clear-{style}",
+    )
+    await _drain_chapter_tasks(harness)
+
+    # Chapter 1: legacy hair renders, clear upper suppresses cloak + emits NO clear text, independent lower survives!
+    m0 = _fact_test_moment(harness, "sec-0")
+    char0 = m0["character_descriptions"][0]
+    assert "Removed" not in m0["prompt_en"]
+    assert "cloak" not in m0["prompt_en"].lower()
+    assert "f-clear-upper-1" not in char0["fact_ids"]
+    assert "f-legacy-hair" in char0["fact_ids"]
+    assert "f-lower-1" in char0["fact_ids"]
+    if style == "ink_watercolor":
+        assert "Neat auburn braid" in m0["prompt_en"]
+        assert "Navy wool trousers" in m0["prompt_en"]
+    else:
+        assert "Neat braid" in m0["prompt_en"]
+        assert "wool trousers" in m0["prompt_en"]
+
+    # Chapter 2: composite robe suppressed atomically by clear upper; clear text absent; earlier lower survives.
+    m1 = _fact_test_moment(harness, "sec-1")
+    assert "velvet robe" not in m1["prompt_en"]
+    assert "No upper garment" not in m1["prompt_en"]
+    assert "f-clear-upper-2" not in m1["character_descriptions"][0]["fact_ids"]
+
+    # Chapter 3: later set restores upper detail cleanly.
+    m2 = _fact_test_moment(harness, "sec-2")
+    assert "Dark travelling coat" in m2["prompt_en"]
+    assert "No upper garment" not in m2["prompt_en"]
+
+    # Clearing the ONLY remaining slot:
+    # (a) with a resolvable backup moment in shortlist -> falls back to backup moment cleanly;
+    # (b) with NO resolvable backup moment -> fails cleanly with appearance_unresolved.
+    fb_sections = [(
+        "sec-0", "Chapter 1", 0, [
+            ("b-0", "Alice took off her only hat in the hall."),
+            ("b-1", "Bob lit the brass lantern at the table."),
+        ],
+    )]
+    alice_only_ent, alice_only_base = _anchored_character_items(_entity_item("ent-alice", "Alice"), fb_sections)
+    alice_hat_only_pay = {
+        **alice_only_base.raw_payload(),
+        "visual_anchor_en": "Wide hat.",
+        "parts": [{"slots": ["headwear"], "description_en": "Wide hat", "origin": "design_assumption", "fact_ids": [], "assumption_ru": "Шляпа"}],
+    }
+    alice_hat_only_card = replace(alice_only_base, payload=alice_hat_only_pay, payload_sha256=canonical_sha(alice_hat_only_pay))
+    bob_ent, bob_card = _anchored_character_items(_entity_item("ent-bob", "Bob"), fb_sections, appearance_en="Broad shoulders")
+    clear_only_hat = _anchored_fact_item(
+        _fact_item("f-clear-only", "ent-alice", section_order=0, char_start=1, temporal_scope="episodic", desc_ru="Без шляпы", desc_en="No hat at all"),
+        "headwear", operation="clear",
+    )
+
+    def _fallback_handler(include_backup: bool) -> Any:
+        def _h(req: LLMRequest[Any], _n: int) -> Any:
+            data = json.loads(req.input_text)
+            if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+                b0 = data["blocks"][0]
+                evs = [IllustrationCandidateEventV2DTO(
+                    "ev-alice", "Алиса", "Алиса снимает шляпу.", "Первый кадр", "action",
+                    TextEvidenceDTO(b0["block_id"], b0["text"], "Alice took off her only hat", 1),
+                    (TextEvidenceDTO(b0["block_id"], b0["text"], "Alice", 1),), (), b0["block_id"],
+                )]
+                if include_backup:
+                    b1 = data["blocks"][1]
+                    evs.append(IllustrationCandidateEventV2DTO(
+                        "ev-bob", "Боб", "Боб зажигает фонарь.", "Запасной кадр", "action",
+                        TextEvidenceDTO(b1["block_id"], b1["text"], "Bob lit the brass lantern", 1),
+                        (TextEvidenceDTO(b1["block_id"], b1["text"], "Bob", 1),), (), b1["block_id"],
+                    ))
+                return IllustrationCandidatesV2Response(
+                    data["scene_id"], tuple(evs), None, tuple(b["source_unit_id"] for b in data["blocks"]), True,
+                )
+            if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+                c0 = next(c["candidate_id"] for c in data["candidates"] if "Алиса" in c["title_ru"])
+                return IllustrationSelectionResponse(
+                    selected_candidate_ids=(c0,),
+                    selection_reasons_ru=(IllustrationSelectionReasonDTO(c0, "Основной момент"),),
+                )
+            return IllustrationPromptV2Response(
+                "Subject 1 lights the lantern", "Centered", "Quiet room", "Medium shot", "Warm light",
+                caption_en="Bob lights a brass lantern",
+            )
+        return _h
+
+    harness_fb = _seed_book_with_registry(
+        tmp_path, sections_spec=fb_sections,
+        registry_items_spec=[alice_only_ent, alice_hat_only_card, bob_ent, bob_card, clear_only_hat],
+        handler=_fallback_handler(include_backup=True), max_per_chapter=1, style=style,
+        book_id=f"book-mr9a-only-fb-{style}",
+    )
+    await _drain_chapter_tasks(harness_fb)
+    fb_moment = _fact_test_moment(harness_fb, "sec-0")
+    assert fb_moment["title_ru"] == "Боб"
+    assert "Broad shoulders" in fb_moment["prompt_en"]
+    assert "No hat" not in fb_moment["prompt_en"]
+
+    harness_unres = _seed_book_with_registry(
+        tmp_path, sections_spec=fb_sections,
+        registry_items_spec=[alice_only_ent, alice_hat_only_card, clear_only_hat],
+        handler=_fallback_handler(include_backup=False), max_per_chapter=1, style=style,
+        book_id=f"book-mr9a-only-unres-{style}",
+    )
+    await _drain_chapter_tasks(harness_unres)
+    with harness_unres.uow.read_transaction() as tx:
+        gen_u = tx.illustrations.get_generation(harness_unres.book_id, harness_unres.generation_id)
+        assert gen_u is not None
+        assert gen_u.state is IllustrationGenerationState.FAILED
+        assert gen_u.reason_code == IllustrationReasonCode.APPEARANCE_UNRESOLVED.value
+
+
+async def test_mr9a_mark_and_silhouette_lifetime_episodic_clear_restore_and_form_change(
+    tmp_path: Path,
+) -> None:
+    """MR 9A: episodic mark/silhouette acts only in its scene; persistent state_change mark/silhouette
+    survives into the next scene until confirmed clear (without emitting clear text), later set, or form change."""
+    passages = [
+        ("sec-0", "Chapter 1", 0, [("b-0", "Alice arrived with a fresh cut and stooped shoulders.")]),
+        ("sec-1", "Chapter 2", 1, [("b-1", "Alice stood quietly in the corridor the next day.")]),
+        ("sec-2", "Chapter 3", 2, [("b-2", "Alice hid the cut and straightened her posture.")]),
+        ("sec-3", "Chapter 4", 3, [("b-3", "Alice crossed the stone hall alone.")]),
+        ("sec-4", "Chapter 5", 4, [("b-4", "Alice marked her cheek with chalk before the ritual.")]),
+        ("sec-5", "Chapter 6", 5, [("b-5", "Alice shifted into a cat and then returned as a woman.")]),
+    ]
+    alice_base = _entity_item("ent-alice", "Alice")
+    alice_ent, alice_card = _anchored_character_items(alice_base, passages, appearance_en="Default silhouette")
+    # Add cat -> human form transition before sec-5 action to test form_boundary reset on state_change!
+    cat_pos = format_position_key(5, 0, 1)
+    human_return_pos = format_position_key(5, 0, 2)
+    ent_pay = {
+        **alice_ent.raw_payload(),
+        "forms": [
+            *alice_ent.raw_payload()["forms"],
+            {"form_key": "cat", "family": "nonhuman", "age_band": None, "form_class_en": "cat", "known_at_position_key": cat_pos},
+            {"form_key": "human", "family": "human", "age_band": "adult", "form_class_en": "woman", "known_at_position_key": human_return_pos},
+        ],
+    }
+    alice_ent = replace(alice_ent, payload=ent_pay, payload_sha256=canonical_sha(ent_pay))
+
+    harness = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=passages,
+        registry_items_spec=[
+            alice_ent, alice_card,
+            _anchored_fact_item(_fact_item("f-hair", "ent-alice", section_order=0, char_start=1, temporal_scope="permanent", desc_ru="Волосы", desc_en="Short dark hair"), "hair"),
+            # Scene 0: persistent state_change mark + silhouette, plus episodic mark (same scene only).
+            _anchored_fact_item(_fact_item("f-sc-mark", "ent-alice", section_order=0, char_start=2, temporal_scope="state_change", desc_ru="Свежий порез", desc_en="Fresh scar on temple"), "mark"),
+            _anchored_fact_item(_fact_item("f-sc-sil", "ent-alice", section_order=0, char_start=3, temporal_scope="state_change", desc_ru="Сутулая поза", desc_en="Stooped narrow silhouette"), "silhouette"),
+            _anchored_fact_item(_fact_item("f-ep-face", "ent-alice", section_order=0, char_start=4, temporal_scope="episodic", desc_ru="Сажа на щеке", desc_en="Soot smudge on cheek"), "face"),
+            # Scene 2: confirmed state_change clear on mark & silhouette (no clear text emitted!).
+            _anchored_fact_item(_fact_item("f-clear-mark", "ent-alice", section_order=2, char_start=1, temporal_scope="state_change", desc_ru="Шрам скрыт", desc_en="No visible scar"), "mark", operation="clear"),
+            _anchored_fact_item(_fact_item("f-clear-sil", "ent-alice", section_order=2, char_start=2, temporal_scope="state_change", desc_ru="Без сутулости", desc_en="No stoop"), "silhouette", operation="clear"),
+            # Scene 4: new state_change mark restores mark cleanly; resets after Scene 5 form change.
+            _anchored_fact_item(_fact_item("f-mark-2", "ent-alice", section_order=4, char_start=1, temporal_scope="state_change", desc_ru="Меловая метка", desc_en="Pale chalk mark on cheek"), "mark"),
+        ],
+        handler=_fact_test_handler("Alice"),
+        book_id="book-mr9a-mark-sil-life",
+    )
+    await _drain_chapter_tasks(harness)
+
+    # Scene 0: all three present (state_change mark + silhouette + episodic face).
+    m0 = _fact_test_moment(harness, "sec-0")
+    assert "Fresh scar on temple" in m0["prompt_en"]
+    assert "Stooped narrow silhouette" in m0["prompt_en"]
+    assert "Soot smudge on cheek" in m0["prompt_en"]
+
+    # Scene 1 (next scene): episodic face expires; persistent state_change mark & silhouette survive!
+    m1 = _fact_test_moment(harness, "sec-1")
+    assert "Soot smudge on cheek" not in m1["prompt_en"]
+    assert "Fresh scar on temple" in m1["prompt_en"]
+    assert "Stooped narrow silhouette" in m1["prompt_en"]
+
+    # Scene 2 & Scene 3: confirmed state_change clear suppresses mark & silhouette (and card silhouette assumption)
+    # across scenes without emitting clear text; permanent hair remains.
+    for sid in ("sec-2", "sec-3"):
+        m = _fact_test_moment(harness, sid)
+        assert "Short dark hair" in m["prompt_en"]
+        assert "Fresh scar on temple" not in m["prompt_en"]
+        assert "Stooped narrow silhouette" not in m["prompt_en"]
+        assert "Default silhouette" not in m["prompt_en"]
+        assert "No visible scar" not in m["prompt_en"]
+        assert "No stoop" not in m["prompt_en"]
+
+    # Scene 4: later set restores mark cleanly.
+    m4 = _fact_test_moment(harness, "sec-4")
+    assert "Pale chalk mark on cheek" in m4["prompt_en"]
+    assert "No visible scar" not in m4["prompt_en"]
+
+    # Scene 5 (after human -> cat -> human form change): prior state_change mark & state_change clear reset!
+    m5 = _fact_test_moment(harness, "sec-5")
+    assert "Short dark hair" in m5["prompt_en"]
+    assert "Pale chalk mark on cheek" not in m5["prompt_en"]
+    assert "Default silhouette" in m5["prompt_en"]
 
