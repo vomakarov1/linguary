@@ -1,6 +1,6 @@
 """Current correction coverage and transactional recovery of required chapter work."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -959,6 +959,49 @@ def model_correction_blocks(tx, inputs):
 def correction_input_fingerprint(inputs, block_id):
     return canonical_sha(dict(input_sha256=inputs.checksums[block_id],
                               source_result_binding=inputs.bindings[block_id]))
+
+
+def correction_manifest_sha256(manifest: Any) -> str:
+    """Deterministic SHA-256 digest of a correction manifest."""
+    return canonical_sha(thaw(manifest))
+
+
+def slice_correction_manifest(
+    manifest: Mapping[str, Any],
+    block_ids: Sequence[str],
+) -> dict[str, Any]:
+    """Restrict a correction manifest to entries belonging to `block_ids`."""
+    allowed = set(block_ids)
+    sliced: dict[str, Any] = {}
+    for key in ("checksums", "bindings", "input_generations"):
+        section = manifest.get(key)
+        if isinstance(section, Mapping):
+            sliced[key] = {bid: section[bid] for bid in section if bid in allowed}
+    for key, value in manifest.items():
+        if key not in sliced:
+            sliced[key] = value
+    return sliced
+
+
+def correction_receipt_matches_manifest(
+    receipt: Mapping[str, Any] | None,
+    expected: Any,
+) -> bool:
+    """Verify a correction request receipt against `expected` (`manifest_sha256` or legacy `manifest`)."""
+    if receipt is None:
+        return False
+    payload = receipt.get("payload_json")
+    if not isinstance(payload, Mapping):
+        return False
+    has_sha = "manifest_sha256" in payload
+    has_manifest = "manifest" in payload
+    if not has_sha and not has_manifest:
+        return False
+    if has_sha and payload["manifest_sha256"] != correction_manifest_sha256(expected):
+        return False
+    if has_manifest and payload["manifest"] != expected:
+        return False
+    return True
 
 
 def _observe_correction_inputs(tx, inputs):

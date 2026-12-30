@@ -13,7 +13,12 @@ from linguary.adapters.db.models import (
     RecoveryScopeRow, LLMAttemptRow, QualityReviewRow, QualityReservationRow,
     LLMCallLogRow, ProcessingRunRow, ProcessingTaskRow, CorrectionCheckRow, CorrectionCandidateRow, CorrectionInputRow, DocumentBlockRow,
 )
+from linguary.adapters.db.engine import reencode_table_json_utf8
 from linguary.adapters.db.mapping import conditions_from_row, conditions_to_row
+from linguary.application.correction import (
+    correction_manifest_sha256,
+    slice_correction_manifest,
+)
 from linguary.domain.book_conditions import WorkStateError, identifier, nonnegative, thaw, version
 from linguary.domain.recovery import CallAttempt, RecoveryRoot, RecoveryScope
 from linguary.domain.quality_review import QualityReview, QualityReservation
@@ -2265,3 +2270,95 @@ class SqlAlchemyWorkRepository:
                 filtered.update(matched)
             return frozenset(filtered)
         return frozenset(block_ids)
+
+    def compact_correction_bindings(self, book_id: str) -> dict[str, int]:
+        """Compact historical correction bindings without touching `task.manifest`.
+
+        - `correction_request` / `correction_review_request`: replace `manifest` with
+          `manifest_sha256`, preserving `candidate_refs` and all metadata fields.
+        - `correction_group`: trim `manifest` to keys of the chunk's `block_ids`
+          (and any `unchanged_block_ids`).
+        """
+        rows = self._session.scalars(
+            select(WorkBindingRow).where(
+                WorkBindingRow.book_id == book_id,
+                WorkBindingRow.entity_kind.in_(
+                    (
+                        "correction_request",
+                        "correction_review_request",
+                        "correction_group",
+                    )
+                ),
+            )
+        ).all()
+        request_bindings = 0
+        group_bindings = 0
+        for row in rows:
+            payload = row.payload_json
+            if not isinstance(payload, Mapping):
+                continue
+            if row.entity_kind in {"correction_request", "correction_review_request"}:
+                if "manifest" not in payload:
+                    continue
+                new_payload = dict(payload)
+                manifest = new_payload.pop("manifest")
+                if "manifest_sha256" not in new_payload:
+                    new_payload["manifest_sha256"] = correction_manifest_sha256(manifest)
+                row.payload_json = new_payload
+                request_bindings += 1
+            elif row.entity_kind == "correction_group":
+                manifest = payload.get("manifest")
+                block_ids = payload.get("block_ids")
+                if (
+                    not isinstance(manifest, Mapping)
+                    or not isinstance(block_ids, Sequence)
+                    or isinstance(block_ids, (str, bytes))
+                ):
+                    continue
+                unchanged = payload.get("unchanged_block_ids")
+                extra = (
+                    unchanged
+                    if isinstance(unchanged, Sequence) and not isinstance(unchanged, (str, bytes))
+                    else ()
+                )
+                allowed_ids = tuple(dict.fromkeys((*block_ids, *extra)))
+                sliced = slice_correction_manifest(manifest, allowed_ids)
+                if sliced != manifest:
+                    new_payload = dict(payload)
+                    new_payload["manifest"] = sliced
+                    row.payload_json = new_payload
+                    group_bindings += 1
+        if request_bindings or group_bindings:
+            self._session.flush()
+        return {
+            "request_bindings": request_bindings,
+            "group_bindings": group_bindings,
+        }
+
+    def compact_utf8_json(self, book_id: str) -> int:
+        """Rewrite `artifact_revisions`, `correction_candidates`, and `book_conditions` to compact UTF-8."""
+        updated = reencode_table_json_utf8(
+            self._session,
+            table_name="artifact_revisions",
+            pk_column="id",
+            json_columns=("body_json",),
+            where_column="book_id",
+            where_value=book_id,
+        )
+        updated += reencode_table_json_utf8(
+            self._session,
+            table_name="correction_candidates",
+            pk_column="candidate_id",
+            json_columns=("payload_json", "review_json", "decision_json"),
+            where_column="book_id",
+            where_value=book_id,
+        )
+        updated += reencode_table_json_utf8(
+            self._session,
+            table_name="book_conditions",
+            pk_column="id",
+            json_columns=("payload_json",),
+            where_column="book_id",
+            where_value=book_id,
+        )
+        return updated

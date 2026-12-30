@@ -188,6 +188,9 @@ class ChapterAnalysisRepository(Protocol):
     def delete_passes_for_book(self, book_id: str, *, pass_kind: AnalysisPassKind | None = None) -> None:
         """Delete all book passes, optionally limited to a kind."""
 
+    def compact_utf8_json(self, book_id: str) -> int:
+        """Rewrite stored JSON columns for the book to compact UTF-8."""
+
 
 class ProcessingRunRepository(Protocol):
     """Processing runs for books."""
@@ -274,6 +277,9 @@ class BlockResultRepository(Protocol):
         The increment runs in the caller's transaction. A missing counter is
         seeded from note ids already stored for that run and chapter.
         """
+
+    def compact_utf8_json(self, book_id: str) -> int:
+        """Rewrite stored block-result JSON columns for the book to compact UTF-8."""
 
 
 class TaskRepository(Protocol):
@@ -498,6 +504,8 @@ class WorkRepository(Protocol):
     def scope_attempt_count(self, scope_id) -> int: ...
     def stale_reviews(self, book_id): ...
     def audit_stale_attempt(self, attempt_id, *, call_id=None): ...
+    def compact_correction_bindings(self, book_id: str) -> dict[str, int]: ...
+    def compact_utf8_json(self, book_id: str) -> int: ...
 
 
 
@@ -556,6 +564,16 @@ class UnitOfWork(Protocol):
         """
 
 
+class VacuumableUnitOfWork(UnitOfWork, Protocol):
+    """Unit of work capable of out-of-transaction SQLite storage maintenance."""
+
+    def database_size_bytes(self) -> int:
+        """Current storage footprint in bytes, including any WAL journal file."""
+
+    def vacuum(self) -> None:
+        """Checkpoint WAL and reclaim unused database space outside any transaction."""
+
+
 __all__ = [
     "BlockResultRepository",
     "BookRecord",
@@ -569,5 +587,6 @@ __all__ = [
     "ProcessingRunRepository",
     "TaskRepository",
     "UnitOfWork",
+    "VacuumableUnitOfWork",
     "WorkRepository",
 ]
