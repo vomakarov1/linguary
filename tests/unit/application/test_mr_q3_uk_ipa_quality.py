@@ -30,6 +30,7 @@ from linguary.application.llm_dto import (
     PronunciationCandidateResponse,
     PronunciationContextResponse,
 )
+from linguary.application.ports.pronunciation import SourceLookupResult
 from linguary.application.pronunciation_projection import project_pronunciations
 from linguary.application.validators.pronunciation import (
     PronunciationSelection,
@@ -424,6 +425,165 @@ def test_complete_form_and_anchor_resolution_for_terminal_possessive_only() -> N
         {"b1": "Apothecary’s shelves were full."},
     )
     assert anchor == SourceAnchor("b1", 0, 10, "Apothecary")
+
+
+@pytest.mark.asyncio
+async def test_resolve_pronunciation_anchor_prefers_whole_word_over_possessive_prefix_and_blocks_overlap() -> None:
+    """Whole-word spans take priority over `'s`-prefixes and `used_spans` blocks overlapping spans."""
+    text_both = "The colonel's coat was torn. He saw the colonel."
+    anchor = resolve_pronunciation_anchor(
+        PronunciationAnchorResponse(block_id="b1", quote="colonel"),
+        {"b1": text_both},
+    )
+    assert anchor == SourceAnchor("b1", 40, 47, "colonel")
+
+    # Single possessive word: `word's` + `word` in either order must never produce overlapping anchors.
+    single_text = "The butcher's knife was sharp."
+    used_forward: set[tuple[str, int, int]] = set()
+    first_poss = resolve_pronunciation_anchor(
+        PronunciationAnchorResponse(block_id="b1", quote="butcher's"),
+        {"b1": single_text},
+        used_spans=used_forward,
+    )
+    assert first_poss == SourceAnchor("b1", 4, 13, "butcher's")
+    with pytest.raises(DomainError):
+        resolve_pronunciation_anchor(
+            PronunciationAnchorResponse(block_id="b1", quote="butcher"),
+            {"b1": single_text},
+            used_spans=used_forward,
+        )
+
+    used_reverse: set[tuple[str, int, int]] = set()
+    first_base = resolve_pronunciation_anchor(
+        PronunciationAnchorResponse(block_id="b1", quote="butcher"),
+        {"b1": single_text},
+        used_spans=used_reverse,
+    )
+    assert first_base == SourceAnchor("b1", 4, 11, "butcher")
+    with pytest.raises(DomainError):
+        resolve_pronunciation_anchor(
+            PronunciationAnchorResponse(block_id="b1", quote="butcher's"),
+            {"b1": single_text},
+            used_spans=used_reverse,
+        )
+
+    # Real UK dictionary (`women's` + `women`): single word rejects overlap; two words bind cleanly.
+    source = IpaDictPronunciationSource()
+    sel_single = await verify_candidates(
+        [_v2_cand("b1", "women's"), _v2_cand("b1", "women")],
+        source=source,
+        texts={"b1": "The women's hall was quiet."},
+        variant="uk",
+        scope_id="run-overlap",
+    )
+    assert [(item.anchor.start, item.anchor.end, item.anchor.quote) for item in sel_single.accepted] == [
+        (4, 11, "women's"),
+    ]
+    assert [(skip.candidate.anchor.quote, skip.reason) for skip in sel_single.skipped] == [
+        ("women", "invalid_anchor"),
+    ]
+
+    two_words_text = "The women's hall held many women."
+    sel_two_forward = await verify_candidates(
+        [_v2_cand("b1", "women's"), _v2_cand("b1", "women")],
+        source=source,
+        texts={"b1": two_words_text},
+        variant="uk",
+        scope_id="run-overlap",
+    )
+    assert [(item.anchor.start, item.anchor.end, item.anchor.quote) for item in sel_two_forward.accepted] == [
+        (4, 11, "women's"),
+        (27, 32, "women"),
+    ]
+    assert sel_two_forward.skipped == ()
+
+    sel_two_reverse = await verify_candidates(
+        [_v2_cand("b1", "women"), _v2_cand("b1", "women's")],
+        source=source,
+        texts={"b1": two_words_text},
+        variant="uk",
+        scope_id="run-overlap",
+    )
+    assert sorted(
+        (item.anchor.start, item.anchor.end, item.anchor.quote) for item in sel_two_reverse.accepted
+    ) == [
+        (4, 11, "women's"),
+        (27, 32, "women"),
+    ]
+    assert sel_two_reverse.skipped == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_mode", ["unavailable_status", "exception"])
+async def test_with_pronunciations_preserves_enriched_hint_on_targeted_source_failure(
+    failure_mode: str,
+) -> None:
+    """Merging `hint_selection.unavailable_anchors` lets `preserve_unavailable` keep previously
+    enriched hint IPA when `source.lookup` fails transiently only for that hint on regeneration."""
+    real_source = IpaDictPronunciationSource()
+    b1 = _block("ch1", 0, "The colonel visited the apothecary’s.")
+    apoth_found = await real_source.lookup("apothecary", "uk")
+    assert apoth_found.status == "found"
+    apoth_entry = apoth_found.entries[0]
+    apoth_start = b1.text.index("apothecary")
+    previous_apoth = PronunciationAssistance(
+        SourceAnchor(b1.id, apoth_start, apoth_start + len("apothecary"), "apothecary"),
+        apoth_entry.form,
+        apoth_entry.ipa,
+        "uk",
+        "ph-prev-apoth",
+        apoth_entry.evidence,
+    )
+    stored_result = BlockProcessingResult(
+        block_id=b1.id,
+        treatment=BlockTreatment.GLOSSARY_ONLY,
+        glossary_hints=(GlossaryHint("apothecary’s", "аптекаря"),),
+        pronunciation_assistances=(previous_apoth,),
+    )
+
+    class _TargetedFlakySource:
+        configured = True
+
+        async def lookup(self, form: str, variant: str) -> SourceLookupResult:
+            if form.casefold() == "apothecary":
+                if failure_mode == "exception":
+                    raise TimeoutError("transient hint lookup outage")
+                return SourceLookupResult.unavailable("transient hint lookup outage")
+            return await real_source.lookup(form, variant)
+
+    call = TranslationCall(
+        unit_of_work=_DummyUow({b1.id: stored_result}),  # type: ignore[arg-type]
+        llm_client=None,  # type: ignore[arg-type]
+        retry_policy=None,  # type: ignore[arg-type]
+        validator=None,  # type: ignore[arg-type]
+        sleep=None,  # type: ignore[arg-type]
+        pronunciation_source=_TargetedFlakySource(),  # type: ignore[arg-type]
+        pronunciation_help_enabled=True,
+        pronunciation_variant="uk",
+    )
+    context = SimpleNamespace(request=SimpleNamespace(pronunciation_candidates_version=2))
+    unit = SimpleNamespace(items=(SimpleNamespace(block=b1),))
+    mapped = SimpleNamespace(pronunciation_candidates=(_v2_cand(b1.id, "colonel"),))
+    regenerated = BlockProcessingResult(
+        block_id=b1.id,
+        treatment=BlockTreatment.GLOSSARY_ONLY,
+        glossary_hints=(GlossaryHint("apothecary’s", "аптекаря"),),
+    )
+
+    results, _skips, reason = await call._with_pronunciations(
+        context,
+        mapped,
+        (regenerated,),
+        unit=unit,
+        run_id="run-regen",
+        glossary=None,
+    )
+    assert reason is None
+    updated, = results
+    assert [(item.form, item.anchor.quote, item.ipa) for item in updated.pronunciation_assistances] == [
+        ("colonel", "colonel", "ˈkɜːnəl"),
+        ("apothecary", "apothecary", "əˈpɒθəkəri"),
+    ]
 
 
 @pytest.mark.asyncio

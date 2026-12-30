@@ -381,6 +381,20 @@ def group_pronunciations(occurrences, *, block_order):
     return tuple(sorted(ordered, key=lambda group: (block_order[group.primary.anchor.block_id], group.primary.anchor.start)))
 
 
+def _span_overlaps_used(
+    block_id: str,
+    start: int,
+    end: int,
+    used_spans: set[tuple[str, int, int]] | None,
+) -> bool:
+    if not used_spans:
+        return False
+    return any(
+        used_block == block_id and used_start < end and start < used_end
+        for used_block, used_start, used_end in used_spans
+    )
+
+
 def resolve_pronunciation_anchor(
     anchor: PronunciationAnchorResponse,
     texts: Mapping[str, str],
@@ -400,33 +414,26 @@ def resolve_pronunciation_anchor(
 
     quote = anchor.quote
     if quote:
-        quote_len = len(quote)
-        start_pos = 0
-        while True:
-            pos = text.find(quote, start_pos)
-            if pos == -1:
-                break
-            end_pos = pos + quote_len
-            span = (anchor.block_id, pos, end_pos)
-            if (used_spans is None or span not in used_spans) and is_complete_pronunciation_form(text, pos, end_pos):
-                if used_spans is not None:
-                    used_spans.add(span)
-                return SourceAnchor(anchor.block_id, pos, end_pos, text[pos:end_pos])
-            start_pos = pos + 1
-
         raw_word_spans = list(_iter_pronunciation_word_spans(text))
         word_spans = [
             (pos, end_pos)
             for pos, end_pos in raw_word_spans
-            if used_spans is None or (anchor.block_id, pos, end_pos) not in used_spans
+            if not _span_overlaps_used(anchor.block_id, pos, end_pos, used_spans)
         ]
         possessive_base_spans = [
             (pos, base_end)
             for pos, end_pos in raw_word_spans
             if (base_end := _possessive_base_end(text, pos, end_pos)) is not None
-            and (used_spans is None or (anchor.block_id, pos, base_end) not in used_spans)
+            and not _span_overlaps_used(anchor.block_id, pos, base_end, used_spans)
         ]
         candidate_spans = [*word_spans, *possessive_base_spans]
+
+        for pos, end_pos in candidate_spans:
+            if text[pos:end_pos] == quote:
+                if used_spans is not None:
+                    used_spans.add((anchor.block_id, pos, end_pos))
+                return SourceAnchor(anchor.block_id, pos, end_pos, text[pos:end_pos])
+
         canonical_quote = canonicalize_pronunciation_apostrophes(quote)
         for pos, end_pos in candidate_spans:
             if canonicalize_pronunciation_apostrophes(text[pos:end_pos]) == canonical_quote:

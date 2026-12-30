@@ -291,14 +291,21 @@ def _spans_overlap(left: SourceAnchor, right: SourceAnchor) -> bool:
 
 def _merge_enriched_hint_pronunciations(
     selection: PronunciationSelection,
-    enriched: Sequence[PronunciationAssistance],
+    hint_selection: PronunciationSelection,
 ) -> PronunciationSelection:
-    """Keep verified hint-derived IPAs with `phonetic_difficulty_score >= 4` on non-overlapping spans."""
-    if not enriched:
-        return selection
-    merged = list(selection.accepted)
-    added = False
-    for item in enriched:
+    """Merge verified hint-derived IPAs (`score >= 4`, non-overlapping) and unavailable anchors."""
+    merged_unavailable = list(selection.unavailable_anchors)
+    seen_unavailable = set(merged_unavailable)
+    unavailable_added = False
+    for anchor in hint_selection.unavailable_anchors:
+        if anchor not in seen_unavailable:
+            seen_unavailable.add(anchor)
+            merged_unavailable.append(anchor)
+            unavailable_added = True
+
+    merged_accepted = list(selection.accepted)
+    accepted_added = False
+    for item in hint_selection.accepted:
         display_ipa = normalize_display_ipa(
             item.ipa,
             variant=item.variant,
@@ -309,14 +316,22 @@ def _merge_enriched_hint_pronunciations(
             continue
         if item.variant == "uk" and is_missing_polysyllabic_stress(display_ipa):
             continue
-        if any(_spans_overlap(existing.anchor, item.anchor) for existing in merged):
+        if any(_spans_overlap(existing.anchor, item.anchor) for existing in merged_accepted):
             continue
-        merged.append(item)
-        added = True
-    if not added:
+        merged_accepted.append(item)
+        accepted_added = True
+
+    unavailable_flag = selection.unavailable or hint_selection.unavailable
+    if not accepted_added and not unavailable_added and unavailable_flag == selection.unavailable:
         return selection
-    merged.sort(key=lambda item: (item.anchor.block_id, item.anchor.start, item.anchor.end))
-    return replace(selection, accepted=tuple(merged))
+    if accepted_added:
+        merged_accepted.sort(key=lambda item: (item.anchor.block_id, item.anchor.start, item.anchor.end))
+    return replace(
+        selection,
+        accepted=tuple(merged_accepted),
+        unavailable_anchors=tuple(merged_unavailable),
+        unavailable=unavailable_flag,
+    )
 
 
 class BlockProcessingError(ApplicationError):
@@ -1121,7 +1136,7 @@ class TranslationCall:
                     )
                     selection = _merge_enriched_hint_pronunciations(
                         selection,
-                        hint_selection.accepted,
+                        hint_selection,
                     )
         if (
             context.request.pronunciation_candidates_version is not None
