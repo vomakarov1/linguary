@@ -1153,3 +1153,208 @@ def test_instructions_respecting_glossary_suppresses_conflicting_prior_address_r
         prior_address_rules=("A → B: на «вы»",),
     )
     assert filtered_no_decisions == "- Держи ритм.\n- B → A: ты."
+
+
+def test_mr_q2_mixed_bullet_pruning_family_disambiguation_no_false_mutuals_and_delimiters() -> None:
+    """MR Q2 review regressions: surgical mixed-bullet pruning, shared surnames, non-mutual guards, `:`/`/`/interlocutors."""
+    from linguary.application.chapter_instructions import prior_book_address_rules
+    from linguary.domain import (
+        BlockTreatment,
+        ChapterAnalysis,
+        TreatmentPlan,
+    )
+
+    def _an(sec_id: str, instructions: str) -> ChapterAnalysis:
+        plan = TreatmentPlan.of_treatments(sec_id, ((f"{sec_id}-b1", BlockTreatment.TRANSLATE),))
+        return ChapterAnalysis.create(
+            id=f"an-{sec_id}",
+            section_id=sec_id,
+            treatment_plan=plan,
+            translation_instructions=instructions,
+            chapter_summary="",
+            expected_block_ids=(f"{sec_id}-b1",),
+        )
+
+    harry = GlossarySnapshotEntry(
+        source_text="Harry Potter",
+        translation="Гарри Поттер",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+    )
+    hagrid = GlossarySnapshotEntry(
+        source_text="Hagrid",
+        translation="Хагрид",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+    )
+    vernon = GlossarySnapshotEntry(
+        source_text="Vernon Dursley",
+        translation="Вернон Дёрсли",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+    )
+    petunia_full = GlossarySnapshotEntry(
+        source_text="Petunia Dursley",
+        translation="Петуния Дёрсли",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+    )
+    malkin = GlossarySnapshotEntry(
+        source_text="Madam Malkin",
+        translation="мадам Малкин",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+    )
+    prior_rules = (
+        "Хагрид → Гарри Поттер: на «ты»",
+        "Гарри Поттер → Хагрид: на «вы»",
+    )
+
+    # 1) Mixed bullets prune ONLY conflicting clauses/subclauses and preserve headers & surviving guidance.
+    mixed_prose = "- Сохранять просторечный говор Хагрида; Гарри → Хагрид: на «ты»."
+    assert (
+        instructions_respecting_glossary(
+            mixed_prose,
+            decisions=(harry, hagrid),
+            prior_address_rules=prior_rules,
+        )
+        == "- Сохранять просторечный говор Хагрида."
+    )
+
+    mixed_header_semicolon = (
+        "- Пары «ты/вы»: Гарри → Хагрид: на «ты»; "
+        "мадам Малкин → Гарри: на «ты», Гарри → мадам Малкин: на «вы»."
+    )
+    assert (
+        instructions_respecting_glossary(
+            mixed_header_semicolon,
+            decisions=(harry, hagrid, malkin),
+            prior_address_rules=prior_rules,
+        )
+        == "- Пары «ты/вы»: мадам Малкин → Гарри: на «ты», Гарри → мадам Малкин: на «вы»."
+    )
+
+    mixed_slash = "- Пары «ты/вы»: Гарри → Хагрид: на «ты» / мадам Малкин → Гарри: на «ты»."
+    assert (
+        instructions_respecting_glossary(
+            mixed_slash,
+            decisions=(harry, hagrid, malkin),
+            prior_address_rules=prior_rules,
+        )
+        == "- Пары «ты/вы»: мадам Малкин → Гарри: на «ты»."
+    )
+
+    # Fully conflicting bullet (even with header) is still dropped completely.
+    assert (
+        instructions_respecting_glossary(
+            "- Пары «ты/вы»: Гарри → Хагрид: на «ты».",
+            decisions=(harry, hagrid),
+            prior_address_rules=prior_rules,
+        )
+        == ""
+    )
+
+    # 2) Shared-surname family members do NOT collapse onto each other, while kinship+first-name still matches.
+    # Only Vernon Dursley is in decisions: "Миссис Дёрсли" must NOT merge into "Вернон Дёрсли", while "дядя Вернон" MUST!
+    family_rules = prior_book_address_rules(
+        (
+            _an(
+                "ch-1",
+                "- Миссис Дёрсли → Гарри: на «ты».\n"
+                "- Дядя Вернон → Гарри: на «вы».",
+            ),
+        ),
+        decisions=(harry, vernon),
+    )
+    assert family_rules == (
+        "Миссис Дёрсли → Гарри Поттер: на «ты»",
+        "Вернон Дёрсли → Гарри Поттер: на «вы»",
+    )
+
+    # "Мистер Дёрсли" must NOT match "Петуния Дёрсли" by surname alone, whereas "тётя Петуния" MUST match "Петуния Дёрсли"!
+    petunia_prior = prior_book_address_rules(
+        (_an("ch-1", "- Мистер Дёрсли → Гарри: на «вы»."),),
+        decisions=(harry, petunia_full),
+    )
+    assert petunia_prior == ("Мистер Дёрсли → Гарри Поттер: на «вы»",)
+    kept_petunia = instructions_respecting_glossary(
+        "- Петуния Дёрсли → Гарри: на «ты».",
+        decisions=(harry, petunia_full),
+        prior_address_rules=petunia_prior,
+    )
+    assert kept_petunia == "- Петуния Дёрсли → Гарри: на «ты»."
+
+    aunt_prior = prior_book_address_rules(
+        (_an("ch-1", "- Тётя Петуния → Гарри: на «ты»."),),
+        decisions=(),
+    )
+    assert (
+        instructions_respecting_glossary(
+            "- Петуния Дёрсли → Гарри: на «вы».",
+            decisions=(),
+            prior_address_rules=aunt_prior,
+        )
+        == ""
+    )
+    assert (
+        instructions_respecting_glossary(
+            "- Мистер Дёрсли → Гарри: на «вы».",
+            decisions=(),
+            prior_address_rules=("- Петуния Дёрсли → Гарри: на «ты».",),
+        )
+        == "- Мистер Дёрсли → Гарри: на «вы»."
+    )
+
+    # 3) Non-mutual contextual or inherited multi-name clauses MUST NOT emit false mutual pairs.
+    no_false_mutual = prior_book_address_rules(
+        (
+            _an(
+                "ch-2",
+                "- В доме Дёрсли: Вернон и Петуния говорят сухо. В официальной обстановке использовать «вы».\n"
+                "- Гарри и Хагрид в письмах используют «вы».\n"
+                "- Гарри, Рон и Гермиона в школе используют «вы».",
+            ),
+        ),
+        decisions=(),
+    )
+    assert no_false_mutual == ()
+
+    # Genuine short mutual pair and explicit `между собой` still extract both directions.
+    real_mutual = prior_book_address_rules(
+        (
+            _an(
+                "ch-2",
+                "- Гарри и Рон — на «ты».\n"
+                "- В семье Вернон и Петуния между собой на «ты».",
+            ),
+        ),
+        decisions=(),
+    )
+    assert real_mutual == (
+        "Гарри → Рон: на «ты»",
+        "Рон → Гарри: на «ты»",
+        "Вернон → Петуния: на «ты»",
+        "Петуния → Вернон: на «ты»",
+    )
+
+    # 4) Colon prefixes before arrow, capitalized interlocutor words, and `/` subclause delimiter.
+    delim_rules = prior_book_address_rules(
+        (
+            _an(
+                "ch-3",
+                "- Новая пара: А → Б: вы.\n"
+                "- Семья: Вернон ↔ Петуния: на «ты».\n"
+                "- Взрослые обращаются к Гарри на «ты».\n"
+                "- Незнакомцы к Гарри на «вы».\n"
+                "- A → B: на «вы» / B → A: на «ты».",
+            ),
+        ),
+        decisions=(),
+    )
+    assert delim_rules == (
+        "А → Б: на «вы»",
+        "Вернон → Петуния: на «ты»",
+        "Петуния → Вернон: на «ты»",
+        "A → B: на «вы»",
+        "B → A: на «ты»",
+    )

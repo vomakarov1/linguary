@@ -808,9 +808,10 @@ async def test_mr_q2_prior_address_rules_in_context_builder_process_chapter_and_
 
     ch4_b0 = _block("sec-4", 0, "‘Who are you?’ Harry asked politely.")
     ch5_b0 = _block("sec-5", 0, "‘Where are we going?’ Harry asked Hagrid.")
+    ch5_b1 = _block("sec-5", 1, "‘Not far now,’ Hagrid grunted cheerfully.")
     ch6_b0 = _block("sec-6", 0, "‘Hello again,’ Ron said to Harry.")
     sec4 = _section("sec-4", 0, "Chapter 4", (ch4_b0,))
-    sec5 = _section("sec-5", 1, "Chapter 5", (ch5_b0,))
+    sec5 = _section("sec-5", 1, "Chapter 5", (ch5_b0, ch5_b1))
     sec6 = _section("sec-6", 2, "Chapter 6", (ch6_b0,))
     doc = CanonicalDocument(
         id="book-p2",
@@ -821,15 +822,16 @@ async def test_mr_q2_prior_address_rules_in_context_builder_process_chapter_and_
     )
 
     def _an_with_instr(aid: str, sec: DocumentSection, instr: str) -> ChapterAnalysis:
-        blk = sec.ordered_blocks[0]
-        plan = TreatmentPlan.of_treatments(sec.id, ((blk.id, BlockTreatment.TRANSLATE),))
+        plan = TreatmentPlan.of_treatments(
+            sec.id, tuple((blk.id, BlockTreatment.TRANSLATE) for blk in sec.ordered_blocks)
+        )
         return ChapterAnalysis.create(
             id=aid,
             section_id=sec.id,
             treatment_plan=plan,
             translation_instructions=instr,
             chapter_summary=f"Summary of {sec.title}.",
-            expected_block_ids=(blk.id,),
+            expected_block_ids=tuple(blk.id for blk in sec.ordered_blocks),
         )
 
     an4 = _an_with_instr(
@@ -863,9 +865,17 @@ async def test_mr_q2_prior_address_rules_in_context_builder_process_chapter_and_
         )
     )
 
-    # 1) Direct ContextBuilder check (including future chapter exclusion and _LazyTranslationInput)
+    # 1) Direct ContextBuilder check (including future chapter exclusion with unknown section_id & real _LazyTranslationInput)
     builder = ContextBuilder(content_plan_profile="content-plan-v3", reader_level="a2")
     unit5 = TranslationUnit.of_blocks(id="u-5", blocks=(ch5_b0,), plan=an5.treatment_plan)
+    unknown_an = ChapterAnalysis.create(
+        id="an-unknown",
+        section_id="sec-unknown",
+        treatment_plan=TreatmentPlan.of_treatments("sec-unknown", (("unk-b0", BlockTreatment.TRANSLATE),)),
+        translation_instructions="",
+        chapter_summary="",
+        expected_block_ids=("unk-b0",),
+    )
     ctx5 = builder.for_translation_unit(
         document=doc,
         section=sec5,
@@ -873,8 +883,10 @@ async def test_mr_q2_prior_address_rules_in_context_builder_process_chapter_and_
         analysis=an5,
         glossary=glossary,
         policy_version=CURRENT_TRANSLATION_POLICY,
-        prior_analyses=(an6, an5, an4),  # Unordered + includes self & future -> must filter to 1..4 only!
+        prior_analyses=(unknown_an, an6, an5, an4),  # Unordered + unknown + self & future -> must still drop an5/an6!
     )
+    assert ctx5._input_without_optional_neighbours is not None
+    assert ctx5.has_optional_neighbours is True
     for prompt in (ctx5.request.input_text, ctx5.without_optional_neighbours().request.input_text):
         header_pos = prompt.index("Установленные в предыдущих главах обращения «ты/вы»")
         local_pos = prompt.index("Указания переводчику этой главы:")
@@ -964,7 +976,13 @@ async def test_mr_q2_prior_address_rules_in_context_builder_process_chapter_and_
         ],
         "language_notes": [],
     }
-    proc_client = FakeLLMClient([FakeReply.of_payload(reply_payload), FakeReply.of_payload(reply_payload)])
+    proc_client = FakeLLMClient(
+        [
+            FakeReply.of_payload(reply_payload),
+            FakeReply.of_payload(reply_payload),
+            FakeReply.of_payload(reply_payload),
+        ]
+    )
     proc = ProcessChapter(
         unit_of_work=uow,
         llm_client=_wrap_client(proc_client),

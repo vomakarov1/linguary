@@ -142,6 +142,8 @@ _PERSON_MODIFIER_STEMS = (
 )
 _TO_PRONOUNS = frozenset({"ним", "ней", "ними", "нему", "себе", "собой", "него", "неё"})
 _TO_OBJECT_PRONOUNS = frozenset({"ним", "ней", "ними", "нему", "него", "неё"})
+_SHORT_PAIR_WORDS = frozenset({"и", "на", "ты", "вы", "строго", "только"})
+_LEADING_CONJ_RE = re.compile(r"^(?:а|но|однако|и)\s+", re.IGNORECASE)
 _ARROW_RHS_PRONOUNS = _TO_PRONOUNS | frozenset({"ему", "ей", "им"})
 _ANAPHOR_SUBJECTS = frozenset({"он", "она", "они"})
 _NON_NAME_CLAUSE_STARTS = frozenset(
@@ -247,13 +249,15 @@ def instructions_respecting_glossary(
         return instructions.strip()
     prepared = _prepare(decisions, chapter_candidates)
     prior_pairs = _parse_prior_address_rule_lines(prior_address_rules, prepared)
-    kept = [
-        item
-        for item in _items(instructions)
-        if not _contradicts(item, prepared)
-        and not _names_rejected(item, prepared)
-        and not (prior_pairs and _contradicts_prior_address_rules(item, prior_pairs, prepared))
-    ]
+    kept: list[str] = []
+    for item in _items(instructions):
+        if _contradicts(item, prepared) or _names_rejected(item, prepared):
+            continue
+        if prior_pairs:
+            item = _prune_item_for_prior_address_rules(item, prior_pairs, prepared)
+            if not item:
+                continue
+        kept.append(item)
     return "\n".join(kept).strip()
 
 
@@ -704,9 +708,12 @@ def _split_address_subclauses(clause: str) -> list[str]:
         if depths[m.start()] == 0 and len(_WORD.findall(cleaned[: m.start()])) >= 2
     ]
     for (_, prev_end, _), (next_start, _, _) in pairwise(matches):
-        comma = next((i for i in range(prev_end, next_start) if cleaned[i] == "," and depths[i] == 0), None)
-        if comma is not None:
-            cuts.append(comma + 1)
+        sep = next(
+            (i for i in range(prev_end, next_start) if cleaned[i] in ",/" and depths[i] == 0),
+            None,
+        )
+        if sep is not None:
+            cuts.append(sep + 1)
         else:
             conjs = [
                 m for m in re.finditer(r"\s+(?:а(?!\s+также)|но|однако|и)\s+", cleaned[prev_end:next_start], re.IGNORECASE)
@@ -718,10 +725,10 @@ def _split_address_subclauses(clause: str) -> list[str]:
         return [cleaned]
     parts, prev = [], 0
     for point in sorted(set(cuts)):
-        if piece := cleaned[prev:point].strip(" ,"):
+        if piece := cleaned[prev:point].strip(" ,/"):
             parts.append(piece)
         prev = point
-    if tail := cleaned[prev:].strip(" ,"):
+    if tail := cleaned[prev:].strip(" ,/"):
         parts.append(tail)
     return parts
 
@@ -849,6 +856,8 @@ def _split_arrow_sides(subclause: str) -> tuple[str, str, bool] | None:
     if arrow is None:
         return None
     lhs = _ITEM_MARKER.sub("", subclause[: arrow.start()]).strip()
+    if ":" in lhs and (after_colon := lhs.rsplit(":", 1)[-1].strip()):
+        lhs = after_colon
     rhs_tail = subclause[arrow.end() :]
     matches = _address_form_matches(rhs_tail)
     cutoff = matches[0][0] if matches else len(rhs_tail)
@@ -1055,17 +1064,33 @@ def _extract_address_entities(
         if d.concept_type is ConceptType.PERSON
         for s, e in _mention_token_ranges(folded, d.mentions)
     ]
+    def _plain_gap(left_idx: int, right_idx: int) -> bool:
+        return not any(ch in ",;—–:()→↔" for ch in text[tokens[left_idx].end() : tokens[right_idx].start()])
+
     multi_spans = [(s, e, d.source_key) for s, e, d in raw_hits if e - s >= 2]
     by_span: dict[tuple[int, int], list[_Decision]] = {}
     for s, e, d in raw_hits:
-        if e - s == 1 and any(ss <= s and e <= se and sk != d.source_key for ss, se, sk in multi_spans):
-            continue
+        if e - s == 1:
+            if any(ss <= s and e <= se and sk != d.source_key for ss, se, sk in multi_spans):
+                continue
+            if (
+                s > 0
+                and (s - 1) not in blocked
+                and _plain_gap(s - 1, s)
+                and (prev_mod := _modifier_stem(folded[s - 1])) is not None
+            ):
+                d_mod = _modifier_stem(d.translation[0]) if d.translation else None
+                if d_mod is not None and prev_mod != d_mod:
+                    continue
+                if d_mod is None and len(d.translation) >= 2:
+                    source_first = _words(d.source_key)[:1]
+                    if not _same_word(folded[s], d.translation[0]) and not (
+                        source_first and _same_word(folded[s], source_first[0])
+                    ):
+                        continue
         bucket = by_span.setdefault((s, e), [])
         if all(existing.source_key != d.source_key for existing in bucket):
             bucket.append(d)
-
-    def _plain_gap(left_idx: int, right_idx: int) -> bool:
-        return not any(ch in ",;—–:()→↔" for ch in text[tokens[left_idx].end() : tokens[right_idx].start()])
 
     chosen_by_pos: dict[int, _AddressEntity] = {}
     consumed: set[int] = set()
@@ -1092,7 +1117,13 @@ def _extract_address_entities(
         if idx in blocked:
             return False
         raw, w = tokens[idx].group(0), folded[idx]
-        if not raw[:1].isupper() or w.isdigit() or _modifier_stem(w) is not None or w in stop:
+        if (
+            not raw[:1].isupper()
+            or w.isdigit()
+            or _modifier_stem(w) is not None
+            or (w in stop and not (is_arrow_side and len(tokens) == 1 and len(w) == 1))
+            or _is_interlocutor_word(w)
+        ):
             return False
         if len(w) == 1 and not is_arrow_side:
             return False
@@ -1154,95 +1185,154 @@ def _entities_match(left: _AddressEntity, right: _AddressEntity) -> bool:
         return False
     if not left.stems or not right.stems:
         return False
+    if bool(left.modifier) != bool(right.modifier):
+        mod_ent, plain_ent = (left, right) if left.modifier else (right, left)
+        if len(mod_ent.stems) == 1 and len(plain_ent.stems) >= 2:
+            s, first = mod_ent.stems[0], plain_ent.stems[0]
+            return s == first or _same_word(s, first) or _same_word(first, s)
     shorter, longer = (left.stems, right.stems) if len(left.stems) <= len(right.stems) else (right.stems, left.stems)
     return all(any(s == t or _same_word(s, t) or _same_word(t, s) for t in longer) for s in shorter)
+
+
+@dataclass(slots=True)
+class _AddressParseState:
+    inherited: tuple[_AddressEntity, ...] = ()
+    previous: tuple[_AddressEntity, ...] = ()
+    prev_addressees: tuple[_AddressEntity, ...] = ()
+
+
+def _is_short_mutual_pair_clause(
+    effective_sub: str,
+    outside_text: str,
+    explicit: Sequence[_AddressEntity],
+) -> bool:
+    if any(lbl != "между собой" and pat.search(effective_sub) for lbl, pat in _CONTEXT_SCOPE_PATTERNS):
+        return False
+    entity_words = {w for ent in explicit for w in _words(ent.display)}
+    entity_stems = {s for ent in explicit for s in ent.stems}
+    for w in _words(outside_text):
+        if w in _SHORT_PAIR_WORDS or _modifier_stem(w) is not None:
+            continue
+        if w in entity_words or _normalize_target_stem(w) in entity_stems:
+            continue
+        if any(_same_word(w, ew) for ew in entity_words):
+            continue
+        return False
+    return True
+
+
+def _step_address_subclause(
+    sub: str,
+    decisions: Sequence[_Decision],
+    state: _AddressParseState,
+) -> tuple[
+    list[tuple[_AddressEntity, _AddressEntity, str]],
+    list[tuple[_AddressEntity, str, str]],
+    tuple[_AddressEntity, ...],
+    bool,
+]:
+    directed: list[tuple[_AddressEntity, _AddressEntity, str]] = []
+    universals: list[tuple[_AddressEntity, str, str]] = []
+    forms = tuple(dict.fromkeys(form for _, _, form in _address_form_matches(sub)))
+    effective_sub = sub
+    outside_text = sub
+    if arrow := _split_arrow_sides(sub):
+        lhs, rhs, is_mutual = arrow
+        explicit = _extract_address_entities(lhs, decisions, nominative_hint=True, is_arrow_side=True)
+        addressees = _extract_address_entities(rhs, decisions, nominative_hint=True, is_arrow_side=True)
+        _, l_univ, _ = _extract_side_entities(lhs)
+        _, r_univ, has_to_pron = _extract_side_entities(rhs, allow_dative_pronouns=True)
+        has_anaphor_subject = bool(set(_words(lhs)) & _ANAPHOR_SUBJECTS)
+        prep_spans: list[tuple[str, int, int, frozenset[str]]] = []
+    else:
+        if ":" in sub:
+            _, tail = sub.split(":", 1)
+            tail_preps, _ = _extract_prepositional_targets(tail, decisions)
+            if tail_preps and _extract_address_entities(_blank_spans(tail, tail_preps), decisions, nominative_hint=True):
+                effective_sub = tail.strip()
+        prep_spans, to_pron_start = _extract_prepositional_targets(effective_sub, decisions)
+        has_to_pron = to_pron_start is not None or any(
+            bool(set(_words(effective_sub[ps:pe])) & _TO_OBJECT_PRONOUNS)
+            for _, ps, pe, _ in prep_spans
+        )
+        is_mutual = _MUTUAL_ADDRESS_RE.search(effective_sub) is not None
+        addressees = [
+            entity
+            for _, ps, pe, _ in prep_spans
+            for entity in _extract_address_entities(effective_sub[ps:pe], decisions, nominative_hint=False)
+        ]
+        outside_text = _blank_spans(effective_sub, prep_spans)
+        explicit = _extract_address_entities(outside_text, decisions, nominative_hint=True)
+        _, l_univ, _ = _extract_side_entities(outside_text)
+        r_univ = _UNIVERSAL_ADDRESS_RE.search(effective_sub) is not None
+        has_anaphor_subject = bool(set(_words(outside_text)) & _ANAPHOR_SUBJECTS)
+
+    if explicit:
+        speakers = tuple(explicit)
+        state.previous = state.inherited or speakers
+        state.inherited = speakers
+    elif has_anaphor_subject and has_to_pron and state.prev_addressees:
+        speakers = state.prev_addressees
+        state.previous = state.inherited or state.previous
+    elif state.inherited and not has_to_pron:
+        speakers = state.inherited
+    else:
+        speakers = ()
+        if has_to_pron and state.inherited:
+            state.previous = state.inherited
+
+    resolved_addressees = list(addressees)
+    if has_to_pron and state.previous:
+        speaker_keys = {s.key for s in speakers}
+        resolved_addressees.extend(
+            prev_e
+            for prev_e in state.previous
+            if prev_e.key not in speaker_keys and all(a.key != prev_e.key for a in resolved_addressees)
+        )
+    if resolved_addressees:
+        state.prev_addressees = tuple(resolved_addressees)
+    if len(forms) != 1:
+        return directed, universals, tuple(explicit), has_to_pron
+    form = forms[0]
+    if r_univ and speakers:
+        universals.extend((spk, "from", form) for spk in speakers)
+    if l_univ and resolved_addressees:
+        universals.extend((addr, "to", form) for addr in resolved_addressees)
+
+    if resolved_addressees and speakers:
+        for spk in speakers:
+            for addr in resolved_addressees:
+                if spk.key != addr.key:
+                    directed.append((spk, addr, form))
+                    if is_mutual:
+                        directed.append((addr, spk, form))
+        if is_mutual and len(speakers) >= 2:
+            directed.extend((a, b, form) for a in speakers for b in speakers if a.key != b.key)
+    elif (
+        len(explicit) >= 2
+        and not resolved_addressees
+        and not prep_spans
+        and not has_to_pron
+        and not l_univ
+        and not r_univ
+        and (is_mutual or _is_short_mutual_pair_clause(effective_sub, outside_text, explicit))
+    ):
+        directed.extend((a, b, form) for a in speakers for b in speakers if a.key != b.key)
+    return directed, universals, tuple(explicit), has_to_pron
 
 
 def _parse_item_address_events(
     item: str,
     decisions: Sequence[_Decision],
 ) -> tuple[list[tuple[_AddressEntity, _AddressEntity, str]], list[tuple[_AddressEntity, str, str]]]:
-    inherited: tuple[_AddressEntity, ...] = ()
-    previous: tuple[_AddressEntity, ...] = ()
-    prev_addressees: tuple[_AddressEntity, ...] = ()
+    state = _AddressParseState()
     directed: list[tuple[_AddressEntity, _AddressEntity, str]] = []
     universals: list[tuple[_AddressEntity, str, str]] = []
-
     for sentence in _split_sentence_clauses(item):
         for sub in _split_address_subclauses(sentence):
-            forms = tuple(dict.fromkeys(form for _, _, form in _address_form_matches(sub)))
-            if arrow := _split_arrow_sides(sub):
-                lhs, rhs, is_mutual = arrow
-                explicit = _extract_address_entities(lhs, decisions, nominative_hint=True, is_arrow_side=True)
-                addressees = _extract_address_entities(rhs, decisions, nominative_hint=True, is_arrow_side=True)
-                _, l_univ, _ = _extract_side_entities(lhs)
-                _, r_univ, has_to_pron = _extract_side_entities(rhs, allow_dative_pronouns=True)
-                has_anaphor_subject = bool(set(_words(lhs)) & _ANAPHOR_SUBJECTS)
-                prep_spans: list[tuple[str, int, int, frozenset[str]]] = []
-            else:
-                effective_sub = sub
-                if ":" in sub:
-                    _, tail = sub.split(":", 1)
-                    tail_preps, _ = _extract_prepositional_targets(tail, decisions)
-                    if tail_preps and _extract_address_entities(_blank_spans(tail, tail_preps), decisions, nominative_hint=True):
-                        effective_sub = tail.strip()
-                prep_spans, to_pron_start = _extract_prepositional_targets(effective_sub, decisions)
-                has_to_pron = to_pron_start is not None or any(
-                    bool(set(_words(effective_sub[ps:pe])) & _TO_OBJECT_PRONOUNS)
-                    for _, ps, pe, _ in prep_spans
-                )
-                is_mutual = _MUTUAL_ADDRESS_RE.search(effective_sub) is not None
-                addressees = [
-                    entity
-                    for _, ps, pe, _ in prep_spans
-                    for entity in _extract_address_entities(effective_sub[ps:pe], decisions, nominative_hint=False)
-                ]
-                outside_text = _blank_spans(effective_sub, prep_spans)
-                explicit = _extract_address_entities(outside_text, decisions, nominative_hint=True)
-                _, l_univ, _ = _extract_side_entities(outside_text)
-                r_univ = _UNIVERSAL_ADDRESS_RE.search(effective_sub) is not None
-                has_anaphor_subject = bool(set(_words(outside_text)) & _ANAPHOR_SUBJECTS)
-
-            if explicit:
-                speakers, previous, inherited = tuple(explicit), inherited or tuple(explicit), tuple(explicit)
-            elif has_anaphor_subject and has_to_pron and prev_addressees:
-                speakers, previous = prev_addressees, inherited or previous
-            elif inherited and not has_to_pron:
-                speakers = inherited
-            else:
-                speakers = ()
-                if has_to_pron and inherited:
-                    previous = inherited
-
-            resolved_addressees = list(addressees)
-            if has_to_pron and previous:
-                speaker_keys = {s.key for s in speakers}
-                resolved_addressees.extend(
-                    prev_e
-                    for prev_e in previous
-                    if prev_e.key not in speaker_keys and all(a.key != prev_e.key for a in resolved_addressees)
-                )
-            if resolved_addressees:
-                prev_addressees = tuple(resolved_addressees)
-            if len(forms) != 1:
-                continue
-            form = forms[0]
-            if r_univ and speakers:
-                universals.extend((spk, "from", form) for spk in speakers)
-            if l_univ and resolved_addressees:
-                universals.extend((addr, "to", form) for addr in resolved_addressees)
-
-            if resolved_addressees and speakers:
-                for spk in speakers:
-                    for addr in resolved_addressees:
-                        if spk.key != addr.key:
-                            directed.append((spk, addr, form))
-                            if is_mutual:
-                                directed.append((addr, spk, form))
-                if is_mutual and len(speakers) >= 2:
-                    directed.extend((a, b, form) for a in speakers for b in speakers if a.key != b.key)
-            elif len(speakers) >= 2 and not resolved_addressees and not prep_spans and not has_to_pron and not l_univ and not r_univ:
-                directed.extend((a, b, form) for a in speakers for b in speakers if a.key != b.key)
+            sub_dir, sub_univ, _, _ = _step_address_subclause(sub, decisions, state)
+            directed.extend(sub_dir)
+            universals.extend(sub_univ)
     return directed, universals
 
 
@@ -1259,12 +1349,11 @@ def _parse_prior_address_rule_lines(
     return tuple(pairs)
 
 
-def _contradicts_prior_address_rules(
-    item: str,
+def _events_conflict_with_prior(
+    directed: Sequence[tuple[_AddressEntity, _AddressEntity, str]],
+    universals: Sequence[tuple[_AddressEntity, str, str]],
     prior_pairs: Sequence[tuple[_AddressEntity, _AddressEntity, str]],
-    decisions: Sequence[_Decision],
 ) -> bool:
-    directed, universals = _parse_item_address_events(item, decisions)
     for spk, addr, form in directed:
         if any(
             _entities_match(spk, p_spk) and _entities_match(addr, p_addr) and form != p_form
@@ -1283,6 +1372,83 @@ def _contradicts_prior_address_rules(
         ):
             return True
     return False
+
+
+def _contradicts_prior_address_rules(
+    item: str,
+    prior_pairs: Sequence[tuple[_AddressEntity, _AddressEntity, str]],
+    decisions: Sequence[_Decision],
+) -> bool:
+    directed, universals = _parse_item_address_events(item, decisions)
+    return _events_conflict_with_prior(directed, universals, prior_pairs)
+
+
+def _prune_item_for_prior_address_rules(
+    item: str,
+    prior_pairs: Sequence[tuple[_AddressEntity, _AddressEntity, str]],
+    decisions: Sequence[_Decision],
+) -> str:
+    if not prior_pairs or not _contradicts_prior_address_rules(item, prior_pairs, decisions):
+        return item
+    prefix = ""
+    body = item
+    if header_match := _CLAUSE_TOPIC_HEADER_RE.match(item):
+        prefix = header_match.group(0)
+        body = item[header_match.end() :]
+    elif marker_match := _ITEM_MARKER.match(item):
+        prefix = marker_match.group(0)
+        body = item[marker_match.end() :]
+
+    state = _AddressParseState()
+    kept_clauses: list[str] = []
+    last_speaker_dropped = False
+    last_prev_dropped = False
+    for sentence in _split_sentence_clauses(body):
+        subclauses = _split_address_subclauses(sentence)
+        sub_results: list[tuple[str, bool, bool]] = []
+        for sub in subclauses:
+            directed, universals, explicit, has_to_pron = _step_address_subclause(
+                sub, decisions, state
+            )
+            conflicts = _events_conflict_with_prior(directed, universals, prior_pairs)
+            if explicit:
+                prev_dropped_for_sub = last_speaker_dropped
+                depends = has_to_pron and prev_dropped_for_sub
+                last_prev_dropped = last_speaker_dropped
+                last_speaker_dropped = conflicts
+            else:
+                depends = (
+                    (bool(directed or universals) and last_speaker_dropped)
+                    or (has_to_pron and last_prev_dropped)
+                )
+            sub_results.append((sub, conflicts, depends))
+        if not any(conflicts or depends for _, conflicts, depends in sub_results):
+            kept_clauses.append(sentence)
+        else:
+            surviving: list[str] = []
+            dropped_before = False
+            for sub, conflicts, depends in sub_results:
+                if conflicts or depends:
+                    dropped_before = True
+                    continue
+                piece = sub.strip(" ,;/")
+                if not piece:
+                    continue
+                if dropped_before and not surviving:
+                    piece = _LEADING_CONJ_RE.sub("", piece, count=1).strip()
+                if piece:
+                    surviving.append(piece)
+            if surviving:
+                kept_clauses.append(", ".join(surviving))
+
+    if not kept_clauses:
+        return ""
+    joined = " ".join(kept_clauses).strip()
+    if joined.endswith(";"):
+        joined = joined[:-1].rstrip() + ("." if item.rstrip().endswith(".") else "")
+    elif item.rstrip().endswith(".") and joined[-1] not in ".!?":
+        joined += "."
+    return f"{prefix}{joined}".strip()
 
 
 def _rules_conflict(

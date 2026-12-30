@@ -2334,8 +2334,10 @@ def _ordered_prior_analyses(
     if not prior_analyses:
         return ()
     ordered_ids = {s.id for s in getattr(document, "ordered_sections", document.sections)}
-    if all(ch.section_id in ordered_ids for ch in prior_analyses):
-        return prior_story_analyses(document, section, prior_analyses)
+    if any(ch.section_id in ordered_ids for ch in prior_analyses):
+        known = prior_story_analyses(document, section, prior_analyses)
+        unknown = tuple(ch for ch in prior_analyses if ch.section_id not in ordered_ids)
+        return (*known, *unknown)
     return tuple(ch for ch in prior_analyses if ch.section_id != section.id)
 
 
