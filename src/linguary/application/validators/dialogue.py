@@ -16,7 +16,7 @@ Validation runs only for Russian (`ru`) and skips `BlockType.POEM`.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from itertools import pairwise
 import re
 
@@ -174,7 +174,8 @@ _ATTRIBUTION_TRANSITION = re.compile(r"([,!?.…])\s*[—–]\s+([А-ЯЁа-яё
 _DIRECT_RESUMED_OPEN_QUOTES = frozenset({"‘", "“", '"'})
 _VERSE_STRAIGHT_ELISION_FOLLOW = re.compile(
     r"^(?:em|im|er|un|ave|ome|ouse|bout|cause|course|til|till|fraid|spect|"
-    r"tis|twas|twere|twill|scuse|n|s)(?!\w)",
+    r"tis|twas|twere|twill|twixt|twould|scuse|"
+    r"fore|neath|mid|mongst|gainst|cross|round|n|s)(?!\w)",
     re.IGNORECASE,
 )
 
@@ -190,7 +191,7 @@ def dialogue_violation(
     if _language_key(target_language) != "ru":
         return None
     items = {item.block.id: item for item in unit.items} if unit is not None else {}
-    verse_runs = _non_poem_verse_runs(unit)
+    verse_runs = _verse_runs(unit)
     verse_run_block_ids = frozenset(block.id for run in verse_runs for block in run)
     for block in payload.blocks:
         item = items.get(block.source_block_id)
@@ -225,26 +226,22 @@ def verse_stanza_dialogue_violation(
     target_language: str,
     unit: TranslationUnit | None = None,
 ) -> str | None:
-    """Cross-block guillemet balance check across non-POEM verse stanza runs in `unit`."""
+    """Cross-block guillemet balance check across all detected verse stanza runs in `unit`."""
     if _language_key(target_language) != "ru" or unit is None:
         return None
-    runs = _non_poem_verse_runs(unit)
+    runs = _verse_runs(unit)
     if not runs:
         return None
     return _verse_stanza_dialogue_violation(payload, runs=runs)
 
 
-def _non_poem_verse_runs(
+def _verse_runs(
     unit: TranslationUnit | None,
 ) -> tuple[tuple[DocumentBlock, ...], ...]:
-    """Verse stanza runs whose blocks are not `BlockType.POEM` (which dialogue validation skips)."""
+    """All detected verse stanza runs in `unit` (including `BlockType.POEM`)."""
     if unit is None:
         return ()
-    return tuple(
-        run
-        for run in detect_verse_stanza_runs([item.block for item in unit.items])
-        if all(block.type is not BlockType.POEM for block in run)
-    )
+    return detect_verse_stanza_runs([item.block for item in unit.items])
 
 
 def _verse_stanza_dialogue_violation(
@@ -311,7 +308,8 @@ def _straight_single_quote_events(text: str) -> list[tuple[str, int]]:
             (not prev_ch or prev_ch.isspace() or prev_ch in '([{—–-“"«')
             and bool(next_ch)
             and not next_ch.isspace()
-            and next_ch not in ')]}”"»'
+            and next_ch not in ",;:!?)]}”»"
+            and not (next_ch == "." and not text.startswith("...", idx + 1))
         ):
             if (
                 next_is_word
@@ -320,7 +318,7 @@ def _straight_single_quote_events(text: str) -> list[tuple[str, int]]:
                 continue
             open_positions.append(idx)
             continue
-        if next_is_word:
+        if next_is_word or not prev_ch or prev_ch.isspace():
             continue
         if idx >= 2 and text[idx - 2 : idx + 1].lower() == "'n'":
             continue
@@ -372,7 +370,7 @@ def _straight_double_quote_events(text: str) -> list[tuple[str, int]]:
             (not prev_ch or prev_ch.isspace() or prev_ch in "([{—–-‘'")
             and bool(next_ch)
             and not next_ch.isspace()
-            and next_ch not in ")]}’'"
+            and next_ch not in ")]}’"
         )
         can_close = (
             bool(prev_ch)
@@ -397,65 +395,152 @@ def _straight_double_quote_events(text: str) -> list[tuple[str, int]]:
     return events
 
 
+def _analyze_quote_family(
+    events: list[tuple[int, str]],
+    *,
+    line_leading_indices: set[int],
+    text_len: int,
+    ignore_zero_depth_close: Callable[[int], bool] | None = None,
+) -> tuple[bool, bool, list[tuple[int, int]]]:
+    """Return `(opens_in_unit, closes_inherited, open_ranges)` for one quote family."""
+    if not events:
+        return False, False, []
+    events.sort(key=lambda item: item[0])
+    depth = 0
+    closes_inherited = False
+    open_ranges: list[tuple[int, int]] = []
+    range_start: int | None = None
+    for pos, (idx, kind) in enumerate(events):
+        if kind == "open":
+            if depth > 0 and idx in line_leading_indices:
+                closes_before_next_open = 0
+                for _next_idx, next_kind in events[pos + 1 :]:
+                    if next_kind == "open":
+                        break
+                    closes_before_next_open += 1
+                if closes_before_next_open <= depth:
+                    continue
+            if depth == 0:
+                range_start = idx
+            depth += 1
+        elif depth > 0:
+            depth -= 1
+            if depth == 0 and range_start is not None:
+                open_ranges.append((range_start, idx))
+                range_start = None
+        else:
+            if ignore_zero_depth_close is not None and ignore_zero_depth_close(idx):
+                continue
+            closes_inherited = True
+            if not open_ranges or open_ranges[-1][1] < idx:
+                start = open_ranges[-1][1] + 1 if open_ranges else 0
+                open_ranges.append((start, idx))
+    opens_in_unit = depth > 0
+    if opens_in_unit and range_start is not None:
+        open_ranges.append((range_start, text_len))
+    return opens_in_unit, closes_inherited, open_ranges
+
+
 def _verse_source_quote_state(source_texts: Sequence[str]) -> tuple[bool, bool]:
     """Return `(opens_in_unit, closes_inherited)` for a verse stanza's source blocks."""
     joined = "\n".join(source_texts)
-    block_leading_ends: dict[int, int] = {}
+    line_leading_indices: set[int] = set()
     offset = 0
-    for text in source_texts:
-        stripped_lead = len(text) - len(text.lstrip())
-        if stripped_lead < len(text):
-            block_leading_ends[offset + stripped_lead] = offset + len(text)
-        offset += len(text) + 1
+    for line in joined.split("\n"):
+        stripped_lead = len(line) - len(line.lstrip())
+        if stripped_lead < len(line):
+            line_leading_indices.add(offset + stripped_lead)
+        offset += len(line) + 1
 
-    events_by_family: dict[str, list[tuple[int, str]]] = {
-        "single": [],
-        "double": [],
-        "guillemet": [],
-    }
-    for kind, idx in _british_single_quote_events(joined):
-        events_by_family["single"].append((idx, kind))
-    for kind, idx in _straight_single_quote_events(joined):
-        events_by_family["single"].append((idx, kind))
+    double_events: list[tuple[int, str]] = []
+    guillemet_events: list[tuple[int, str]] = []
     for idx, ch in enumerate(joined):
         if ch == "“":
-            events_by_family["double"].append((idx, "open"))
+            double_events.append((idx, "open"))
         elif ch == "”":
-            events_by_family["double"].append((idx, "close"))
+            double_events.append((idx, "close"))
         elif ch == "«":
-            events_by_family["guillemet"].append((idx, "open"))
+            guillemet_events.append((idx, "open"))
         elif ch == "»":
-            events_by_family["guillemet"].append((idx, "close"))
+            guillemet_events.append((idx, "close"))
     for kind, idx in _straight_double_quote_events(joined):
-        events_by_family["double"].append((idx, kind))
+        double_events.append((idx, kind))
 
-    opens_in_unit = False
-    closes_inherited = False
-    for family_events in events_by_family.values():
-        if not family_events:
+    double_opens, double_closes, double_open_ranges = _analyze_quote_family(
+        double_events,
+        line_leading_indices=line_leading_indices,
+        text_len=len(joined),
+    )
+    guillemet_opens, guillemet_closes, _ = _analyze_quote_family(
+        guillemet_events,
+        line_leading_indices=line_leading_indices,
+        text_len=len(joined),
+    )
+
+    def _in_double_range(idx: int) -> bool:
+        return any(start <= idx < end for start, end in double_open_ranges)
+
+    def _is_curly_single_elision(idx: int) -> bool:
+        return (
+            joined[idx] == "‘"
+            and _VERSE_STRAIGHT_ELISION_FOLLOW.match(joined[idx + 1 :]) is not None
+        )
+
+    raw_single: list[tuple[int, str]] = []
+    for kind, idx in _british_single_quote_events(joined):
+        if (
+            kind == "close"
+            and idx >= 2
+            and joined[idx - 2 : idx + 1].lower() in ("’n’", "'n’")
+        ):
             continue
-        family_events.sort(key=lambda item: item[0])
-        depth = 0
-        for pos, (idx, kind) in enumerate(family_events):
-            if kind == "open":
-                block_end = block_leading_ends.get(idx)
-                if (
-                    depth > 0
-                    and block_end is not None
-                    and not any(
-                        next_kind == "close" and next_idx < block_end
-                        for next_idx, next_kind in family_events[pos + 1 :]
-                    )
-                ):
-                    continue
-                depth += 1
-            elif depth > 0:
-                depth -= 1
-            else:
-                closes_inherited = True
-        if depth > 0:
-            opens_in_unit = True
-    return opens_in_unit, closes_inherited
+        if (
+            kind == "open"
+            and _is_curly_single_elision(idx)
+            and (_in_double_range(idx) or (idx > 0 and joined[idx - 1] in '“"'))
+        ):
+            continue
+        raw_single.append((idx, kind))
+    for kind, idx in _straight_single_quote_events(joined):
+        raw_single.append((idx, kind))
+    raw_single.sort(key=lambda item: item[0])
+
+    excess_single_opens = sum(1 for _, kind in raw_single if kind == "open") - sum(
+        1 for _, kind in raw_single if kind == "close"
+    )
+    if excess_single_opens > 0:
+        filtered_single: list[tuple[int, str]] = []
+        for idx, kind in raw_single:
+            if (
+                kind == "open"
+                and excess_single_opens > 0
+                and _is_curly_single_elision(idx)
+            ):
+                excess_single_opens -= 1
+                continue
+            filtered_single.append((idx, kind))
+        raw_single = filtered_single
+
+    def _ignore_single_zero_depth_close(idx: int) -> bool:
+        if idx <= 0 or not _is_word_char(joined[idx - 1]):
+            return False
+        if not _can_be_word_final_apostrophe(
+            _word_before(joined, idx), allow_plural_s=True, before_punct=False
+        ):
+            return False
+        not_at_series_end = bool(joined[idx + 1 :].strip(' \t\r\n.,;:!?…)]}—–-”"»'))
+        return _in_double_range(idx) or not_at_series_end
+
+    single_opens, single_closes, _ = _analyze_quote_family(
+        raw_single,
+        line_leading_indices=line_leading_indices,
+        text_len=len(joined),
+        ignore_zero_depth_close=_ignore_single_zero_depth_close,
+    )
+    return (
+        double_opens or guillemet_opens or single_opens,
+        double_closes or guillemet_closes or single_closes,
+    )
 
 
 def _verse_guillemet_balance_valid(
