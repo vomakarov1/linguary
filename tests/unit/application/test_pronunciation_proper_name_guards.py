@@ -719,3 +719,74 @@ async def test_glossary_approved_matching_boundaries_case_apostrophes_and_priori
     assert hogwarts_items[0].evidence.source_id == "book-glossary"
     spans = [(i.anchor.block_id, i.anchor.start, i.anchor.end) for i in merged.accepted]
     assert len(spans) == len(set(spans))
+
+
+@pytest.mark.asyncio
+async def test_isolated_line_p_homo_toponym_preserves_proper_case_without_breaking_core_words() -> None:
+    from linguary.application.pronunciation_projection import project_pronunciations
+    from linguary.domain import BlockProcessingResult, BlockTreatment, BlockType, DocumentBlock, SourceReference
+
+    source = IpaDictPronunciationSource()
+    texts = {
+        "b1": "Surrey",
+        "b2": "4 Privet Drive\nLittle Whinging\nSurrey",
+        "b3": "Surrey.",
+        "b4": "Surrey is south of London.",
+        "b5": "Brown walked into the hall.",
+        "b6": "Brown.",
+        "b7": "4 Privet Drive\nBrown",
+    }
+    selection = await verify_candidates(
+        [
+            _v2_candidate("b1", "Surrey"),
+            _v2_candidate("b2", "Surrey"),
+            _v2_candidate("b3", "Surrey"),
+            _v2_candidate("b4", "Surrey"),
+            _v2_candidate("b5", "Brown"),
+            _v2_candidate("b6", "Brown"),
+            _v2_candidate("b7", "Brown"),
+        ],
+        source=source,
+        texts=texts,
+        variant="uk",
+        scope_id="run-uk-isolated-surrey",
+        proper_name_keys={"surrey", "brown"},
+    )
+    assert [
+        (item.anchor.block_id, item.form, item.ipa, item.evidence.part_of_speech)
+        for item in selection.accepted
+    ] == [
+        ("b1", "Surrey", "ˈsʌri", "proper_noun"),
+        ("b2", "Surrey", "ˈsʌri", "proper_noun"),
+        ("b3", "Surrey", "ˈsʌri", "proper_noun"),
+    ]
+    assert {
+        (skip.candidate.anchor.block_id, skip.candidate.anchor.quote): skip.reason
+        for skip in selection.skipped
+    } == {
+        ("b4", "Surrey"): "proper_name",
+        ("b5", "Brown"): "proper_name",
+        ("b6", "Brown"): "proper_name",
+        ("b7", "Brown"): "proper_name",
+    }
+
+    # Projection preserves capitalization (`preserve_case=True`) for isolated Surrey occurrences.
+    blocks = [
+        DocumentBlock(id=bid, section_id="s1", order=idx, type=BlockType.PARAGRAPH,
+                      text=txt, source_reference=SourceReference("s1.xhtml", f"/p[{idx}]"))
+        for idx, (bid, txt) in enumerate(texts.items())
+    ]
+    by_block = {
+        bid: BlockProcessingResult(
+            block_id=bid,
+            treatment=BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=tuple(item for item in selection.accepted if item.anchor.block_id == bid),
+        )
+        for bid in texts
+    }
+    projected = project_pronunciations(blocks, by_block)
+    assert [(p.block_id, p.quote, p.ipa, p.preserve_case) for p in projected] == [
+        ("b1", "Surrey", "/ˈsʌri/", True),
+        ("b2", "Surrey", "/ˈsʌri/", True),
+        ("b3", "Surrey", "/ˈsʌri/", True),
+    ]

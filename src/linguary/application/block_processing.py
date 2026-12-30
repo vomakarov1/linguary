@@ -45,9 +45,13 @@ from linguary.application.ports.pronunciation import (
 from linguary.application.validators.pronunciation import (
     PronunciationSelection,
     PronunciationSkip,
+    _iter_pronunciation_word_spans,
+    _possessive_base_end,
+    is_complete_pronunciation_form,
     match_glossary_pronunciations,
     merge_glossary_pronunciations,
     preserve_unavailable,
+    pronunciation_identity,
     verify_candidates,
 )
 from linguary.application.retry_policy import (
@@ -69,7 +73,8 @@ from linguary.application.reader_text import ReaderTextPolicy, record_reader_war
 from linguary.application.validators import TranslationResultValidator
 from linguary.application.validators.content_plan import resolve_content_coverage, resolve_response_evidence, validate_content_coverage
 from linguary.domain.book_conditions import WorkStateError
-from linguary.domain.content_plan import ContentEvidence, SourceAnchor
+from linguary.domain.content_plan import ContentEvidence, SourceAnchor, canonical_sha
+from linguary.domain.errors import DomainError
 from linguary.domain.inline_markup import strip_inline_italics
 from linguary.domain.llm_log import Violation
 from linguary.domain.pronunciation import (
@@ -79,6 +84,8 @@ from linguary.domain.pronunciation import (
 )
 from linguary.domain.pronunciation_normalize import (
     is_missing_polysyllabic_stress,
+    is_opaque_proper_name,
+    may_be_opaque_proper_name_spelling,
     normalize_display_ipa,
     phonetic_difficulty_score,
 )
@@ -332,6 +339,115 @@ def _merge_enriched_hint_pronunciations(
         unavailable_anchors=tuple(merged_unavailable),
         unavailable=unavailable_flag,
     )
+
+
+def _is_verified_opaque_proper_entry(entries: Sequence[Any], token: str, variant: PronunciationVariant) -> Any | None:
+    """Return the canonical `P` (non-`P_HOMO`) entry when unambiguous and orthographically opaque."""
+    canonical_token = canonicalize_pronunciation_apostrophes(token)
+    if not entries or len({item.ipa for item in entries}) != 1:
+        return None
+    if not all(
+        item.evidence.kind == "lexicon_form"
+        and item.proper_name_confirmed
+        and not item.proper_name_requires_mid_sentence
+        and item.variant == variant
+        and item.evidence.part_of_speech == "proper_noun"
+        and item.sense is None and item.grammatical_form is None and item.evidence.sense_id is None
+        and item.evidence.rule_id is None and item.evidence.rule_version is None and item.inflection_rule is None
+        and canonicalize_pronunciation_apostrophes(item.form) == canonical_token
+        and item.evidence.dictionary_form == item.form and item.evidence.dictionary_ipa == item.ipa
+        for item in entries
+    ):
+        return None
+    entry = min(entries, key=lambda item: item.evidence.entry_id)
+    display_ipa = normalize_display_ipa(entry.ipa, variant=entry.variant, form=entry.form, apply_errata=True)
+    if not display_ipa or (entry.variant == "uk" and is_missing_polysyllabic_stress(display_ipa)):
+        return None
+    return entry if is_opaque_proper_name(entry.form, display_ipa) else None
+
+
+async def _backfill_opaque_proper_name_pronunciations(
+    selection: PronunciationSelection,
+    *,
+    source: PronunciationSource,
+    texts: Mapping[str, str],
+    variant: PronunciationVariant,
+    scope_id: str,
+) -> PronunciationSelection:
+    """Deterministically backfill uncovered dictionary `P`-names passing `is_opaque_proper_name`.
+
+    Isolates transient lookup errors / `unavailable` statuses to `unavailable_anchors` so a
+    backfill failure never poisons `selection.unavailable`.
+    """
+    covered_forms = {canonical_pronunciation_form(item.form) for item in selection.accepted}
+    merged_accepted = list(selection.accepted)
+    merged_unavailable = list(selection.unavailable_anchors)
+    seen_unavailable = set(merged_unavailable)
+    lookup_cache: dict[str, tuple[str, Any]] = {}
+    accepted_added = False
+    unavailable_added = False
+
+    for block_id, text in texts.items():
+        seen_in_block: set[str] = set()
+        for word_start, word_end in _iter_pronunciation_word_spans(text):
+            base_end = _possessive_base_end(text, word_start, word_end)
+            end = base_end if base_end is not None else word_end
+            token = text[word_start:end]
+            if (
+                not token or not token[0].isupper() or token.isupper()
+                or not may_be_opaque_proper_name_spelling(token) or not valid_lookup_form(token)
+            ):
+                continue
+            folded = canonical_pronunciation_form(token)
+            if folded in covered_forms or folded in seen_in_block:
+                continue
+            anchor = SourceAnchor(block_id, word_start, end, token)
+            if any(_spans_overlap(existing.anchor, anchor) for existing in merged_accepted):
+                continue
+            seen_in_block.add(folded)
+
+            cached = lookup_cache.get(token)
+            if cached is None:
+                try:
+                    found = await source.lookup(token, variant)
+                except Exception:
+                    cached = ("unavailable", None)
+                else:
+                    if found.status == "unavailable":
+                        cached = ("unavailable", None)
+                    elif found.status == "found" and (
+                        entry := _is_verified_opaque_proper_entry(found.entries, token, variant)
+                    ) is not None:
+                        cached = ("ok", entry)
+                    else:
+                        cached = ("skip", None)
+                lookup_cache[token] = cached
+
+            status, entry = cached
+            if status == "unavailable":
+                if anchor not in seen_unavailable:
+                    seen_unavailable.add(anchor)
+                    merged_unavailable.append(anchor)
+                    unavailable_added = True
+                continue
+            if status != "ok" or entry is None or not is_complete_pronunciation_form(text, word_start, end):
+                continue
+            try:
+                anchor.validate(texts)
+                assistance = PronunciationAssistance(
+                    anchor, entry.form, entry.ipa, entry.variant,
+                    "ph-" + canonical_sha((scope_id, pronunciation_identity(entry))), entry.evidence,
+                )
+            except DomainError:
+                continue
+            merged_accepted.append(assistance)
+            accepted_added = True
+
+    if not accepted_added and not unavailable_added:
+        return selection
+    if accepted_added:
+        merged_accepted.sort(key=lambda item: (item.anchor.block_id, item.anchor.start, item.anchor.end))
+    return replace(selection, accepted=tuple(merged_accepted), unavailable_anchors=tuple(merged_unavailable))
 
 
 class BlockProcessingError(ApplicationError):
@@ -1138,6 +1254,14 @@ class TranslationCall:
                         selection,
                         hint_selection,
                     )
+            if not selection.unavailable and self._pronunciation_variant in ('uk', 'us'):
+                selection = await _backfill_opaque_proper_name_pronunciations(
+                    selection,
+                    source=self._pronunciation_source,
+                    texts=texts,
+                    variant=self._pronunciation_variant,
+                    scope_id=run_id,
+                )
         if (
             context.request.pronunciation_candidates_version is not None
             and self._pronunciation_variant in ('uk', 'us')
