@@ -16,6 +16,7 @@ Validation runs only for Russian (`ru`) and skips `BlockType.POEM`.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from itertools import pairwise
 import re
 
@@ -30,7 +31,13 @@ from linguary.application.validators.paragraphs import (
     _LOWERCASE_REMARK_CLOSE_RE,
 )
 from linguary.application.validators.quotes import (
+    _TRAILING_QUOTE_CONTINUATORS,
+    _british_single_quote_events,
+    _can_be_word_final_apostrophe,
+    _is_word_char,
+    _is_word_final_apostrophe,
     _outer_unclosed_open,
+    _word_before,
     british_ends_with_closing_quote,
     british_quote_counts,
     has_direct_speech_quotes,
@@ -40,6 +47,7 @@ from linguary.application.validators.treatment import (
     joined_segment_translation,
     planned_segment_modes,
 )
+from linguary.application.verse import detect_verse_stanza_runs
 from linguary.domain import (
     BlockTreatment,
     BlockType,
@@ -164,6 +172,12 @@ _SPOKEN_ATTRIBUTION_START = re.compile(
 _SPOKEN_VERB_RE = re.compile(rf"\b{_SPOKEN_VERB_ALT}\b", re.IGNORECASE)
 _ATTRIBUTION_TRANSITION = re.compile(r"([,!?.…])\s*[—–]\s+([А-ЯЁа-яё])")
 _DIRECT_RESUMED_OPEN_QUOTES = frozenset({"‘", "“", '"'})
+_VERSE_STRAIGHT_ELISION_FOLLOW = re.compile(
+    r"^(?:em|im|er|un|ave|ome|ouse|bout|cause|course|til|till|fraid|spect|"
+    r"tis|twas|twere|twill|twixt|twould|scuse|"
+    r"fore|neath|mid|mongst|gainst|cross|round|n|s)(?!\w)",
+    re.IGNORECASE,
+)
 
 
 def dialogue_violation(
@@ -177,6 +191,8 @@ def dialogue_violation(
     if _language_key(target_language) != "ru":
         return None
     items = {item.block.id: item for item in unit.items} if unit is not None else {}
+    verse_runs = _verse_runs(unit)
+    verse_run_block_ids = frozenset(block.id for run in verse_runs for block in run)
     for block in payload.blocks:
         item = items.get(block.source_block_id)
         if item is not None and item.block.type is BlockType.POEM:
@@ -195,10 +211,360 @@ def dialogue_violation(
             strict_v3=strict_v3,
             block=block if strict_v3 else None,
             item=item,
+            skip_unmatched_guillemets=block.source_block_id in verse_run_block_ids,
         )
         if violation is not None:
             return violation
+    if verse_runs:
+        return _verse_stanza_dialogue_violation(payload, runs=verse_runs)
     return None
+
+
+def verse_stanza_dialogue_violation(
+    payload: TranslationResultResponse,
+    *,
+    target_language: str,
+    unit: TranslationUnit | None = None,
+) -> str | None:
+    """Cross-block guillemet balance check across all detected verse stanza runs in `unit`."""
+    if _language_key(target_language) != "ru" or unit is None:
+        return None
+    runs = _verse_runs(unit)
+    if not runs:
+        return None
+    return _verse_stanza_dialogue_violation(payload, runs=runs)
+
+
+def _verse_runs(
+    unit: TranslationUnit | None,
+) -> tuple[tuple[DocumentBlock, ...], ...]:
+    """All detected verse stanza runs in `unit` (including `BlockType.POEM`)."""
+    if unit is None:
+        return ()
+    return detect_verse_stanza_runs([item.block for item in unit.items])
+
+
+def _verse_stanza_dialogue_violation(
+    payload: TranslationResultResponse,
+    *,
+    runs: Sequence[tuple[DocumentBlock, ...]],
+) -> str | None:
+    """Validate cross-block guillemet pairing for every verse stanza run present in full in `payload`."""
+    blocks_by_id = {block.source_block_id: block for block in payload.blocks}
+    for run in runs:
+        if not all(block.id in blocks_by_id for block in run):
+            continue
+        source_parts: list[str] = []
+        translated_parts: list[str] = []
+        translated_ids: list[str] = []
+        for source_block in run:
+            tr_block = blocks_by_id[source_block.id]
+            text = joined_segment_translation(tr_block)
+            if text is None:
+                continue
+            cleaned = strip_inline_italics(text)
+            if not cleaned.strip():
+                continue
+            source_parts.append(source_block.text)
+            translated_parts.append(cleaned)
+            translated_ids.append(source_block.id)
+        if not translated_parts:
+            continue
+        opens_in_unit, closes_inherited = _verse_source_quote_state(source_parts)
+        if not _verse_guillemet_balance_valid(
+            "\n".join(translated_parts),
+            opens_in_unit=opens_in_unit,
+            closes_inherited=closes_inherited,
+        ):
+            span_label = (
+                f"блока {translated_ids[0]}"
+                if len(translated_ids) == 1
+                else f"стихотворной серии {translated_ids[0]}–{translated_ids[-1]}"
+            )
+            return (
+                f"в переводе {span_label} непарное число кавычек « и »: "
+                "проверь парность открывающей и закрывающей кавычки по всей строфе"
+            )
+    return None
+
+
+def _straight_single_quote_events(text: str) -> list[tuple[str, int]]:
+    """Return sorted `('open'|'close', index)` events for straight `'` quotes, skipping apostrophes."""
+    if "'" not in text:
+        return []
+    length = len(text)
+    open_positions: list[int] = []
+    close_candidates: list[int] = []
+    for idx, ch in enumerate(text):
+        if ch != "'":
+            continue
+        prev_is_word = idx > 0 and _is_word_char(text[idx - 1])
+        next_is_word = idx + 1 < length and _is_word_char(text[idx + 1])
+        if prev_is_word and next_is_word:
+            continue
+        prev_ch = text[idx - 1] if idx > 0 else ""
+        next_ch = text[idx + 1] if idx + 1 < length else ""
+        if (
+            (not prev_ch or prev_ch.isspace() or prev_ch in '([{—–-“"«')
+            and bool(next_ch)
+            and not next_ch.isspace()
+            and next_ch not in ",;:!?)]}”»"
+            and not (next_ch == "." and not text.startswith("...", idx + 1))
+        ):
+            if (
+                next_is_word
+                and _VERSE_STRAIGHT_ELISION_FOLLOW.match(text[idx + 1 :]) is not None
+            ):
+                continue
+            open_positions.append(idx)
+            continue
+        if next_is_word or not prev_ch or prev_ch.isspace():
+            continue
+        if idx >= 2 and text[idx - 2 : idx + 1].lower() == "'n'":
+            continue
+        if _is_word_final_apostrophe(text, idx):
+            continue
+        close_candidates.append(idx)
+
+    events: list[tuple[str, int]] = []
+    boundaries = [*open_positions, length]
+    seg_start = 0
+    for seg_end in boundaries:
+        seg_candidates = [idx for idx in close_candidates if seg_start <= idx < seg_end]
+        seg_closes: list[int] = []
+        has_closer_right = False
+        for idx in reversed(seg_candidates):
+            if (
+                has_closer_right
+                and idx > 0
+                and _is_word_char(text[idx - 1])
+                and (idx + 1 == length or text[idx + 1] in _TRAILING_QUOTE_CONTINUATORS)
+                and _can_be_word_final_apostrophe(
+                    _word_before(text, idx), allow_plural_s=True, before_punct=False
+                )
+            ):
+                continue
+            seg_closes.append(idx)
+            has_closer_right = True
+        for idx in reversed(seg_closes):
+            events.append(("close", idx))
+        if seg_end < length:
+            events.append(("open", seg_end))
+        seg_start = seg_end + 1
+    return events
+
+
+def _straight_double_quote_events(text: str) -> list[tuple[str, int]]:
+    """Return sorted `('open'|'close', index)` events for straight `"` quotes."""
+    if '"' not in text:
+        return []
+    length = len(text)
+    events: list[tuple[str, int]] = []
+    open_depth = 0
+    for idx, ch in enumerate(text):
+        if ch != '"':
+            continue
+        prev_ch = text[idx - 1] if idx > 0 else ""
+        next_ch = text[idx + 1] if idx + 1 < length else ""
+        can_open = (
+            (not prev_ch or prev_ch.isspace() or prev_ch in "([{—–-‘'")
+            and bool(next_ch)
+            and not next_ch.isspace()
+            and next_ch not in ")]}’"
+        )
+        can_close = (
+            bool(prev_ch)
+            and not prev_ch.isspace()
+            and (
+                not next_ch
+                or next_ch.isspace()
+                or next_ch in ",.;:!?…)]}—–-’'"
+            )
+        )
+        if can_open and not can_close:
+            kind = "open"
+        elif can_close and not can_open:
+            kind = "close"
+        else:
+            kind = "close" if open_depth > 0 else "open"
+        if kind == "open":
+            open_depth += 1
+        elif open_depth > 0:
+            open_depth -= 1
+        events.append((kind, idx))
+    return events
+
+
+def _analyze_quote_family(
+    events: list[tuple[int, str]],
+    *,
+    line_leading_indices: set[int],
+    text_len: int,
+    ignore_zero_depth_close: Callable[[int], bool] | None = None,
+) -> tuple[bool, bool, list[tuple[int, int]]]:
+    """Return `(opens_in_unit, closes_inherited, open_ranges)` for one quote family."""
+    if not events:
+        return False, False, []
+    events.sort(key=lambda item: item[0])
+    depth = 0
+    closes_inherited = False
+    open_ranges: list[tuple[int, int]] = []
+    range_start: int | None = None
+    for pos, (idx, kind) in enumerate(events):
+        if kind == "open":
+            if depth > 0 and idx in line_leading_indices:
+                closes_before_next_open = 0
+                for _next_idx, next_kind in events[pos + 1 :]:
+                    if next_kind == "open":
+                        break
+                    closes_before_next_open += 1
+                if closes_before_next_open <= depth:
+                    continue
+            if depth == 0:
+                range_start = idx
+            depth += 1
+        elif depth > 0:
+            depth -= 1
+            if depth == 0 and range_start is not None:
+                open_ranges.append((range_start, idx))
+                range_start = None
+        else:
+            if ignore_zero_depth_close is not None and ignore_zero_depth_close(idx):
+                continue
+            closes_inherited = True
+            if not open_ranges or open_ranges[-1][1] < idx:
+                start = open_ranges[-1][1] + 1 if open_ranges else 0
+                open_ranges.append((start, idx))
+    opens_in_unit = depth > 0
+    if opens_in_unit and range_start is not None:
+        open_ranges.append((range_start, text_len))
+    return opens_in_unit, closes_inherited, open_ranges
+
+
+def _verse_source_quote_state(source_texts: Sequence[str]) -> tuple[bool, bool]:
+    """Return `(opens_in_unit, closes_inherited)` for a verse stanza's source blocks."""
+    joined = "\n".join(source_texts)
+    line_leading_indices: set[int] = set()
+    offset = 0
+    for line in joined.split("\n"):
+        stripped_lead = len(line) - len(line.lstrip())
+        if stripped_lead < len(line):
+            line_leading_indices.add(offset + stripped_lead)
+        offset += len(line) + 1
+
+    double_events: list[tuple[int, str]] = []
+    guillemet_events: list[tuple[int, str]] = []
+    for idx, ch in enumerate(joined):
+        if ch == "“":
+            double_events.append((idx, "open"))
+        elif ch == "”":
+            double_events.append((idx, "close"))
+        elif ch == "«":
+            guillemet_events.append((idx, "open"))
+        elif ch == "»":
+            guillemet_events.append((idx, "close"))
+    for kind, idx in _straight_double_quote_events(joined):
+        double_events.append((idx, kind))
+
+    double_opens, double_closes, double_open_ranges = _analyze_quote_family(
+        double_events,
+        line_leading_indices=line_leading_indices,
+        text_len=len(joined),
+    )
+    guillemet_opens, guillemet_closes, _ = _analyze_quote_family(
+        guillemet_events,
+        line_leading_indices=line_leading_indices,
+        text_len=len(joined),
+    )
+
+    def _in_double_range(idx: int) -> bool:
+        return any(start <= idx < end for start, end in double_open_ranges)
+
+    def _is_curly_single_elision(idx: int) -> bool:
+        return (
+            joined[idx] == "‘"
+            and _VERSE_STRAIGHT_ELISION_FOLLOW.match(joined[idx + 1 :]) is not None
+        )
+
+    raw_single: list[tuple[int, str]] = []
+    for kind, idx in _british_single_quote_events(joined):
+        if (
+            kind == "close"
+            and idx >= 2
+            and joined[idx - 2 : idx + 1].lower() in ("’n’", "'n’")
+        ):
+            continue
+        if (
+            kind == "open"
+            and _is_curly_single_elision(idx)
+            and (_in_double_range(idx) or (idx > 0 and joined[idx - 1] in '“"'))
+        ):
+            continue
+        raw_single.append((idx, kind))
+    for kind, idx in _straight_single_quote_events(joined):
+        raw_single.append((idx, kind))
+    raw_single.sort(key=lambda item: item[0])
+
+    excess_single_opens = sum(1 for _, kind in raw_single if kind == "open") - sum(
+        1 for _, kind in raw_single if kind == "close"
+    )
+    if excess_single_opens > 0:
+        filtered_single: list[tuple[int, str]] = []
+        for idx, kind in raw_single:
+            if (
+                kind == "open"
+                and excess_single_opens > 0
+                and _is_curly_single_elision(idx)
+            ):
+                excess_single_opens -= 1
+                continue
+            filtered_single.append((idx, kind))
+        raw_single = filtered_single
+
+    def _ignore_single_zero_depth_close(idx: int) -> bool:
+        if idx <= 0 or not _is_word_char(joined[idx - 1]):
+            return False
+        if not _can_be_word_final_apostrophe(
+            _word_before(joined, idx), allow_plural_s=True, before_punct=False
+        ):
+            return False
+        not_at_series_end = bool(joined[idx + 1 :].strip(' \t\r\n.,;:!?…)]}—–-”"»'))
+        return _in_double_range(idx) or not_at_series_end
+
+    single_opens, single_closes, _ = _analyze_quote_family(
+        raw_single,
+        line_leading_indices=line_leading_indices,
+        text_len=len(joined),
+        ignore_zero_depth_close=_ignore_single_zero_depth_close,
+    )
+    return (
+        double_opens or guillemet_opens or single_opens,
+        double_closes or guillemet_closes or single_closes,
+    )
+
+
+def _verse_guillemet_balance_valid(
+    text: str,
+    *,
+    opens_in_unit: bool,
+    closes_inherited: bool,
+) -> bool:
+    """Whether joined Russian verse guillemets balance cleanly given source boundary state."""
+    depth = 0
+    min_depth = 0
+    for character in text:
+        if character == "«":
+            depth += 1
+        elif character == "»":
+            depth -= 1
+            if depth < min_depth:
+                min_depth = depth
+    allowed_starts = (0, 1) if closes_inherited else (0,)
+    allowed_ends = (0, 1) if opens_in_unit else (0,)
+    return any(
+        start + min_depth >= 0 and (start + depth) in allowed_ends
+        for start in allowed_starts
+    )
 
 
 def _language_key(target_language: str) -> str:
@@ -214,6 +580,7 @@ def _text_dialogue_violation(
     strict_v3: bool = False,
     block: BlockResultResponse | None = None,
     item: TranslationUnitItem | None = None,
+    skip_unmatched_guillemets: bool = False,
 ) -> str | None:
     """Applies rules (a)–(e) and strict v3 checks to one translated Russian block."""
     text = strip_inline_italics(text)
@@ -223,7 +590,9 @@ def _text_dialogue_violation(
             f"в переводе блока {block_id} смешаны тире и кавычки-ёлочки (гибрид «—» и ««»»): "
             "используй для прямой речи тире без ёлочек"
         )
-    if _has_unmatched_guillemets(text, source_text=source_text):
+    if not skip_unmatched_guillemets and _has_unmatched_guillemets(
+        text, source_text=source_text
+    ):
         return (
             f"в переводе блока {block_id} непарное число кавычек « и »: "
             "проверь оформление прямой речи и цитат"
@@ -1260,4 +1629,5 @@ __all__ = [
     "_outer_unclosed_open",
     "dialogue_violation",
     "segmented_dialogue_seam_violation",
+    "verse_stanza_dialogue_violation",
 ]

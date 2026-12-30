@@ -245,6 +245,113 @@ def test_tail_before_closing_quote_untouched(text: str) -> None:
     assert normalized_tail(text) == text
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        pytest.param("«Мун» … «Нотт» …", "«Мун»… «Нотт»…", id="roll-call-and-block-end"),
+        pytest.param(
+            "«Мун»\u00a0… «Нотт»\u00a0… «Паркинсон» …",
+            "«Мун»… «Нотт»… «Паркинсон»…",
+            id="nbsp-and-three-items",
+        ),
+        pytest.param(
+            "«Мун» ... «Нотт» ...",
+            "«Мун»... «Нотт»...",
+            id="three-ascii-dots",
+        ),
+        pytest.param(
+            "<i>«Нотт» …</i>",
+            "<i>«Нотт»…</i>",
+            id="italic-block-end",
+        ),
+        pytest.param(
+            "<i>«Мун» …</i> <i>«Нотт» …</i>",
+            "<i>«Мун»…</i> <i>«Нотт»…</i>",
+            id="italic-roll-call",
+        ),
+        pytest.param(
+            "«Нотт» ....",
+            "«Нотт»…",
+            id="four-dots-collapsed-then-tightened",
+        ),
+        pytest.param(
+            "«Стой!» … но было поздно.",
+            "«Стой!» … но было поздно.",
+            id="prose-pause-preserved-ellipsis",
+        ),
+        pytest.param(
+            "«Стой!» ... но было поздно.",
+            "«Стой!» ... но было поздно.",
+            id="prose-pause-preserved-three-dots",
+        ),
+        pytest.param(
+            "«Стой!» … — крикнул он.",
+            "«Стой!» … — крикнул он.",
+            id="dash-attribution-preserved",
+        ),
+        pytest.param(
+            "«Слово»\n… «Другое»",
+            "«Слово»\n… «Другое»",
+            id="newline-between-quote-and-ellipsis-preserved",
+        ),
+    ],
+)
+def test_normalized_tail_tightens_roll_call_and_trailing_guillemet_ellipsis_safely(
+    raw: str, expected: str
+) -> None:
+    """MR Q3: removes space in `» …` only in roll-call and block-end positions, preserving prose pauses."""
+    assert normalized_tail(raw) == expected
+
+
+def test_validator_applies_guillemet_ellipsis_normalization_to_blocks_and_segments() -> None:
+    """MR Q3: `TranslationResultValidator.validate()` normalizes `«Мун» … «Нотт» …` in blocks and segments."""
+    block = make_block(order=0, text="‘Moon’ … ‘Nott’ …")
+    unit = make_unit((block,))
+    payload = make_response(
+        (make_block_result(block, translated_text="«Мун» … «Нотт» …"),)
+    )
+    assert validate(payload, unit=unit)[0].translated_text == "«Мун»… «Нотт»…"
+
+    # Segmented block also receives `normalized_tail`.
+    seg_text = "‘Moon’ … ‘Nott’ … ‘Stop!’ … but it was too late."
+    split_at = seg_text.index("‘Stop!’")
+    seg_block = replace(
+        make_block(order=1, text=seg_text),
+        segments=(
+            BlockSegment(0, split_at, 0),
+            BlockSegment(split_at, len(seg_text), 1),
+        ),
+    )
+    seg_plan = TreatmentPlan(
+        section_id=seg_block.section_id,
+        items=(
+            TreatmentPlanItem(
+                block_id=seg_block.id,
+                treatment=BlockTreatment.TRANSLATE,
+                segment_treatments=(BlockTreatment.TRANSLATE, BlockTreatment.TRANSLATE),
+                sentence_indexes=(0, 1),
+            ),
+        ),
+    )
+    seg_unit = TranslationUnit.of_blocks(id="u-tail-seg", blocks=(seg_block,), plan=seg_plan)
+    seg_payload = make_response(
+        (
+            BlockResultResponse(
+                source_block_id=seg_block.id,
+                treatment=BlockTreatment.TRANSLATE,
+                translated_text=None,
+                segments=(
+                    SegmentTranslationResponse(index=1, translated_text="«Мун» … «Нотт» …"),
+                    SegmentTranslationResponse(index=2, translated_text="«Стой!» … но было поздно."),
+                ),
+            ),
+        )
+    )
+    seg_result = validate(seg_payload, unit=seg_unit)[0]
+    assert seg_result.segment_translations == ("«Мун»… «Нотт»…", "«Стой!» … но было поздно.")
+
+
+
 def test_result_takes_treatment_from_plan() -> None:
     """The treatment of the saved result is taken from the plan, not from the model response."""
     blocks = make_blocks(2)
