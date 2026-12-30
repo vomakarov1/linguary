@@ -6,14 +6,25 @@ from dataclasses import replace
 
 import pytest
 from processing_fakes import (
+    TARGET_LANGUAGE,
     make_block,
     make_block_result,
     make_response,
     make_unit,
+    make_validator,
+    note_ids,
 )
 
-from linguary.application.llm_dto import BlockResultResponse, SegmentTranslationResponse
-from linguary.application.validators.dialogue import dialogue_violation
+from linguary.application.llm_dto import (
+    BlockResultResponse,
+    SegmentTranslationResponse,
+    TranslationResultResponse,
+)
+from linguary.application.retry_policy import ResultValidationError
+from linguary.application.validators.dialogue import (
+    dialogue_violation,
+    verse_stanza_dialogue_violation,
+)
 from linguary.domain import (
     BlockSegment,
     BlockTreatment,
@@ -913,4 +924,337 @@ def test_mr_q2_contiguous_translate_segment_seam_catches_glued_narration_and_all
         )
         is not None
     )
+
+
+def _verse_unit_and_payload(
+    source_lines: tuple[str, ...],
+    translated_lines: tuple[str, ...],
+    *,
+    block_type: BlockType = BlockType.PARAGRAPH,
+) -> tuple[TranslationUnit, tuple[DocumentBlock, ...], TranslationResultResponse]:
+    blocks = tuple(
+        make_block(order=idx, text=line, type=block_type)
+        for idx, line in enumerate(source_lines)
+    )
+    unit = make_unit(blocks)
+    payload = make_response(
+        tuple(
+            make_block_result(block, translated_text=tr)
+            for block, tr in zip(blocks, translated_lines, strict=True)
+        )
+    )
+    return unit, blocks, payload
+
+
+def test_mr_q3_verse_stanza_cross_block_guillemet_pairing_without_deadlock() -> None:
+    """MR Q3: multi-block PARAGRAPH/QUOTE verse stanzas accept paired `«`..`»` and reject missing/extra quotes."""
+    source_stanza = (
+        "‘Oh, you may not think I’m pretty,",
+        "But don’t judge on what you see,",
+        "I’ll eat myself if you can find",
+        "For I’m a Thinking Cap!’",
+    )
+    valid_tr = (
+        "«О, пусть на вид я некрасива,",
+        "Но не суди по внешнему виду,",
+        "Я съем себя, коль ты найдёшь",
+        "Ведь я — Волшебная Шляпа!»",
+    )
+    missing_close_tr = (
+        "«О, пусть на вид я некрасива,",
+        "Но не суди по внешнему виду,",
+        "Я съем себя, коль ты найдёшь",
+        "Ведь я — Волшебная Шляпа!",
+    )
+    extra_close_tr = (
+        "О, пусть на вид я некрасива,",
+        "Но не суди по внешнему виду,",
+        "Я съем себя, коль ты найдёшь",
+        "Ведь я — Волшебная Шляпа!»",
+    )
+    reversed_tr = (
+        "О, пусть на вид я некрасива»",
+        "Но не суди по внешнему виду,",
+        "Я съем себя, коль ты найдёшь",
+        "«Ведь я — Волшебная Шляпа!",
+    )
+    unquoted_tr = (
+        "О, пусть на вид я некрасива,",
+        "Но не суди по внешнему виду,",
+        "Я съем себя, коль ты найдёшь",
+        "Ведь я — Волшебная Шляпа!",
+    )
+
+    for block_type in (BlockType.PARAGRAPH, BlockType.QUOTE):
+        unit, _blocks, ok_payload = _verse_unit_and_payload(
+            source_stanza, valid_tr, block_type=block_type
+        )
+        assert dialogue_violation(ok_payload, target_language="ru", unit=unit) is None
+        assert (
+            verse_stanza_dialogue_violation(ok_payload, target_language="ru", unit=unit)
+            is None
+        )
+        # Single-block calls from per-block loops must NOT deadlock on opening `«` or closing `»`.
+        for block_res in ok_payload.blocks:
+            single = replace(ok_payload, blocks=(block_res,))
+            assert dialogue_violation(single, target_language="ru", unit=unit) is None
+
+        # Plain verse translation without guillemets is also valid.
+        _, _, plain_payload = _verse_unit_and_payload(
+            source_stanza, unquoted_tr, block_type=block_type
+        )
+        assert dialogue_violation(plain_payload, target_language="ru", unit=unit) is None
+
+        # Missing `»`, orphan `»`, and reversed `»...«` are rejected.
+        for bad_tr in (missing_close_tr, extra_close_tr, reversed_tr):
+            _, _, bad_payload = _verse_unit_and_payload(
+                source_stanza, bad_tr, block_type=block_type
+            )
+            violation = dialogue_violation(bad_payload, target_language="ru", unit=unit)
+            assert violation is not None, (block_type, bad_tr)
+            assert "кавычек « и »" in violation
+
+    # 2-line quoted couplet also balances across blocks and catches missing `»`.
+    couplet_src = (
+        "‘Sunshine, daisies, butter mellow,",
+        "Turn this stupid, fat rat yellow.’",
+    )
+    couplet_unit, _, couplet_ok = _verse_unit_and_payload(
+        couplet_src,
+        ("«Солнце, ромашки, масло мягкое,", "Преврати эту глупую крысу в жёлтую!»"),
+    )
+    assert dialogue_violation(couplet_ok, target_language="ru", unit=couplet_unit) is None
+    _, _, couplet_bad = _verse_unit_and_payload(
+        couplet_src,
+        ("«Солнце, ромашки, масло мягкое,", "Преврати эту глупую крысу в жёлтую!"),
+    )
+    assert dialogue_violation(couplet_bad, target_language="ru", unit=couplet_unit) is not None
+
+    # Other dialogue rules (e.g. `— «` hybrid) still apply inside verse stanza runs.
+    hybrid_tr = (
+        "— «О, пусть на вид я некрасива,",
+        "Но не суди по внешнему виду,",
+        "Я съем себя, коль ты найдёшь",
+        "Ведь я — Волшебная Шляпа!»",
+    )
+    unit, _, hybrid_payload = _verse_unit_and_payload(source_stanza, hybrid_tr)
+    assert dialogue_violation(hybrid_payload, target_language="ru", unit=unit) is not None
+
+
+def test_mr_q3_verse_stanza_unit_split_opens_in_unit_and_closes_inherited() -> None:
+    """MR Q3: unit-split stanzas allow `net=+1` in Unit 1 and `net=-1` in Unit 2 while blocking invalid balances."""
+    # Unit 1: opens `‘` at b1, leaves quote unclosed at b4.
+    unit1_src = (
+        "‘Oh, you may not think I’m pretty,",
+        "But don’t judge on what you see,",
+        "I’ll eat myself if you can find",
+        "A smarter hat than me.",
+    )
+    # Allowed in Unit 1: net == +1 (mirrored open), net == 0 (unquoted or closed).
+    for ok_tr in (
+        ("«О, пусть на вид я некрасива,", "Но не суди по виду,", "Я съем себя, коль ты найдёшь", "Умнее шляпы, чем я."),
+        ("О, пусть на вид я некрасива,", "Но не суди по виду,", "Я съем себя, коль ты найдёшь", "Умнее шляпы, чем я."),
+        ("«О, пусть на вид я некрасива,", "Но не суди по виду,", "Я съем себя, коль ты найдёшь", "Умнее шляпы, чем я.»"),
+    ):
+        u1, _, p1 = _verse_unit_and_payload(unit1_src, ok_tr)
+        assert dialogue_violation(p1, target_language="ru", unit=u1) is None, ok_tr
+
+    # Rejected in Unit 1: net == +2, net == -1, reversed `»...«`.
+    for bad_tr in (
+        ("«О, пусть «на вид я некрасива,", "Но не суди по виду,", "Я съем себя, коль ты найдёшь", "Умнее шляпы, чем я."),
+        ("О, пусть на вид я некрасива,", "Но не суди по виду,", "Я съем себя, коль ты найдёшь", "Умнее шляпы, чем я.»"),
+        ("О, пусть на вид я некрасива»", "Но не суди по виду,", "Я съем себя, коль ты найдёшь", "«Умнее шляпы, чем я."),
+    ):
+        u1, _, p1 = _verse_unit_and_payload(unit1_src, bad_tr)
+        assert dialogue_violation(p1, target_language="ru", unit=u1) is not None, bad_tr
+
+    # Unit 2: inherits open quote from Unit 1, closes `’` on the last line.
+    unit2_src = (
+        "So put me on and do not fear",
+        "What lies ahead in every hall",
+        "You’re in safe hands (though I have none)",
+        "For I’m a Thinking Cap!’",
+    )
+    # Allowed in Unit 2: net == -1 (closing inherited quote, with or without inner `«…»`), net == 0 (plain).
+    for ok_tr in (
+        ("Так надевай меня смелей", "Что ждёт тебя в любом краю", "В надёжных ты руках сейчас", "Ведь я — Волшебная Шляпа!»"),
+        ("Так надевай меня смелей", "Зовут меня «волшебный дар»", "В надёжных ты руках сейчас", "Ведь я — Волшебная Шляпа!»"),
+        ("Так надевай меня смелей", "Что ждёт тебя в любом краю", "В надёжных ты руках сейчас", "Ведь я — Волшебная Шляпа!"),
+    ):
+        u2, _, p2 = _verse_unit_and_payload(unit2_src, ok_tr)
+        assert dialogue_violation(p2, target_language="ru", unit=u2) is None, ok_tr
+
+    # Rejected in Unit 2: net == +1 (unclosed open), net == -2, reversed `»...«`, `»...»...«`.
+    for bad_tr in (
+        ("«Так надевай меня смелей", "Что ждёт тебя в любом краю", "В надёжных ты руках сейчас", "Ведь я — Волшебная Шляпа!"),
+        ("Так надевай меня смелей»", "Что ждёт тебя в любом краю", "В надёжных ты руках сейчас", "Ведь я — Волшебная Шляпа!»"),
+        ("Так надевай меня смелей»", "Что ждёт тебя в любом краю", "В надёжных ты руках сейчас", "«Ведь я — Волшебная Шляпа!"),
+        ("Так надевай меня смелей»", "Что ждёт тебя в любом краю»", "В надёжных ты руках сейчас", "«Ведь я — Волшебная Шляпа!"),
+    ):
+        u2, _, p2 = _verse_unit_and_payload(unit2_src, bad_tr)
+        assert dialogue_violation(p2, target_language="ru", unit=u2) is not None, bad_tr
+
+
+@pytest.mark.parametrize(
+    ("open_q", "close_q", "apostrophe"),
+    [
+        pytest.param("‘", "’", "’", id="british-curly-single"),
+        pytest.param("“", "”", "’", id="curly-double-with-curly-apostrophe"),
+        pytest.param('"', '"', "'", id="straight-double-with-straight-apostrophe"),
+        pytest.param("'", "'", "'", id="straight-single-with-apostrophes-and-elisions"),
+    ],
+)
+def test_mr_q3_verse_source_quote_styles_protect_apostrophes_and_elisions(
+    open_q: str, close_q: str, apostrophe: str
+) -> None:
+    """All English quote styles ignore contractions/elisions (`don't`, `I'm`, `o'clock`, `'em`, `boys'`)."""
+    a = apostrophe
+    complete_src = (
+        f"{open_q}Oh, you may not think I{a}m pretty,",
+        f"But don{a}t judge at ten o{a}clock,",
+        f"We{a}ll tell {a}em how the boys{a} hats gleam",
+        f"For I{a}m a Thinking Cap!{close_q}",
+    )
+    ok_tr = (
+        "«О, пусть на вид я некрасива,",
+        "Но не суди в десятый час,",
+        "Мы скажем им, как шляпы светят,",
+        "Ведь я — Волшебная Шляпа!»",
+    )
+    missing_close = (*ok_tr[:-1], "Ведь я — Волшебная Шляпа!")
+    u_all, _, p_ok = _verse_unit_and_payload(complete_src, ok_tr)
+    _, _, p_miss = _verse_unit_and_payload(complete_src, missing_close)
+    assert dialogue_violation(p_ok, target_language="ru", unit=u_all) is None
+    assert dialogue_violation(p_miss, target_language="ru", unit=u_all) is not None
+
+    # Split Unit 1 (only opening quote + apostrophes/elisions).
+    u1_src = (
+        f"{open_q}Oh, you may not think I{a}m pretty,",
+        f"But don{a}t judge at ten o{a}clock,",
+        f"We{a}ll tell {a}em how the boys{a} hats gleam",
+        "And never mind the rest.",
+    )
+    u1, _, p_u1 = _verse_unit_and_payload(u1_src, missing_close)
+    assert dialogue_violation(p_u1, target_language="ru", unit=u1) is None
+
+    # Split Unit 2 (apostrophes/elisions + closing quote on last line).
+    u2_src = (
+        f"So don{a}t you fret at ten o{a}clock",
+        f"We{a}ll tell {a}em where the boys{a} hats lie",
+        f"You{a}re safe with me right through the night",
+        f"For I{a}m a Thinking Cap!{close_q}",
+    )
+    close_only_tr = (
+        "Так не грусти в десятый час,",
+        "Мы скажем им, где шляпы ждут,",
+        "Ты под защитой этой ночью,",
+        "Ведь я — Волшебная Шляпа!»",
+    )
+    u2, _, p_u2 = _verse_unit_and_payload(u2_src, close_only_tr)
+    assert dialogue_violation(p_u2, target_language="ru", unit=u2) is None
+
+
+def test_mr_q3_verse_repeated_stanza_opener_still_requires_closing_guillemet() -> None:
+    """Multi-stanza English poem repeating `‘` at stanza 2 start still catches missing `»` at end."""
+    source = (
+        "‘Oh, you may not think I’m pretty,",
+        "But don’t judge on what you see,",
+        "I’ll eat myself if you can find",
+        "A smarter hat than me.",
+        "‘So put me on and do not fear",
+        "What lies ahead in every hall",
+        "You’re in safe hands (though I have none)",
+        "For I’m a Thinking Cap!’",
+    )
+    missing_close = (
+        "«О, пусть на вид я некрасива,",
+        "Но не суди по внешнему виду,",
+        "Я съем себя, коль ты найдёшь",
+        "Умнее шляпы, чем я.",
+        "Так надевай меня смелей",
+        "Что ждёт тебя в любом краю",
+        "В надёжных ты руках сейчас",
+        "Ведь я — Волшебная Шляпа!",
+    )
+    ok_tr = (*missing_close[:-1], "Ведь я — Волшебная Шляпа!»")
+    u_ok, _, p_ok = _verse_unit_and_payload(source, ok_tr)
+    u_bad, _, p_bad = _verse_unit_and_payload(source, missing_close)
+    assert dialogue_violation(p_ok, target_language="ru", unit=u_ok) is None
+    assert dialogue_violation(p_bad, target_language="ru", unit=u_bad) is not None
+
+
+def test_mr_q3_translation_result_validator_enforces_verse_guillemets_end_to_end() -> None:
+    """End-to-end through `TranslationResultValidator.validate()`: complete stanza, missing `»`, Unit 1, Unit 2."""
+    validator = make_validator()
+
+    def _run_validate(
+        unit: TranslationUnit, payload: TranslationResultResponse
+    ) -> tuple[object, ...]:
+        return validator.validate(
+            payload,
+            unit=unit,
+            target_language=TARGET_LANGUAGE,
+            note_id_factory=note_ids(),
+            validation_policy="v3",
+        )
+
+    complete_src = (
+        "‘Oh, you may not think I’m pretty,",
+        "But don’t judge on what you see,",
+        "I’ll eat myself if you can find",
+        "For I’m a Thinking Cap!’",
+    )
+    valid_tr = (
+        "«О, пусть на вид я некрасива,",
+        "Но не суди по внешнему виду,",
+        "Я съем себя, коль ты найдёшь",
+        "Ведь я — Волшебная Шляпа!»",
+    )
+    missing_close_tr = (*valid_tr[:-1], "Ведь я — Волшебная Шляпа!")
+
+    # 1. Valid multi-block verse stanza passes full TranslationResultValidator.validate() without deadlock.
+    unit_ok, _, payload_ok = _verse_unit_and_payload(complete_src, valid_tr)
+    results = _run_validate(unit_ok, payload_ok)
+    assert [r.translated_text for r in results] == list(valid_tr)
+
+    # 2. Missing closing `»` is rejected end-to-end with `dialogue_punctuation` (scope="unit").
+    unit_bad, _, payload_bad = _verse_unit_and_payload(complete_src, missing_close_tr)
+    with pytest.raises(ResultValidationError) as exc_info:
+        _run_validate(unit_bad, payload_bad)
+    assert exc_info.value.violation is not None
+    assert exc_info.value.violation.rule_code == "dialogue_punctuation"
+    assert exc_info.value.violation.scope == "unit"
+
+    # 3. Split Unit 1 (`opens_in_unit`) passes end-to-end.
+    unit1_src = (
+        "‘Oh, you may not think I’m pretty,",
+        "But don’t judge on what you see,",
+        "I’ll eat myself if you can find",
+        "A smarter hat than me.",
+    )
+    unit1_tr = (
+        "«О, пусть на вид я некрасива,",
+        "Но не суди по внешнему виду,",
+        "Я съем себя, коль ты найдёшь",
+        "Умнее шляпы, чем я.",
+    )
+    u1, _, p1 = _verse_unit_and_payload(unit1_src, unit1_tr)
+    assert len(_run_validate(u1, p1)) == 4
+
+    # 4. Split Unit 2 (`closes_inherited`) passes end-to-end.
+    unit2_src = (
+        "So put me on and do not fear",
+        "What lies ahead in every hall",
+        "You’re in safe hands (though I have none)",
+        "For I’m a Thinking Cap!’",
+    )
+    unit2_tr = (
+        "Так надевай меня смелей",
+        "Что ждёт тебя в любом краю",
+        "В надёжных ты руках сейчас",
+        "Ведь я — Волшебная Шляпа!»",
+    )
+    u2, _, p2 = _verse_unit_and_payload(unit2_src, unit2_tr)
+    assert len(_run_validate(u2, p2)) == 4
+
 

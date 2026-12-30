@@ -38,7 +38,10 @@ from linguary.application.retry_policy import (
 )
 from linguary.application.translation_policy import validation_policy_level
 from linguary.application.validators.coverage import coverage_violation
-from linguary.application.validators.dialogue import dialogue_violation
+from linguary.application.validators.dialogue import (
+    dialogue_violation,
+    verse_stanza_dialogue_violation,
+)
 from linguary.application.validators.language import (
     language_violation,
     translation_quality_warnings,
@@ -349,6 +352,23 @@ class TranslationResultValidator:
                     rule_code="dialogue_punctuation",
                     safe_message="Нарушены правила оформления прямой речи",
                 )
+            if len(normalized_payload.blocks) > 1:
+                verse_dialogue = verse_stanza_dialogue_violation(
+                    normalized_payload,
+                    target_language=target_language,
+                    unit=unit,
+                )
+                if verse_dialogue is not None:
+                    raise ResultValidationError(
+                        verse_dialogue,
+                        expectation=expected,
+                        violation=Violation(
+                            "dialogue_punctuation",
+                            "translation_unit",
+                            scope="unit",
+                            safe_message="Нарушены правила оформления прямой речи",
+                        ),
+                    )
             for block in text_payload.blocks:
                 single = replace(text_payload, blocks=(block,))
                 self._ensure_block(

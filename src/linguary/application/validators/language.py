@@ -22,6 +22,10 @@ from linguary.application.validators.treatment import (
     joined_segment_translation,
     planned_segment_modes,
 )
+from linguary.application.verse import (
+    detect_verse_stanza_runs,
+    is_multiline_verse_block,
+)
 from linguary.domain import (
     BlockTreatment,
     BlockType,
@@ -167,6 +171,7 @@ def translation_quality_warnings(
     if _language_key(target_language) != "ru":
         return ()
     items = {item.block.id: item for item in unit.items}
+    verse_block_ids = _verse_block_ids(unit) if mandatory_glossary else frozenset()
     warnings: list[str] = []
 
     def add(message: str) -> None:
@@ -234,10 +239,25 @@ def translation_quality_warnings(
                     mandatory_glossary=mandatory_glossary,
                     covering_glossary=covering_glossary,
                     block_type=block_type,
+                    is_verse=block_id in verse_block_ids,
                 ):
                     add(glossary_warning)
 
     return tuple(warnings)
+
+
+def _verse_block_ids(unit: TranslationUnit) -> frozenset[str]:
+    """IDs of blocks recognized as verse (explicit POEM, multiline verse, or stanza runs)."""
+    blocks = [item.block for item in unit.items]
+    verse_ids = {
+        block.id
+        for block in blocks
+        if block.type is BlockType.POEM or is_multiline_verse_block(block)
+    }
+    for run in detect_verse_stanza_runs(blocks):
+        for block in run:
+            verse_ids.add(block.id)
+    return frozenset(verse_ids)
 
 
 def _is_explicitly_indeclinable_in_glossary(
@@ -630,6 +650,7 @@ def _glossary_mismatch_warnings(
     mandatory_glossary: Sequence[GlossarySnapshotEntry],
     covering_glossary: Sequence[GlossarySnapshotEntry] = (),
     block_type: BlockType | None = None,
+    is_verse: bool = False,
 ) -> list[str]:
     """Flags mandatory glossary terms present in `source_text` but missing from `translated_text`."""
     warnings: list[str] = []
@@ -698,7 +719,7 @@ def _glossary_mismatch_warnings(
             else entry.translation
         )
         poem_source_term = "" if is_person_alias else source_term
-        if block_type is BlockType.POEM and _is_multiword_term(
+        if (is_verse or block_type is BlockType.POEM) and _is_multiword_term(
             poem_source_term, expected
         ):
             continue

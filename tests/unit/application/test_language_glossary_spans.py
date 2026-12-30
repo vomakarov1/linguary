@@ -281,3 +281,137 @@ def test_glossary_validator_poem_softens_multiword_spans_without_unmasking_neste
     assert not any("'The Sorting Hat'" in w for w in poem_single)
     assert not any("'Sorting'" in w for w in poem_single)
 
+
+def test_glossary_validator_softens_multiword_terms_in_detected_verse_stanzas_and_multiline_blocks() -> None:
+    """MR Q3: PARAGRAPH/QUOTE verse stanzas and multiline verse blocks get POEM multi-word softening."""
+    glossary = (
+        GlossarySnapshotEntry(
+            source_text="Sorting",
+            translation="Распределение",
+            type=ConceptType.TERM,
+            status=TermStatus.APPROVED,
+        ),
+        GlossarySnapshotEntry(
+            source_text="The Sorting Hat",
+            translation="Распределяющая шляпа",
+            type=ConceptType.TERM,
+            status=TermStatus.APPROVED,
+        ),
+        GlossarySnapshotEntry(
+            source_text="Hogwarts",
+            translation="Хогвартс",
+            type=ConceptType.PLACE,
+            status=TermStatus.APPROVED,
+        ),
+    )
+
+    # 1. Multi-block PARAGRAPH verse stanza: multi-word `The Sorting Hat` is softened and still masks `Sorting`,
+    #    while single-word `Hogwarts` still warns and prose outside the stanza still warns on multi-word terms.
+    for verse_type in (BlockType.PARAGRAPH, BlockType.QUOTE):
+        prose_before = make_block(
+            order=0,
+            text="The Sorting Hat sat on the stool in silence.",
+            type=BlockType.PARAGRAPH,
+        )
+        line1 = make_block(
+            order=1,
+            text="‘Oh, you may not think I’m pretty,",
+            type=verse_type,
+        )
+        line2 = make_block(
+            order=2,
+            text="So put on the Sorting Hat and hear",
+            type=verse_type,
+        )
+        line3 = make_block(
+            order=3,
+            text="What Hogwarts holds for every soul",
+            type=verse_type,
+        )
+        line4 = make_block(
+            order=4,
+            text="And never have a fear!’",
+            type=verse_type,
+        )
+        unit = make_unit((prose_before, line1, line2, line3, line4))
+        payload = make_response(
+            (
+                make_block_result(prose_before, translated_text="Колпак сидел на табурете молча."),
+                make_block_result(line1, translated_text="«О, пусть на вид я некрасива,"),
+                make_block_result(line2, translated_text="Надень колпак и внемли мне,"),
+                make_block_result(line3, translated_text="Что замок держит для души,"),
+                make_block_result(line4, translated_text="Забудь про страхи в тишине!»"),
+            )
+        )
+        warnings = translation_quality_warnings(
+            payload,
+            unit=unit,
+            target_language="ru",
+            mandatory_glossary=glossary,
+        )
+        # Prose block 0 still warns on `The Sorting Hat`.
+        assert any(prose_before.id in w and "'The Sorting Hat'" in w for w in warnings), verse_type
+        # Verse line 2 (`The Sorting Hat` softened + masks `Sorting`) emits NO warning.
+        assert not any(line2.id in w for w in warnings), (verse_type, warnings)
+        # Verse line 3 (single-word `Hogwarts` missing) STILL warns.
+        assert any(line3.id in w and "'Hogwarts'" in w for w in warnings), (verse_type, warnings)
+
+        # Single-block payload (as called by TranslationResultValidator._result) still sees the full unit stanza.
+        single_line2 = make_response(
+            (make_block_result(line2, translated_text="Надень колпак и внемли мне,"),)
+        )
+        assert (
+            translation_quality_warnings(
+                single_line2,
+                unit=unit,
+                target_language="ru",
+                mandatory_glossary=glossary,
+            )
+            == ()
+        )
+
+    # 2. Single multiline QUOTE verse block (`is_multiline_verse_block`) softens multi-word terms.
+    multiline = make_block(
+        order=0,
+        text=(
+            "Enter, stranger, hear the Sorting Hat\n"
+            "Of what awaits the sin of greed,\n"
+            "For those who take, but do not earn,\n"
+            "Must pay most dearly in their turn."
+        ),
+        type=BlockType.QUOTE,
+    )
+    multiline_unit = make_unit((multiline,))
+    multiline_payload = make_response(
+        (
+            make_block_result(
+                multiline,
+                translated_text=(
+                    "Войди, чужак, послушай мой колпак,\n"
+                    "Что ждёт того, кто алчностью томим,\n"
+                    "Кто лишь берёт, не потрудившись сам,\n"
+                    "Заплатит сполна делам своим."
+                ),
+            ),
+        )
+    )
+    assert (
+        translation_quality_warnings(
+            multiline_payload,
+            unit=multiline_unit,
+            target_language="ru",
+            mandatory_glossary=glossary,
+        )
+        == ()
+    )
+
+    # 3. Single-line non-verse QUOTE block with multi-word term STILL warns.
+    prose_quote = _warnings(
+        "The Sorting Hat will decide your fate.",
+        "Волшебный колпак решит твою судьбу.",
+        glossary,
+        block_type=BlockType.QUOTE,
+    )
+    assert len(prose_quote) == 1 and "'The Sorting Hat'" in prose_quote[0]
+
+
