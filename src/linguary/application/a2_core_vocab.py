@@ -946,6 +946,11 @@ _A1_IRREGULAR_TO_BASE: dict[str, str] = {
     "worst": "bad",
 }
 
+#: Pure hesitation/filler interjections never worth a vocabulary hint or fallback rescue.
+A1_PURE_FILLER_INTERJECTIONS: frozenset[str] = frozenset(
+    {"er", "erm", "um", "uh", "ah", "oh", "eh", "hm", "hmm", "mhm", "mmm", "huh"}
+)
+
 #: Compact set of trivial CEFR A1 base words and obvious RU-EN internationalisms.
 A1_TRIVIAL_HINT_WORDS: frozenset[str] = (
     _A1_FUNCTION_AND_TIME
@@ -953,6 +958,7 @@ A1_TRIVIAL_HINT_WORDS: frozenset[str] = (
     | _A1_NOUNS
     | _A1_ADJECTIVES_AND_ADVERBS
     | _A1_INTERNATIONALISMS
+    | A1_PURE_FILLER_INTERJECTIONS
 ) - _NON_CORE_OVERRIDE
 
 _A1_S_ROOTS: frozenset[str] = (
@@ -1185,8 +1191,16 @@ i'll you'll he'll she'll it'll we'll they'll that'll there'll let's
 """)
 
 
+def is_pure_filler_interjection(original: str) -> bool:
+    """Return True if `original` is a bare hesitation/filler interjection (e.g. `er`, `um`, `uh`)."""
+    cleaned = original.strip().translate(_APOSTROPHES).strip(" \t.,!?;:—–-…\"'").lower()
+    return cleaned in A1_PURE_FILLER_INTERJECTIONS
+
+
 def is_trivial_a1_hint(original: str) -> bool:
     """Return True if `original` is a single trivial CEFR A1 word or obvious internationalism."""
+    if is_pure_filler_interjection(original):
+        return True
     cleaned = original.strip().translate(_APOSTROPHES).lower()
     has_to_prefix = False
     has_article_prefix = False

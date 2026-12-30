@@ -904,3 +904,27 @@ def test_me_and_us_explanations_never_lost_from_both_guide_and_footnotes() -> No
     assert "dc0" not in dropped_c.get(sec_c.id, frozenset())
     assert "dc1" not in dropped_c.get(sec_c.id, frozenset())
 
+
+def test_speech_guide_max_entries_fourteen_covers_colloquials_sorted_by_frequency() -> None:
+    """MR P1: `SPEECH_GUIDE_MAX_ENTRIES == 14` retains rarer chapter markers (`dunno`, `gotta`, `outta`, `summat`, `meself`) sorted by frequency."""
+    assert SPEECH_GUIDE_MAX_ENTRIES == 14
+
+    blocks = (
+        _block("ch4", 0, "‘Yeh, fer sure, fer yeh, ter tell ’em an’ o’ course!’"),
+        _block("ch4", 1, "‘Comin’ fer yeh, shouldn’ta lost it, gotta get outta here!’"),
+        _block("ch4", 2, "‘Summat happened meself, dunno why, yer right!’"),
+        _block("ch4", 3, "‘We was waitin’ fer yeh, couldn’ta known, wouldn’ta stayed, mighta left!’"),
+    )
+    guide = build_chapter_speech_guide(_section("ch4", 0, "Chapter 4", blocks))
+    assert guide is not None
+    assert len(guide.entries) == 14
+    counts = [entry.count for entry in guide.entries]
+    assert counts == sorted(counts, reverse=True)
+    emitted_keys = {entry.marker_key for entry in guide.entries}
+    # All 5 markers previously truncated at cap=10 now fit within cap=14.
+    assert {"dunno", "gotta", "outta", "summat", "meself"} <= emitted_keys
+    # Overflowing 15th+ lower-frequency markers stay excluded from `explained_markers`.
+    assert "mighta" not in emitted_keys
+    assert "mighta" not in guide.explained_markers
+
+

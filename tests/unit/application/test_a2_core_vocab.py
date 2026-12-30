@@ -922,6 +922,33 @@ def test_mr_p4_known_names_multiword_case_and_hyphen_boundaries() -> None:
     assert non_core_a2_words("leonardo da vinci was here.", known_names=particle_names) == ("leonardo", "da", "vinci")
 
 
+def test_a1_pure_filler_interjections_added_without_swallowing_expressive_interjections() -> None:
+    """MR P1: only pure filler interjections join `A1_TRIVIAL_HINT_WORDS`; expressive interjections stay."""
+    from linguary.application.a2_core_vocab import (
+        A1_PURE_FILLER_INTERJECTIONS,
+        A1_TRIVIAL_HINT_WORDS,
+        is_pure_filler_interjection,
+        is_trivial_a1_hint,
+    )
+
+    expected_fillers = {"er", "erm", "um", "uh", "ah", "oh", "eh", "hm", "hmm", "mhm", "mmm", "huh"}
+    assert A1_PURE_FILLER_INTERJECTIONS == expected_fillers
+    assert expected_fillers <= A1_TRIVIAL_HINT_WORDS
+    assert A1_TRIVIAL_HINT_WORDS <= A2_CORE_VOCABULARY
+
+    for filler in ("er", "Er...", "erm", "um…", "uh", "ah", "oh", "eh", "hm", "hmm", "mhm", "mmm", "huh"):
+        assert is_pure_filler_interjection(filler) is True, filler
+        assert is_trivial_a1_hint(filler) is True, filler
+
+    for expressive in ("shoo", "phew", "psst", "oops", "ouch"):
+        assert expressive not in A1_TRIVIAL_HINT_WORDS
+        assert is_pure_filler_interjection(expressive) is False, expressive
+        assert is_trivial_a1_hint(expressive) is False, expressive
+
+    assert is_pure_filler_interjection("oh dear") is False
+
+
+
 
 
 

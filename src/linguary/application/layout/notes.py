@@ -1225,6 +1225,35 @@ def vocabulary_dedup_key(original: str) -> str:
     return " ".join((head, *words[1:]))
 
 
+_SAFE_ADVERB_SUFFIX_FOLDS: tuple[tuple[str, str], ...] = (
+    ("ously", "ous"),
+    ("fully", "ful"),
+    ("lessly", "less"),
+)
+
+
+def _fold_safe_adverb_word(word: str) -> str:
+    for suffix, replacement in _SAFE_ADVERB_SUFFIX_FOLDS:
+        if len(word) > len(suffix) + 1 and word.endswith(suffix):
+            return f"{word[: -len(suffix)]}{replacement}"
+    return word
+
+
+def adverb_dedup_key(original: str) -> str:
+    """Dedup key extending `vocabulary_dedup_key` with safe `-ously`/`-fully`/`-lessly` folding.
+
+    Kept separate from `vocabulary_dedup_key` so `is_core_a2_word` checks never conflate
+    B1-B2 `-ly` adverbs with simpler CEFR A2 roots.
+    """
+    base = vocabulary_dedup_key(original)
+    if not base:
+        return ""
+    tokens = base.split()
+    if len(tokens) == 1:
+        return _fold_safe_adverb_word(tokens[0])
+    return " ".join(_fold_safe_adverb_word(token) for token in tokens)
+
+
 def _canonical_vocab_word(word: str) -> str:
     if word in _IRREGULAR_VERB_FORMS:
         return word

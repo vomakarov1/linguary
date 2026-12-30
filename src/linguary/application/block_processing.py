@@ -64,7 +64,7 @@ from linguary.application.translation_policy import (
     TranslationPolicyUnavailable,
     validation_policy_level,
 )
-from linguary.application.layout.notes import vocabulary_dedup_key
+from linguary.application.layout.notes import adverb_dedup_key, vocabulary_dedup_key
 from linguary.application.reader_text import ReaderTextPolicy, record_reader_warnings, source_quote_fragments
 from linguary.application.validators import TranslationResultValidator
 from linguary.application.validators.content_plan import resolve_content_coverage, resolve_response_evidence, validate_content_coverage
@@ -1978,7 +1978,7 @@ def book_false_friends_from_analyses(
                 (anchor.quote.strip() for anchor in difficulty.anchors if anchor.quote.strip()),
                 "",
             )
-            lemma = vocabulary_dedup_key(raw_quote)
+            lemma = adverb_dedup_key(raw_quote)
             if not lemma or lemma in seen_lemmas:
                 continue
             description = "; ".join(
