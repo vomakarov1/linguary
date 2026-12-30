@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from linguary.domain.book_conditions import WorkStateError, freeze, thaw
 from linguary.domain.content_plan import canonical_sha
@@ -12,6 +13,43 @@ CORRECTION_POLICY_VERSION = "chapter-correction-v1"
 CORRECTION_POLICY_VERSION_V2 = "chapter-correction-v2"
 CORRECTION_POLICY_VERSION_V3 = "chapter-correction-v3"
 DEFAULT_CORRECTION_MAX_REQUEST_BYTES = 95_000
+AUTO_REJECTED_REASON_ERROR_NOT_SUPPORTED = "error_not_supported"
+_ALLOWED_AUTO_REJECTED_REASONS = frozenset({AUTO_REJECTED_REASON_ERROR_NOT_SUPPORTED})
+REVIEW_ARTIFACT_KEY = "artifact_revision_id"
+AUTO_REJECTED_AUDIT_KEYS = frozenset({"auto_rejected", "auto_rejected_reason"})
+
+
+def strip_review_metadata(
+    review: Mapping[str, Any],
+    *,
+    allow_auto_rejected_audit: bool = False,
+) -> dict[str, Any] | None:
+    """Validate and strip service metadata from a persisted correction review payload.
+
+    Returns a thawed raw verdict dictionary without service keys, or ``None`` if
+    auto-rejection audit metadata is missing a pair, carries invalid values, or
+    appears when ``allow_auto_rejected_audit`` is False.
+    """
+    if not isinstance(review, Mapping):
+        return None
+    present_audit_keys = AUTO_REJECTED_AUDIT_KEYS.intersection(review.keys())
+    if not allow_auto_rejected_audit:
+        if present_audit_keys:
+            return None
+        excluded: frozenset[str] = frozenset({REVIEW_ARTIFACT_KEY})
+    else:
+        if present_audit_keys:
+            if present_audit_keys != AUTO_REJECTED_AUDIT_KEYS:
+                return None
+            reason = review["auto_rejected_reason"]
+            if (
+                review["auto_rejected"] is not True
+                or not isinstance(reason, str)
+                or reason not in _ALLOWED_AUTO_REJECTED_REASONS
+            ):
+                return None
+        excluded = AUTO_REJECTED_AUDIT_KEYS | {REVIEW_ARTIFACT_KEY}
+    return {key: thaw(value) for key, value in review.items() if key not in excluded}
 
 
 def is_candidate_correction_policy(version: str | None) -> bool:

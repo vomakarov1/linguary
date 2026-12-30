@@ -494,7 +494,172 @@ def test_glossary_list_keeps_existing_summary_and_adds_policy_summary(
     assert "auto_mandatory: 1" in text_out
     assert "approved_explicit=1" in text_out
     assert "auto_approved_by_policy=1" in text_out
-    assert "model_flagged_review=2" in text_out
+    assert "model_flagged_review=2 (pending=1, suggested=1, decided=0)" in text_out
+
+
+def test_glossary_list_model_flagged_breakdown_partitions_all_statuses(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    decided_flagged_1 = TermConcept(
+        id="c-dec-1",
+        book_id="book-gl2",
+        type=ConceptType.PLACE,
+        canonical_source_text="Gringotts",
+        status=TermStatus.APPROVED,
+        variants=(
+            TermVariant(
+                concept_id="c-dec-1",
+                language="ru",
+                text="Гринготтс",
+                status=TermStatus.APPROVED,
+            ),
+        ),
+    )
+    decided_flagged_2 = TermConcept(
+        id="c-dec-2",
+        book_id="book-gl2",
+        type=ConceptType.TERM,
+        canonical_source_text="Quidditch",
+        status=TermStatus.LOCKED,
+        variants=(
+            TermVariant(
+                concept_id="c-dec-2",
+                language="ru",
+                text="Квиддич",
+                status=TermStatus.LOCKED,
+            ),
+        ),
+    )
+    review = GlossaryReview(
+        book_id="book-gl2",
+        book_status=BookStatus.GLOSSARY_REVIEW,
+        items=(
+            GlossaryReviewItem(
+                concept_id="c-dec-1",
+                source_text="Gringotts",
+                type=ConceptType.PLACE,
+                suggested_translation="Гринготтс",
+                confidence=0.8,
+                model_flagged_review=True,
+                has_translation_conflict=False,
+                requires_review=True,
+                decision=decided_flagged_1,
+            ),
+            GlossaryReviewItem(
+                concept_id="c-dec-2",
+                source_text="Quidditch",
+                type=ConceptType.TERM,
+                suggested_translation="Квиддич",
+                confidence=0.82,
+                model_flagged_review=True,
+                has_translation_conflict=False,
+                requires_review=True,
+                decision=decided_flagged_2,
+            ),
+            GlossaryReviewItem(
+                concept_id="c-pending",
+                source_text="Diagon Alley",
+                type=ConceptType.PLACE,
+                suggested_translation="Косой переулок",
+                confidence=0.7,
+                model_flagged_review=True,
+                has_translation_conflict=False,
+                requires_review=True,
+                decision=None,
+            ),
+            GlossaryReviewItem(
+                concept_id="c-suggested",
+                source_text="cauldron",
+                type=ConceptType.TERM,
+                suggested_translation="котёл",
+                confidence=0.91,
+                model_flagged_review=True,
+                has_translation_conflict=False,
+                requires_review=False,
+                is_frequent=False,
+                decision=None,
+            ),
+            GlossaryReviewItem(
+                concept_id="c-auto-flagged",
+                source_text="Harry",
+                type=ConceptType.PERSON,
+                suggested_translation="Гарри",
+                confidence=0.95,
+                model_flagged_review=True,
+                has_translation_conflict=False,
+                requires_review=False,
+                is_frequent=True,
+                mention_count=8,
+                chapter_count=2,
+                decision=None,
+                exempt_type_review=True,
+            ),
+            GlossaryReviewItem(
+                concept_id="c-unflagged",
+                source_text="owl",
+                type=ConceptType.TERM,
+                suggested_translation="сова",
+                confidence=0.99,
+                model_flagged_review=False,
+                has_translation_conflict=False,
+                requires_review=False,
+                is_frequent=False,
+                decision=None,
+            ),
+        ),
+    )
+
+    assert review.policy_summary_counts() == {
+        "total_items": 6,
+        "approved_explicit": 2,
+        "auto_approved_by_policy": 1,
+        "awaiting_decision": 1,
+        "model_flagged_review": 5,
+    }
+
+    class _StubApp:
+        approve_glossary = SimpleNamespace(review=lambda _bid: review)
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setattr(cli_app, "_application", lambda _args: _StubApp())
+    parser = cli_app._parser()
+
+    assert cli_app._glossary_list(parser.parse_args(["glossary", "list", "book-gl2"])) == 0
+    text_out = capsys.readouterr().out
+    assert (
+        "model_flagged_review=5 (pending=1, suggested=1, decided=2, auto_mandatory=1)"
+        in text_out
+    )
+
+    # Filtering with --pending-only still reports the full-book breakdown matching policy_summary.
+    assert (
+        cli_app._glossary_list(
+            parser.parse_args(["glossary", "list", "book-gl2", "--pending-only"])
+        )
+        == 0
+    )
+    filtered_out = capsys.readouterr().out
+    assert (
+        "model_flagged_review=5 (pending=1, suggested=1, decided=2, auto_mandatory=1)"
+        in filtered_out
+    )
+
+    # JSON policy_summary keys remain strictly unchanged.
+    assert (
+        cli_app._glossary_list(parser.parse_args(["glossary", "list", "book-gl2", "--json"]))
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["policy_summary"] == {
+        "total_items": 6,
+        "approved_explicit": 2,
+        "auto_approved_by_policy": 1,
+        "awaiting_decision": 1,
+        "model_flagged_review": 5,
+    }
 
 
 def test_analyze_cli_english_help_description_states_no_translation() -> None:

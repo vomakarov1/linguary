@@ -23,7 +23,12 @@ from linguary.domain.book_conditions import WorkStateError, identifier, nonnegat
 from linguary.domain.recovery import CallAttempt, RecoveryRoot, RecoveryScope
 from linguary.domain.quality_review import QualityReview, QualityReservation
 from linguary.domain.correction import (
-    CorrectionCheck, CorrectionCandidate, CorrectionDecision, is_candidate_correction_policy,
+    REVIEW_ARTIFACT_KEY,
+    CorrectionCheck,
+    CorrectionCandidate,
+    CorrectionDecision,
+    is_candidate_correction_policy,
+    strip_review_metadata,
 )
 from linguary.domain.content_plan import canonical_sha
 
@@ -396,6 +401,7 @@ class SqlAlchemyWorkRepository:
                 and candidate.payload.get('evidence_valid') is False
                 and candidate.state == 'awaiting_human'
                 and candidate.review is not None
+                and strip_review_metadata(candidate.review, allow_auto_rejected_audit=False) is not None
             )
             valid_initial_state = (
                 (candidate.state == 'awaiting_review' and candidate.review is None)
@@ -438,6 +444,7 @@ class SqlAlchemyWorkRepository:
         if (candidate is None or state not in {'auto_applied', 'awaiting_human', 'auto_rejected'}
                 or candidate.state != 'awaiting_review' or candidate.review is not None
                 or candidate.proposal_sha256 != proposal_sha256 or candidate.input_sha256 != input_sha256
+                or not isinstance(review, Mapping)
                 or review.get('candidate_id') != candidate_id or review.get('proposal_sha256') != proposal_sha256
                 or attempt is None or attempt.state not in {'validated', 'accepted'}
                 or attempt.run_id != candidate.run_id or attempt.book_id != candidate.book_id
@@ -446,6 +453,8 @@ class SqlAlchemyWorkRepository:
                 or not is_candidate_correction_policy(attempt.context.get('policy_version'))
                 or candidate.block_id not in attempt.context.get('ordered_block_ids', ())):
             raise WorkStateError('вердикт проверки относится к изменившемуся кандидату')
+        if strip_review_metadata(review, allow_auto_rejected_audit=(state == 'auto_rejected')) is None:
+            raise WorkStateError('некорректные служебные поля вердикта проверки')
         if state == 'auto_applied' and (candidate.payload.get('evidence_valid') is not True
                 or review.get('verdict') != 'confirmed'
                 or any(review.get(k) is not True for k in ('error_supported', 'evidence_valid', 'minimal', 'no_semantic_loss'))):
@@ -492,15 +501,17 @@ class SqlAlchemyWorkRepository:
     def _confirmed_candidate(self, candidate):
         review = candidate.review
         attempt = self.get_attempt(candidate.review_attempt_id) if candidate.review_attempt_id else None
-        artifact = None if not review else self.get_artifact(review.get('artifact_revision_id'))
-        if artifact is None:
+        artifact = None if not review else self.get_artifact(review.get(REVIEW_ARTIFACT_KEY))
+        if review is None or artifact is None:
             return False
-        verdict = {k: thaw(v) for k, v in review.items() if k != 'artifact_revision_id'}
+        verdict = strip_review_metadata(review, allow_auto_rejected_audit=False)
+        if verdict is None:
+            return False
         encoded = json.dumps(artifact['body'], ensure_ascii=False, sort_keys=True,
                              separators=(',', ':'), allow_nan=False)
         return bool(candidate.payload.get('evidence_valid') is True
-            and review.get('verdict') == 'confirmed'
-            and all(review.get(k) is True for k in ('error_supported', 'evidence_valid', 'minimal', 'no_semantic_loss'))
+            and verdict.get('verdict') == 'confirmed'
+            and all(verdict.get(k) is True for k in ('error_supported', 'evidence_valid', 'minimal', 'no_semantic_loss'))
             and attempt is not None and attempt.state == 'accepted'
             and attempt.context.get('stage') == 'chapter_correction_review'
             and attempt.run_id == candidate.run_id and attempt.conditions_id == candidate.conditions_id
@@ -513,16 +524,18 @@ class SqlAlchemyWorkRepository:
     def _rejected_candidate(self, candidate):
         review = candidate.review
         attempt = self.get_attempt(candidate.review_attempt_id) if candidate.review_attempt_id else None
-        artifact = None if not review else self.get_artifact(review.get('artifact_revision_id'))
-        if artifact is None:
+        artifact = None if not review else self.get_artifact(review.get(REVIEW_ARTIFACT_KEY))
+        if review is None or artifact is None:
             return False
-        verdict = {k: thaw(v) for k, v in review.items() if k != 'artifact_revision_id'}
+        verdict = strip_review_metadata(review, allow_auto_rejected_audit=True)
+        if verdict is None:
+            return False
         encoded = json.dumps(artifact['body'], ensure_ascii=False, sort_keys=True,
                              separators=(',', ':'), allow_nan=False)
         return bool(candidate.payload.get('evidence_valid') is True
-            and review.get('verdict') != 'confirmed'
-            and review.get('error_supported') is False
-            and review.get('evidence_valid') is True
+            and verdict.get('verdict') != 'confirmed'
+            and verdict.get('error_supported') is False
+            and verdict.get('evidence_valid') is True
             and attempt is not None and attempt.state == 'accepted'
             and attempt.context.get('stage') == 'chapter_correction_review'
             and attempt.run_id == candidate.run_id and attempt.conditions_id == candidate.conditions_id

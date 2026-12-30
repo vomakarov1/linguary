@@ -84,8 +84,10 @@ from linguary.domain import (
 from linguary.domain.book_conditions import WorkStateError, thaw
 from linguary.domain.content_plan import ContentEvidence, canonical_sha
 from linguary.domain.correction import (
+    AUTO_REJECTED_REASON_ERROR_NOT_SUPPORTED,
     CORRECTION_POLICY_VERSION_V3,
     DEFAULT_CORRECTION_MAX_REQUEST_BYTES,
+    REVIEW_ARTIFACT_KEY,
     CorrectionCandidate,
     CorrectionCheck,
     correction_task_identity,
@@ -3208,13 +3210,13 @@ class CorrectChapterV2(CorrectChapter):
                     tx.work.transition_attempt(attempt.id, 'accepted', expected_state='validated')
                     for candidate in live:
                         verdict = verdicts[candidate.candidate_id]
-                        review_payload = dict(asdict(verdict), artifact_revision_id=artifact)
+                        review_payload = {**asdict(verdict), REVIEW_ARTIFACT_KEY: artifact}
                         if candidate.candidate_id in accepted_ids:
                             state = 'auto_applied'
                         elif candidate.candidate_id in rejected_ids:
                             state = 'auto_rejected'
                             review_payload['auto_rejected'] = True
-                            review_payload['auto_rejected_reason'] = 'error_not_supported'
+                            review_payload['auto_rejected_reason'] = AUTO_REJECTED_REASON_ERROR_NOT_SUPPORTED
                         else:
                             state = 'awaiting_human'
                         tx.work.record_correction_verdict(candidate.candidate_id,

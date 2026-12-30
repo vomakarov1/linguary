@@ -11,7 +11,7 @@ import pytest
 from persistence_factories import make_book, make_document, make_run, make_translated_result
 from sqlalchemy import update
 
-from linguary.adapters.db.models import ArtifactRevisionRow
+from linguary.adapters.db.models import ArtifactRevisionRow, CorrectionCandidateRow
 from linguary.application.correction import (
     CorrectionInputs,
     _restore_correction_checks,
@@ -19,12 +19,16 @@ from linguary.application.correction import (
 )
 from linguary.application.correction_dto import CORRECTION_VERSIONS_V2, CorrectionSnapshotV2
 from linguary.domain import ChapterAnalysis, TreatmentPlan
-from linguary.domain.book_conditions import BookConditions, WorkStateError, thaw
+from linguary.domain.book_conditions import BookConditions, WorkStateError, freeze, thaw
 from linguary.domain.content_plan import canonical_sha
 from linguary.domain.correction import (
+    AUTO_REJECTED_AUDIT_KEYS,
+    AUTO_REJECTED_REASON_ERROR_NOT_SUPPORTED,
     CORRECTION_POLICY_VERSION_V2,
+    REVIEW_ARTIFACT_KEY,
     CorrectionCandidate,
     CorrectionCheck,
+    strip_review_metadata,
 )
 from linguary.domain.recovery import CallAttempt
 
@@ -315,6 +319,8 @@ def test_sqlite_work_state_accepts_auto_rejected_and_restores_rejected_check(uni
         persisted = tx.work.get_correction_candidate(cand.candidate_id)
         assert persisted is not None
         assert persisted.state == "auto_rejected"
+        assert persisted.review is not None
+        assert AUTO_REJECTED_AUDIT_KEYS.isdisjoint(persisted.review.keys())
         assert tx.work._rejected_candidate(persisted) is True
 
         check = CorrectionCheck(
@@ -480,3 +486,330 @@ def test_sqlite_work_state_rejects_tampered_artifact_sha256_for_rejected_check(
         )
         with pytest.raises(WorkStateError):
             tx.work.replace_correction_checks(env2["run"].id, env2["section"].id, (check2,))
+
+
+def test_strip_review_metadata_contract_and_thaw() -> None:
+    raw = {"verdict": "needs_human", "nested": [{"k": "v"}]}
+    frozen_with_audit = freeze(
+        {
+            **raw,
+            REVIEW_ARTIFACT_KEY: "art-1",
+            "auto_rejected": True,
+            "auto_rejected_reason": AUTO_REJECTED_REASON_ERROR_NOT_SUPPORTED,
+        }
+    )
+    stripped = strip_review_metadata(frozen_with_audit, allow_auto_rejected_audit=True)
+    assert stripped == raw
+    assert isinstance(stripped, dict)
+    assert isinstance(stripped["nested"], list)
+    assert isinstance(stripped["nested"][0], dict)
+    assert strip_review_metadata(frozen_with_audit, allow_auto_rejected_audit=False) is None
+
+    legacy = freeze({**raw, REVIEW_ARTIFACT_KEY: "art-1"})
+    assert strip_review_metadata(legacy, allow_auto_rejected_audit=True) == raw
+    assert strip_review_metadata(legacy, allow_auto_rejected_audit=False) == raw
+
+    for invalid in (
+        {**raw, "auto_rejected": True},
+        {**raw, "auto_rejected_reason": AUTO_REJECTED_REASON_ERROR_NOT_SUPPORTED},
+        {**raw, "auto_rejected": False, "auto_rejected_reason": AUTO_REJECTED_REASON_ERROR_NOT_SUPPORTED},
+        {**raw, "auto_rejected": 1, "auto_rejected_reason": AUTO_REJECTED_REASON_ERROR_NOT_SUPPORTED},
+        {**raw, "auto_rejected": True, "auto_rejected_reason": "unexpected_reason"},
+        {**raw, "auto_rejected": True, "auto_rejected_reason": ["error_not_supported"]},
+    ):
+        assert strip_review_metadata(invalid, allow_auto_rejected_audit=True) is None
+
+
+def test_sqlite_work_state_accepts_auto_rejected_with_audit_fields_and_restores_check(
+    unit_of_work,
+) -> None:
+    env = _setup_v2_candidate(unit_of_work, evidence_valid=True)
+    cand = env["candidate"]
+    review_attempt = env["review_attempt"]
+    verdict_body = {
+        "candidate_id": cand.candidate_id,
+        "proposal_sha256": cand.proposal_sha256,
+        "verdict": "needs_human",
+        "error_supported": False,
+        "evidence_valid": True,
+        "minimal": True,
+        "no_semantic_loss": True,
+        "reason": "Ошибки нет, текущий перевод верен.",
+    }
+
+    with unit_of_work.transaction() as tx:
+        (artifact_id,) = tx.work.archive_artifacts(
+            [
+                {
+                    "book_id": env["doc"].id,
+                    "conditions_id": env["conditions"].id,
+                    "run_id": env["run"].id,
+                    "attempt_id": review_attempt.id,
+                    "kind": "correction_review",
+                    "scope_id": env["section"].id,
+                    "body": {
+                        "schema_version": 1,
+                        "response": {"candidates": [verdict_body]},
+                    },
+                }
+            ]
+        )
+        tx.work.record_correction_verdict(
+            cand.candidate_id,
+            proposal_sha256=cand.proposal_sha256,
+            input_sha256=cand.input_sha256,
+            review_attempt_id=review_attempt.id,
+            review={
+                **verdict_body,
+                REVIEW_ARTIFACT_KEY: artifact_id,
+                "auto_rejected": True,
+                "auto_rejected_reason": AUTO_REJECTED_REASON_ERROR_NOT_SUPPORTED,
+            },
+            state="auto_rejected",
+        )
+        persisted = tx.work.get_correction_candidate(cand.candidate_id)
+        assert persisted is not None
+        assert persisted.state == "auto_rejected"
+        assert persisted.review is not None
+        assert persisted.review["auto_rejected"] is True
+        assert (
+            persisted.review["auto_rejected_reason"]
+            == AUTO_REJECTED_REASON_ERROR_NOT_SUPPORTED
+        )
+        assert tx.work._rejected_candidate(persisted) is True
+
+        check = CorrectionCheck(
+            env["run"].id,
+            env["block"].id,
+            env["section"].id,
+            cand.input_sha256,
+            env["proposal_attempt"].id,
+            "rejected",
+            cand.candidate_id,
+        )
+        tx.work.replace_correction_checks(env["run"].id, env["section"].id, (check,))
+        tx.work.delete_correction_checks(env["run"].id, section_id=env["section"].id)
+        _restore_correction_checks(tx, env["inputs"], ())
+        restored = tx.work.correction_checks(env["run"].id, env["section"].id)
+        assert len(restored) == 1
+        assert restored[0].basis == "rejected"
+        assert restored[0].candidate_id == cand.candidate_id
+        assert unchecked_blocks(tx, env["inputs"]) == ()
+
+
+@pytest.mark.parametrize(
+    "audit_fields",
+    [
+        pytest.param({"auto_rejected": True}, id="unpaired-flag-only"),
+        pytest.param(
+            {"auto_rejected_reason": AUTO_REJECTED_REASON_ERROR_NOT_SUPPORTED},
+            id="unpaired-reason-only",
+        ),
+        pytest.param(
+            {
+                "auto_rejected": False,
+                "auto_rejected_reason": AUTO_REJECTED_REASON_ERROR_NOT_SUPPORTED,
+            },
+            id="auto-rejected-false",
+        ),
+        pytest.param(
+            {
+                "auto_rejected": 1,
+                "auto_rejected_reason": AUTO_REJECTED_REASON_ERROR_NOT_SUPPORTED,
+            },
+            id="auto-rejected-int-one",
+        ),
+        pytest.param(
+            {"auto_rejected": True, "auto_rejected_reason": "fabricated_reason"},
+            id="invalid-reason",
+        ),
+    ],
+)
+def test_sqlite_work_state_rejects_forged_auto_rejected_audit_on_write_and_read(
+    unit_of_work, audit_fields: dict
+) -> None:
+    env = _setup_v2_candidate(unit_of_work, evidence_valid=True)
+    cand = env["candidate"]
+    verdict_body = {
+        "candidate_id": cand.candidate_id,
+        "proposal_sha256": cand.proposal_sha256,
+        "verdict": "needs_human",
+        "error_supported": False,
+        "evidence_valid": True,
+        "minimal": True,
+        "no_semantic_loss": True,
+        "reason": "Ошибки нет.",
+    }
+
+    with unit_of_work.transaction() as tx:
+        (artifact_id,) = tx.work.archive_artifacts(
+            [
+                {
+                    "book_id": env["doc"].id,
+                    "conditions_id": env["conditions"].id,
+                    "run_id": env["run"].id,
+                    "attempt_id": env["review_attempt"].id,
+                    "kind": "correction_review",
+                    "scope_id": env["section"].id,
+                    "body": {
+                        "schema_version": 1,
+                        "response": {"candidates": [verdict_body]},
+                    },
+                }
+            ]
+        )
+        # Write-time guard must reject forged audit metadata.
+        with pytest.raises(WorkStateError):
+            tx.work.record_correction_verdict(
+                cand.candidate_id,
+                proposal_sha256=cand.proposal_sha256,
+                input_sha256=cand.input_sha256,
+                review_attempt_id=env["review_attempt"].id,
+                review={**verdict_body, REVIEW_ARTIFACT_KEY: artifact_id, **audit_fields},
+                state="auto_rejected",
+            )
+
+        # Persist a valid verdict, then tamper review_json directly in SQLite to test read-time guard.
+        tx.work.record_correction_verdict(
+            cand.candidate_id,
+            proposal_sha256=cand.proposal_sha256,
+            input_sha256=cand.input_sha256,
+            review_attempt_id=env["review_attempt"].id,
+            review={
+                **verdict_body,
+                REVIEW_ARTIFACT_KEY: artifact_id,
+                "auto_rejected": True,
+                "auto_rejected_reason": AUTO_REJECTED_REASON_ERROR_NOT_SUPPORTED,
+            },
+            state="auto_rejected",
+        )
+        tx.work._session.execute(
+            update(CorrectionCandidateRow)
+            .where(CorrectionCandidateRow.candidate_id == cand.candidate_id)
+            .values(review_json={**verdict_body, REVIEW_ARTIFACT_KEY: artifact_id, **audit_fields})
+        )
+        tx.work._session.flush()
+        tampered = tx.work.get_correction_candidate(cand.candidate_id)
+        assert tampered is not None
+        assert tx.work._rejected_candidate(tampered) is False
+
+        check = CorrectionCheck(
+            env["run"].id,
+            env["block"].id,
+            env["section"].id,
+            cand.input_sha256,
+            env["proposal_attempt"].id,
+            "rejected",
+            cand.candidate_id,
+        )
+        with pytest.raises(WorkStateError):
+            tx.work.replace_correction_checks(env["run"].id, env["section"].id, (check,))
+
+
+@pytest.mark.parametrize(
+    ("target_state", "audit_fields"),
+    [
+        pytest.param(
+            "auto_applied",
+            {
+                "auto_rejected": True,
+                "auto_rejected_reason": AUTO_REJECTED_REASON_ERROR_NOT_SUPPORTED,
+            },
+            id="auto-applied-both-keys",
+        ),
+        pytest.param("auto_applied", {"auto_rejected": True}, id="auto-applied-flag-only"),
+        pytest.param(
+            "auto_applied",
+            {"auto_rejected_reason": AUTO_REJECTED_REASON_ERROR_NOT_SUPPORTED},
+            id="auto-applied-reason-only",
+        ),
+        pytest.param(
+            "awaiting_human",
+            {
+                "auto_rejected": True,
+                "auto_rejected_reason": AUTO_REJECTED_REASON_ERROR_NOT_SUPPORTED,
+            },
+            id="awaiting-human-both-keys",
+        ),
+    ],
+)
+def test_sqlite_work_state_rejects_audit_keys_for_non_auto_rejected_states(
+    unit_of_work, target_state: str, audit_fields: dict
+) -> None:
+    env = _setup_v2_candidate(unit_of_work, evidence_valid=True)
+    cand = env["candidate"]
+    is_confirmed = target_state == "auto_applied"
+    verdict_body = {
+        "candidate_id": cand.candidate_id,
+        "proposal_sha256": cand.proposal_sha256,
+        "verdict": "confirmed" if is_confirmed else "needs_human",
+        "error_supported": True,
+        "evidence_valid": True,
+        "minimal": is_confirmed,
+        "no_semantic_loss": True,
+        "reason": "Проверка.",
+    }
+
+    with unit_of_work.transaction() as tx:
+        (artifact_id,) = tx.work.archive_artifacts(
+            [
+                {
+                    "book_id": env["doc"].id,
+                    "conditions_id": env["conditions"].id,
+                    "run_id": env["run"].id,
+                    "attempt_id": env["review_attempt"].id,
+                    "kind": "correction_review",
+                    "scope_id": env["section"].id,
+                    "body": {
+                        "schema_version": 1,
+                        "response": {"candidates": [verdict_body]},
+                    },
+                }
+            ]
+        )
+        with pytest.raises(WorkStateError):
+            tx.work.record_correction_verdict(
+                cand.candidate_id,
+                proposal_sha256=cand.proposal_sha256,
+                input_sha256=cand.input_sha256,
+                review_attempt_id=env["review_attempt"].id,
+                review={**verdict_body, REVIEW_ARTIFACT_KEY: artifact_id, **audit_fields},
+                state=target_state,
+            )
+
+        if is_confirmed:
+            tx.work.record_correction_verdict(
+                cand.candidate_id,
+                proposal_sha256=cand.proposal_sha256,
+                input_sha256=cand.input_sha256,
+                review_attempt_id=env["review_attempt"].id,
+                review={**verdict_body, REVIEW_ARTIFACT_KEY: artifact_id},
+                state="auto_applied",
+            )
+            valid = tx.work.get_correction_candidate(cand.candidate_id)
+            assert valid is not None
+            assert tx.work._confirmed_candidate(valid) is True
+
+            tx.work._session.execute(
+                update(CorrectionCandidateRow)
+                .where(CorrectionCandidateRow.candidate_id == cand.candidate_id)
+                .values(
+                    review_json={**verdict_body, REVIEW_ARTIFACT_KEY: artifact_id, **audit_fields}
+                )
+            )
+            tx.work._session.flush()
+            tampered = tx.work.get_correction_candidate(cand.candidate_id)
+            assert tampered is not None
+            assert tx.work._confirmed_candidate(tampered) is False
+
+            check = CorrectionCheck(
+                env["run"].id,
+                env["block"].id,
+                env["section"].id,
+                cand.input_sha256,
+                env["proposal_attempt"].id,
+                "confirmed",
+                cand.candidate_id,
+            )
+            with pytest.raises(WorkStateError):
+                tx.work.replace_correction_checks(env["run"].id, env["section"].id, (check,))
