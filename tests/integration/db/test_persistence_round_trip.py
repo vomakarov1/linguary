@@ -672,3 +672,92 @@ def test_corrupt_stored_scenes_fail_closed(unit_of_work, engine, stored_book, fi
     with unit_of_work.transaction() as uow:
         with pytest.raises(PersistenceError, match='повреждённый сохранённый содержательный план'):
             uow.analyses.get_for_section(BOOK_ID, SECTION_ID)
+
+
+def test_pronunciation_gloss_roundtrip_and_legacy_six_key_compatibility(
+    unit_of_work: SqlAlchemyUnitOfWork,
+    engine,
+    stored_book: None,
+) -> None:
+    """MR Q4: `_encode_pronunciation` omits null `gloss`, preserves non-null `gloss`, and decodes 6-key legacy JSON."""
+    from dataclasses import asdict, replace
+    from sqlalchemy import select, update
+    from linguary.adapters.db.mapping import _decode_pronunciation, _encode_pronunciation
+    from linguary.adapters.db.models import BlockResultRow
+    from linguary.domain.content_plan import SourceAnchor
+    from linguary.domain.pronunciation import PronunciationAssistance, PronunciationEvidence
+
+    ev_bright = PronunciationEvidence(
+        source_id="synthetic",
+        source_version="v1",
+        entry_id="e-bright",
+        sense_id="s-1",
+        part_of_speech="adjective",
+        dictionary_form="bright",
+        dictionary_ipa="braɪt",
+        attribution="Synthetic",
+    )
+    ev_april = PronunciationEvidence(
+        source_id="synthetic",
+        source_version="v1",
+        entry_id="e-april",
+        sense_id="s-1",
+        part_of_speech="noun",
+        dictionary_form="April",
+        dictionary_ipa="ˈeɪprəl",
+        attribution="Synthetic",
+    )
+    with_gloss = PronunciationAssistance(
+        SourceAnchor(BLOCK_ID, 9, 15, "bright"), "bright", "braɪt", "uk", "ph-1", ev_bright, gloss="ясный"
+    )
+    without_gloss = PronunciationAssistance(
+        SourceAnchor(BLOCK_ID, 28, 33, "April"), "April", "ˈeɪprəl", "uk", "ph-2", ev_april
+    )
+
+    encoded = _encode_pronunciation((with_gloss, without_gloss))
+    assert encoded is not None
+    assert set(encoded[0]) == {"anchor", "form", "ipa", "variant", "hint_id", "evidence", "gloss"}
+    assert encoded[0]["gloss"] == "ясный"
+    assert set(encoded[1]) == {"anchor", "form", "ipa", "variant", "hint_id", "evidence"}
+    assert "gloss" not in encoded[1]
+
+    # Legacy 6-key JSON and 7-key JSON with gloss=None both decode cleanly to gloss=None.
+    legacy_six = asdict(without_gloss)
+    legacy_six.pop("gloss", None)
+    explicit_none = asdict(without_gloss)
+    assert _decode_pronunciation([legacy_six, explicit_none]) == (without_gloss, without_gloss)
+
+    # Corrupt gloss values fail closed with PersistenceError.
+    for bad in ("", "   ", 123):
+        with pytest.raises(PersistenceError):
+            _decode_pronunciation([asdict(with_gloss) | {"gloss": bad}])
+
+    # Full SQLite round-trip with both 7-key and 6-key items, plus legacy 6-key DB row read.
+    result = replace(make_translated_result(), pronunciation_assistances=(with_gloss, without_gloss))
+    with unit_of_work.transaction() as uow:
+        uow.documents.save(make_document())
+        uow.runs.add(make_run())
+        uow.results.replace_results(RUN_ID, (result,))
+    with engine.connect() as connection:
+        raw_json = connection.scalar(
+            select(BlockResultRow.pronunciation_assistances_json).where(
+                BlockResultRow.run_id == RUN_ID, BlockResultRow.block_id == BLOCK_ID
+            )
+        )
+    assert raw_json == encoded
+    with unit_of_work.transaction() as uow:
+        loaded = uow.results.get(RUN_ID, BLOCK_ID)
+        assert loaded == result
+        assert loaded is not None
+        assert [p.gloss for p in loaded.pronunciation_assistances] == ["ясный", None]
+
+    with engine.begin() as connection:
+        connection.execute(
+            update(BlockResultRow)
+            .where(BlockResultRow.run_id == RUN_ID, BlockResultRow.block_id == BLOCK_ID)
+            .values(pronunciation_assistances_json=[legacy_six])
+        )
+    with unit_of_work.transaction() as uow:
+        legacy_loaded = uow.results.get(RUN_ID, BLOCK_ID)
+        assert legacy_loaded is not None
+        assert legacy_loaded.pronunciation_assistances == (without_gloss,)

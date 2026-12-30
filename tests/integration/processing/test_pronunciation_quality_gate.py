@@ -162,7 +162,10 @@ async def test_pronunciation_repeat_and_export_regression(tmp_path, monkeypatch)
         assert [p.is_primary for p in projected] == [True, False, True]
         assert projected[0].hint_id == projected[1].hint_id != projected[2].hint_id
         assert all(texts[p.block_id][p.start:p.end] == p.quote == 'zorph' for p in projected)
-        public_projected = [{k: v for k, v in asdict(p).items() if k != 'preserve_case'} for p in projected]
+        public_projected = [
+            {k: v for k, v in asdict(p).items() if k not in {'preserve_case', 'gloss'}}
+            for p in projected
+        ]
         web = BookResultResponse.of_result(book_result(app.unit_of_work, 'book-1'))
         assert [p.model_dump() for chapter in web.chapters for block in chapter.blocks
                 for p in block.pronunciation_assistances] == public_projected

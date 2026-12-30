@@ -304,6 +304,7 @@ class PronunciationCandidateResponse:
     form: str
     context: PronunciationContextResponse
     selection_reason: str
+    gloss: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

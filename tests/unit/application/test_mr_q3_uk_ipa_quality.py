@@ -856,7 +856,8 @@ def test_legend_document_mysterious_ipa_matches_variant_and_empty_fallback(
         if el.tag.endswith("}li") and "lg-ipa-group" in (el.get("class") or "").split()
     ]
     assert len(ipa_groups) == 1
-    assert "".join(ipa_groups[0].itertext()) == expected_ipa
+    expected_text = expected_ipa if english_help else f"{expected_ipa} — таинственный"
+    assert "".join(ipa_groups[0].itertext()) == expected_text
 
 
 # ---------------------------------------------------------------------------

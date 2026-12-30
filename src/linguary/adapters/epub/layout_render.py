@@ -925,11 +925,12 @@ def _append_notes(
                 aux_listing, "li", {"class": "lg-note-plain lg-ipa-group"}
             )
             last_idx = len(standalone_ipa) - 1
-            for index, (numbered, _body, note_id) in enumerate(standalone_ipa):
+            for index, (numbered, body, note_id) in enumerate(standalone_ipa):
                 note = numbered.note
                 entry_el = _sub(
                     group_item, "span", {"class": "lg-ipa-item", "id": note_id}
                 )
+                last_head: etree._Element | None = None
                 if note.term:
                     term = _sub(
                         entry_el,
@@ -939,11 +940,18 @@ def _append_notes(
                     term.text = note.term
                     if note.ipa:
                         term.tail = " "
+                    last_head = term
                 if note.ipa:
                     pronunciation = _sub(entry_el, "span", {"class": "lg-ipa"})
                     pronunciation.text = _slashed(note.ipa)
                     if show_ipa_variant and note.variant:
                         pronunciation.tail = f" ({note.variant.upper()})"
+                    last_head = pronunciation
+                if body:
+                    if last_head is not None:
+                        last_head.tail = f"{last_head.tail or ''} — "
+                    gloss = _sub(entry_el, "span", {"class": "lg-ipa-gloss"})
+                    _append_text(gloss, " — ".join(body))
                 if index < last_idx:
                     entry_el.tail = "; "
 

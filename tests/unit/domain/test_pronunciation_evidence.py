@@ -314,3 +314,15 @@ def test_glossary_domain_rejects_pronunciation_ipa_on_suggested_and_blank():
                 type=ConceptType.PERSON,
                 **bad_kwargs,
             )
+
+
+def test_pronunciation_assistance_gloss_contract():
+    base = PronunciationAssistance(
+        SourceAnchor('block', 0, 5, 'queue'), 'queue', 'kjuː', 'uk', 'hint', lexicon_evidence(),
+    )
+    assert base.gloss is None
+    with_gloss = replace(base, gloss='очередь')
+    assert with_gloss.gloss == 'очередь'
+    for bad_gloss in ('', '   ', 123, True):
+        with pytest.raises(DomainError):
+            replace(base, gloss=bad_gloss)  # type: ignore[arg-type]

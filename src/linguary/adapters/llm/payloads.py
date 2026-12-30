@@ -467,17 +467,22 @@ def parse_payload(
 def _pronunciation_candidate(
     item: PronunciationCandidateSchema | CompactPronunciationCandidateSchema,
 ) -> PronunciationCandidateResponse:
+    gloss = item.gloss.strip() if isinstance(item.gloss, str) else None
+    if not gloss:
+        gloss = None
     if isinstance(item, CompactPronunciationCandidateSchema):
         return PronunciationCandidateResponse(
             anchor=PronunciationAnchorResponse(block_id=item.block_id, quote=item.quote),
             form=item.quote,
             context=PronunciationContextResponse(None, None, None, is_proper_name=False),
             selection_reason="unpredictable_spelling",
+            gloss=gloss,
         )
     form = item.form if item.form is not None else item.anchor.quote
     return PronunciationCandidateResponse(
         anchor=PronunciationAnchorResponse(**item.anchor.model_dump()), form=form,
         context=PronunciationContextResponse(**item.context.model_dump()), selection_reason=item.selection_reason,
+        gloss=gloss,
     )
 
 

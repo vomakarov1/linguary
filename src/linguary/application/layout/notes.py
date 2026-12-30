@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from linguary.application.analysis_merge import find_quote_span
 from linguary.application.explained_expressions import _same_word, expression_words
 from linguary.application.pronunciation_projection import PronunciationOccurrence
+from linguary.application.validators.pronunciation import sanitize_pronunciation_gloss
 from linguary.domain import (
     BlockProcessingResult,
     BlockTreatment,
@@ -1133,6 +1134,9 @@ def collect_block_notes_and_standalone_candidates(
 def finalize_block_notes_with_standalone(
     base_notes: Sequence[LayoutNote],
     standalone: Sequence[PronunciationOccurrence],
+    *,
+    english_help: bool = False,
+    gloss_lookup: Callable[[PronunciationOccurrence], str | None] | None = None,
 ) -> tuple[LayoutNote, ...]:
     """Append selected standalone IPA occurrences to `base_notes` in marker order."""
     if not standalone:
@@ -1140,7 +1144,7 @@ def finalize_block_notes_with_standalone(
     extra = [
         note
         for item in standalone
-        if (note := _note_from((_pronunciation_draft(item),), None)).body or note.ipa
+        if (note := _note_from((_pronunciation_draft(item, english_help=english_help, gloss_lookup=gloss_lookup),), None)).body or note.ipa
     ]
     return tuple(sorted((*base_notes, *extra), key=_marker_key))
 
@@ -1161,6 +1165,7 @@ def block_notes(
     source_language: str | None = None,
     target_language: str | None = None,
     attach_hint_ipa_filter: Callable[[PronunciationOccurrence], bool] | None = None,
+    gloss_lookup: Callable[[PronunciationOccurrence], str | None] | None = None,
 ) -> tuple[LayoutNote, ...]:
     """Project help for `block` into notes ordered by marker.
 
@@ -1196,7 +1201,12 @@ def block_notes(
         if standalone_ipa_filter is None
         else tuple(item for item in unmatched if standalone_ipa_filter(item))
     )
-    return finalize_block_notes_with_standalone(base_notes, selected)
+    return finalize_block_notes_with_standalone(
+        base_notes,
+        selected,
+        english_help=english_help,
+        gloss_lookup=gloss_lookup,
+    )
 
 
 _LEADING_ARTICLES = frozenset({"a", "an", "the"})
@@ -2617,7 +2627,12 @@ def _assistance_draft(
     )
 
 
-def _pronunciation_draft(item: PronunciationOccurrence) -> _Draft:
+def _pronunciation_draft(
+    item: PronunciationOccurrence,
+    *,
+    english_help: bool = False,
+    gloss_lookup: Callable[[PronunciationOccurrence], str | None] | None = None,
+) -> _Draft:
     """A pronunciation that did not match a glossary hint."""
     term = item.quote
     if (
@@ -2627,13 +2642,18 @@ def _pronunciation_draft(item: PronunciationOccurrence) -> _Draft:
         and term.casefold() not in _ALWAYS_CAPITALIZED_IPA_WORDS
     ):
         term = term.casefold()
+    resolved_gloss: str | None = None
+    if not english_help:
+        resolved_gloss = sanitize_pronunciation_gloss(item.gloss, item.quote)
+        if resolved_gloss is None and gloss_lookup is not None:
+            resolved_gloss = sanitize_pronunciation_gloss(gloss_lookup(item), item.quote)
     return _Draft(
         label_ids=(),
         kind_ids=(),
         term=term,
         ipa=item.ipa,
         variant=item.variant,
-        body=(),
+        body=(resolved_gloss,) if resolved_gloss is not None else (),
         marker_end=item.end,
         origin="pronunciation",
         anchors=None,

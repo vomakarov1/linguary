@@ -29,6 +29,7 @@ WHO_IS_WHO_TITLE = "Кто есть кто"
 _XML_LANG = "{http://www.w3.org/XML/1998/namespace}lang"
 _LEGEND_EXAMPLE_WORD = "mysterious"
 _LEGEND_EXAMPLE_RAW_IPA = "/mɪˈstɪərɪəs/"
+_LEGEND_EXAMPLE_GLOSS = "таинственный"
 
 
 def _legend_example_ipa(ipa_variants: Collection[str]) -> str:
@@ -283,7 +284,10 @@ def _append_english_legend_example(
         )
         ipa_term.text = _LEGEND_EXAMPLE_WORD
         ipa_term.tail = " "
-        _sub(ipa_item, "span", {"class": "lg-ipa"}).text = example_ipa
+        ipa_pron = _sub(ipa_item, "span", {"class": "lg-ipa"})
+        ipa_pron.text = example_ipa
+        ipa_pron.tail = " — "
+        _sub(ipa_item, "span", {"class": "lg-ipa-gloss"}).text = _LEGEND_EXAMPLE_GLOSS
 
     if has_speakers:
         _append_speaker_legend_example(

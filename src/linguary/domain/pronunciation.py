@@ -119,12 +119,15 @@ class PronunciationAssistance:
     variant: Literal['uk', 'us']
     hint_id: str
     evidence: PronunciationEvidence
+    gloss: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.anchor, SourceAnchor) or not isinstance(self.evidence, PronunciationEvidence):
             raise DomainError('произношение требует привязки и свидетельства')
         if any(not isinstance(value, str) or not value.strip() for value in (self.form, self.ipa, self.hint_id)):
             raise DomainError('неполная помощь произношения')
+        if self.gloss is not None and (not isinstance(self.gloss, str) or not self.gloss.strip()):
+            raise DomainError('некорректный перевод произношения')
         if (self.variant not in {'uk', 'us'}
                 or canonical_pronunciation_form(self.form) != canonical_pronunciation_form(self.anchor.quote)):
             raise DomainError('произношение не соответствует варианту или фактической форме')

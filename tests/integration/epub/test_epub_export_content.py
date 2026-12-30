@@ -1233,3 +1233,140 @@ def test_legacy_semantic_epub_needs_no_new_license_fields(tmp_path):
     assert not pronunciation_nodes(run.path, 'section', 'linguary-pronunciation-sources')
     with zipfile.ZipFile(run.path) as archive:
         assert not any(name.endswith('pronunciation-sources.json') for name in archive.namelist())
+
+
+def test_mr_q4_standalone_ipa_gloss_epub_html_and_epubcheck(tmp_path):
+    """MR Q4 E2E: standalone IPA gloss renders in EPUB, legend, HTML reader, and passes real epubcheck."""
+    from dataclasses import replace
+    from linguary.adapters.epub.html_exporter import export_epub_to_html
+    from linguary.adapters.epub.writer import EpubExportWriter, EpubWriteRequest, verify_exported_epub
+    from linguary.adapters.validation.epubcheck import EpubCheckValidator
+    from linguary.application.layout.book import LayoutInputs, build_book_layout
+    from linguary.application.ports.export_validation import ExportValidationRequest
+    from linguary.domain import (
+        BlockProcessingResult,
+        BlockTreatment,
+        ConceptType,
+        TermConcept,
+        TermStatus,
+        TermVariant,
+    )
+    from linguary.domain.content_plan import SourceAnchor
+    from linguary.domain.pronunciation import PronunciationAssistance, PronunciationEvidence
+
+    text = 'She gave a mysterious smile to Hermione near the colonel.'
+    filler = ' '.join(['quiet'] * 600)
+    source_path = build_epub(
+        tmp_path / 'mr-q4.epub',
+        documents={
+            'ch1.xhtml': xhtml_document(
+                f'<h1>Chapter 1</h1><p>{text}</p><p>{filler}</p>',
+                title='Chapter 1',
+            )
+        },
+        toc=[('ch1.xhtml', 'Chapter 1')],
+    )
+    document = EbookLibEpubReader().read(
+        EpubReadRequest(book_id='book-mr-q4', source_path=str(source_path), target_language='ru')
+    ).document
+    document = replace(
+        document,
+        metadata=replace(document.metadata, identifier='urn:uuid:11111111-2222-3333-4444-555555555555'),
+    )
+    para = next(b for b in document.blocks() if 'mysterious' in b.text)
+
+    def _ev(word: str, ipa: str, *, proper: bool = False) -> PronunciationEvidence:
+        return PronunciationEvidence(
+            'wiktionary-kaikki',
+            'wiktionary-kaikki@2026-10-30:parser-1',
+            f'uk:1:{word}',
+            None,
+            'proper_noun' if proper else None,
+            word,
+            ipa,
+            'Wiktionary / Kaikki',
+            kind='lexicon_form',
+            license_id='CC-BY-SA-4.0',
+            source_uri='https://kaikki.org/dictionary/English/kaikki.org-dictionary-English.jsonl.gz',
+        )
+
+    def _pa(word: str, ipa: str, pid: str, *, proper: bool = False, gloss: str | None = None) -> PronunciationAssistance:
+        start = para.text.index(word)
+        return PronunciationAssistance(
+            SourceAnchor(para.id, start, start + len(word), word),
+            word,
+            ipa,
+            'uk',
+            pid,
+            _ev(word, ipa, proper=proper),
+            gloss=gloss,
+        )
+
+    results = {
+        para.id: BlockProcessingResult(
+            block_id=para.id,
+            treatment=BlockTreatment.TRANSLATE,
+            translated_text='Она загадочно улыбнулась Гермионе рядом с полковником.',
+            pronunciation_assistances=(
+                _pa('mysterious', 'mɪˈstɪərɪəs', 'ph-myst', gloss='таинственный'),
+                _pa('Hermione', 'həˈmaɪəni', 'ph-herm', proper=True, gloss=None),
+                _pa('colonel', 'ˈkɜːnəl', 'ph-col', gloss=None),
+            ),
+        )
+    }
+    concepts = (
+        TermConcept(
+            id='c-hermione',
+            book_id='book-mr-q4',
+            type=ConceptType.PERSON,
+            canonical_source_text='Hermione Granger',
+            status=TermStatus.APPROVED,
+            variants=(TermVariant('c-hermione', 'ru', 'Гермиона Грейнджер', TermStatus.APPROVED),),
+        ),
+    )
+    layout = build_book_layout(
+        LayoutInputs(document=document, results=results, analyses=(), concepts=concepts, reader_level='a2')
+    )
+    out_epub = tmp_path / 'out-mr-q4.epub'
+    EpubExportWriter().write(
+        EpubWriteRequest(
+            document=document,
+            target_path=str(out_epub),
+            source_epub_path=str(source_path),
+            block_results=results,
+            layout=layout,
+        )
+    )
+    assert verify_exported_epub(out_epub) == ()
+
+    docs = documents_of(out_epub)
+    ch_root = next(root for name, root in docs.items() if name.endswith('ch1.xhtml'))
+    ipa_group = next(li for li in elements(ch_root, 'li') if 'lg-ipa-group' in (li.get('class') or '').split())
+    assert ''.join(ipa_group.itertext()) == (
+        'mysterious /mɪˈstɪəriəs/ — таинственный; Hermione /həˈmaɪəni/ — Гермиона; colonel /ˈkɜːnəl/'
+    )
+    gloss_texts = [
+        ''.join(el.itertext())
+        for el in elements(ipa_group, 'span')
+        if 'lg-ipa-gloss' in (el.get('class') or '').split()
+    ]
+    assert gloss_texts == ['таинственный', 'Гермиона']
+
+    legend_root = next(root for name, root in docs.items() if name.endswith('legend.xhtml'))
+    legend_text = ''.join(legend_root.itertext())
+    assert 'Слова с произношением и кратким переводом (без цифры в тексте) идут отдельной строкой под абзацем.' in legend_text
+    assert 'mysterious /mɪˈstɪəriəs/ — таинственный' in legend_text
+
+    # Single-file HTML reader preserves `<span class="lg-ipa-gloss">` and legend example.
+    html_dir = tmp_path / 'html'
+    export_epub_to_html(out_epub, html_dir)
+    html_content = (html_dir / 'index.html').read_text(encoding='utf-8')
+    assert '<span class="lg-ipa-gloss">таинственный</span>' in html_content
+    assert '<span class="lg-ipa-gloss">Гермиона</span>' in html_content
+
+    # Run real epubcheck when installed in the environment.
+    validator = EpubCheckValidator()
+    if validator.availability().available:
+        report = validator.validate(ExportValidationRequest(epub_path=str(out_epub)))
+        assert report.available is True
+        assert report.issues == (), report.issues

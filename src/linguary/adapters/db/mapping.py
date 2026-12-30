@@ -1108,10 +1108,15 @@ def _decode_pronunciation(value: object) -> tuple[PronunciationAssistance, ...]:
         return ()
     try:
         result = []
+        base_fields = {'anchor', 'form', 'ipa', 'variant', 'hint_id', 'evidence'}
+        with_gloss_fields = base_fields | {'gloss'}
         evidence_fields = set(PronunciationEvidence.__dataclass_fields__)
         legacy_fields = evidence_fields - {'kind', 'license_id', 'source_uri'}
         for item in _array(value):
-            data = _object(item, {'anchor', 'form', 'ipa', 'variant', 'hint_id', 'evidence'})
+            if type(item) is dict and set(item) == with_gloss_fields:
+                data = _object(item, with_gloss_fields)
+            else:
+                data = _object(item, base_fields)
             anchor = _object(data['anchor'], {'block_id', 'start', 'end', 'quote'})
             raw_evidence = data['evidence']
             if type(raw_evidence) is dict and set(raw_evidence) == legacy_fields:
@@ -1121,11 +1126,14 @@ def _decode_pronunciation(value: object) -> tuple[PronunciationAssistance, ...]:
             variant = _string(data['variant'])
             if variant not in ('uk', 'us'):
                 raise ValueError('неверный вариант произношения')
+            raw_gloss = data.get('gloss')
+            gloss = None if raw_gloss is None else _string(raw_gloss)
             result.append(PronunciationAssistance(
                 anchor=SourceAnchor(_string(anchor['block_id']), _integer(anchor['start']),
                                     _integer(anchor['end']), _string(anchor['quote'])),
                 form=_string(data['form']), ipa=_string(data['ipa']), variant=variant,
                 hint_id=_string(data['hint_id']), evidence=PronunciationEvidence(**evidence),
+                gloss=gloss,
             ))
         return tuple(result)
     except (ValueError, TypeError, DomainError):
@@ -1137,6 +1145,11 @@ def _encode_pronunciation(value: tuple[PronunciationAssistance, ...]) -> list[di
         raise PersistenceError('некорректная помощь произношения для сохранения')
     if not value:
         return None
-    data = [asdict(item) for item in value]
+    data = []
+    for item in value:
+        encoded = asdict(item)
+        if item.gloss is None:
+            encoded.pop('gloss', None)
+        data.append(encoded)
     _decode_pronunciation(data)
     return data

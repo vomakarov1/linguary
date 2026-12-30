@@ -350,11 +350,18 @@ class PronunciationContextSchema(_ResponseModel):
     is_proper_name: bool = Field(strict=True)
 
 
+def _normalize_optional_gloss(value: str | None) -> str | None:
+    return value.strip() or None if value is not None else None
+
+
 class PronunciationCandidateSchema(_ResponseModel):
     anchor: PronunciationAnchorSchema
     form: Annotated[str, StringConstraints(strip_whitespace=False, min_length=1)] | None = None
     context: PronunciationContextSchema
     selection_reason: Literal['unpredictable_spelling', 'unpredictable_stress', 'context_dependent']
+    gloss: str | None = None
+
+    _normalize_gloss = field_validator("gloss", mode="after")(_normalize_optional_gloss)
 
     @model_validator(mode="after")
     def _check_form_matches_quote(self) -> PronunciationCandidateSchema:
@@ -370,6 +377,9 @@ class _PronunciationCandidatesSchema(_ResponseModel):
 class CompactPronunciationCandidateSchema(_ResponseModel):
     block_id: str = Field(min_length=1)
     quote: Annotated[str, StringConstraints(strip_whitespace=False, min_length=1)]
+    gloss: str | None = None
+
+    _normalize_gloss = field_validator("gloss", mode="after")(_normalize_optional_gloss)
 
 
 class _CompactPronunciationCandidatesSchema(_ResponseModel):
