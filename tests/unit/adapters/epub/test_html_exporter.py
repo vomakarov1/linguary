@@ -1690,3 +1690,58 @@ def test_export_epub_to_html_groups_poem_units_and_normalizes_headings_and_ref_t
     assert tree.xpath('//div[@id="sec-3--l3"]/ancestor::div[@class="lg-poem-group"]') == []
     assert tree.xpath('//div[@id="sec-3--s3"]/ancestor::div[@class="lg-poem-group"]') == []
 
+
+def test_export_epub_to_html_blocks_css_crlf_bad_string_and_quoted_paren_bypasses(
+    tmp_path: Path,
+) -> None:
+    """MR H2 security regression: CSS CRLF escapes/continuations, <bad-string-token>, and url(\"x)\" foo) bypasses."""
+    files = _sample_epub_files()
+    files["OEBPS/linguary.css"] = (
+        # 1. CRLF line continuation inside string before url(javascript:...)
+        '.a { content: "a\\\r\n"; background: url("javascript:alert(1)"); }\r\n'
+        # 2. CRLF line continuation inside string before @import
+        '.b { content: "a\\\r\n"; } @import "https://evil.example/x.css";\r\n'
+        # 3. CRLF after hex escape in @import and url(
+        '@\\69\r\nmport "https://evil.example/y.css";\r\n'
+        '.c { background: \\75\r\nrl("javascript:alert(2)"); }\r\n'
+        '.c2 { background: \\75\frl("javascript:alert(2b)"); }\r\n'
+        # 4. Unclosed <bad-string-token> with /* before newline must NOT swallow following comment/url
+        '.d { content: "unclosed /*\n'
+        'background: url("javascript:alert(3)"); }\n'
+        ".d2 { content: 'unclosed2 /*\r\n"
+        "background: url('javascript:alert(3b)'); }\r\n"
+        # 5. Quoted paren inside malformed url("x)" foo) / url('x)' foo) must NOT leave dangling quote
+        '.e { background: url("x)" foo); background-image: url("javascript:alert(4)"); }\n'
+        ".f { background: url('x)' foo); background-image: url('javascript:alert(5)'); }\n"
+        '.g { background: url("unclosed\n); background-image: url("javascript:alert(6)"); }\n'
+        '.h { background: url(foo "x)" bar); background-image: url("javascript:alert(7)"); }\n'
+        '.ok { background: url("images/owl.png"); }\n'
+    ).encode("utf-8")
+    files["OEBPS/Text/ch1.xhtml"] = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<html xmlns="http://www.w3.org/1999/xhtml" lang="en">\n'
+        '<head><title>Ch 1</title><link rel="stylesheet" href="../linguary.css"/></head>\n'
+        "<body><h1>Ch 1</h1>"
+        '<div style="background: url(\'x)\' foo); background-image: url(\'javascript:alert(8)\')">Inline 1</div>'
+        '<div style="content: &quot;a\\&#13;&#10;&quot;; background: url(&quot;javascript:alert(9)&quot;)">Inline 2</div>'
+        "</body></html>\n"
+    ).encode("utf-8")
+
+    epub_path = tmp_path / "css_bypasses.epub"
+    _write_epub(epub_path, files)
+    result = export_epub_to_html(epub_path, tmp_path / "css_bypasses_out")
+    content = Path(result["index_path"]).read_text(encoding="utf-8")
+
+    assert "javascript:" not in content.lower()
+    assert "alert(" not in content
+    assert "evil.example" not in content
+    assert "@import" not in content.lower()
+    assert ".e { background: none; background-image: none; }" in content
+    assert ".f { background: none; background-image: none; }" in content
+    assert ".g { background: none; background-image: none; }" in content
+    assert ".h { background: none; background-image: none; }" in content
+    assert 'style="background: none; background-image: none"' in content
+    png_b64 = base64.b64encode(PNG_1X1).decode("ascii")
+    assert f".ok {{ background: url(data:image/png;base64,{png_b64}); }}" in content
+
+

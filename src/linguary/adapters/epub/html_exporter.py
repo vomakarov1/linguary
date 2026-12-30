@@ -81,20 +81,22 @@ _MIME_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*$")
 _SAFE_FRAGMENT_RE = re.compile(r"^#[A-Za-z0-9_.:-]+$")
 _CLOSE_STYLE_RE = re.compile(r"</style", re.IGNORECASE)
 _CSS_COMMENT_OR_STRING_RE = re.compile(
-    r'"(?:\\[\s\S]|[^"\\\r\n])*"|\'(?:\\[\s\S]|[^\'\\\r\n])*\'|/\*[\s\S]*?(?:\*/|\Z)'
+    r'"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n|\Z))'
+    r"|'(?:\\[\s\S]?|[^'\\\n])*(?:'|(?=\n|\Z))"
+    r"|/\*[\s\S]*?(?:\*/|\Z)"
 )
 _CSS_ESCAPE_RE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|\r\n|([\s\S]))")
 _CSS_TOKEN_RE = re.compile(
-    r'"(?:\\[\s\S]|[^"\\\r\n])*"'
-    r"|\'(?:\\[\s\S]|[^\'\\\r\n])*\'"
-    r"|@((?:\\[0-9a-fA-F]{1,6}[ \t\r\n\f]?|\\[^\r\n\f]|[^\s;{}()\"'])+)"
-    r"|((?:\\[0-9a-fA-F]{1,6}[ \t\r\n\f]?|\\[^\r\n\f]|[A-Za-z0-9_-])+)\s*\("
+    r'"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n|\Z))'
+    r"|'(?:\\[\s\S]?|[^'\\\n])*(?:'|(?=\n|\Z))"
+    r"|@((?:\\[0-9a-fA-F]{1,6}[ \t\n]?|\\[^\n]|[^\s;{}()\"'])+)"
+    r"|((?:\\[0-9a-fA-F]{1,6}[ \t\n]?|\\[^\n]|[A-Za-z0-9_-])+)\s*\("
 )
 _CSS_IMPORT_TAIL_RE = re.compile(
-    r'''(?:[^;"'{}]|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')*;?'''
+    r'''(?:[^;"'{}]|"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n|\Z))|'(?:\\[\s\S]?|[^'\\\n])*(?:'|(?=\n|\Z)))*;?'''
 )
 _CSS_QUOTED_URL_ARG_RE = re.compile(
-    r'''\s*(?:"((?:\\[\s\S]|[^"\\\r\n])*)"|'((?:\\[\s\S]|[^'\\\r\n])*)')\s*\)'''
+    r'''\s*(?:"((?:\\[\s\S]|[^"\\\n])*)"|'((?:\\[\s\S]|[^'\\\n])*)')\s*\)'''
 )
 _BOM_ENCODINGS: tuple[tuple[tuple[bytes, ...], str], ...] = (
     ((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff"), "utf-32"),
@@ -426,24 +428,38 @@ def _rewrite_css_url(
 
 
 def _consume_unquoted_css_url(text: str, pos: int) -> tuple[str | None, int]:
-    """Consume an unquoted CSS `url(...)` argument with balanced parentheses."""
+    """Consume an unquoted or malformed CSS `url(...)` argument up to its balanced `)`."""
     n, depth = len(text), 0
-    while pos < n and text[pos] in " \t\r\n\f":
+    while pos < n and text[pos] in " \t\n":
         pos += 1
-    if pos >= n or text[pos] in {'"', "'"}:
-        close_idx = text.find(")", pos)
-        return None, n if close_idx == -1 else close_idx + 1
     start = pos
+    saw_quote = False
     while pos < n:
         ch = text[pos]
         if ch == "\\":
-            pos += 2
+            pos = min(pos + 2, n)
+            continue
+        if ch in {'"', "'"}:
+            saw_quote = True
+            quote_ch = ch
+            pos += 1
+            while pos < n:
+                qch = text[pos]
+                if qch == "\\":
+                    pos = min(pos + 2, n)
+                    continue
+                if qch == quote_ch:
+                    pos += 1
+                    break
+                if qch == "\n":
+                    break
+                pos += 1
             continue
         if ch == "(":
             depth += 1
         elif ch == ")":
             if depth == 0:
-                return text[start:pos].strip(), pos + 1
+                return (None if saw_quote else text[start:pos].strip()), pos + 1
             depth -= 1
         pos += 1
     return None, n
@@ -457,6 +473,8 @@ def _sanitize_css(
     escape_close_style: bool = False,
 ) -> str:
     """Strip `@import`, sanitize/inline `url(...)` with strict allowlist, and escape `</style`."""
+    # CSS Syntax Level 3 §3.3 newline normalization before tokenization.
+    css_text = css_text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n")
     cleaned = _CSS_COMMENT_OR_STRING_RE.sub(
         lambda m: " " if m.group(0).startswith("/*") else m.group(0), css_text
     )
