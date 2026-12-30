@@ -55,6 +55,8 @@ from linguary.application.block_labels import without_block_labels
 from linguary.application.chapter_instructions import (
     instructions_respecting_glossary,
     note_respecting_glossary,
+    prior_book_address_rules,
+    prior_story_analyses,
     replace_rejected_glossary_variants,
 )
 from linguary.application.errors import ApplicationError
@@ -301,6 +303,7 @@ class _LazyTranslationInput:
     previously_glossed_lemmas: frozenset[str] = frozenset()
     book_false_friends: tuple[tuple[str, str], ...] = ()
     prior_speech_markers: tuple[str, ...] = ()
+    prior_address_rules: tuple[str, ...] = ()
 
     def __call__(self) -> str:
         return self.builder._translation_input(
@@ -321,6 +324,7 @@ class _LazyTranslationInput:
             previously_glossed_lemmas=self.previously_glossed_lemmas,
             book_false_friends=self.book_false_friends,
             prior_speech_markers=self.prior_speech_markers,
+            prior_address_rules=self.prior_address_rules,
         )
 
     def _fields_tuple(self) -> tuple[object, ...]:
@@ -342,6 +346,7 @@ class _LazyTranslationInput:
             self.previously_glossed_lemmas,
             self.book_false_friends,
             self.prior_speech_markers,
+            self.prior_address_rules,
         )
 
     def __eq__(self, other: object) -> bool:
@@ -1170,6 +1175,7 @@ class ContextBuilder:
         previously_glossed_lemmas: Collection[str] = (),
         book_false_friends: Sequence[tuple[str, str]] = (),
         prior_speech_markers: Sequence[str] = (),
+        prior_analyses: Sequence[ChapterAnalysis] = (),
     ) -> TranslationContext:
         """Context for processing a single block group (PRD § 10, § 13, § 19.3, ALG-04).
 
@@ -1204,6 +1210,7 @@ class ContextBuilder:
             previously_glossed_lemmas=previously_glossed_lemmas,
             book_false_friends=book_false_friends,
             prior_speech_markers=prior_speech_markers,
+            prior_analyses=prior_analyses,
         )
 
     def for_block_regeneration(
@@ -1219,6 +1226,7 @@ class ContextBuilder:
         previously_glossed_lemmas: Collection[str] = (),
         book_false_friends: Sequence[tuple[str, str]] = (),
         prior_speech_markers: Sequence[str] = (),
+        prior_analyses: Sequence[ChapterAnalysis] = (),
     ) -> TranslationContext:
         """Context for regenerating a single block (PRD § 13, § 19.3, § 21.5).
 
@@ -1254,6 +1262,7 @@ class ContextBuilder:
             previously_glossed_lemmas=previously_glossed_lemmas,
             book_false_friends=book_false_friends,
             prior_speech_markers=prior_speech_markers,
+            prior_analyses=prior_analyses,
         )
 
     def _translation_context(
@@ -1273,6 +1282,7 @@ class ContextBuilder:
         previously_glossed_lemmas: Collection[str] = (),
         book_false_friends: Sequence[tuple[str, str]] = (),
         prior_speech_markers: Sequence[str] = (),
+        prior_analyses: Sequence[ChapterAnalysis] = (),
     ) -> TranslationContext:
         """Ready translation request for given blocks along with response parsing setup."""
         if analysis.content_plan is not None and self._content_plan_profile != analysis.content_plan.profile:
@@ -1372,6 +1382,15 @@ class ContextBuilder:
         )
         normalized_false_friends = _normalize_book_false_friends(book_false_friends)
         normalized_speech_markers = _clean_prior_speech_markers(prior_speech_markers)
+        normalized_prior_analyses = _ordered_prior_analyses(document, section, prior_analyses)
+        prior_address_rules = (
+            ()
+            if self._english_help or not normalized_prior_analyses
+            else prior_book_address_rules(
+                normalized_prior_analyses,
+                decisions=glossary.mandatory_entries,
+            )
+        )
         input_text = self._translation_input(
             document=document,
             section=section,
@@ -1390,6 +1409,7 @@ class ContextBuilder:
             previously_glossed_lemmas=normalized_prior_lemmas,
             book_false_friends=normalized_false_friends,
             prior_speech_markers=normalized_speech_markers,
+            prior_address_rules=prior_address_rules,
         )
         mandatory_input = (
             _LazyTranslationInput(
@@ -1410,6 +1430,7 @@ class ContextBuilder:
                 previously_glossed_lemmas=normalized_prior_lemmas,
                 book_false_friends=normalized_false_friends,
                 prior_speech_markers=normalized_speech_markers,
+                prior_address_rules=prior_address_rules,
             )
             if neighbours and policy_version != LEGACY_TRANSLATION_POLICY
             else None
@@ -1474,6 +1495,7 @@ class ContextBuilder:
         previously_glossed_lemmas: Collection[str] = (),
         book_false_friends: Sequence[tuple[str, str]] = (),
         prior_speech_markers: Sequence[str] = (),
+        prior_address_rules: Sequence[str] = (),
     ) -> str:
         """Processing request prompt text: header, chapter digest, glossary, and blocks.
 
@@ -1566,7 +1588,12 @@ class ContextBuilder:
         )
         parts = [
             _chapter_header(document=document, section=section),
-            _chapter_digest(analysis, glossary, candidates),
+            _chapter_digest(
+                analysis,
+                glossary,
+                candidates,
+                prior_address_rules=prior_address_rules,
+            ),
             _scene_context(analysis, section, unit),
             _explained_expressions(analysis, section) if explained_block is None else explained_block,
             notes_budget_line,
@@ -2299,10 +2326,27 @@ def _scene_context(
     return "\n\n".join(descriptions)
 
 
+def _ordered_prior_analyses(
+    document: CanonicalDocument,
+    section: DocumentSection,
+    prior_analyses: Sequence[ChapterAnalysis],
+) -> tuple[ChapterAnalysis, ...]:
+    if not prior_analyses:
+        return ()
+    ordered_ids = {s.id for s in getattr(document, "ordered_sections", document.sections)}
+    if any(ch.section_id in ordered_ids for ch in prior_analyses):
+        known = prior_story_analyses(document, section, prior_analyses)
+        unknown = tuple(ch for ch in prior_analyses if ch.section_id not in ordered_ids)
+        return (*known, *unknown)
+    return tuple(ch for ch in prior_analyses if ch.section_id != section.id)
+
+
 def _chapter_digest(
     analysis: ChapterAnalysis,
     glossary: GlossarySnapshot,
     candidates: Sequence[GlossaryCandidate],
+    *,
+    prior_address_rules: Sequence[str] = (),
 ) -> str:
     """Chapter analysis digest: summary and translation instructions (PRD § 13).
 
@@ -2316,10 +2360,18 @@ def _chapter_digest(
     lines: list[str] = []
     if summary := analysis.chapter_summary.strip():
         lines.append(f"О чём эта глава:\n{summary}")
+    if prior_address_rules:
+        rules_text = "\n".join(f"- {rule}" for rule in prior_address_rules)
+        lines.append(
+            "Установленные в предыдущих главах обращения «ты/вы» "
+            "(приоритет выше локальных указаний главы; соблюдай без переключений):\n"
+            f"{rules_text}"
+        )
     instructions = instructions_respecting_glossary(
         analysis.translation_instructions,
         decisions=glossary.mandatory_entries,
         chapter_candidates=candidates,
+        prior_address_rules=prior_address_rules,
     )
     if instructions:
         lines.append(

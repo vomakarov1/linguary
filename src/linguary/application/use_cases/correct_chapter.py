@@ -163,6 +163,7 @@ _STATIC_CHAPTER_PREFIX_KEYS = (
     'target_language',
     'book_conditions',
     'run_glossary',
+    'book_translation_rules',
     'chapter_analysis',
     'chapter_blocks',
 )
@@ -413,6 +414,22 @@ def _filtered_chapter_context(
                 context['run_glossary'],
                 ' '.join(window_texts),
             )
+    raw_book_rules = context.get('book_translation_rules')
+    book_rules = tuple(
+        rule
+        for rule in (raw_book_rules if isinstance(raw_book_rules, (list, tuple)) else ())
+        if isinstance(rule, str) and rule.strip()
+    )
+    if not book_rules:
+        inputs_book_rules = getattr(inputs, 'book_translation_rules', ())
+        if isinstance(inputs_book_rules, (list, tuple)):
+            book_rules = tuple(
+                rule
+                for rule in inputs_book_rules
+                if isinstance(rule, str) and rule.strip()
+            )
+            if book_rules:
+                context['book_translation_rules'] = list(book_rules)
     if 'chapter_analysis' in context:
         block_order: dict[str, int] = {
             b.id: idx for idx, b in enumerate(ordered_blocks) if hasattr(b, 'id')
@@ -424,6 +441,7 @@ def _filtered_chapter_context(
             block_order=block_order or None,
             mandatory_glossary=mandatory_glossary,
             chapter_candidates=chapter_candidates,
+            book_translation_rules=book_rules,
         )
     return context
 
@@ -1068,6 +1086,7 @@ def _llm_chapter_analysis(
     block_order: Mapping[str, int] | None = None,
     mandatory_glossary: Sequence[Any] = (),
     chapter_candidates: Sequence[Any] = (),
+    book_translation_rules: Sequence[str] = (),
 ) -> dict[str, Any] | None:
     if analysis is None:
         return None
@@ -1090,7 +1109,9 @@ def _llm_chapter_analysis(
         )
     }
     raw_instructions = out.get('translation_instructions')
-    if isinstance(raw_instructions, str) and raw_instructions.strip() and mandatory_glossary:
+    if isinstance(raw_instructions, str) and raw_instructions.strip() and (
+        mandatory_glossary or book_translation_rules
+    ):
         candidates = tuple(chapter_candidates)
         if not candidates and isinstance(analysis.get('glossary_candidates'), (list, tuple)):
             candidates = tuple(
@@ -1107,6 +1128,7 @@ def _llm_chapter_analysis(
             raw_instructions,
             decisions=cast(Any, mandatory_glossary),
             chapter_candidates=cast(Any, candidates),
+            prior_address_rules=book_translation_rules,
         )
     treatment_plan = out.get('treatment_plan')
     if isinstance(treatment_plan, Mapping):

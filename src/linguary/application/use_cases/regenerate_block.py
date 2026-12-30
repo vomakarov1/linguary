@@ -41,6 +41,7 @@ from linguary.application.block_processing import (
     prior_speech_markers_from_analyses,
     run_note_numbering,
 )
+from linguary.application.chapter_instructions import prior_story_analyses
 from linguary.application.context_builder import ContextBuilder, is_textual
 from linguary.application.correction import _scoped_reconcile_section
 from linguary.application.ports.llm import LLMClient
@@ -129,6 +130,7 @@ class _BlockWork:
     prior_glossed_lemmas: frozenset[str] = field(default_factory=frozenset)
     book_false_friends: tuple[tuple[str, str], ...] = ()
     prior_speech_markers: tuple[str, ...] = ()
+    prior_analyses: tuple[ChapterAnalysis, ...] = ()
 
     @property
     def target_language(self) -> str:
@@ -205,6 +207,7 @@ class RegenerateBlock:
             previously_glossed_lemmas=getattr(work, "prior_glossed_lemmas", ()),
             book_false_friends=getattr(work, "book_false_friends", ()),
             prior_speech_markers=getattr(work, "prior_speech_markers", ()),
+            prior_analyses=getattr(work, "prior_analyses", ()),
         )
         context = replace(
             context,
@@ -342,6 +345,7 @@ class RegenerateBlock:
             prior_speech_markers = prior_speech_markers_from_analyses(
                 document, section, all_analyses
             )
+            prior_analyses = prior_story_analyses(document, section, all_analyses)
         section_block_ids = {item.id for item in section.ordered_blocks}
         return _BlockWork(
             document=document,
@@ -361,6 +365,7 @@ class RegenerateBlock:
             prior_glossed_lemmas=prior_glossed_lemmas,
             book_false_friends=book_false_friends,
             prior_speech_markers=prior_speech_markers,
+            prior_analyses=prior_analyses,
         )
 
 

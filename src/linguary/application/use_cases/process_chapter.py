@@ -51,6 +51,7 @@ from linguary.application.block_processing import (
     run_note_numbering,
     total_usage,
 )
+from linguary.application.chapter_instructions import prior_story_analyses
 from linguary.application.context_builder import ContextBuilder, textual_blocks
 from linguary.application.errors import GlossaryFactConflictError
 from linguary.application.ports.llm import LLMClient, LLMResponse
@@ -156,6 +157,7 @@ class _ChapterWork:
     prior_glossed_lemmas: frozenset[str] = field(default_factory=frozenset)
     book_false_friends: tuple[tuple[str, str], ...] = ()
     prior_speech_markers: tuple[str, ...] = ()
+    prior_analyses: tuple[ChapterAnalysis, ...] = ()
 
     @property
     def target_language(self) -> str:
@@ -439,6 +441,7 @@ class ProcessChapter:
             previously_glossed_lemmas=getattr(work, "prior_glossed_lemmas", ()),
             book_false_friends=getattr(work, "book_false_friends", ()),
             prior_speech_markers=getattr(work, "prior_speech_markers", ()),
+            prior_analyses=getattr(work, "prior_analyses", ()),
         )
         context = replace(
             context,
@@ -688,6 +691,7 @@ class ProcessChapter:
             prior_speech_markers = prior_speech_markers_from_analyses(
                 document, section, all_analyses
             )
+            prior_analyses = prior_story_analyses(document, section, all_analyses)
         section_block_ids = {block.id for block in section.ordered_blocks}
         return _ChapterWork(
             document=document,
@@ -713,6 +717,7 @@ class ProcessChapter:
             prior_glossed_lemmas=prior_glossed_lemmas,
             book_false_friends=book_false_friends,
             prior_speech_markers=prior_speech_markers,
+            prior_analyses=prior_analyses,
         )
 
 
