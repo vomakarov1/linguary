@@ -119,10 +119,37 @@ def test_pronunciation_projection_sets_preserve_case_for_proper_nouns_and_capita
     assert by_quote['whisper'].ipa == '/ˈwɪspə/'
 
 
-@pytest.mark.parametrize('text,start', [('azorp', 1), ('zorps', 0), ('zorp\u0301', 0), ("zorp's", 0), ('a-zorp', 2)])
+@pytest.mark.parametrize('text,start', [('azorp', 1), ('zorps', 0), ('zorp\u0301', 0), ("zorp't", 0), ('a-zorp', 2)])
 def test_pronunciation_projection_omits_legacy_partial_word(text, start):
     assert project_pronunciations([block('first', text=text)],
         {'first': result('first', assistance('first', start=start))}) == ()
+
+
+@pytest.mark.parametrize(
+    ('text', 'quote'),
+    [
+        ("They stopped at the apothecary’s.", 'apothecary'),
+        ("They stopped at the apothecary's.", 'apothecary'),
+        ("APOTHECARY'S sign creaked.", 'APOTHECARY'),
+    ],
+)
+def test_pronunciation_projection_accepts_base_span_before_terminal_possessive(text, quote):
+    start = text.index(quote)
+    item = PronunciationAssistance(
+        SourceAnchor('first', start, start + len(quote), quote),
+        'apothecary',
+        'əˈpɒθəkəri',
+        'uk',
+        'h-apoth',
+        PronunciationEvidence(
+            'synthetic-private', 'private-version', 'entry-apoth', 'private-sense', 'noun',
+            'apothecary', 'əˈpɒθəkəri', 'Invented test data',
+        ),
+    )
+    projected = project_pronunciations([block('first', text=text)], {'first': result('first', item)})
+    assert [(p.quote, p.start, p.end, p.ipa) for p in projected] == [
+        (quote, start, start + len(quote), '/əˈpɒθəkəri/'),
+    ]
 
 
 @pytest.mark.parametrize('unavailable', [False, True])

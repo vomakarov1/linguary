@@ -38,6 +38,9 @@ class PronunciationSelection:
 
 
 _WORD_JOINERS = frozenset("'’‘ʼ-‐‑")
+_POSSESSIVE_APOSTROPHES = frozenset("'’‘ʼ")
+_VOICELESS_PLURAL_ENDINGS: tuple[str, ...] = ("p", "k", "f", "t", "θ")
+_SIBILANT_PLURAL_ENDINGS: tuple[str, ...] = ("s", "z", "ʃ", "ʒ")
 
 _CAPITALIZED_TITLE_WORDS: frozenset[str] = frozenset(
     {
@@ -244,12 +247,29 @@ def _is_inside_proper_name_phrase(
     return False
 
 
+def _matches_allowed_term_key(
+    base_word: str,
+    allowed_term_keys: frozenset[str],
+) -> bool:
+    if not allowed_term_keys or not base_word:
+        return False
+    if base_word in allowed_term_keys:
+        return True
+    return (
+        len(base_word) > 2
+        and base_word.endswith("s")
+        and not base_word.endswith("ss")
+        and base_word[:-1] in allowed_term_keys
+    )
+
+
 def _is_lexicon_proper_name(
     anchor: SourceAnchor,
     text: str,
     *,
     proper_name_keys: frozenset[str],
     proper_name_patterns: tuple[re.Pattern[str], ...],
+    allowed_term_keys: frozenset[str] = frozenset(),
 ) -> bool:
     quote = anchor.quote
     if not quote or not quote[:1].isupper():
@@ -268,6 +288,7 @@ def _is_lexicon_proper_name(
         not quote.isupper()
         and norm_quote not in _NON_PROPER_CAPITALIZED_WORDS
         and base_word not in _NON_PROPER_CAPITALIZED_WORDS
+        and not _matches_allowed_term_key(base_word, allowed_term_keys)
         and not _is_sentence_or_block_start(text, anchor.start)
     ):
         return True
@@ -297,13 +318,40 @@ def _iter_pronunciation_word_spans(text: str):
         yield word_start, index
 
 
+def _is_terminal_possessive_base(
+    text: str,
+    word_start: int,
+    word_end: int,
+    start: int,
+    end: int,
+) -> bool:
+    return (
+        word_start == start
+        and word_end == end + 2
+        and text[end] in _POSSESSIVE_APOSTROPHES
+        and text[end + 1] in "sS"
+    )
+
+
+def _possessive_base_end(text: str, word_start: int, word_end: int) -> int | None:
+    if (
+        word_end - word_start >= 3
+        and text[word_end - 2] in _POSSESSIVE_APOSTROPHES
+        and text[word_end - 1] in "sS"
+    ):
+        return word_end - 2
+    return None
+
+
 def is_complete_pronunciation_form(text: str, start: int, end: int) -> bool:
-    """Match a whole Unicode word without normalizing text or its offsets."""
+    """Match a whole Unicode word or its base immediately before terminal `'s`/`’s`."""
     if not 0 <= start < end <= len(text):
         return False
     for word_start, word_end in _iter_pronunciation_word_spans(text):
         if word_end > start:
-            return word_start == start and word_end == end
+            return (
+                word_start == start and word_end == end
+            ) or _is_terminal_possessive_base(text, word_start, word_end, start, end)
     return False
 
 
@@ -333,6 +381,20 @@ def group_pronunciations(occurrences, *, block_order):
     return tuple(sorted(ordered, key=lambda group: (block_order[group.primary.anchor.block_id], group.primary.anchor.start)))
 
 
+def _span_overlaps_used(
+    block_id: str,
+    start: int,
+    end: int,
+    used_spans: set[tuple[str, int, int]] | None,
+) -> bool:
+    if not used_spans:
+        return False
+    return any(
+        used_block == block_id and used_start < end and start < used_end
+        for used_block, used_start, used_end in used_spans
+    )
+
+
 def resolve_pronunciation_anchor(
     anchor: PronunciationAnchorResponse,
     texts: Mapping[str, str],
@@ -352,34 +414,35 @@ def resolve_pronunciation_anchor(
 
     quote = anchor.quote
     if quote:
-        quote_len = len(quote)
-        start_pos = 0
-        while True:
-            pos = text.find(quote, start_pos)
-            if pos == -1:
-                break
-            end_pos = pos + quote_len
-            span = (anchor.block_id, pos, end_pos)
-            if (used_spans is None or span not in used_spans) and is_complete_pronunciation_form(text, pos, end_pos):
-                if used_spans is not None:
-                    used_spans.add(span)
-                return SourceAnchor(anchor.block_id, pos, end_pos, text[pos:end_pos])
-            start_pos = pos + 1
-
+        raw_word_spans = list(_iter_pronunciation_word_spans(text))
         word_spans = [
             (pos, end_pos)
-            for pos, end_pos in _iter_pronunciation_word_spans(text)
-            if used_spans is None or (anchor.block_id, pos, end_pos) not in used_spans
+            for pos, end_pos in raw_word_spans
+            if not _span_overlaps_used(anchor.block_id, pos, end_pos, used_spans)
         ]
+        possessive_base_spans = [
+            (pos, base_end)
+            for pos, end_pos in raw_word_spans
+            if (base_end := _possessive_base_end(text, pos, end_pos)) is not None
+            and not _span_overlaps_used(anchor.block_id, pos, base_end, used_spans)
+        ]
+        candidate_spans = [*word_spans, *possessive_base_spans]
+
+        for pos, end_pos in candidate_spans:
+            if text[pos:end_pos] == quote:
+                if used_spans is not None:
+                    used_spans.add((anchor.block_id, pos, end_pos))
+                return SourceAnchor(anchor.block_id, pos, end_pos, text[pos:end_pos])
+
         canonical_quote = canonicalize_pronunciation_apostrophes(quote)
-        for pos, end_pos in word_spans:
+        for pos, end_pos in candidate_spans:
             if canonicalize_pronunciation_apostrophes(text[pos:end_pos]) == canonical_quote:
                 if used_spans is not None:
                     used_spans.add((anchor.block_id, pos, end_pos))
                 return SourceAnchor(anchor.block_id, pos, end_pos, text[pos:end_pos])
 
         folded_quote = canonical_pronunciation_form(quote)
-        for pos, end_pos in word_spans:
+        for pos, end_pos in candidate_spans:
             if canonical_pronunciation_form(text[pos:end_pos]) == folded_quote:
                 if used_spans is not None:
                     used_spans.add((anchor.block_id, pos, end_pos))
@@ -419,6 +482,7 @@ async def verify_candidates(
     scope_id,
     proper_name_keys: Collection[str] = (),
     proper_name_phrases: Collection[str] = (),
+    allowed_term_keys: Collection[str] = (),
 ):
     if not source.configured:
         return PronunciationSelection(unavailable=True)
@@ -426,6 +490,9 @@ async def verify_candidates(
         _normalized(key) for key in proper_name_keys if isinstance(key, str) and key.strip()
     )
     proper_name_patterns = _compile_phrase_patterns(proper_name_phrases)
+    normalized_allowed_terms = frozenset(
+        _normalized(key) for key in allowed_term_keys if isinstance(key, str) and key.strip()
+    )
     accepted, skipped, unavailable = [], [], []
     used_spans: set[tuple[str, int, int]] = set()
     candidate_cache: dict[tuple, tuple[PronunciationCandidateResponse, SourceAnchor]] = {}
@@ -553,6 +620,7 @@ async def verify_candidates(
                 texts[anchor.block_id],
                 proper_name_keys=normalized_proper_keys,
                 proper_name_patterns=proper_name_patterns,
+                allowed_term_keys=normalized_allowed_terms,
             ):
                 skipped.append(PronunciationSkip(candidate, 'proper_name'))
                 continue
@@ -641,6 +709,17 @@ def preserve_unavailable(selection, previous, *, texts, variant):
 _CAPITAL_SENSITIVE_GLOSSARY_TYPES: frozenset[ConceptType] = frozenset(
     {ConceptType.PERSON, ConceptType.PLACE, ConceptType.ORGANIZATION}
 )
+_PLURAL_GLOSSARY_TYPES: frozenset[ConceptType] = frozenset(
+    {ConceptType.TERM, ConceptType.FICTIONAL_CONCEPT}
+)
+
+
+def _plural_s_ipa(bare_ipa: str) -> str:
+    if bare_ipa.endswith(_SIBILANT_PLURAL_ENDINGS):
+        return f"{bare_ipa}ɪz"
+    if bare_ipa.endswith(_VOICELESS_PLURAL_ENDINGS):
+        return f"{bare_ipa}s"
+    return f"{bare_ipa}z"
 
 
 def match_glossary_pronunciations(
@@ -654,6 +733,7 @@ def match_glossary_pronunciations(
     if glossary is None or not glossary.entries or variant not in {'uk', 'us'}:
         return ()
     by_folded: dict[str, list[tuple[str, str, bool]]] = {}
+    plural_by_folded: dict[str, list[tuple[str, str, bool]]] = {}
     for entry in glossary.entries:
         if not entry.status.is_user_decision or entry.pronunciation_ipa is None:
             continue
@@ -667,9 +747,22 @@ def match_glossary_pronunciations(
         require_capital = (
             entry.type in _CAPITAL_SENSITIVE_GLOSSARY_TYPES and canonical_form[:1].isupper()
         )
-        by_folded.setdefault(canonical_pronunciation_form(canonical_form), []).append(
+        folded_form = canonical_pronunciation_form(canonical_form)
+        by_folded.setdefault(folded_form, []).append(
             (canonical_form, bare_ipa, require_capital)
         )
+        if (
+            entry.type in _PLURAL_GLOSSARY_TYPES
+            and not folded_form.endswith(("s", "x", "z", "sh", "ch", "'s"))
+        ):
+            plural_form = f"{canonical_form}s"
+            try:
+                plural_ipa = validate_learner_ipa(_plural_s_ipa(bare_ipa), variant=variant).strip('/')
+            except DomainError:
+                continue
+            plural_by_folded.setdefault(f"{folded_form}s", []).append(
+                (plural_form, plural_ipa, require_capital)
+            )
     if not by_folded:
         return ()
 
@@ -677,19 +770,25 @@ def match_glossary_pronunciations(
     for block_id, text in texts.items():
         for start, end in _iter_pronunciation_word_spans(text):
             quote = text[start:end]
-            specs = by_folded.get(canonical_pronunciation_form(quote))
-            if not specs:
-                continue
+            folded_quote = canonical_pronunciation_form(quote)
             canonical_quote = canonicalize_pronunciation_apostrophes(quote)
-            eligible = [
-                spec for spec in specs if not spec[2] or quote[:1].isupper()
-            ]
-            if not eligible:
+            chosen: tuple[str, str, bool] | None = None
+            for lookup in (by_folded, plural_by_folded):
+                specs = lookup.get(folded_quote)
+                if not specs:
+                    continue
+                eligible = [
+                    spec for spec in specs if not spec[2] or quote[:1].isupper()
+                ]
+                if not eligible:
+                    continue
+                chosen = next(
+                    (spec for spec in eligible if spec[0] == canonical_quote),
+                    eligible[0],
+                )
+                break
+            if chosen is None:
                 continue
-            chosen = next(
-                (spec for spec in eligible if spec[0] == canonical_quote),
-                eligible[0],
-            )
             canonical_form, bare_ipa, _ = chosen
             evidence = PronunciationEvidence(
                 source_id=GLOSSARY_PRONUNCIATION_SOURCE_ID,
@@ -728,6 +827,14 @@ def merge_glossary_pronunciations(
         for item in selection.accepted
     }
     for item in glossary_accepted:
+        for key in list(by_span):
+            block_id, start, end = key
+            if (
+                block_id == item.anchor.block_id
+                and start < item.anchor.end
+                and item.anchor.start < end
+            ):
+                del by_span[key]
         by_span[(item.anchor.block_id, item.anchor.start, item.anchor.end)] = item
     merged = tuple(
         sorted(

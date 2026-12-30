@@ -998,6 +998,7 @@ def collect_block_notes_and_standalone_candidates(
     seen_ipa_lemmas: set[str] | None = None,
     source_language: str | None = None,
     target_language: str | None = None,
+    attach_hint_ipa_filter: Callable[[PronunciationOccurrence], bool] | None = None,
 ) -> tuple[tuple[LayoutNote, ...], tuple[PronunciationOccurrence, ...]]:
     """Collect base notes (with merged IPA) and non-overlapping standalone IPA candidates."""
     evidences = _evidences(result)
@@ -1113,6 +1114,7 @@ def collect_block_notes_and_standalone_candidates(
         excluded_hints=excluded_hints_meta,
         block_text=block.text,
         seen_ipa_lemmas=seen_ipa_lemmas,
+        attach_hint_ipa_filter=attach_hint_ipa_filter,
     )
     drafts = [*(target.draft for target in hint_targets), *(target.draft for target in secondary_targets)]
     notes = [
@@ -1158,6 +1160,7 @@ def block_notes(
     seen_ipa_lemmas: set[str] | None = None,
     source_language: str | None = None,
     target_language: str | None = None,
+    attach_hint_ipa_filter: Callable[[PronunciationOccurrence], bool] | None = None,
 ) -> tuple[LayoutNote, ...]:
     """Project help for `block` into notes ordered by marker.
 
@@ -1186,6 +1189,7 @@ def block_notes(
         seen_ipa_lemmas=seen_ipa_lemmas,
         source_language=source_language,
         target_language=target_language,
+        attach_hint_ipa_filter=attach_hint_ipa_filter,
     )
     selected = (
         unmatched
@@ -1714,6 +1718,7 @@ def _attach_pronunciations(
     excluded_hints: Sequence[tuple[GlossaryHint, tuple[int, int] | None, int | None]] = (),
     block_text: str | None = None,
     seen_ipa_lemmas: set[str] | None = None,
+    attach_hint_ipa_filter: Callable[[PronunciationOccurrence], bool] | None = None,
 ) -> tuple[PronunciationOccurrence, ...]:
     """Attach pronunciations to hints, language notes, and assistances without duplicate notes.
 
@@ -1755,6 +1760,8 @@ def _attach_pronunciations(
             if index in used:
                 continue
             if not _occ_matches_hint_target(occ, original, span, target.draft.marker_end):
+                continue
+            if attach_hint_ipa_filter is not None and not attach_hint_ipa_filter(occ):
                 continue
             target.draft = _with_pronunciation(target.draft, occ)
             _record_attached(index)
@@ -1816,6 +1823,13 @@ def _hint_matches_pronunciation(original: str, quote: str) -> bool:
     if not stripped_original or not stripped_quote:
         return False
     if stripped_quote.casefold() == stripped_original.casefold():
+        return True
+    if (
+        len(stripped_original) > 2
+        and stripped_original[-2] in "'’‘ʼ"
+        and stripped_original[-1] in "sS"
+        and stripped_quote.casefold() == stripped_original[:-2].casefold()
+    ):
         return True
     pattern = _verbal_infinitive_words(stripped_original)
     if not pattern:

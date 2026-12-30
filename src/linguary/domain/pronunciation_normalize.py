@@ -16,6 +16,7 @@ _UK_PALATAL_YOD_RE = re.compile(r"(tʃ|dʒ|ʃ)j([ˈˌ]?(?:uː|ɔː))")
 _UK_DRESS_E_RE = re.compile(r"e(?![ɪə])")
 _STRESS_INSIDE_CLUSTER_RE = re.compile(r"tˈʃ|dˈʒ|tʃˈj|dʒˈj")
 _UK_PALATAL_YOD_ISSUE_RE = re.compile(r"(?:tʃ|dʒ|ʃ)j(?:uː|ɔː)")
+_UK_ING_HARD_G_RE = re.compile(r"ɪŋɡ$")
 _VOICELESS_VOICED_END_RE = re.compile(r"(?:[pkfsθʃ]|tʃ)d$|(?:[pkftθsʃ]|tʃ)z$")
 _UK_NONFINAL_TENSE_I_RE = re.compile(
     r"(?<![ˈˌ])i(?!ː)(?=[bcdfɡhjklmnpqrstvwzðθʃʒŋ])(?![zd]$)"
@@ -453,6 +454,7 @@ def _normalize_token(token: str, *, variant: str, form: str | None) -> str:
         text = text.replace("mˈʌnk", "mˈʌŋk").replace("mʌnk", "mʌŋk")
         text = _UK_PALATAL_YOD_RE.sub(r"\1\2", text)
         text = _UK_DRESS_E_RE.sub("ɛ", text)
+        text = _UK_ING_HARD_G_RE.sub("ɪŋ", text)
         if "ˈ" in text and text.rfind("ˌ") > text.rfind("ˈ"):
             text = _UK_WEAK_FINAL_SEC_STRESS_RE.sub(r"\1", text)
     if folded is not None:
@@ -609,6 +611,10 @@ def ipa_sanity_issues(display_ipa: str, *, variant: str) -> tuple[str, ...]:
         _UK_NONFINAL_TENSE_I_RE.search(tok) is not None for tok in tokens
     ):
         issues.append("uk_nonfinal_tense_i")
+    if normalized_variant == "uk" and any(
+        _UK_ING_HARD_G_RE.search(tok) is not None for tok in tokens
+    ):
+        issues.append("uk_ing_hard_g")
     if any("ˌ" in tok and "ˈ" not in tok for tok in tokens):
         issues.append("secondary_without_primary_stress")
     return tuple(issues)
@@ -682,6 +688,8 @@ def _has_opaque_spelling(letters: str, stem_no_tion: str, ipa_clean: str) -> boo
             "owl" in letters
             and ("əʊl" in ipa_clean or "oʊl" in ipa_clean or "aʊl" in ipa_clean)
         )
+        or ("au" in letters and "ɔː" in ipa_clean)
+        or ("ew" in letters and ("juː" in ipa_clean or "uː" in ipa_clean))
         or (
             "s" in stem_no_tion
             and "sh" not in letters

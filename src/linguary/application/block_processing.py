@@ -26,13 +26,22 @@ from typing import Any
 from linguary.application.context_builder import TranslationContext
 from linguary.application.errors import ApplicationError, GlossaryFactConflictError
 from linguary.application.explained_expressions import ExplainedExpressions
+from linguary.application.llm_dto import (
+    PronunciationAnchorResponse,
+    PronunciationCandidateResponse,
+    PronunciationContextResponse,
+)
 from linguary.application.llm_rejections import record_rejection, finalize_response
 from linguary.application.ports.llm import (
     LLMClient, LLMConfigurationError, LLMContextCapacityError, LLMProviderError,
     LLMResponse, LLMResponseFormatError, LLMTransportError, TransportOutcome,
 )
 from linguary.application.ports.persistence import BookRecord, UnitOfWork
-from linguary.application.ports.pronunciation import PronunciationSource, PronunciationVariant
+from linguary.application.ports.pronunciation import (
+    PronunciationSource,
+    PronunciationVariant,
+    valid_lookup_form,
+)
 from linguary.application.validators.pronunciation import (
     PronunciationSelection,
     PronunciationSkip,
@@ -60,10 +69,19 @@ from linguary.application.reader_text import ReaderTextPolicy, record_reader_war
 from linguary.application.validators import TranslationResultValidator
 from linguary.application.validators.content_plan import resolve_content_coverage, resolve_response_evidence, validate_content_coverage
 from linguary.domain.book_conditions import WorkStateError
-from linguary.domain.content_plan import ContentEvidence
+from linguary.domain.content_plan import ContentEvidence, SourceAnchor
 from linguary.domain.inline_markup import strip_inline_italics
 from linguary.domain.llm_log import Violation
-from linguary.domain.pronunciation import canonicalize_pronunciation_apostrophes
+from linguary.domain.pronunciation import (
+    PronunciationAssistance,
+    canonical_pronunciation_form,
+    canonicalize_pronunciation_apostrophes,
+)
+from linguary.domain.pronunciation_normalize import (
+    is_missing_polysyllabic_stress,
+    normalize_display_ipa,
+    phonetic_difficulty_score,
+)
 from linguary.domain import (
     LLMCallStage,
     BlockProcessingResult,
@@ -96,6 +114,14 @@ _PROPER_NAME_CONCEPT_TYPES: frozenset[ConceptType] = frozenset(
         ConceptType.ORGANIZATION,
     }
 )
+_ALLOWED_TERM_CONCEPT_TYPES: frozenset[ConceptType] = frozenset(
+    {
+        ConceptType.TERM,
+        ConceptType.FICTIONAL_CONCEPT,
+    }
+)
+_MIN_HINT_ENRICH_IPA_SCORE = 4
+_HINT_ENRICH_TRIM_PUNCT = ".,;:!?\"()[]{}«»“”"
 
 _PROPER_NAME_TITLE_STOPLIST: frozenset[str] = frozenset(
     {
@@ -184,6 +210,128 @@ def _glossary_proper_name_filters(
                     if len(token) >= 2 and token not in _PROPER_NAME_TITLE_STOPLIST:
                         proper_name_keys.add(token)
     return frozenset(proper_name_keys), frozenset(proper_name_phrases)
+
+
+def _glossary_allowed_term_keys(glossary: GlossarySnapshot | None) -> frozenset[str]:
+    """Collect normalized single-word keys for user-approved `TERM`/`FICTIONAL_CONCEPT` entries."""
+    if glossary is None or not glossary.entries:
+        return frozenset()
+    allowed: set[str] = set()
+    for entry in glossary.entries:
+        if entry.type not in _ALLOWED_TERM_CONCEPT_TYPES or not entry.status.is_user_decision:
+            continue
+        for raw_term in (entry.source_text, *entry.aliases):
+            if not isinstance(raw_term, str):
+                continue
+            normalized = _normalize_proper_name_text(raw_term)
+            if not normalized:
+                continue
+            tokens = normalized.split()
+            if len(tokens) == 1:
+                token = _clean_proper_name_token(tokens[0])
+                if len(token) >= 2:
+                    allowed.add(token)
+    return frozenset(allowed)
+
+
+def _strip_terminal_possessive(word: str) -> str:
+    if len(word) > 2 and word[-2] in "'’‘ʼ" and word[-1] in "sS":
+        return word[:-2]
+    return word
+
+
+def _glossary_hint_pronunciation_candidates(
+    results: Sequence[BlockProcessingResult],
+    *,
+    covered: Sequence[PronunciationAssistance],
+) -> tuple[PronunciationCandidateResponse, ...]:
+    """Build synthetic candidates for uncovered single-word `glossary_hints` (stripping `'s`/`’s`)."""
+    covered_by_block: dict[str, set[str]] = {}
+    for item in covered:
+        forms = covered_by_block.setdefault(item.anchor.block_id, set())
+        forms.add(canonical_pronunciation_form(item.form))
+        forms.add(canonical_pronunciation_form(item.anchor.quote))
+        forms.add(canonical_pronunciation_form(_strip_terminal_possessive(item.anchor.quote)))
+
+    candidates: list[PronunciationCandidateResponse] = []
+    seen: set[tuple[str, str]] = set()
+    for result in results:
+        block_covered = covered_by_block.get(result.block_id, ())
+        for hint in result.glossary_hints:
+            raw = hint.original.strip().strip(_HINT_ENRICH_TRIM_PUNCT)
+            if not raw or any(ch.isspace() for ch in raw):
+                continue
+            if len(raw) >= 2 and raw[0] in "'‘’" and raw[-1] in "'‘’":
+                raw = raw[1:-1].strip()
+            base_form = _strip_terminal_possessive(raw)
+            if not valid_lookup_form(base_form):
+                continue
+            folded = canonical_pronunciation_form(base_form)
+            if folded in block_covered or (result.block_id, folded) in seen:
+                continue
+            seen.add((result.block_id, folded))
+            candidates.append(
+                PronunciationCandidateResponse(
+                    anchor=PronunciationAnchorResponse(block_id=result.block_id, quote=base_form),
+                    form=base_form,
+                    context=PronunciationContextResponse(None, None, None, is_proper_name=False),
+                    selection_reason="unpredictable_spelling",
+                )
+            )
+    return tuple(candidates)
+
+
+def _spans_overlap(left: SourceAnchor, right: SourceAnchor) -> bool:
+    return (
+        left.block_id == right.block_id
+        and left.start < right.end
+        and right.start < left.end
+    )
+
+
+def _merge_enriched_hint_pronunciations(
+    selection: PronunciationSelection,
+    hint_selection: PronunciationSelection,
+) -> PronunciationSelection:
+    """Merge verified hint-derived IPAs (`score >= 4`, non-overlapping) and unavailable anchors."""
+    merged_unavailable = list(selection.unavailable_anchors)
+    seen_unavailable = set(merged_unavailable)
+    unavailable_added = False
+    for anchor in hint_selection.unavailable_anchors:
+        if anchor not in seen_unavailable:
+            seen_unavailable.add(anchor)
+            merged_unavailable.append(anchor)
+            unavailable_added = True
+
+    merged_accepted = list(selection.accepted)
+    accepted_added = False
+    for item in hint_selection.accepted:
+        display_ipa = normalize_display_ipa(
+            item.ipa,
+            variant=item.variant,
+            form=item.form,
+            apply_errata=True,
+        )
+        if not display_ipa or phonetic_difficulty_score(item.form, display_ipa) < _MIN_HINT_ENRICH_IPA_SCORE:
+            continue
+        if item.variant == "uk" and is_missing_polysyllabic_stress(display_ipa):
+            continue
+        if any(_spans_overlap(existing.anchor, item.anchor) for existing in merged_accepted):
+            continue
+        merged_accepted.append(item)
+        accepted_added = True
+
+    unavailable_flag = selection.unavailable or hint_selection.unavailable
+    if not accepted_added and not unavailable_added and unavailable_flag == selection.unavailable:
+        return selection
+    if accepted_added:
+        merged_accepted.sort(key=lambda item: (item.anchor.block_id, item.anchor.start, item.anchor.end))
+    return replace(
+        selection,
+        accepted=tuple(merged_accepted),
+        unavailable_anchors=tuple(merged_unavailable),
+        unavailable=unavailable_flag,
+    )
 
 
 class BlockProcessingError(ApplicationError):
@@ -959,6 +1107,7 @@ class TranslationCall:
             selection = PronunciationSelection(unavailable=True)
         else:
             proper_name_keys, proper_name_phrases = _glossary_proper_name_filters(glossary)
+            allowed_term_keys = _glossary_allowed_term_keys(glossary)
             selection = await verify_candidates(
                 mapped.pronunciation_candidates,
                 source=self._pronunciation_source,
@@ -967,7 +1116,28 @@ class TranslationCall:
                 scope_id=run_id,
                 proper_name_keys=proper_name_keys,
                 proper_name_phrases=proper_name_phrases,
+                allowed_term_keys=allowed_term_keys,
             )
+            if not selection.unavailable:
+                hint_candidates = _glossary_hint_pronunciation_candidates(
+                    results,
+                    covered=selection.accepted,
+                )
+                if hint_candidates:
+                    hint_selection = await verify_candidates(
+                        hint_candidates,
+                        source=self._pronunciation_source,
+                        texts=texts,
+                        variant=self._pronunciation_variant,
+                        scope_id=run_id,
+                        proper_name_keys=proper_name_keys,
+                        proper_name_phrases=proper_name_phrases,
+                        allowed_term_keys=allowed_term_keys,
+                    )
+                    selection = _merge_enriched_hint_pronunciations(
+                        selection,
+                        hint_selection,
+                    )
         if (
             context.request.pronunciation_candidates_version is not None
             and self._pronunciation_variant in ('uk', 'us')

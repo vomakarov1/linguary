@@ -348,7 +348,8 @@ async def test_pronunciation_candidate_invalid_does_not_discard_translation(tmp_
         assert result.translated_text == 'Он увидел выдумку дома.'
         assert result.glossary_hints[0].original == 'zorp'
         assert len(fake.scripted_requests) == 2
-        assert source.calls == []
+        # Invalid LLM candidates never trigger lookup; only the valid single-word glossary hint is checked.
+        assert source.calls == [('zorp', 'uk')]
         assert result.block_id == document.sections[0].blocks[0].id
     finally:
         await app.aclose()
@@ -641,7 +642,9 @@ async def test_pronunciation_candidate_rejections_do_not_retry_translation(tmp_p
         assert saved.translated_text == SYNTHETIC_TRANSLATION
         assert saved.pronunciation_assistances == ()
         assert len(fake.scripted_requests) == 2
-        assert source.calls == []
+        # Rejected/partial LLM candidates (including 'read' inside 'bread') never trigger lookup;
+        # only the valid single-word glossary hint ('zorp') is checked by hint enrichment.
+        assert source.calls == [('zorp', 'uk')]
     finally:
         await app.aclose()
 

@@ -6,7 +6,7 @@ on the layout. An empty tuple is not a document.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 
 from lxml import etree  # ty: ignore[missing-module-member]
 
@@ -21,11 +21,26 @@ from linguary.application.layout.review import ReviewEntry
 from linguary.application.layout.speech_guide import SpeechGuide
 from linguary.application.layout.who_is_who import WhoEntry
 from linguary.domain import ConceptType
+from linguary.domain.pronunciation_normalize import normalize_display_ipa
 
 LEGEND_TITLE = "Как устроена эта книга"
 IPA_KEY_TITLE = "Ключ к транскрипции"
 WHO_IS_WHO_TITLE = "Кто есть кто"
 _XML_LANG = "{http://www.w3.org/XML/1998/namespace}lang"
+_LEGEND_EXAMPLE_WORD = "mysterious"
+_LEGEND_EXAMPLE_RAW_IPA = "/mɪˈstɪərɪəs/"
+
+
+def _legend_example_ipa(ipa_variants: Collection[str]) -> str:
+    active_variants = {
+        item.strip().lower() for item in ipa_variants if isinstance(item, str) and item.strip()
+    }
+    display_variant = "uk" if "uk" in active_variants else "us"
+    return normalize_display_ipa(
+        _LEGEND_EXAMPLE_RAW_IPA,
+        variant=display_variant,
+        form=_LEGEND_EXAMPLE_WORD,
+    )
 
 
 def _lang_attrs(lang: str) -> dict[str, str]:
@@ -81,6 +96,7 @@ def legend_document(
     has_translation: bool = True,
     has_standalone_ipa: bool = False,
     has_speakers: bool = False,
+    ipa_variants: Collection[str] = (),
 ) -> etree._Element:
     """One paragraph per legend sentence."""
     root = _xhtml_document(title=LEGEND_TITLE, language=language, stylesheet=stylesheet)
@@ -94,6 +110,7 @@ def legend_document(
     for line in lines:
         _sub(section, "p").text = line
     if include_example and source_language == "en":
+        example_ipa = _legend_example_ipa(ipa_variants)
         if english_help and not has_translation:
             _append_english_help_legend_example(
                 section,
@@ -101,6 +118,7 @@ def legend_document(
                 source_language=source_language,
                 has_standalone_ipa=has_standalone_ipa,
                 has_speakers=has_speakers,
+                example_ipa=example_ipa,
             )
         else:
             _append_english_legend_example(
@@ -109,6 +127,7 @@ def legend_document(
                 source_language=source_language,
                 has_standalone_ipa=has_standalone_ipa,
                 has_speakers=has_speakers,
+                example_ipa=example_ipa,
             )
     return root
 
@@ -120,6 +139,7 @@ def _append_english_help_legend_example(
     source_language: str,
     has_standalone_ipa: bool = False,
     has_speakers: bool = False,
+    example_ipa: str = _LEGEND_EXAMPLE_RAW_IPA,
 ) -> None:
     """Append an original-only English-help mini-example (no translation line)."""
     _sub(section, "h2").text = "Пример"
@@ -173,9 +193,9 @@ def _append_english_help_legend_example(
         ipa_term = _sub(
             ipa_item, "span", {"class": "lg-term", **_lang_attrs(source_language)}
         )
-        ipa_term.text = "mysterious"
+        ipa_term.text = _LEGEND_EXAMPLE_WORD
         ipa_term.tail = " "
-        _sub(ipa_item, "span", {"class": "lg-ipa"}).text = "/mɪˈstɪərɪəs/"
+        _sub(ipa_item, "span", {"class": "lg-ipa"}).text = example_ipa
 
     if has_speakers:
         _append_speaker_legend_example(
@@ -192,6 +212,7 @@ def _append_english_legend_example(
     source_language: str,
     has_standalone_ipa: bool = False,
     has_speakers: bool = False,
+    example_ipa: str = _LEGEND_EXAMPLE_RAW_IPA,
 ) -> None:
     """Append a compact, book-neutral reading-unit mini-example to the legend."""
     _sub(section, "h2").text = "Пример"
@@ -250,9 +271,9 @@ def _append_english_legend_example(
         ipa_term = _sub(
             ipa_item, "span", {"class": "lg-term", **_lang_attrs(source_language)}
         )
-        ipa_term.text = "mysterious"
+        ipa_term.text = _LEGEND_EXAMPLE_WORD
         ipa_term.tail = " "
-        _sub(ipa_item, "span", {"class": "lg-ipa"}).text = "/mɪˈstɪərɪəs/"
+        _sub(ipa_item, "span", {"class": "lg-ipa"}).text = example_ipa
 
     if has_speakers:
         _append_speaker_legend_example(

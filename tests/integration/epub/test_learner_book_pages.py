@@ -360,7 +360,7 @@ def test_english_help_legend_and_uk_grouped_ipa_key_export_end_to_end(tmp_path: 
         if "lg-ipa-group" in set((li.get("class") or "").split())
     ]
     assert len(ipa_groups) == 1
-    assert "".join(ipa_groups[0].itertext()) == "mysterious /mɪˈstɪərɪəs/"
+    assert "".join(ipa_groups[0].itertext()) == "mysterious /mɪˈstɪəriəs/"
 
     ipa_root = _document(path, "ipa-key.xhtml")
     group_rows = [row for row in elements(ipa_root, "tr") if row.get("class") == "lg-key-group"]
