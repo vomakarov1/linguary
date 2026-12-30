@@ -380,7 +380,12 @@ def test_each_marker_links_to_note_of_its_unit() -> None:
 
     second_list = _elements(units[1], "ol")[0]
     assert second_list.get("lang") == "ru"
-    numbered, unnumbered = _elements(second_list, "li")
+    (numbered,) = _elements(second_list, "li")
+    second_aux = _elements(units[1], "ul")[0]
+    assert "lg-notes-aux" in _classes(second_aux)
+    assert second_aux.get("lang") == "ru"
+    assert second_list.getnext() is second_aux
+    (unnumbered,) = _elements(second_aux, "li")
     second_link = next(
         node for node in _elements(_source(units[1]), "a") if "lg-ref" in _classes(node)
     )
@@ -446,19 +451,26 @@ def test_notes_rendered_inline_with_footnote_number() -> None:
         for node in _elements(root, "li")
         if "lg-notes" in _classes(node.getparent())
     )
-    paragraphs = [node for node in item if etree.QName(node).localname == "p"]
-    assert [_plain(node) for node in paragraphs] == ["история", "не хвост", "третья"]
-    assert [node.tail for node in paragraphs[:-1]] == [" — ", " — "]
-    assert not paragraphs[-1].tail
+    assert [node for node in item if etree.QName(node).localname == "p"] == []
+    parts = [
+        node
+        for node in item
+        if etree.QName(node).localname == "span" and "lg-note-part" in _classes(node)
+    ]
+    assert [_plain(node) for node in parts] == ["история", "не хвост", "третья"]
+    assert [node.tail for node in parts[:-1]] == [" — ", " — "]
+    assert not parts[-1].tail
     number = next(node for node in _elements(item, "span") if "lg-num" in _classes(node))
     assert number.text == "1"
     assert _elements(item, "br") == []
     visible = re.sub(r"\s+", " ", "".join(item.itertext())).strip()
     assert visible.index("1") < visible.index("история — не хвост — третья")
     stylesheet = Path(__file__).resolve().parents[4] / "src" / "linguary" / "web" / "static" / "linguary.css"
-    rule = ".lg-notes p { display: inline; margin: 0; }"
-    assert rule in re.sub(r"\s+", " ", _STYLESHEET)
-    assert rule in re.sub(r"\s+", " ", stylesheet.read_text(encoding="utf-8"))
+    assert ".lg-notes p" not in _STYLESHEET
+    assert ".lg-note-part { display: inline; }" in re.sub(r"\s+", " ", _STYLESHEET)
+    assert ".lg-notes p { display: inline; margin: 0; }" in re.sub(
+        r"\s+", " ", stylesheet.read_text(encoding="utf-8")
+    )
 
 
 def test_no_unprepared_help_or_reference_prefix() -> None:
@@ -793,12 +805,12 @@ def test_heading_keeps_original_level() -> None:
     assert source.get("lang") == "en"
     assert source.text == "Chapter One"
     assert [node.get("id") for node in source if node.get("id")] == ["extra"]
-    assert [etree.QName(child).localname for child in heading] == ["h1", "p", "ol"]
+    assert [etree.QName(child).localname for child in heading] == ["h1", "p", "ul"]
     translation = heading[1]
     assert "lg-tr" in _classes(translation)
     assert _plain(translation) == "Глава первая."
     notes = heading[2]
-    assert "lg-notes" in _classes(notes)
+    assert "lg-notes-aux" in _classes(notes)
     assert "Заголовок главы." in _plain(notes)
     assert not any("lg-ref" in _classes(node) for node in _elements(notes, "a"))
     fallback = units[1][0]
@@ -984,16 +996,23 @@ def test_unnumbered_note_gets_lg_note_plain_class_and_css_rules() -> None:
         block,
         layout=_layout(section, {block.id: (_unit(block, notes=notes),)}),
     )
-    items = _elements(_units(root)[0], "li")
-    assert len(items) == 2
-    assert "lg-note-plain" in _classes(items[0])
-    assert "lg-note-plain" not in _classes(items[1])
+    unit = _units(root)[0]
+    ol_notes = _elements(unit, "ol")
+    ul_aux = _elements(unit, "ul")
+    assert len(ol_notes) == 1 and "lg-notes" in _classes(ol_notes[0])
+    assert len(ul_aux) == 1 and "lg-notes-aux" in _classes(ul_aux[0])
+    assert ol_notes[0].getnext() is ul_aux[0]
+    (numbered_item,) = _elements(ol_notes[0], "li")
+    (plain_item,) = _elements(ul_aux[0], "li")
+    assert "lg-note-plain" not in _classes(numbered_item)
+    assert "lg-note-plain" in _classes(plain_item)
 
     web = (
         Path(__file__).resolve().parents[4] / "src" / "linguary" / "web" / "static" / "linguary.css"
     ).read_text(encoding="utf-8")
+    assert ".lg-notes-aux > li" in _STYLESHEET
+    assert ".lg-notes > li.lg-note-plain" in web
     for sheet in (_STYLESHEET, web):
-        assert ".lg-notes > li.lg-note-plain" in sheet
         assert ".center" in sheet
         assert ".pagebreak" in sheet
         assert "p.pagebreak" in sheet
@@ -1676,12 +1695,15 @@ def test_stylesheet_e_ink_rules_order_and_cleanups() -> None:
     assert "-webkit-hyphens: auto;" in tr_match.group(1)
     assert "-epub-hyphens: auto;" in tr_match.group(1)
 
-    # .lg-tr.lg-heading-tr and .center .lg-tr, .center .lg-notes strictly AFTER .lg-tr { ... }
+    # .lg-tr.lg-heading-tr and .center .lg-tr, .center .lg-notes / .center .lg-notes-aux strictly AFTER .lg-tr { ... }
     heading_tr_match = re.search(r"\.lg-tr\.lg-heading-tr\s*\{([^}]+)\}", _STYLESHEET)
     center_tr_match = re.search(r"\.center\s+\.lg-tr,\s*\.center\s+\.lg-notes\s*\{([^}]+)\}", _STYLESHEET)
+    center_aux_match = re.search(r"\.center\s+\.lg-notes-aux\s*\{([^}]+)\}", _STYLESHEET)
     assert heading_tr_match is not None and heading_tr_match.start() > tr_match.end()
     assert center_tr_match is not None and center_tr_match.start() > tr_match.end()
     assert "text-align: left;" in center_tr_match.group(1)
+    assert center_aux_match is not None and center_aux_match.start() > tr_match.end()
+    assert "text-align: left;" in center_aux_match.group(1)
 
     # Compact editorial .linguary-previously
     prev_match = re.search(r"(?:^|\n)\.linguary-previously\s*\{([^}]+)\}", _STYLESHEET)
@@ -1693,8 +1715,10 @@ def test_stylesheet_e_ink_rules_order_and_cleanups() -> None:
     assert "border-left: none;" in prev_body
     assert "color: inherit;" in prev_body
 
-    # .lg-notes > li.lg-ipa-group margin-top
-    ipa_group_match = re.search(r"\.lg-notes\s*>\s*li\.lg-ipa-group\s*\{([^}]+)\}", _STYLESHEET)
+    # .lg-notes-aux > li.lg-ipa-group margin-top and .lg-note-part replaces .lg-notes p
+    assert ".lg-notes p" not in _STYLESHEET
+    assert re.search(r"\.lg-note-part\s*\{\s*display\s*:\s*inline\s*;\s*\}", _STYLESHEET)
+    ipa_group_match = re.search(r"\.lg-notes-aux\s*>\s*li\.lg-ipa-group\s*\{([^}]+)\}", _STYLESHEET)
     assert ipa_group_match is not None
     assert "margin-top: 0.25em;" in ipa_group_match.group(1)
 
@@ -2297,6 +2321,252 @@ def test_legend_synthetic_examples_omit_data_block_id() -> None:
         for unit in legend_units:
             assert unit.get("data-block-id") is None
             assert unit.get("data-block-ids") is None
+
+
+def test_mr_h1_multipart_note_uses_span_parts_with_lang_and_separates_ol_from_ul_aux() -> None:
+    """MR H1: multi-part notes render `<span class='lg-note-part'>` with `lang`/`xml:lang`; `ol.lg-notes` holds only numbered footnotes and `ul.lg-notes-aux` holds unnumbered, IPA, and speaker rows."""
+    from linguary.adapters.epub.layout_render import render_verse_stanza
+    from linguary.adapters.epub.writer import _SectionState, _XML_LANG
+
+    text = "She gave a faint, mysterious smile."
+    b_mixed = _block(text, block_id="b-mixed", order=0)
+    b_numbered_only = _block("A short note.", block_id="b-num", order=1)
+    b_aux_only = _block("‘Are you ready?’", block_id="b-aux", order=2)
+    section = DocumentSection(
+        id="sec-1",
+        document_id="book-1",
+        title="Chapter One",
+        order=0,
+        source_resource_path="chapter.xhtml",
+        blocks=(b_mixed, b_numbered_only, b_aux_only),
+    )
+    mixed_notes = (
+        NumberedNote(
+            1,
+            LayoutNote(
+                labels=(),
+                term="faint",
+                ipa=None,
+                variant=None,
+                body=("weak, soft", "hard to see"),
+                marker_end=text.index("faint") + len("faint"),
+                origin="glossary_hint",
+                difficulty_kinds=(),
+                body_language="en",
+            ),
+            marker_label="1",
+        ),
+        NumberedNote(
+            None,
+            LayoutNote(
+                labels=(),
+                term=None,
+                ipa=None,
+                variant=None,
+                body=("Общее пояснение.", "Дополнение."),
+                marker_end=None,
+                origin="assistance",
+                difficulty_kinds=(),
+            ),
+        ),
+        NumberedNote(
+            None,
+            LayoutNote(
+                labels=("Произношение.",),
+                term="mysterious",
+                ipa="/mɪˈstɪərɪəs/",
+                variant="uk",
+                body=(),
+                marker_end=text.index("mysterious") + len("mysterious"),
+                origin="pronunciation",
+                difficulty_kinds=(),
+                is_standalone_ipa=True,
+            ),
+        ),
+        NumberedNote(
+            None,
+            LayoutNote(
+                labels=(),
+                term=None,
+                ipa=None,
+                variant=None,
+                body=("Говорит Анна",),
+                marker_end=None,
+                origin="speaker",
+                difficulty_kinds=(),
+            ),
+        ),
+    )
+    root = _chapter(
+        b_mixed,
+        b_numbered_only,
+        b_aux_only,
+        layout=_layout(
+            section,
+            {
+                b_mixed.id: (_unit(b_mixed, notes=mixed_notes),),
+                b_numbered_only.id: (
+                    _unit(
+                        b_numbered_only,
+                        notes=(_note(1, ("короткая заметка",), marker_end=len("A short")),),
+                    ),
+                ),
+                b_aux_only.id: (
+                    _unit(
+                        b_aux_only,
+                        notes=(
+                            NumberedNote(
+                                None,
+                                LayoutNote(
+                                    labels=(),
+                                    term=None,
+                                    ipa=None,
+                                    variant=None,
+                                    body=("Говорит Анна",),
+                                    marker_end=None,
+                                    origin="speaker",
+                                    difficulty_kinds=(),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            },
+        ),
+    )
+
+    mixed_unit, num_unit, aux_unit = _units(root)
+
+    # 1. Mixed unit: ol.lg-notes followed immediately by ul.lg-notes-aux, zero <p> inside any <li>.
+    mixed_ol = _elements(mixed_unit, "ol")
+    mixed_ul = _elements(mixed_unit, "ul")
+    assert len(mixed_ol) == 1 and "lg-notes" in _classes(mixed_ol[0])
+    assert len(mixed_ul) == 1 and "lg-notes-aux" in _classes(mixed_ul[0])
+    assert mixed_ol[0].getnext() is mixed_ul[0]
+    assert mixed_ul[0].get("lang") == "ru" and mixed_ul[0].get(_XML_LANG) == "ru"
+
+    (ol_li,) = _elements(mixed_ol[0], "li")
+    assert _elements(ol_li, "p") == []
+    ol_parts = [el for el in _elements(ol_li, "span") if "lg-note-part" in _classes(el)]
+    assert [el.text for el in ol_parts] == ["weak, soft", "hard to see"]
+    assert ol_parts[0].tail == " — "
+    assert ol_parts[1].tail is None
+    for part in ol_parts:
+        assert part.get("lang") == "en"
+        assert part.get(_XML_LANG) == "en"
+
+    aux_lis = _elements(mixed_ul[0], "li")
+    assert len(aux_lis) == 3
+    for li in aux_lis:
+        assert _elements(li, "p") == []
+        assert "lg-note-plain" in _classes(li)
+        assert [el for el in _elements(li, "span") if "lg-num" in _classes(el)] == []
+    unnum_parts = [el for el in _elements(aux_lis[0], "span") if "lg-note-part" in _classes(el)]
+    assert [el.text for el in unnum_parts] == ["Общее пояснение.", "Дополнение."]
+    assert unnum_parts[0].tail == " — "
+    assert unnum_parts[0].get("lang") is None
+    assert "lg-ipa-group" in _classes(aux_lis[1])
+    assert "".join(aux_lis[1].itertext()) == "mysterious /mɪˈstɪərɪəs/ (UK)"
+    assert "lg-ipa-group" not in _classes(aux_lis[2])
+    assert "".join(aux_lis[2].itertext()) == "Говорит Анна"
+
+    # 2. Numbered-only unit emits only ol.lg-notes.
+    assert len(_elements(num_unit, "ol")) == 1
+    assert _elements(num_unit, "ul") == []
+
+    # 3. Aux-only unit emits only ul.lg-notes-aux (no empty ol.lg-notes).
+    assert _elements(aux_unit, "ol") == []
+    assert len(_elements(aux_unit, "ul")) == 1
+    assert "lg-notes-aux" in _classes(_elements(aux_unit, "ul")[0])
+
+    # 4. Multi-line verse stanza splits numbered notes and standalone IPA/speakers identically.
+    v1 = _block("Colonel stood by the gate,", block_id="v1", block_type=BlockType.POEM, order=0)
+    v2 = _block("Wait until it gets too late.", block_id="v2", block_type=BlockType.POEM, order=1)
+    v_sec = DocumentSection(
+        id="sec-1",
+        document_id="book-1",
+        title="Verse",
+        order=0,
+        source_resource_path="verse.xhtml",
+        blocks=(v1, v2),
+    )
+    host = etree.Element(f"{{{_XHTML}}}div")
+    render_verse_stanza(
+        host,
+        [
+            (
+                v1,
+                _unit(
+                    v1,
+                    lines=True,
+                    notes=(
+                        NumberedNote(
+                            1,
+                            LayoutNote(
+                                labels=(),
+                                term="gate",
+                                ipa=None,
+                                variant=None,
+                                body=("ворота", "калитка"),
+                                marker_end=v1.text.index("gate") + len("gate"),
+                                origin="glossary_hint",
+                                difficulty_kinds=(),
+                            ),
+                            marker_label="1",
+                        ),
+                        NumberedNote(
+                            None,
+                            LayoutNote(
+                                labels=(),
+                                term="Colonel",
+                                ipa="/ˈkɜːnəl/",
+                                variant="uk",
+                                body=(),
+                                marker_end=len("Colonel"),
+                                origin="pronunciation",
+                                difficulty_kinds=(),
+                                is_standalone_ipa=True,
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+            (
+                v2,
+                _unit(
+                    v2,
+                    lines=True,
+                    notes=(
+                        NumberedNote(
+                            None,
+                            LayoutNote(
+                                labels=(),
+                                term=None,
+                                ipa=None,
+                                variant=None,
+                                body=("Говорит стражник",),
+                                marker_end=None,
+                                origin="speaker",
+                                difficulty_kinds=(),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ],
+        state=_SectionState(section=v_sec, href="verse.xhtml", number=1),
+        source_language="en",
+        target_language="ru",
+        show_ipa_variant=False,
+    )
+    v_ol = _elements(host, "ol")
+    v_ul = _elements(host, "ul")
+    assert len(v_ol) == 1 and "lg-notes" in _classes(v_ol[0])
+    assert len(v_ul) == 1 and "lg-notes-aux" in _classes(v_ul[0])
+    assert v_ol[0].getnext() is v_ul[0]
+    assert [p for li in _elements(host, "li") for p in _elements(li, "p")] == []
+    assert len(_elements(v_ol[0], "li")) == 1
+    assert len(_elements(v_ul[0], "li")) == 2
 
 
 

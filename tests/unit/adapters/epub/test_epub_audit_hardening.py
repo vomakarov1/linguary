@@ -374,15 +374,27 @@ def test_bilingual_legend_example_shows_standalone_ipa_and_separate_speaker_unit
     ]
     assert ipa_ref == []
 
+    narrative_ols = [el for el in narrative_unit if _local(el) == "ol" and "lg-notes" in _classes(el)]
+    narrative_uls = [el for el in narrative_unit if _local(el) == "ul" and "lg-notes-aux" in _classes(el)]
+    assert len(narrative_ols) == 1
+    assert len(narrative_uls) == 1
+    assert narrative_ols[0].getnext() is narrative_uls[0]
+    assert [el for el in narrative_ols[0].iter() if _local(el) == "p"] == []
+    assert [el for el in narrative_uls[0].iter() if _local(el) == "p"] == []
+    assert [el for el in narrative_ols[0].iter() if _local(el) == "li" and "lg-ipa-group" in _classes(el)] == []
+
     ipa_group = [
-        el for el in narrative_unit.iter() if _local(el) == "li" and "lg-ipa-group" in _classes(el)
+        el for el in narrative_uls[0].iter() if _local(el) == "li" and "lg-ipa-group" in _classes(el)
     ]
     assert len(ipa_group) == 1
     assert "".join(ipa_group[0].itertext()) == "mysterious /mɪˈstɪərɪəs/"
 
-    # Separate untranslated dialogue unit for speaker attribution.
+    # Separate untranslated dialogue unit for speaker attribution uses ul.lg-notes-aux (no ol.lg-notes).
     assert speaker_unit.get("class") == "lg-unit lg-end"
     assert [el for el in speaker_unit.iter() if _local(el) == "p" and "lg-tr" in _classes(el)] == []
+    assert [el for el in speaker_unit.iter() if _local(el) == "ol"] == []
+    speaker_uls = [el for el in speaker_unit if _local(el) == "ul" and "lg-notes-aux" in _classes(el)]
+    assert len(speaker_uls) == 1
     speaker_srcs = [el for el in speaker_unit.iter() if _local(el) == "p" and "lg-src" in _classes(el)]
     assert len(speaker_srcs) == 1
     assert speaker_srcs[0].text == "‘Are you ready?’"
@@ -390,7 +402,7 @@ def test_bilingual_legend_example_shows_standalone_ipa_and_separate_speaker_unit
     assert speaker_srcs[0].get(_XML_LANG) == "en"
     plain_lis = [
         el
-        for el in speaker_unit.iter()
+        for el in speaker_uls[0].iter()
         if _local(el) == "li"
         and "lg-note-plain" in _classes(el)
         and "lg-ipa-group" not in _classes(el)
@@ -398,9 +410,11 @@ def test_bilingual_legend_example_shows_standalone_ipa_and_separate_speaker_unit
     assert len(plain_lis) == 1
     speaker_li = plain_lis[0]
     assert [el for el in speaker_li.iter() if "lg-kind" in _classes(el)] == []
-    speaker_ps = [child for child in speaker_li if _local(child) == "p"]
-    assert len(speaker_ps) == 1
-    assert speaker_ps[0].text == "Говорит Анна"
+    assert [child for child in speaker_li if _local(child) == "p"] == []
+    speaker_bodies = [
+        child for child in speaker_li if _local(child) == "span" and "lg-note-body" in _classes(child)
+    ]
+    assert [el.text for el in speaker_bodies] == ["Говорит Анна"]
     assert ":" not in "".join(speaker_li.itertext())
 
     # Without optional flags, neither standalone IPA nor speaker mini-unit is included.
@@ -515,7 +529,7 @@ def test_writer_frontmatter_landmark_blockquote_css_reset_and_epubcheck_usage_ze
                             long_b,
                             translation=long_tr,
                             notes=(
-                                _note(1, ("слабый",), marker_end=faint_end, term="faint"),
+                                _note(1, ("слабый", "едва заметный"), marker_end=faint_end, term="faint"),
                                 _note(2, ("без якоря",), marker_end=None, term="orphan"),
                                 _note(
                                     1,
@@ -550,6 +564,47 @@ def test_writer_frontmatter_landmark_blockquote_css_reset_and_epubcheck_usage_ze
         nav_root = etree.fromstring(archive.read("OEBPS/nav.xhtml"))
         ch1_root = etree.fromstring(archive.read("OEBPS/ch1.xhtml"))
         css_text = archive.read("OEBPS/linguary.css").decode("utf-8")
+        xhtml_roots = [
+            etree.fromstring(archive.read(name))
+            for name in archive.namelist()
+            if name.endswith(".xhtml")
+        ]
+
+    # Global MR H1 invariant across all EPUB XHTML documents (including legend.xhtml and ch1.xhtml):
+    # 0 <p> inside .lg-notes li and .lg-notes-aux li; ol.lg-notes holds only numbered items;
+    # ul.lg-notes-aux holds only unnumbered/IPA/speaker items.
+    found_ol = 0
+    found_ul = 0
+    for doc_root in xhtml_roots:
+        for el in doc_root.iter():
+            classes = _classes(el)
+            if _local(el) == "ol" and "lg-notes" in classes:
+                found_ol += 1
+                for li in el:
+                    assert _local(li) == "li"
+                    assert [p for p in li.iter() if _local(p) == "p"] == []
+                    assert "lg-note-plain" not in _classes(li)
+                    assert "lg-ipa-group" not in _classes(li)
+                    assert any(_local(s) == "span" and "lg-num" in _classes(s) for s in li)
+            elif _local(el) == "ul" and "lg-notes-aux" in classes:
+                found_ul += 1
+                for li in el:
+                    assert _local(li) == "li"
+                    assert [p for p in li.iter() if _local(p) == "p"] == []
+                    assert not any(_local(s) == "span" and "lg-num" in _classes(s) for s in li)
+    assert found_ol >= 2
+    assert found_ul >= 3
+
+    # Exported static HTML preserves the same MR H1 invariant (0 <p> inside .lg-notes li / .lg-notes-aux li).
+    from lxml import html as lxml_html
+
+    from linguary.adapters.epub.html_exporter import export_epub_to_html
+
+    html_export = export_epub_to_html(out_path, tmp_path / "html-out")
+    html_tree = lxml_html.fromstring(Path(html_export["index_path"]).read_text(encoding="utf-8"))
+    assert html_tree.xpath('//ol[@class="lg-notes"]//li//p | //ul[@class="lg-notes-aux"]//li//p') == []
+    assert len(html_tree.xpath('//ol[@class="lg-notes"]')) == found_ol
+    assert len(html_tree.xpath('//ul[@class="lg-notes-aux"]')) == found_ul
 
     navs = [el for el in nav_root.iter() if _local(el) == "nav"]
     landmarks_nav = next(n for n in navs if "landmarks" in (n.get(_EPUB_TYPE) or "").split())

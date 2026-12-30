@@ -314,19 +314,33 @@ def test_render_unit_and_verse_stanza_print_clean_ipa_group_note_body_and_xml_la
     )
     _assert_all_lang_have_xml_lang(host)
 
-    lis = _elements(host, "li")
-    assert len(lis) == 3
+    ols = _elements(host, "ol")
+    uls = _elements(host, "ul")
+    assert len(ols) == 1 and "lg-notes" in _classes(ols[0])
+    assert len(uls) == 1 and "lg-notes-aux" in _classes(uls[0])
+    assert ols[0].getnext() is uls[0]
+
+    ol_lis = _elements(ols[0], "li")
+    ul_lis = _elements(uls[0], "li")
+    assert len(ol_lis) == 2
+    assert len(ul_lis) == 1
     # 1-part note uses <span class="lg-note-body"> instead of <p>
     single_bodies = [
-        el for el in _elements(lis[0], "span") if "lg-note-body" in _classes(el)
+        el for el in _elements(ol_lis[0], "span") if "lg-note-body" in _classes(el)
     ]
     assert [el.text for el in single_bodies] == ["зевать"]
-    assert _elements(lis[0], "p") == []
-    # 2-part note preserves <p>
-    assert [p.text for p in _elements(lis[1], "p")] == ["улыбнулся", "мягко и тепло"]
+    assert _elements(ol_lis[0], "p") == []
+    # 2-part note uses <span class="lg-note-part"> with " — " separator (0 <p> inside <li>)
+    assert _elements(ol_lis[1], "p") == []
+    multi_parts = [
+        el for el in _elements(ol_lis[1], "span") if "lg-note-part" in _classes(el)
+    ]
+    assert [el.text for el in multi_parts] == ["улыбнулся", "мягко и тепло"]
+    assert multi_parts[0].tail == " — "
+    assert multi_parts[1].tail is None
 
-    # Standalone IPA group has clean print-ready typography without prefix, letter markers, or (ключ) link
-    ipa_group = lis[2]
+    # Standalone IPA group lives in ul.lg-notes-aux with clean print-ready typography
+    ipa_group = ul_lis[0]
     assert "lg-ipa-group" in _classes(ipa_group)
     assert [el for el in _elements(ipa_group, "span") if "lg-kind" in _classes(el)] == []
     assert "".join(ipa_group.itertext()) == "colonel /ˈkɜːnəl/"

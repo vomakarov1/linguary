@@ -3401,8 +3401,16 @@ async def test_mr5_persisted_uk_ipa_projection_and_a2_priority_match_across_web_
             zf.read(next(n for n in zf.namelist() if n.endswith("ipa-key.xhtml")))
         )
 
-    epub_note_texts = [li.text_content() for li in ch_tree.xpath('.//ol[@class="lg-notes"]/li')]
-    epub_joined = "\n".join(epub_note_texts)
+    epub_ol_texts = [li.text_content() for li in ch_tree.xpath('.//ol[@class="lg-notes"]/li')]
+    epub_aux_texts = [li.text_content() for li in ch_tree.xpath('.//ul[@class="lg-notes-aux"]/li')]
+    assert ch_tree.xpath('.//ol[@class="lg-notes"]//li//p | .//ul[@class="lg-notes-aux"]//li//p') == []
+    epub_joined = "\n".join((*epub_ol_texts, *epub_aux_texts))
+    assert "/ˈdeɪdrɛs/" in "\n".join(epub_ol_texts)
+    assert "/ˈmɪrə/" in "\n".join(epub_ol_texts)
+    assert "/ˌmɑːʃˈmæləʊ/" in "\n".join(epub_aux_texts)
+    assert "/dɪˈrɛkʃən/" in "\n".join(epub_aux_texts)
+    assert "/kwɪdɪtʃ/" in "\n".join(epub_aux_texts)
+    assert "/ˈkriːtʃə/" in "\n".join(epub_aux_texts)
     assert "/ˌmɑːʃˈmæləʊ/" in epub_joined
     assert "/ˈdeɪdrɛs/" in epub_joined
     assert "/ˈmɪrə/" in epub_joined

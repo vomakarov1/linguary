@@ -340,12 +340,13 @@ def test_english_help_legend_and_uk_grouped_ipa_key_export_end_to_end(tmp_path: 
     )
     legend_root = _document(path, "legend.xhtml")
     assert [node for node in elements(legend_root, "p") if node.get("class") == "lg-tr"] == []
+    assert [p for li in elements(legend_root, "li") for p in elements(li, "p")] == []
     en_notes = [
         node
-        for node in elements(legend_root, "p")
-        if node.get("lang") == "en"
+        for node in elements(legend_root, "span")
+        if "lg-note-body" in set((node.get("class") or "").split())
+        and node.get("lang") == "en"
         and node.get(_XML_LANG) == "en"
-        and node.get("class") != "lg-src"
     ]
     assert "".join(en_notes[0].itertext()) == "weak, soft, hard to see"
     ipa_refs = [
@@ -354,9 +355,15 @@ def test_english_help_legend_and_uk_grouped_ipa_key_export_end_to_end(tmp_path: 
         if "lg-example-ref-ipa" in set((span.get("class") or "").split())
     ]
     assert ipa_refs == []
+    aux_uls = [
+        ul
+        for ul in elements(legend_root, "ul")
+        if "lg-notes-aux" in set((ul.get("class") or "").split())
+    ]
+    assert len(aux_uls) == 1
     ipa_groups = [
         li
-        for li in elements(legend_root, "li")
+        for li in elements(aux_uls[0], "li")
         if "lg-ipa-group" in set((li.get("class") or "").split())
     ]
     assert len(ipa_groups) == 1

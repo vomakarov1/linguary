@@ -1049,9 +1049,12 @@ def test_harry_potter_epub_has_russian_inferred_speakers_only_on_opening_dialogu
         assert _speaker_notes(units) == (f"Говорит {name}",)
         rendered = _unit(harry_regression.pages, _BY_KEY[key].text)
         assert _child(rendered, "lg-tr") is None
-        notes = _child(rendered, "lg-notes")
-        assert notes is not None
-        assert f"Говорит {name}" in _text(notes)
+        aux_notes = _child(rendered, "lg-notes-aux")
+        assert aux_notes is not None
+        assert f"Говорит {name}" in _text(aux_notes)
+        numbered_notes = _child(rendered, "lg-notes")
+        if numbered_notes is not None:
+            assert f"Говорит {name}" not in _text(numbered_notes)
         assert _LATIN.search(name) is None
     for key in _HIDDEN_SPEAKERS:
         units = _layout_units(harry_regression, key)
@@ -1548,7 +1551,10 @@ def test_sixteen_epub_feedback_fixes_end_to_end(tmp_path: Path) -> None:
     assert "Разговорное подтверждение чужих слов" not in notes_text
     assert _EDITORIAL_BODY in notes_text
     assert "именно так, я это и слышал" in notes_text
-    assert ".lg-notes p {\n  display: inline;\n  margin: 0;\n}" in _stylesheet(target)
+    css_text = _stylesheet(target)
+    assert ".lg-notes p" not in css_text
+    assert ".lg-note-part {\n  display: inline;\n}" in css_text
+    assert ".lg-notes-aux" in css_text
 
     templates = snapshot_prompt_templates(
         source_language="en",
@@ -1629,8 +1635,8 @@ def _term_tails(unit: etree._Element) -> list[tuple[str, str | None]]:
                 continue
             term = _child(item, "lg-term")
             if term is None or not any(
-                _local(child) == "p"
-                or (_local(child) == "span" and _has_class(child, "lg-note-body"))
+                _local(child) == "span"
+                and (_has_class(child, "lg-note-body") or _has_class(child, "lg-note-part"))
                 for child in item
             ):
                 continue
