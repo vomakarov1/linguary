@@ -379,7 +379,11 @@ async def _backfill_opaque_proper_name_pronunciations(
     Isolates transient lookup errors / `unavailable` statuses to `unavailable_anchors` so a
     backfill failure never poisons `selection.unavailable`.
     """
-    covered_forms = {canonical_pronunciation_form(item.form) for item in selection.accepted}
+    covered_by_block: dict[str, set[str]] = {}
+    for item in selection.accepted:
+        covered_by_block.setdefault(item.anchor.block_id, set()).add(
+            canonical_pronunciation_form(item.form)
+        )
     merged_accepted = list(selection.accepted)
     merged_unavailable = list(selection.unavailable_anchors)
     seen_unavailable = set(merged_unavailable)
@@ -388,6 +392,7 @@ async def _backfill_opaque_proper_name_pronunciations(
     unavailable_added = False
 
     for block_id, text in texts.items():
+        block_covered = covered_by_block.get(block_id, ())
         seen_in_block: set[str] = set()
         for word_start, word_end in _iter_pronunciation_word_spans(text):
             base_end = _possessive_base_end(text, word_start, word_end)
@@ -399,7 +404,7 @@ async def _backfill_opaque_proper_name_pronunciations(
             ):
                 continue
             folded = canonical_pronunciation_form(token)
-            if folded in covered_forms or folded in seen_in_block:
+            if folded in block_covered or folded in seen_in_block:
                 continue
             anchor = SourceAnchor(block_id, word_start, end, token)
             if any(_spans_overlap(existing.anchor, anchor) for existing in merged_accepted):

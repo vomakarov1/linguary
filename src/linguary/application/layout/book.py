@@ -98,7 +98,6 @@ from linguary.domain.pronunciation import (
 from linguary.domain.pronunciation_normalize import (
     are_pronunciation_cognates,
     has_opaque_spelling_or_rare_ipa,
-    has_rare_ipa_or_loan_suffix,
     phonetic_difficulty_score,
     pronunciation_lemma_key,
     strip_regular_inflection_ipa,
@@ -207,6 +206,7 @@ _BASIC_A1_IPA_STOPLIST: frozenset[str] = frozenset(
         "everything",
         "everywhere",
         "fiesta",
+        "fight",
         "galosh",
         "galoshes",
         "gorilla",
@@ -855,7 +855,12 @@ _TRANSPARENT_STANDALONE_PREFIXES: tuple[str, ...] = (
 )
 
 
-def _is_transparent_standalone_derivative(form: str, display_ipa: str) -> bool:
+def _is_transparent_standalone_derivative(
+    form: str,
+    display_ipa: str,
+    *,
+    is_a2: bool,
+) -> bool:
     """Return True when a standalone candidate is a transparent regular derivative of A1/A2."""
     folded = form.strip().casefold()
     letters = "".join(ch for ch in folded if "a" <= ch <= "z")
@@ -864,15 +869,25 @@ def _is_transparent_standalone_derivative(form: str, display_ipa: str) -> bool:
     lemma = pronunciation_lemma_key(form)
     if lemma in _OPAQUE_A1_IPA_EXCEPTIONS or folded in _OPAQUE_A1_IPA_EXCEPTIONS:
         return False
-    # 1. Regular inflection of an A2 core word whose stem score does not beat `_CORE_A2_IPA_PENALTY`
-    #    (e.g. `fighting` <- `fight` score 3, while keeping `knees` <- `knee` score 5 and `weighing`).
-    if folded != lemma and is_core_a2_word(lemma) and not has_rare_ipa_or_loan_suffix(form, display_ipa):
-        stem_ipa = strip_regular_inflection_ipa(form, display_ipa)
-        if stem_ipa and phonetic_difficulty_score(lemma, f"/{stem_ipa}/") <= _CORE_A2_IPA_PENALTY:
+    # 1. A2-only: regular -ing/-ed/-s inflection of a transparent core A2 base (not un- prefix,
+    #    preserving stress in stem IPA so `reviewing`/`answering`/`unheard`/`fastening` stay intact).
+    if (
+        is_a2
+        and folded != lemma
+        and not folded.startswith("un")
+        and folded.endswith(("ing", "ed", "s"))
+        and is_core_a2_word(lemma)
+    ):
+        stem_ipa = strip_regular_inflection_ipa(form, display_ipa, keep_stress=True)
+        if (
+            stem_ipa
+            and not has_opaque_spelling_or_rare_ipa(lemma, f"/{stem_ipa}/")
+            and phonetic_difficulty_score(lemma, f"/{stem_ipa}/") < 3
+        ):
             return True
     if has_opaque_spelling_or_rare_ipa(form, display_ipa):
         return False
-    # 2. Productive transparent suffix on a trivial A1 base (e.g. `goodness`, `weakness`, `darkness`).
+    # 2. Productive transparent suffix on a trivial A1 base (e.g. `goodness`, `darkness`, `weakness`).
     for base_word in (letters, lemma):
         for suffix in _TRANSPARENT_STANDALONE_SUFFIXES:
             if len(base_word) > len(suffix) + 2 and base_word.endswith(suffix):
@@ -887,15 +902,25 @@ def _is_transparent_standalone_derivative(form: str, display_ipa: str) -> bool:
                     for cand in stems
                 ):
                     return True
-    # 3. Transparent 2-syllable prefix + A1/A2 stem (e.g. `depressed`, `impressed`, `undressed`).
-    if syllable_nuclei_count(display_ipa) <= 2:
-        for prefix in _TRANSPARENT_STANDALONE_PREFIXES:
-            if len(lemma) > len(prefix) + 3 and lemma.startswith(prefix):
-                stem = lemma[len(prefix) :]
-                if stem not in _OPAQUE_A1_IPA_EXCEPTIONS and (
-                    is_trivial_a1_hint(stem) or is_core_a2_word(stem)
-                ):
-                    return True
+    # 3. A2-only: transparent 2-syllable prefix + A1/A2 stem without voicing/root shift
+    #    (cuts `depressed`, `impressed`, `expressed`, `undressed`; keeps `deserve`, `preserve`, `restore`).
+    if is_a2 and syllable_nuclei_count(display_ipa) <= 2:
+        bare = display_ipa.strip().strip("/").split(",", 1)[0].strip()
+        lemma_ipa = strip_regular_inflection_ipa(form, display_ipa, keep_stress=True) if folded != lemma else bare
+        if lemma_ipa and phonetic_difficulty_score(lemma, f"/{lemma_ipa}/") <= 2:
+            stress_idx = lemma_ipa.find("ˈ")
+            stressed_tail = lemma_ipa[stress_idx + 1 :] if stress_idx >= 0 else lemma_ipa
+            for prefix in _TRANSPARENT_STANDALONE_PREFIXES:
+                if len(lemma) > len(prefix) + 3 and lemma.startswith(prefix):
+                    stem = lemma[len(prefix) :]
+                    if stem in _OPAQUE_A1_IPA_EXCEPTIONS or not (
+                        is_trivial_a1_hint(stem) or is_core_a2_word(stem)
+                    ):
+                        continue
+                    if stem.startswith("s") and stressed_tail.startswith("z"):
+                        continue
+                    if stressed_tail and phonetic_difficulty_score(stem, f"/{stressed_tail}/") == 0:
+                        return True
     return False
 
 
@@ -910,6 +935,44 @@ def _has_seen_ipa_cognate(
     )
 
 
+def _is_blocked_by_seen_cognate(
+    occ: PronunciationOccurrence,
+    seen_entries: Sequence[tuple[str, str]],
+) -> bool:
+    return not _is_glossary_approved_occ(occ) and _has_seen_ipa_cognate(
+        occ.quote, occ.ipa, seen_entries
+    )
+
+
+def _attached_note_ipa_form(
+    note: LayoutNote,
+    block_prons: Sequence[PronunciationOccurrence],
+) -> tuple[str, bool]:
+    """Resolve `(surface_form, is_manual)` for a note carrying an attached IPA."""
+    base = note.term.partition("(")[0].strip() if note.term else ""
+    matched_occ = next(
+        (
+            occ
+            for occ in block_prons
+            if occ.ipa == note.ipa
+            and occ.variant == note.variant
+            and (
+                (note.ipa_form and occ.quote.casefold() == note.ipa_form.casefold())
+                or (not note.ipa_form and base and _hint_matches_pronunciation(base, occ.quote))
+            )
+        ),
+        None,
+    )
+    if matched_occ is not None:
+        return matched_occ.quote, _is_glossary_approved_occ(matched_occ)
+    if note.ipa_form:
+        return note.ipa_form, False
+    parts = base.split()
+    if len(parts) == 2 and parts[0].casefold() in {"to", "a", "an", "the"}:
+        return parts[1], False
+    return base, False
+
+
 def _record_attached_note_ipas(
     notes: Sequence[LayoutNote],
     block_prons: Sequence[PronunciationOccurrence],
@@ -922,29 +985,7 @@ def _record_attached_note_ipas(
         if note.ipa is None:
             updated.append(note)
             continue
-        matched_occ = next(
-            (
-                occ
-                for occ in block_prons
-                if occ.ipa == note.ipa
-                and occ.variant == note.variant
-                and (
-                    (note.ipa_form and occ.quote.casefold() == note.ipa_form.casefold())
-                    or (
-                        not note.ipa_form
-                        and note.term
-                        and _hint_matches_pronunciation(note.term.partition("(")[0].strip(), occ.quote)
-                    )
-                )
-            ),
-            None,
-        )
-        form = (
-            matched_occ.quote
-            if matched_occ is not None
-            else (note.ipa_form or (note.term.partition("(")[0].strip() if note.term else ""))
-        )
-        is_manual = matched_occ is not None and _is_glossary_approved_occ(matched_occ)
+        form, is_manual = _attached_note_ipa_form(note, block_prons)
         if form and not is_manual and _has_seen_ipa_cognate(form, note.ipa, seen_ipa_entries):
             updated.append(replace(note, ipa=None, variant=None, ipa_form=None))
             changed = True
@@ -1032,14 +1073,6 @@ def _select_chapter_standalone_ipa(
     """Select up to `limit` standalone IPA occurrences evenly across 5 chapter quintiles."""
     if limit <= 0 or not candidates:
         return set()
-    eligible = [
-        cand
-        for cand in candidates
-        if cand.score >= _MIN_STANDALONE_IPA_SCORE or _is_glossary_approved_occ(cand.occ)
-    ]
-    if not eligible:
-        return set()
-
     def _effective_score(cand: _StandaloneCandidate) -> int:
         eff = cand.score
         if (
@@ -1057,6 +1090,14 @@ def _select_chapter_standalone_ipa(
             eff -= _CORE_A2_IPA_PENALTY
         return eff
 
+    eligible = [
+        cand
+        for cand in candidates
+        if cand.score >= _MIN_STANDALONE_IPA_SCORE or _is_glossary_approved_occ(cand.occ)
+    ]
+    if not eligible:
+        return set()
+
     def _rank(cand: _StandaloneCandidate) -> tuple[int, int, int, int, int]:
         return (
             -_effective_score(cand),
@@ -1066,17 +1107,21 @@ def _select_chapter_standalone_ipa(
             cand.occ.start,
         )
 
+    chosen_keys: set[tuple[str, int, int]] = set()
+    chosen_entries: list[tuple[str, str]] = []
+
+    def _try_take(cand: _StandaloneCandidate) -> bool:
+        key = (cand.block_id, cand.occ.start, cand.occ.end)
+        if key in chosen_keys or _is_blocked_by_seen_cognate(cand.occ, chosen_entries):
+            return False
+        chosen_keys.add(key)
+        chosen_entries.append((cand.occ.quote, cand.occ.ipa))
+        return True
+
     if len(eligible) <= limit:
-        chosen_small: set[tuple[str, int, int]] = set()
-        seen_small: list[tuple[str, str]] = []
         for cand in eligible:
-            if not _is_glossary_approved_occ(cand.occ) and _has_seen_ipa_cognate(
-                cand.occ.quote, cand.occ.ipa, seen_small
-            ):
-                continue
-            chosen_small.add((cand.block_id, cand.occ.start, cand.occ.end))
-            seen_small.append((cand.occ.quote, cand.occ.ipa))
-        return chosen_small
+            _try_take(cand)
+        return chosen_keys
 
     buckets: list[list[_StandaloneCandidate]] = [
         [] for _ in range(_STANDALONE_IPA_BUCKETS)
@@ -1090,8 +1135,6 @@ def _select_chapter_standalone_ipa(
         buckets[bucket].append(cand)
 
     base_quota = limit // _STANDALONE_IPA_BUCKETS
-    chosen_keys: set[tuple[str, int, int]] = set()
-    chosen_entries: list[tuple[str, str]] = []
     for bucket_items in buckets:
         if base_quota <= 0 or not bucket_items:
             continue
@@ -1105,32 +1148,19 @@ def _select_chapter_standalone_ipa(
                     if cand.is_read_as_is
                     and not cand.is_core_a2_simple
                     and cand.score >= _MIN_STANDALONE_IPA_SCORE
-                    and (
-                        _is_glossary_approved_occ(cand.occ)
-                        or not _has_seen_ipa_cognate(cand.occ.quote, cand.occ.ipa, chosen_entries)
-                    )
+                    and not _is_blocked_by_seen_cognate(cand.occ, chosen_entries)
                 ),
                 None,
             )
-            if best_read is not None:
-                chosen_keys.add((best_read.block_id, best_read.occ.start, best_read.occ.end))
-                chosen_entries.append((best_read.occ.quote, best_read.occ.ipa))
+            if best_read is not None and _try_take(best_read):
                 taken = 1
         for cand in bucket_items:
             if taken >= base_quota:
                 break
             if cand.is_core_a2_simple and _effective_score(cand) < _MIN_STANDALONE_IPA_SCORE:
                 continue
-            key = (cand.block_id, cand.occ.start, cand.occ.end)
-            if key in chosen_keys:
-                continue
-            if not _is_glossary_approved_occ(cand.occ) and _has_seen_ipa_cognate(
-                cand.occ.quote, cand.occ.ipa, chosen_entries
-            ):
-                continue
-            chosen_keys.add(key)
-            chosen_entries.append((cand.occ.quote, cand.occ.ipa))
-            taken += 1
+            if _try_take(cand):
+                taken += 1
 
     if len(chosen_keys) < limit:
         remaining = [
@@ -1142,12 +1172,7 @@ def _select_chapter_standalone_ipa(
         for cand in remaining:
             if len(chosen_keys) >= limit:
                 break
-            if not _is_glossary_approved_occ(cand.occ) and _has_seen_ipa_cognate(
-                cand.occ.quote, cand.occ.ipa, chosen_entries
-            ):
-                continue
-            chosen_keys.add((cand.block_id, cand.occ.start, cand.occ.end))
-            chosen_entries.append((cand.occ.quote, cand.occ.ipa))
+            _try_take(cand)
     return chosen_keys
 
 
@@ -1290,8 +1315,7 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                 filtered_block_prons = tuple(
                     occ
                     for occ in block_prons
-                    if _is_glossary_approved_occ(occ)
-                    or not _has_seen_ipa_cognate(occ.quote, occ.ipa, seen_ipa_entries)
+                    if not _is_blocked_by_seen_cognate(occ, seen_ipa_entries)
                 )
                 base_notes, unmatched = collect_block_notes_and_standalone_candidates(
                     block,
@@ -1340,7 +1364,9 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                         or lemma in _BASIC_A1_IPA_STOPLIST
                         or (
                             not is_proper_noun
-                            and _is_transparent_standalone_derivative(occ.quote, occ.ipa)
+                            and _is_transparent_standalone_derivative(
+                                occ.quote, occ.ipa, is_a2=is_a2
+                            )
                         )
                     ):
                         continue
@@ -4045,7 +4071,7 @@ def _transfer_chapter_ipa_to_first_glossary_hints(
                 non_hint_ipa_forms.add(note.ipa_form.casefold())
             if lemma and lemma not in earliest_shown_by_lemma:
                 earliest_shown_by_lemma[lemma] = (b_idx, n_idx)
-            form_for_entry = note.ipa_form or (note.term.partition("(")[0].strip() if note.term else "")
+            form_for_entry, _ = _attached_note_ipa_form(note, block_prons)
             if form_for_entry:
                 shown_entries_with_pos.append(((b_idx, n_idx), form_for_entry, note.ipa))
     if not first_hint_by_vkey:
@@ -4072,6 +4098,14 @@ def _transfer_chapter_ipa_to_first_glossary_hints(
         if target_note.ipa is not None or not target_note.term:
             continue
         target_pos = (target_b_idx, target_n_idx)
+        prior_entries = [
+            *seen_ipa_entries_before_section,
+            *(
+                (seen_form, seen_ipa)
+                for pos, seen_form, seen_ipa in shown_entries_with_pos
+                if pos <= target_pos
+            ),
+        ]
         matching = [
             occ
             for occ in section_prons
@@ -4080,17 +4114,7 @@ def _transfer_chapter_ipa_to_first_glossary_hints(
             and (occ_lemma := pronunciation_lemma_key(occ.quote))
             and occ_lemma not in seen_ipa_before_section
             and earliest_shown_by_lemma.get(occ_lemma, (10**9, 0)) > target_pos
-            and (
-                _is_glossary_approved_occ(occ)
-                or (
-                    not _has_seen_ipa_cognate(occ.quote, occ.ipa, seen_ipa_entries_before_section)
-                    and not any(
-                        pos <= target_pos
-                        and are_pronunciation_cognates(seen_form, seen_ipa, occ.quote, occ.ipa)
-                        for pos, seen_form, seen_ipa in shown_entries_with_pos
-                    )
-                )
-            )
+            and not _is_blocked_by_seen_cognate(occ, prior_entries)
             and _occ_matches_hint_transfer(occ, headword, allowed)
             and (attach_hint_ipa_filter is None or attach_hint_ipa_filter(occ))
         ]

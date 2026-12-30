@@ -115,6 +115,7 @@ def project_pronunciations(
         proj_key = pronunciation_projection_key(group.primary)
         norm_form, norm_ipa, variant = pronunciation_identity(group.primary)
         primary_display_ipa = _display_ipa(group.primary)
+        is_manual_primary = _is_manual_pronunciation(group.primary)
         prior_hint_id = None
         if initial_seen:
             prior_hint_id = (
@@ -122,7 +123,7 @@ def project_pronunciations(
                 or initial_seen.get((norm_form, variant, norm_ipa))
                 or initial_seen.get((norm_form, norm_ipa, variant))
             )
-            if prior_hint_id is None:
+            if prior_hint_id is None and not is_manual_primary:
                 for seen_key, seen_id in initial_seen.items():
                     if (
                         len(seen_key) == 3
@@ -133,7 +134,7 @@ def project_pronunciations(
                     ):
                         prior_hint_id = seen_id
                         break
-        if prior_hint_id is None:
+        if prior_hint_id is None and not is_manual_primary:
             for seen_form, seen_ipa, seen_variant, seen_id in seen_cognates:
                 if seen_variant == variant and are_pronunciation_cognates(
                     seen_form, seen_ipa, group.primary.form, primary_display_ipa

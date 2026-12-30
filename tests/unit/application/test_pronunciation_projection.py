@@ -413,3 +413,38 @@ def test_pronunciation_projection_deduplicates_same_core_cognates_but_keeps_root
     assert b2_by_quote['weight'].is_primary is False and b2_by_quote['weight'].hint_id == 'h-weigh'
     assert b2_by_quote['bodyguards'].is_primary is False and b2_by_quote['bodyguards'].hint_id == 'h-guard'
     assert b2_by_quote['photography'].is_primary is True and b2_by_quote['photography'].hint_id == 'h-photography'
+
+    # Manual `glossary_approved` pronunciation is NEVER overwritten by an earlier auto-picked cognate.
+    from linguary.domain.pronunciation import (
+        GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+        GLOSSARY_PRONUNCIATION_SOURCE_ID,
+        GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+    )
+
+    manual_laughter = PronunciationAssistance(
+        SourceAnchor(b2.id, b2.text.index('laughter'), b2.text.index('laughter') + len('laughter'), 'laughter'),
+        'laughter',
+        'ˈlɑːftə',
+        'uk',
+        'h-manual-laughter',
+        PronunciationEvidence(
+            GLOSSARY_PRONUNCIATION_SOURCE_ID, GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+            'glossary:laughter:uk', None, None, 'laughter', 'ˈlɑːftə',
+            GLOSSARY_PRONUNCIATION_ATTRIBUTION, kind='glossary_approved',
+        ),
+    )
+    projected_manual = project_pronunciations(
+        [b1, b2],
+        {'b1': result('b1', b1_items[1]), 'b2': result('b2', manual_laughter)},
+    )
+    manual_occ = next(p for p in projected_manual if p.quote == 'laughter')
+    assert manual_occ.is_primary is True
+    assert manual_occ.hint_id == 'h-manual-laughter'
+
+    reprojected_manual = project_pronunciations(
+        [b2],
+        {'b2': result('b2', manual_laughter)},
+        initial_seen={pronunciation_projection_key(b1_items[1]): b1_items[1].hint_id},
+    )
+    assert reprojected_manual[0].is_primary is True
+    assert reprojected_manual[0].hint_id == 'h-manual-laughter'

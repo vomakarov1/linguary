@@ -963,6 +963,118 @@ async def test_mr_q1_backfill_opaque_p_names_and_isolate_transient_failures(
     # `colonel` accepted, `Hermione` preserved by anchor, unchecked `wand` NOT falsely preserved!
     assert [item.form for item in regen.pronunciation_assistances] == ["colonel", "Hermione"]
 
+    # Coverage is tracked per block: Hermione accepted in Block 2 does NOT block backfilling Block 1.
+    u_b1 = _block("ch1", 2, "Hermione arrived first.")
+    u_b2 = _block("ch1", 3, "Hermione spoke later.")
+    unit_results, _, _ = await call._with_pronunciations(
+        context,
+        SimpleNamespace(pronunciation_candidates=(_v2_cand(u_b2.id, "Hermione"),)),
+        (
+            BlockProcessingResult(block_id=u_b1.id, treatment=BlockTreatment.READ_AS_IS),
+            BlockProcessingResult(block_id=u_b2.id, treatment=BlockTreatment.READ_AS_IS),
+        ),
+        unit=SimpleNamespace(items=(SimpleNamespace(block=u_b1), SimpleNamespace(block=u_b2))),
+        run_id="run-mr-q1-per-block",
+        glossary=None,
+    )
+    assert [
+        (res.block_id, [p.form for p in res.pronunciation_assistances])
+        for res in unit_results
+    ] == [
+        (u_b1.id, ["Hermione"]),
+        (u_b2.id, ["Hermione"]),
+    ]
+
+
+def test_mr_q1_transparent_derivative_preserves_opaque_stressed_and_voicing_shift_words() -> None:
+    """Regression for MR Q1 review: `_is_transparent_standalone_derivative` preserves stress,
+    skips `un-` stems, respects `is_a2`, avoids voicing-shift false cuts (`deserve`/`preserve`),
+    and `_select_chapter_standalone_ipa` rejects low-effective-score A2 words even when `len <= limit`."""
+    from linguary.adapters.pronunciation.source import _load_index
+    from linguary.application.layout.book import _is_transparent_standalone_derivative
+    from linguary.domain.pronunciation_normalize import normalize_display_ipa
+
+    uk_index, _ = _load_index("uk")
+    protected = (
+        "unheard", "fastening", "reviewing", "answering", "wrapped", "weighings",
+        "deserve", "preserve", "frightened", "heightened", "embarrassed", "exhausted",
+        "laughing", "coughing", "sighing", "roughness", "thoroughness", "righteousness",
+    )
+    for word in protected:
+        ipa = normalize_display_ipa(uk_index[word][0][0], variant="uk", form=word)
+        assert _is_transparent_standalone_derivative(word, ipa, is_a2=True) is False, (word, ipa)
+
+    # `goodness` & `depressed` are cut in A2; `depressed` is NOT cut when `is_a2=False` (B1/B2).
+    assert _is_transparent_standalone_derivative("goodness", "/ˈɡʊdnɪs/", is_a2=True) is True
+    assert _is_transparent_standalone_derivative("depressed", "/dɪˈprɛst/", is_a2=True) is True
+    assert _is_transparent_standalone_derivative("depressed", "/dɪˈprɛst/", is_a2=False) is False
+
+    # End-to-end A2 layout with budget = 8 (1,450 words -> 1450 // 180 == 8):
+    # - `fastening`, `reviewing`, `wrapped`, `deserve`, `preserve`, `frightened`, `coughing`,
+    #   `roughness` all survive standalone selection;
+    # - `fighting`, `goodness`, `depressed` are hard-cut, and `appear` (`eff=1`) yields to all 8!
+    filler = " ".join(["calm"] * 1_440)
+    b1 = _block(
+        "ch1", 0,
+        f"He saw fastening reviewing wrapped deserve preserve frightened coughing roughness appear fighting goodness depressed {filler}.",
+    )
+    kept_words = (
+        "fastening", "reviewing", "wrapped", "deserve", "preserve",
+        "frightened", "coughing", "roughness",
+    )
+    prons = tuple(
+        _pron(b1, w, uk_index[w][0][0], f"p-{w}")
+        for w in (*kept_words, "appear", "fighting", "goodness", "depressed")
+    )
+    doc = _document((_section("ch1", 0, "Chapter 1", (b1,)),))
+    layout = build_book_layout(
+        LayoutInputs(
+            doc,
+            {b1.id: BlockProcessingResult(b1.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=prons)},
+            (),
+            (),
+            reader_level="a2",
+        )
+    )
+    standalone_terms = {
+        item.note.term
+        for unit_obj in layout.chapters["ch1"].units[b1.id]
+        for item in unit_obj.notes
+        if item.note.is_standalone_ipa and item.note.term is not None
+    }
+    assert standalone_terms == set(kept_words)
+
+    # `_transfer_chapter_ipa_to_first_glossary_hints` resolves `to kneel (knelt)` without `"to "` prefix.
+    b_t1 = _block("ch2", 0, "He had to kneel before the altar.")
+    b_t2 = _block("ch2", 1, "She began to kneel near the door.")
+    b_t3 = _block("ch2", 2, "He was kneeling quietly.")
+    t_doc = _document((_section("ch2", 0, "Chapter 2", (b_t1, b_t2, b_t3)),))
+    t_results = {
+        b_t1.id: BlockProcessingResult(
+            b_t1.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("to kneel (knelt)", "становиться на колени"),),
+            pronunciation_assistances=(_pron(b_t1, "kneel", "niːl", "p-kneel1"),),
+        ),
+        b_t2.id: BlockProcessingResult(
+            b_t2.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("to kneel", "преклонять колени"),),
+        ),
+        b_t3.id: BlockProcessingResult(
+            b_t3.id,
+            BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(_pron(b_t3, "kneeling", "ˈniːlɪŋ", "p-kneeling"),),
+        ),
+    }
+    t_layout = build_book_layout(LayoutInputs(t_doc, t_results, (), (), reader_level="a2"))
+    t_b2_notes = [
+        item.note
+        for unit_obj in t_layout.chapters["ch2"].units[b_t2.id]
+        for item in unit_obj.notes
+    ]
+    assert all(n.ipa is None for n in t_b2_notes)
+
 
 def test_mr_q1_layout_cognate_dedup_standalone_derivative_cleanup_and_surrey_case() -> None:
     """Layout deduplicates same-core cognates (`sweaty`/`sweating`, `laughed`/`laughter`,
