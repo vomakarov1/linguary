@@ -330,6 +330,7 @@ def pedagogical_prompt(
             [
                 "2. difficulties (учебный план трудностей, допустим []):",
                 *_standard_difficulties_bullets(level),
+                '- При первом в книге пересчёте британских этажей (ground floor → 1-й этаж, first floor → 2-й и далее со сдвигом +1) обязательно запланируй трудность kind="cultural_reference" (help_kind="explanation", вкл. TRANSLATE), чтобы пояснить британскую систему счёта этажей; при повторных упоминаниях этажей заметку не дублируй.',
             ]
         ),
         f"3. before_you_read:\n{byr_body}",

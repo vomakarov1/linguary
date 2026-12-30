@@ -333,4 +333,37 @@ def test_mr_q2_directed_ty_vy_pairs_in_prompts_stay_within_budget_and_book_neutr
             assert token not in prompt
 
 
+def test_mr_p2_british_floors_rule_only_in_pedagogical_prompt_and_preserves_mono_budget() -> None:
+    """MR P2: British floor recounting cultural note lives only in pedagogical_prompt without touching mono budget."""
+    from linguary.application.prompts.analysis import pedagogical_english_help_prompt
+
+    sound = NameTranslationPolicy(version=1, strategy=NameTranslationStrategy.SOUND)
+    ped_a2 = pedagogical_prompt("en", "ru", "a2")
+    ped_eh_a2 = pedagogical_english_help_prompt("en", "a2")
+    mono_a2 = monolithic_v5_prompt("en", "ru", "a2", scope="chapter", name_policy=sound)
+    mono_a2_frag = monolithic_v5_prompt("en", "ru", "a2", scope="fragment", name_policy=sound)
+    note_a2 = note_discipline_rules("a2", source_language="en", target_language="ru")
+
+    # Floor-recounting cultural note is required on first occurrence in pedagogical_prompt.
+    assert "первом в книге пересчёте британских этажей" in ped_a2
+    assert "ground floor" in ped_a2 and "first floor" in ped_a2 and "+1" in ped_a2
+    assert 'kind="cultural_reference"' in ped_a2
+    assert len(ped_a2) <= 9_500
+
+    # Must not leak into monolithic_v5_prompt, english_help prompt, or prompts/shared.py.
+    assert "первом в книге пересчёте британских этажей" not in mono_a2
+    assert "первом в книге пересчёте британских этажей" not in mono_a2_frag
+    assert "первом в книге пересчёте британских этажей" not in ped_eh_a2
+    assert "первом в книге пересчёте британских этажей" not in note_a2
+
+    # Preserves exact monolithic prompt headroom (48-char margin: 14 652 <= 14 700).
+    assert len(mono_a2_frag) == 14_652
+    assert len(mono_a2_frag) <= 14_700
+    assert len(mono_a2) <= 14_700
+
+    for token in _AUDIT_BOOK_SPECIFIC_FORBIDDEN_TOKENS:
+        assert token not in ped_a2
+
+
+
 

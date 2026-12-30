@@ -3509,13 +3509,17 @@ def test_dialogue_quotes_and_a2_normalization_accept_straight_quotes_with_typogr
         make_analysis_block(section_id=SECTION_ID, order=0, text='"Don’t move!" said Harry.'),
         make_analysis_block(section_id=SECTION_ID, order=1, text='"I’m ready, if you come now."'),
         make_analysis_block(section_id=SECTION_ID, order=2, text='"I’m ready."'),
+        make_analysis_block(section_id=SECTION_ID, order=3, text='"I’m ready to go to school now."'),
+        make_analysis_block(section_id=SECTION_ID, order=4, text='"I’m ready." Harry smiled.'),
     )
-    aliases = {"b1": blocks[0].id, "b2": blocks[1].id, "b3": blocks[2].id}
+    aliases = {f"b{i + 1}": b.id for i, b in enumerate(blocks)}
     payload = PedagogicalAnalysisResponse(
         treatment_plan=(
             TreatmentPlanItemResponse("b1", BlockTreatment.TRANSLATE),
             TreatmentPlanItemResponse("b2", BlockTreatment.READ_AS_IS),
             TreatmentPlanItemResponse("b3", BlockTreatment.TRANSLATE),
+            TreatmentPlanItemResponse("b4", BlockTreatment.TRANSLATE),
+            TreatmentPlanItemResponse("b5", BlockTreatment.TRANSLATE),
         ),
     )
     normalized = normalize_a2_dialogue_response(
@@ -3527,6 +3531,8 @@ def test_dialogue_quotes_and_a2_normalization_accept_straight_quotes_with_typogr
         known_names=("Harry",),
     )
     assert [item.treatment for item in normalized.treatment_plan] == [
+        BlockTreatment.READ_AS_IS,
+        BlockTreatment.TRANSLATE,
         BlockTreatment.READ_AS_IS,
         BlockTreatment.TRANSLATE,
         BlockTreatment.TRANSLATE,
@@ -6824,6 +6830,217 @@ def test_mr5_demotes_vacuous_whole_block_a1_glossary_only_and_stoplist_cant_help
         BlockTreatment.GLOSSARY_ONLY,
         BlockTreatment.READ_AS_IS,
     ]
+
+
+def test_mr_p2_a2_short_phrase_calibration_and_hidden_traps() -> None:
+    """MR P2: elliptical confirmation/inversion, fronted topic questions, stative broken/'s gone, bare quoted replies."""
+    from linguary.application.analysis_merge import (
+        _A2_STATIVE_ED_ADJECTIVES,
+        _has_a2_nonlexical_stoplist,
+        normalize_pedagogical_response,
+    )
+    from linguary.application.llm_dto import (
+        PedagogicalAnalysisResponse,
+        QuotedDifficultyResponse,
+        QuotedSourceAnchorResponse,
+    )
+    from linguary.domain.content_plan import RequiredPoint
+
+    # 1. Hidden B1-B2 traps in READ_AS_IS: elliptical confirmation, inverted additive, fronted topic questions.
+    for pos in (
+        "And so he had.",
+        "‘So she did.’",
+        "‘So she did,’ he said.",
+        "So it is!",
+        "So I am.",
+        "And so Arthur did.",
+        "So did I.",
+        "So do we.",
+        "So am I.",
+        "So did Arthur.",
+        "So did my brother.",
+        "Neither had she.",
+        "Neither did I.",
+        "Nor did he.",
+        "Nor could the boy see.",
+        "Neither can my sister.",
+        "‘Potter, did she say?’",
+        "‘Magic, did he mean?’",
+        "‘A wizard, did he say?’",
+        "‘Potter, was she saying?’",
+        "‘Potter, had she said?’",
+        "‘Strange, would you say?’",
+        "‘A trap, did he think?’",
+        "‘Ten pounds, did he ask?’",
+        "‘Oh, Potter, did she say?’",
+    ):
+        assert _has_a2_nonlexical_stoplist(pos) is True, pos
+
+    for neg in (
+        "So he had to leave.",
+        "He left early so he had time.",
+        "She cried, so she did not know.",
+        "So he can't go.",
+        "So she can’t see it.",
+        "So I see.",
+        "If so, he did.",
+        "So do you want tea?",
+        "So did you ask him?",
+        "So are you ready?",
+        "So is he here?",
+        "Neither had it.",
+        "Neither did it.",
+        "Neither had the key.",
+        "Neither was my fault.",
+        "Neither is ready.",
+        "Yes, did you ask?",
+        "No, did she say?",
+        "Well, did he say?",
+        "Wait, did she mean?",
+        "Oh, did she say?",
+        "Hey, did you ask?",
+        "Look, did he say?",
+        "Listen, did she mean?",
+        "‘Harry, did you ask?’",
+        "‘Harry, did you think?’",
+        "‘Mr Brown, did you ask?’",
+        "‘Harry Potter, did you ask?’",
+        "‘My dear, did you ask?’",
+        "‘Potter, did she say that?’",
+        "‘London, did you mean it?’",
+        "‘When you saw him, did you ask?’",
+        "‘If you see him, could you ask?’",
+        "‘In the shop, did you ask?’",
+    ):
+        assert _has_a2_nonlexical_stoplist(neg) is False, neg
+
+    # 2. Stative `broken` (excluding `got` passive and agentive `by`) and contracted `'s gone` at clause end.
+    assert "broken" in _A2_STATIVE_ED_ADJECTIVES
+    for unused in ("frozen", "stuck", "lost"):
+        assert unused not in _A2_STATIVE_ED_ADJECTIVES
+
+    for transparent in (
+        "Nearly everything in here was broken.",
+        "The window is broken.",
+        "‘He’s gone!’",
+        "He's gone.",
+        "‘She’s gone,’ he said.",
+    ):
+        assert _has_a2_nonlexical_stoplist(transparent) is False, transparent
+
+    for stoplisted in (
+        "It got broken.",
+        "The window was broken by a stone.",
+        "He has gone.",
+        "He's gone mad!",
+        "He's gone home.",
+        "He's already gone.",
+        "‘You’ve met Malfoy before?’",
+    ):
+        assert _has_a2_nonlexical_stoplist(stoplisted) is True, stoplisted
+
+    # 3. End-to-end A2 normalization: promotion of traps, demotion of transparent phrases & bare <=5-word quotes.
+    pt = (RequiredPoint("p1", "Пояснить оборот."),)
+    blocks = (
+        make_analysis_block(section_id=SECTION_ID, order=0, text="And so he had."),
+        make_analysis_block(section_id=SECTION_ID, order=1, text="So did I."),
+        make_analysis_block(section_id=SECTION_ID, order=2, text="‘Potter, did she say?’"),
+        make_analysis_block(section_id=SECTION_ID, order=3, text="‘Potter, did she say?’"),
+        make_analysis_block(section_id=SECTION_ID, order=4, text="Nearly everything in here was broken."),
+        make_analysis_block(section_id=SECTION_ID, order=5, text="It got broken."),
+        make_analysis_block(section_id=SECTION_ID, order=6, text="‘He’s gone!’"),
+        make_analysis_block(section_id=SECTION_ID, order=7, text="He has gone."),
+        make_analysis_block(section_id=SECTION_ID, order=8, text="He's gone mad!"),
+        make_analysis_block(section_id=SECTION_ID, order=9, text="‘You’ve met Malfoy before?’"),
+        make_analysis_block(section_id=SECTION_ID, order=10, text="‘Who is at the door?’"),
+        make_analysis_block(section_id=SECTION_ID, order=11, text="‘Who is standing at the front door?’"),
+        make_analysis_block(section_id=SECTION_ID, order=12, text="‘Yes!’ Harry smiled."),
+        make_analysis_block(section_id=SECTION_ID, order=13, text="‘Get the cauldron!’"),
+        make_analysis_block(section_id=SECTION_ID, order=14, text="‘Get the coat!’"),
+        make_analysis_block(section_id=SECTION_ID, order=15, text="‘Harry, did you ask?’"),
+    )
+    aliases = {f"b{i + 1}": b.id for i, b in enumerate(blocks)}
+    payload = PedagogicalAnalysisResponse(
+        treatment_plan=(
+            TreatmentPlanItemResponse("b1", BlockTreatment.READ_AS_IS),
+            TreatmentPlanItemResponse("b2", BlockTreatment.READ_AS_IS),
+            TreatmentPlanItemResponse("b3", BlockTreatment.READ_AS_IS),
+            TreatmentPlanItemResponse("b4", BlockTreatment.GLOSSARY_ONLY),
+            TreatmentPlanItemResponse("b5", BlockTreatment.TRANSLATE),
+            TreatmentPlanItemResponse("b6", BlockTreatment.READ_AS_IS),
+            TreatmentPlanItemResponse("b7", BlockTreatment.TRANSLATE),
+            TreatmentPlanItemResponse("b8", BlockTreatment.TRANSLATE),
+            TreatmentPlanItemResponse("b9", BlockTreatment.TRANSLATE),
+            TreatmentPlanItemResponse("b10", BlockTreatment.READ_AS_IS),
+            TreatmentPlanItemResponse("b11", BlockTreatment.TRANSLATE),
+            TreatmentPlanItemResponse("b12", BlockTreatment.TRANSLATE),
+            TreatmentPlanItemResponse("b13", BlockTreatment.TRANSLATE),
+            TreatmentPlanItemResponse("b14", BlockTreatment.TRANSLATE),
+            TreatmentPlanItemResponse("b15", BlockTreatment.TRANSLATE),
+            TreatmentPlanItemResponse("b16", BlockTreatment.READ_AS_IS),
+        ),
+        difficulties=(
+            QuotedDifficultyResponse(
+                "d-topic",
+                (QuotedSourceAnchorResponse("b4", "Potter, did she say?"),),
+                "b4",
+                "grammar",
+                "useful",
+                "explanation",
+                pt,
+            ),
+            QuotedDifficultyResponse(
+                "d-coat",
+                (QuotedSourceAnchorResponse("b15", "coat"),),
+                "b15",
+                "vocabulary",
+                "useful",
+                "explanation",
+                pt,
+            ),
+        ),
+    )
+    norm_a2 = normalize_pedagogical_response(
+        payload,
+        blocks,
+        aliases,
+        reader_level="a2",
+        english_help=False,
+        known_names=("Potter", "Harry", "Malfoy"),
+    )
+    assert [item.treatment for item in norm_a2.treatment_plan] == [
+        BlockTreatment.TRANSLATE,      # b1: And so he had. -> promoted from READ_AS_IS
+        BlockTreatment.TRANSLATE,      # b2: So did I. -> promoted from READ_AS_IS
+        BlockTreatment.TRANSLATE,      # b3: ‘Potter, did she say?’ -> promoted from READ_AS_IS
+        BlockTreatment.GLOSSARY_ONLY,  # b4: grammar-backed GLOSSARY_ONLY stays GLOSSARY_ONLY
+        BlockTreatment.READ_AS_IS,     # b5: Nearly everything in here was broken. -> demoted
+        BlockTreatment.TRANSLATE,      # b6: It got broken. -> got-passive promoted
+        BlockTreatment.READ_AS_IS,     # b7: ‘He’s gone!’ -> contracted stative + bare quote demoted
+        BlockTreatment.TRANSLATE,      # b8: He has gone. -> Present Perfect preserved
+        BlockTreatment.TRANSLATE,      # b9: He's gone mad! -> preserved
+        BlockTreatment.TRANSLATE,      # b10: ‘You’ve met Malfoy before?’ -> Present Perfect promoted
+        BlockTreatment.READ_AS_IS,     # b11: 5-word transparent bare quote demoted
+        BlockTreatment.TRANSLATE,      # b12: 7-word bare quote (>5) stays TRANSLATE
+        BlockTreatment.TRANSLATE,      # b13: non-reporting remark stays TRANSLATE
+        BlockTreatment.TRANSLATE,      # b14: non-core vocab (cauldron) stays TRANSLATE
+        BlockTreatment.TRANSLATE,      # b15: bare quote with vocabulary difficulty stays TRANSLATE
+        BlockTreatment.READ_AS_IS,     # b16: ‘Harry, did you ask?’ -> vocative stays READ_AS_IS
+    ]
+
+    # Non-A2 and english_help=True remain untouched.
+    for level, eng_help in (("b1", False), ("a2", True)):
+        untouched = normalize_pedagogical_response(
+            payload,
+            blocks,
+            aliases,
+            reader_level=level,
+            english_help=eng_help,
+            known_names=("Potter", "Harry", "Malfoy"),
+        )
+        assert [item.treatment for item in untouched.treatment_plan] == [
+            item.treatment for item in payload.treatment_plan
+        ]
+
 
 
 

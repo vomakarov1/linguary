@@ -5400,7 +5400,7 @@ _A2_IRREGULAR_PARTICIPLES = (
     r"spun|stung|wrung|gotten|said|had"
 )
 _A2_ACTIVE_CONTRACTION_PARTICIPLES = (
-    r"been|gone|done|seen|taken|given|written|spoken|eaten|forgotten|forgiven|"
+    r"been|done|seen|taken|given|written|spoken|eaten|forgotten|forgiven|"
     r"left|made|told|heard|found|met|known|kept|sent|spent|brought|bought|"
     r"caught|taught|thought|built|paid|stood|understood|won|grown|begun|"
     r"become|come|had|slept|felt|lost|gotten"
@@ -5430,8 +5430,12 @@ _A2_PRESENT_PERFECT_RE = re.compile(
     rf"(?:{_A2_PRESENT_PERFECT_ADVERBS}\s+){{0,2}}"
     rf"{_A2_PRESENT_PERFECT_PARTICIPLE}\b"
     rf"|\b(?:he|she|it|that|there|who|what)['’]s\s+"
+    rf"(?:"
     rf"(?:{_A2_PRESENT_PERFECT_ADVERBS}\s+){{0,2}}"
     rf"(?:{_A2_ACTIVE_CONTRACTION_PARTICIPLES}|{_A2_SAFE_USED_AFTER_CONTRACTION})\b"
+    rf"|(?:{_A2_PRESENT_PERFECT_ADVERBS}\s+){{1,2}}gone\b"
+    rf"|gone\b(?![.!?…—–,;:’”\"']|\s*$)"
+    rf")"
     rf")",
     re.IGNORECASE,
 )
@@ -5623,10 +5627,10 @@ _A2_STATIVE_ED_ADJECTIVES = frozenset({
     "locked", "packed", "crowded", "amazed", "annoyed", "confused",
     "disappointed", "embarrassed", "satisfied", "shocked", "exhausted",
     "delighted", "ashamed", "determined", "named", "called", "used",
-    "supposed", "allowed", "finished", "covered", "filled",
+    "supposed", "allowed", "finished", "covered", "filled", "broken",
 })
 _A2_PASSIVE_VOICE_RE = re.compile(
-    r"\b(?:was|were|is|are|been|got|wasn['’]t|weren['’]t|isn['’]t|aren['’]t)"
+    r"\b(?P<aux>was|were|is|are|been|got|wasn['’]t|weren['’]t|isn['’]t|aren['’]t)"
     r"(?:\s+(?:not|never|already|just|still|often|always)){0,2}"
     r"\s+(?P<participle>"
     r"reminded\s+of|told|taken|given|made|found|seen|heard|kept|left|"
@@ -5819,6 +5823,69 @@ _A2_B1_IDIOM_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_A2_ELLIPTICAL_AUX = (
+    r"(?:am|is|are|was|were|do|does|did|have|has|had|"
+    r"can|could|will|would|shall|should|may|might|must)"
+)
+_A2_INVERTED_MODAL_AUX = r"(?:can|could|will|would|shall|should|may|might|must)"
+_A2_INVERTED_NOMINATIVE_PRONOUN = r"(?:i|you|he|she|we|they|there)"
+_A2_INVERTED_DET_NOUN = r"(?:the|my|your|his|her|its|our|their)\s+[a-z]{2,}"
+_A2_ELLIPTICAL_SUBJECT = rf"(?:i|you|he|she|it|we|they|there|{_A2_INVERTED_PROPER_SUBJECT})"
+_A2_INVERTED_FULL_SUBJECT = (
+    rf"(?:i|you|he|she|it|we|they|there|everyone|everybody|anyone|anybody|"
+    rf"someone|somebody|{_A2_INVERTED_PROPER_SUBJECT}|{_A2_INVERTED_DET_NOUN})"
+)
+_A2_CLAUSE_END_AFTER_WORD = r"(?=[.!?…—–,;:”\"]|[’'](?![A-Za-z])|\s+[—–]|$)"
+_A2_ELLIPTICAL_CONFIRMATION_RE = re.compile(
+    rf"\bso\s+{_A2_ELLIPTICAL_SUBJECT}\s+{_A2_ELLIPTICAL_AUX}{_A2_CLAUSE_END_AFTER_WORD}",
+    re.IGNORECASE,
+)
+_A2_INVERTED_ADDITIVE_RE = re.compile(
+    rf"(?:"
+    rf"\bso\s+{_A2_ELLIPTICAL_AUX}\s+{_A2_INVERTED_FULL_SUBJECT}{_A2_CLAUSE_END_AFTER_WORD}"
+    rf"|\bnor\s+{_A2_ELLIPTICAL_AUX}\s+{_A2_INVERTED_FULL_SUBJECT}\b"
+    rf"|\bneither\s+{_A2_ELLIPTICAL_AUX}\s+{_A2_INVERTED_NOMINATIVE_PRONOUN}\b"
+    rf"|\bneither\s+{_A2_INVERTED_MODAL_AUX}\s+{_A2_INVERTED_FULL_SUBJECT}{_A2_CLAUSE_END_AFTER_WORD}"
+    rf"|\bneither\s+(?:am|is|are|was|were)\s+(?:it|{_A2_INVERTED_PROPER_SUBJECT}){_A2_CLAUSE_END_AFTER_WORD}"
+    rf"|\bneither\s+(?:do|does|did|have|has|had)\s+{_A2_INVERTED_PROPER_SUBJECT}{_A2_CLAUSE_END_AFTER_WORD}"
+    rf")",
+    re.IGNORECASE,
+)
+_A2_FRONTED_TOPIC_SUBJECT = (
+    rf"(?:i|you|he|she|it|we|they|{_A2_INVERTED_PROPER_SUBJECT}|{_A2_INVERTED_DET_NOUN})"
+)
+_A2_FRONTED_TOPIC_QUESTION_RE = re.compile(
+    rf",\s*(?:"
+    rf"(?:did|does|do|would|could)(?:n['’]t)?\s+{_A2_FRONTED_TOPIC_SUBJECT}\s+"
+    rf"(?P<verb_base>say|mean|think|ask)"
+    rf"|(?:was|were)(?:n['’]t)?\s+{_A2_FRONTED_TOPIC_SUBJECT}\s+"
+    rf"(?P<verb_prog>saying|meaning|thinking|asking|said|meant|thought|asked)"
+    rf"|had(?:n['’]t)?\s+{_A2_FRONTED_TOPIC_SUBJECT}\s+"
+    rf"(?P<verb_pp>said|meant|thought|asked)"
+    rf")\s*\?",
+    re.IGNORECASE,
+)
+_A2_FRONTED_TOPIC_CLAUSE_BREAK_RE = re.compile(r"[.!?…;:—–‘“\"]|(?<!\w)'")
+_A2_FRONTED_TOPIC_TRANSITIVE_VERBS = frozenset("say said saying mean meant meaning".split())
+_A2_FRONTED_TOPIC_EXCLUDED_INTERJECTIONS = frozenset(
+    "yes yeah yep no nope well wait oh ah eh er erm um uh hey hi hello look listen "
+    "sorry please really actually anyway so now then why and but or hm hmm huh okay ok "
+    "right sure fine good great here there come say tell".split()
+)
+_A2_FRONTED_TOPIC_EXCLUDED_PHRASES = _A2_SIMPLE_TAG_PREFIXES | frozenset({
+    ("by", "the", "way"), ("of", "course"), ("after", "all"), ("in", "fact"),
+})
+_A2_FRONTED_TOPIC_VOCATIVE_WORDS = frozenset(
+    "sir madam madame mum mom mummy mommy dad daddy mother father brother sister son "
+    "daughter boy girl boys girls kid kids child children dear darling honey love mate "
+    "friend man woman guys folks everyone everybody professor doctor captain master miss "
+    "lady lord aunt auntie uncle".split()
+)
+_A2_FRONTED_TOPIC_INTRANSITIVE_INTRO_LEAD = _A2_ABSOLUTE_INTRO_LEAD_WORDS | frozenset(
+    "then later first next finally yesterday today tonight tomorrow again still already "
+    "always never sometimes often suddenly soon here there inside outside upstairs "
+    "downstairs home honestly seriously frankly maybe perhaps probably actually anyway".split()
+)
 _A2_NONLEXICAL_BACKING_KINDS = frozenset({"grammar", "idiom", "speech_style"})
 
 
@@ -5828,7 +5895,11 @@ def _a2_passive_voice_spans(text: str) -> list[tuple[int, int]]:
         participle = match.group("participle").casefold()
         if participle in _A2_NON_PARTICIPLE_ED:
             continue
-        if participle in _A2_STATIVE_ED_ADJECTIVES and not match.group("after"):
+        if (
+            participle in _A2_STATIVE_ED_ADJECTIVES
+            and not match.group("after")
+            and match.group("aux").casefold() != "got"
+        ):
             continue
         spans.append(match.span())
     return spans
@@ -5997,6 +6068,59 @@ def _a2_absolute_participle_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _a2_fronted_topic_question_spans(text: str) -> list[tuple[int, int]]:
+    """Find fronted interrogative topics (`Potter, did she say?`) while skipping interjections and bare vocatives."""
+    spans: list[tuple[int, int]] = []
+    for match in _A2_FRONTED_TOPIC_QUESTION_RE.finditer(text):
+        prefix = text[: match.start()]
+        clause_start = 0
+        for brk in _A2_FRONTED_TOPIC_CLAUSE_BREAK_RE.finditer(prefix):
+            if brk.group(0) == "." and _A2_TAG_ABBREV_PERIOD_RE.search(prefix[: brk.end()]) is not None:
+                continue
+            clause_start = brk.end()
+        raw_fragment = prefix[clause_start:]
+        raw_words = expression_words(raw_fragment)
+        if not raw_words or raw_words in _A2_FRONTED_TOPIC_EXCLUDED_PHRASES:
+            continue
+        stripped_match = _A2_TAG_LEADING_INTERJECTION_RE.match(raw_fragment)
+        if stripped_match is not None:
+            topic_start = clause_start + stripped_match.end()
+            topic = raw_fragment[stripped_match.end() :]
+        else:
+            topic = raw_fragment
+            topic_start = clause_start + (len(topic) - len(topic.lstrip()))
+        words = expression_words(topic)
+        if not words or len(words) > 6:
+            continue
+        if words in _A2_FRONTED_TOPIC_EXCLUDED_PHRASES or (
+            len(words) == 1 and words[0] in _A2_FRONTED_TOPIC_EXCLUDED_INTERJECTIONS
+        ):
+            continue
+        if "," in topic:
+            last_words = expression_words(topic.rsplit(",", 1)[-1])
+            if not last_words or last_words in _A2_FRONTED_TOPIC_EXCLUDED_PHRASES or (
+                len(last_words) == 1 and last_words[0] in _A2_FRONTED_TOPIC_EXCLUDED_INTERJECTIONS
+            ):
+                continue
+        verb = (
+            match.group("verb_base")
+            or match.group("verb_prog")
+            or match.group("verb_pp")
+            or ""
+        ).casefold()
+        if verb not in _A2_FRONTED_TOPIC_TRANSITIVE_VERBS:
+            if (
+                len(words) == 1
+                or words[0] in _A2_FRONTED_TOPIC_INTRANSITIVE_INTRO_LEAD
+                or (len(words) == 2 and words[0] in _A2_TAG_VOCATIVE_TITLES)
+                or (len(words) <= 2 and words[-1] in _A2_FRONTED_TOPIC_VOCATIVE_WORDS)
+                or _is_two_word_proper_vocative(topic)
+            ):
+                continue
+        spans.append((topic_start, match.end()))
+    return spans
+
+
 def _a2_grammar_stoplist_spans(text: str) -> tuple[tuple[int, int], ...]:
     spans: list[tuple[int, int]] = []
     for pattern in (
@@ -6008,6 +6132,8 @@ def _a2_grammar_stoplist_spans(text: str) -> tuple[tuple[int, int], ...]:
         _A2_QUOTED_SUBJECT_INVERSION_RE,
         _A2_STATIVE_CONTINUOUS_RE,
         _A2_PLEASE_NOTE_THAT_RE,
+        _A2_ELLIPTICAL_CONFIRMATION_RE,
+        _A2_INVERTED_ADDITIVE_RE,
     ):
         spans.extend(m.span() for m in pattern.finditer(text))
     for m in _A2_WOULD_RE.finditer(text):
@@ -6023,6 +6149,7 @@ def _a2_grammar_stoplist_spans(text: str) -> tuple[tuple[int, int], ...]:
         if m.group("gerund").casefold() not in _A2_REMEMBER_NON_GERUND_ING:
             spans.append(m.span())
     spans.extend(_a2_question_tag_spans(text))
+    spans.extend(_a2_fronted_topic_question_spans(text))
     spans.extend(_a2_passive_voice_spans(text))
     spans.extend(_a2_past_perfect_spans(text))
     spans.extend(_a2_absolute_participle_spans(text))
@@ -7592,6 +7719,7 @@ def _elementary_reply_mode(
     if len(words) > max_words:
         return None
     quotes = dialogue_quote_spans(text)
+    bare_quoted_reply = False
     if not quotes:
         if sentence_count > 1:
             return None
@@ -7618,7 +7746,11 @@ def _elementary_reply_mode(
         remark_words = set(expression_words(" ".join(text[start:end] for start, end in ranges)))
         if remark_words & (_NONBASIC_REPORTING - _BASIC_REPORTING):
             return None
-        if not (remark_words & _BASIC_REPORTING):
+        if not remark_words:
+            if len(quotes) > 1 or len(words) > 5:
+                return None
+            bare_quoted_reply = True
+        elif not (remark_words & _BASIC_REPORTING):
             return None
     related = tuple(
         difficulty for difficulty in difficulties
@@ -7628,7 +7760,7 @@ def _elementary_reply_mode(
     )
     if any(difficulty.kind != "vocabulary" for difficulty in related):
         return None
-    if len(words) > 8 and related:
+    if (len(words) > 8 or bare_quoted_reply) and related:
         return None
     if any(difficulty.owner_block_id in owners for difficulty in related):
         return BlockTreatment.GLOSSARY_ONLY
