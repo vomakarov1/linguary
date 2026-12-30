@@ -80,24 +80,8 @@ _CTRL_WS_RE = re.compile(r"[\x00-\x1f]+")
 _MIME_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*$")
 _SAFE_FRAGMENT_RE = re.compile(r"^#[A-Za-z0-9_.:-]+$")
 _CLOSE_STYLE_RE = re.compile(r"</style", re.IGNORECASE)
-_CSS_COMMENT_OR_STRING_RE = re.compile(
-    r'"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n|\Z))'
-    r"|'(?:\\[\s\S]?|[^'\\\n])*(?:'|(?=\n|\Z))"
-    r"|/\*[\s\S]*?(?:\*/|\Z)"
-)
 _CSS_ESCAPE_RE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|\r\n|([\s\S]))")
-_CSS_TOKEN_RE = re.compile(
-    r'"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n|\Z))'
-    r"|'(?:\\[\s\S]?|[^'\\\n])*(?:'|(?=\n|\Z))"
-    r"|@((?:\\[0-9a-fA-F]{1,6}[ \t\n]?|\\[^\n]|[^\s;{}()\"'])+)"
-    r"|((?:\\[0-9a-fA-F]{1,6}[ \t\n]?|\\[^\n]|[A-Za-z0-9_-])+)\s*\("
-)
-_CSS_IMPORT_TAIL_RE = re.compile(
-    r'''(?:[^;"'{}]|"(?:\\[\s\S]?|[^"\\\n])*(?:"|(?=\n|\Z))|'(?:\\[\s\S]?|[^'\\\n])*(?:'|(?=\n|\Z)))*;?'''
-)
-_CSS_QUOTED_URL_ARG_RE = re.compile(
-    r'''\s*(?:"((?:\\[\s\S]|[^"\\\n])*)"|'((?:\\[\s\S]|[^'\\\n])*)')\s*\)'''
-)
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _BOM_ENCODINGS: tuple[tuple[tuple[bytes, ...], str], ...] = (
     ((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff"), "utf-32"),
     ((b"\xff\xfe", b"\xfe\xff"), "utf-16"),
@@ -427,42 +411,171 @@ def _rewrite_css_url(
     return f"url({full_uri})"
 
 
-def _consume_unquoted_css_url(text: str, pos: int) -> tuple[str | None, int]:
-    """Consume an unquoted or malformed CSS `url(...)` argument up to its balanced `)`."""
-    n, depth = len(text), 0
-    while pos < n and text[pos] in " \t\n":
-        pos += 1
-    start = pos
-    saw_quote = False
+def _advance_css_escape(text: str, pos: int, *, allow_escaped_newline: bool = True) -> int:
+    """Advance past a CSS backslash escape starting at `pos` (CSS Syntax Level 3 §4.3.7)."""
+    n = len(text)
+    p = pos + 1
+    if p >= n:
+        return n
+    if text[p] in _HEX_DIGITS:
+        limit = min(n, p + 6)
+        while p < limit and text[p] in _HEX_DIGITS:
+            p += 1
+        if p < n and text[p] in " \t\n":
+            p += 1
+        return p
+    if text[p] == "\n" and not allow_escaped_newline:
+        return p
+    return p + 1
+
+
+def _consume_css_string(text: str, pos: int) -> tuple[int, bool]:
+    """Consume a CSS string or `<bad-string-token>` starting at `pos`. Returns `(end_pos, closed)`."""
+    quote_ch = text[pos]
+    pos += 1
+    n = len(text)
     while pos < n:
         ch = text[pos]
         if ch == "\\":
-            pos = min(pos + 2, n)
-            continue
-        if ch in {'"', "'"}:
-            saw_quote = True
-            quote_ch = ch
+            pos = _advance_css_escape(text, pos, allow_escaped_newline=True)
+        elif ch == quote_ch:
+            return pos + 1, True
+        elif ch == "\n":
+            return pos, False
+        else:
             pos += 1
-            while pos < n:
-                qch = text[pos]
-                if qch == "\\":
-                    pos = min(pos + 2, n)
-                    continue
-                if qch == quote_ch:
-                    pos += 1
-                    break
-                if qch == "\n":
-                    break
-                pos += 1
+    return n, False
+
+
+def _is_css_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch in {"_", "-"} or ord(ch) >= 0x80
+
+
+def _consume_css_ident(text: str, pos: int) -> int:
+    """Consume a CSS identifier (CSS §4.3.11) with backslash/hex escapes."""
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch == "\\":
+            if pos + 1 < n and text[pos + 1] != "\n":
+                pos = _advance_css_escape(text, pos, allow_escaped_newline=False)
+                continue
+            break
+        if _is_css_ident_char(ch):
+            pos += 1
             continue
-        if ch == "(":
+        break
+    return pos
+
+
+def _skip_ws_and_comments(text: str, pos: int, *, allow_paren: bool = True) -> int | None:
+    n = len(text)
+    while pos < n:
+        if text[pos] in " \t\n":
+            pos += 1
+        elif text.startswith("/*", pos):
+            end = text.find("*/", pos + 2)
+            if not allow_paren and (end == -1 or ")" in text[pos + 2 : end]):
+                return None
+            pos = n if end == -1 else end + 2
+        else:
+            break
+    return pos
+
+
+def _consume_balanced_url_discard(text: str, pos: int) -> int:
+    """Discard remaining tokens inside a malformed `url(...)` up to its balanced `)`."""
+    n, depth = len(text), 0
+    while pos < n:
+        ch = text[pos]
+        if ch == "\\":
+            pos = _advance_css_escape(text, pos, allow_escaped_newline=False)
+        elif ch in {'"', "'"}:
+            pos, _ = _consume_css_string(text, pos)
+        elif text.startswith("/*", pos):
+            end = text.find("*/", pos + 2)
+            pos = n if end == -1 else end + 2
+        elif ch == "(":
             depth += 1
+            pos += 1
         elif ch == ")":
             if depth == 0:
-                return (None if saw_quote else text[start:pos].strip()), pos + 1
+                return pos + 1
             depth -= 1
-        pos += 1
+            pos += 1
+        else:
+            pos += 1
+    return n
+
+
+def _consume_css_url(text: str, pos: int) -> tuple[str | None, int]:
+    """Consume CSS `url(...)` starting right after `(`. Returns `(raw_arg_or_None, next_pos)`."""
+    n = len(text)
+    ws_pos = pos
+    while ws_pos < n and text[ws_pos] in " \t\n":
+        ws_pos += 1
+    probe = _skip_ws_and_comments(text, ws_pos, allow_paren=False)
+    if probe is not None and probe < n and text[probe] in {'"', "'"}:
+        str_end, closed = _consume_css_string(text, probe)
+        if closed:
+            tail = _skip_ws_and_comments(text, str_end, allow_paren=(probe == ws_pos))
+            if tail is not None and tail < n and text[tail] == ")":
+                return text[probe + 1 : str_end - 1], tail + 1
+            if probe == ws_pos and tail is not None:
+                return None, _consume_balanced_url_discard(text, tail)
+        elif probe == ws_pos:
+            return None, _consume_balanced_url_discard(text, str_end)
+    p, depth, saw_quote = ws_pos, 0, False
+    while p < n:
+        ch = text[p]
+        if ch == "\\":
+            p = _advance_css_escape(text, p, allow_escaped_newline=False)
+        elif ch in {'"', "'"}:
+            saw_quote = True
+            p, _ = _consume_css_string(text, p)
+        elif ch == "(":
+            depth += 1
+            p += 1
+        elif ch == ")":
+            if depth == 0:
+                return (None if saw_quote else text[ws_pos:p].strip()), p + 1
+            depth -= 1
+            p += 1
+        else:
+            p += 1
     return None, n
+
+
+def _consume_css_import(text: str, pos: int) -> int:
+    """Skip an `@import` rule up to `;`/`{`/`}`/EOF, respecting comments, strings, and `url(...)`."""
+    n, depth = len(text), 0
+    while pos < n:
+        ch = text[pos]
+        if text.startswith("/*", pos):
+            end = text.find("*/", pos + 2)
+            pos = n if end == -1 else end + 2
+        elif ch in {'"', "'"}:
+            pos, _ = _consume_css_string(text, pos)
+        elif _is_css_ident_char(ch) or (ch == "\\" and pos + 1 < n and text[pos + 1] != "\n"):
+            end = _consume_css_ident(text, pos)
+            if end < n and text[end] == "(" and _unescape_css(text[pos:end]).lower() == "url":
+                _, pos = _consume_css_url(text, end + 1)
+            else:
+                pos = end
+        elif ch == "(":
+            depth += 1
+            pos += 1
+        elif ch == ")":
+            if depth > 0:
+                depth -= 1
+            pos += 1
+        elif depth == 0 and ch == ";":
+            return pos + 1
+        elif depth == 0 and ch in {"{", "}"}:
+            return pos
+        else:
+            pos += 1
+    return n
 
 
 def _sanitize_css(
@@ -472,37 +585,38 @@ def _sanitize_css(
     inline_asset: Callable[[str, bool], str | None],
     escape_close_style: bool = False,
 ) -> str:
-    """Strip `@import`, sanitize/inline `url(...)` with strict allowlist, and escape `</style`."""
-    # CSS Syntax Level 3 §3.3 newline normalization before tokenization.
-    css_text = css_text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n")
-    cleaned = _CSS_COMMENT_OR_STRING_RE.sub(
-        lambda m: " " if m.group(0).startswith("/*") else m.group(0), css_text
-    )
+    """Single-pass CSS Syntax Level 3 sanitizer: strips comments & `@import`, rewrites `url(...)`, escapes `</style`."""
+    text = css_text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n")
     out: list[str] = []
-    pos, n = 0, len(cleaned)
+    pos, n = 0, len(text)
     while pos < n:
-        match = _CSS_TOKEN_RE.search(cleaned, pos)
-        if match is None:
-            out.append(cleaned[pos:])
-            break
-        out.append(cleaned[pos : match.start()])
-        at_name, fn_name = match.group(1), match.group(2)
-        if at_name is not None and _unescape_css(at_name).lower() == "import":
-            tail = _CSS_IMPORT_TAIL_RE.match(cleaned, match.end())
-            pos = tail.end() if tail is not None else match.end()
-        elif fn_name is not None and _unescape_css(fn_name).lower() == "url":
-            arg_match = _CSS_QUOTED_URL_ARG_RE.match(cleaned, match.end())
-            if arg_match is not None:
-                raw_arg: str | None = (
-                    arg_match.group(1) if arg_match.group(1) is not None else arg_match.group(2)
-                )
-                pos = arg_match.end()
+        ch = text[pos]
+        if text.startswith("/*", pos):
+            end = text.find("*/", pos + 2)
+            out.append(" ")
+            pos = n if end == -1 else end + 2
+        elif ch in {'"', "'"}:
+            end, _ = _consume_css_string(text, pos)
+            out.append(text[pos:end])
+            pos = end
+        elif ch == "@":
+            end = _consume_css_ident(text, pos + 1)
+            if end > pos + 1 and _unescape_css(text[pos + 1 : end]).lower() == "import":
+                pos = _consume_css_import(text, end)
             else:
-                raw_arg, pos = _consume_unquoted_css_url(cleaned, match.end())
-            out.append(_rewrite_css_url(raw_arg, base_dir=base_dir, inline_asset=inline_asset))
+                out.append(text[pos:end])
+                pos = end
+        elif _is_css_ident_char(ch) or (ch == "\\" and pos + 1 < n and text[pos + 1] != "\n"):
+            end = _consume_css_ident(text, pos)
+            if end < n and text[end] == "(" and _unescape_css(text[pos:end]).lower() == "url":
+                raw_arg, pos = _consume_css_url(text, end + 1)
+                out.append(_rewrite_css_url(raw_arg, base_dir=base_dir, inline_asset=inline_asset))
+            else:
+                out.append(text[pos:end])
+                pos = end
         else:
-            out.append(match.group(0))
-            pos = match.end()
+            out.append(ch)
+            pos += 1
     result = "".join(out)
     return _CLOSE_STYLE_RE.sub(r"<\/style", result) if escape_close_style else result
 

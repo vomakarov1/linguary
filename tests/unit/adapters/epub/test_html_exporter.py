@@ -1694,27 +1694,38 @@ def test_export_epub_to_html_groups_poem_units_and_normalizes_headings_and_ref_t
 def test_export_epub_to_html_blocks_css_crlf_bad_string_and_quoted_paren_bypasses(
     tmp_path: Path,
 ) -> None:
-    """MR H2 security regression: CSS CRLF escapes/continuations, <bad-string-token>, and url(\"x)\" foo) bypasses."""
+    """MR H2 security regression: CSS CRLF escapes/continuations, <bad-string-token>, hex-escape+LF, unquoted url(/*), and url(\"x)\" foo) bypasses."""
     files = _sample_epub_files()
     files["OEBPS/linguary.css"] = (
-        # 1. CRLF line continuation inside string before url(javascript:...)
+        # 1. CRLF line continuation inside string before url(javascript:...) and @import
         '.a { content: "a\\\r\n"; background: url("javascript:alert(1)"); }\r\n'
-        # 2. CRLF line continuation inside string before @import
         '.b { content: "a\\\r\n"; } @import "https://evil.example/x.css";\r\n'
-        # 3. CRLF after hex escape in @import and url(
+        # 2. CRLF/FF after hex escape in @import and url(
         '@\\69\r\nmport "https://evil.example/y.css";\r\n'
         '.c { background: \\75\r\nrl("javascript:alert(2)"); }\r\n'
         '.c2 { background: \\75\frl("javascript:alert(2b)"); }\r\n'
-        # 4. Unclosed <bad-string-token> with /* before newline must NOT swallow following comment/url
+        # 3. Unclosed <bad-string-token> with /* before newline must NOT swallow following comment/url
         '.d { content: "unclosed /*\n'
         'background: url("javascript:alert(3)"); }\n'
         ".d2 { content: 'unclosed2 /*\r\n"
         "background: url('javascript:alert(3b)'); }\r\n"
-        # 5. Quoted paren inside malformed url("x)" foo) / url('x)' foo) must NOT leave dangling quote
+        # 4. Quoted paren inside malformed url("x)" foo) / url('x)' foo) must NOT leave dangling quote
         '.e { background: url("x)" foo); background-image: url("javascript:alert(4)"); }\n'
         ".f { background: url('x)' foo); background-image: url('javascript:alert(5)'); }\n"
         '.g { background: url("unclosed\n); background-image: url("javascript:alert(6)"); }\n'
         '.h { background: url(foo "x)" bar); background-image: url("javascript:alert(7)"); }\n'
+        # 5. Hex escape absorbing \n inside string (CSS §4.3.7) before url() and @import
+        '.i { content: "x\\73\ny"; background: url("javascript:alert(8)"); }\n'
+        '.i2 { content: "x\\73\ny"; } @import "https://evil.example/hex-nl.css";\n'
+        '.i3 { background: url("java\\73\ncript:alert(9)"); }\n'
+        # 6. `/*` inside unquoted url(foo/*) is NOT a comment (CSS §4.3.6) — standalone & inside @import
+        '.j { background: url(foo/*); content: "*/);"; } .j2 { background: url("javascript:alert(10)"); }\n'
+        '.j3 { background: url(foo/*); content: "*/);"; } @import "https://evil.example/unquoted-comment.css";\n'
+        '@import /*c*/ url(foo/*) screen and (min-width: 1px); content: "*/);"; .k { background: url("javascript:alert(11)"); }\n'
+        '.l { background: url("x)" /*c*/ (a) "y)" \\)); background-image: url("javascript:alert(11b)"); }\n'
+        '.m { background: url(/*x*/ "a" /*); } .m2 { background: url("javascript:alert(11c)"); } /* */); }\n'
+        # 7. Comments around quoted URL still inline cleanly
+        '.ok-comment { background: url(/*c*/ "images/owl.png" /*c*/); }\n'
         '.ok { background: url("images/owl.png"); }\n'
     ).encode("utf-8")
     files["OEBPS/Text/ch1.xhtml"] = (
@@ -1722,8 +1733,11 @@ def test_export_epub_to_html_blocks_css_crlf_bad_string_and_quoted_paren_bypasse
         '<html xmlns="http://www.w3.org/1999/xhtml" lang="en">\n'
         '<head><title>Ch 1</title><link rel="stylesheet" href="../linguary.css"/></head>\n'
         "<body><h1>Ch 1</h1>"
-        '<div style="background: url(\'x)\' foo); background-image: url(\'javascript:alert(8)\')">Inline 1</div>'
-        '<div style="content: &quot;a\\&#13;&#10;&quot;; background: url(&quot;javascript:alert(9)&quot;)">Inline 2</div>'
+        '<div style="background: url(\'x)\' foo); background-image: url(\'javascript:alert(12)\')">Inline 1</div>'
+        '<div style="content: &quot;a\\&#13;&#10;&quot;; background: url(&quot;javascript:alert(13)&quot;)">Inline 2</div>'
+        '<div style="content: &quot;x\\73&#10;y&quot;; background: url(&quot;javascript:alert(14)&quot;)">Inline 3</div>'
+        '<div style="background: url(foo/*); content: &quot;*/);&quot;; background-image: url(&quot;javascript:alert(15)&quot;)">Inline 4</div>'
+        '<div style="background: url(/*c*/ &quot;../images/owl.png&quot; /*c*/)">Inline 5</div>'
         "</body></html>\n"
     ).encode("utf-8")
 
@@ -1740,8 +1754,14 @@ def test_export_epub_to_html_blocks_css_crlf_bad_string_and_quoted_paren_bypasse
     assert ".f { background: none; background-image: none; }" in content
     assert ".g { background: none; background-image: none; }" in content
     assert ".h { background: none; background-image: none; }" in content
+    assert '.i { content: "x\\73\ny"; background: none; }' in content
+    assert ".i3 { background: none; }" in content
+    assert '.j { background: none; content: "*/);"; } .j2 { background: none; }' in content
+    assert '.k { background: none; }' in content
     assert 'style="background: none; background-image: none"' in content
     png_b64 = base64.b64encode(PNG_1X1).decode("ascii")
+    assert f".ok-comment {{ background: url(data:image/png;base64,{png_b64}); }}" in content
     assert f".ok {{ background: url(data:image/png;base64,{png_b64}); }}" in content
+    assert f'style="background: url(data:image/png;base64,{png_b64})"' in content
 
 
