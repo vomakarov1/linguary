@@ -50,6 +50,13 @@ from linguary.application.layout.notes import (
 )
 from linguary.application.layout.parts import LayoutPart, compose_parts
 from linguary.application.layout.review import ReviewEntry
+from linguary.application.layout.speech_guide import (
+    DEFAULT_SPEECH_GUIDE_TITLE,
+    SpeechGuide,
+    build_chapter_speech_guide,
+    difficulty_speech_markers,
+    linked_result_texts_by_difficulty,
+)
 from linguary.application.layout.units import LayoutUnit, _whole_block_translation, block_units
 from linguary.application.layout.who_is_who import WhoEntry, _content_chapter_numbers
 from linguary.application.pronunciation_projection import (
@@ -64,6 +71,7 @@ from linguary.domain import (
     ChapterAnalysis,
     ConceptType,
     DocumentBlock,
+    DocumentSection,
     GlossaryHint,
     LanguageNote,
     TermConcept,
@@ -764,6 +772,7 @@ class ChapterLayout:
     units: Mapping[str, tuple[LayoutUnit, ...]]
     who_is_who: tuple[WhoEntry, ...]
     review: tuple[ReviewEntry, ...]
+    speech_guides: tuple[SpeechGuide, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1002,14 +1011,26 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
         if (inferred_by_block or has_speech_style or inputs.concepts or inputs.analyses)
         else None
     )
+    plans = _plans_by_section(inputs.analyses)
+    speech_guides_by_section, guide_explained_by_section = _build_book_speech_guides(
+        document,
+        inputs.analyses,
+        inputs.results,
+        facts,
+        plans=plans,
+        numbers=numbers,
+        concepts=inputs.concepts,
+        speaker_index=speaker_index,
+    )
     dropped_by_section = _repeated_speech_style_ids(
         document,
         inputs.analyses,
         facts,
         concepts=inputs.concepts,
         speaker_index=speaker_index,
+        guide_explained_by_section=guide_explained_by_section,
+        results=inputs.results,
     )
-    plans = _plans_by_section(inputs.analyses)
     block_positions = _block_positions(document)
     pronunciations = project_pronunciations(tuple(document.blocks()), inputs.results)
     glossary_proper_tokens = _glossary_proper_name_tokens(inputs.concepts)
@@ -1252,6 +1273,7 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
             units=units,
             who_is_who=(),  # Intentionally deferred: chapter cast cards are disabled until curated cast UX ships.
             review=(),  # Intentionally deferred: chapter review lists are disabled until spaced-repetition UX ships.
+            speech_guides=speech_guides_by_section.get(section.id, ()),
         )
         if section_number is not None:
             for block in textual_blocks(section):
@@ -4757,25 +4779,17 @@ def _required_points_person_keys(
     return matches
 
 
-def _repeated_speech_style_ids(
+def _index_speech_style_context(
     document: CanonicalDocument,
-    analyses: Sequence[ChapterAnalysis],
     facts: Sequence[ContextFact],
-    *,
-    concepts: Sequence[TermConcept] = (),
-    speaker_index: _SpeakerIndex | None = None,
-) -> dict[str, frozenset[str]]:
-    """Repeated speech-style difficulties of one speaker, by owning section.
-
-    The same canonical person is one speaker across chapters, whether the fact is
-    explicit, inferred, or recovered from block narrative or `required_points`.
-    The earliest anchor wins, not the difficulty id. Each speaker keeps at most
-    `_SPEECH_STYLE_FIRST_SCENE_KEEP` difficulties in their first scene and at most
-    `_SPEECH_STYLE_BOOK_CAP` across the book; remaining speakerless non-multispeaker
-    difficulties are deduplicated by `_speech_style_lexemes`.
-    """
-    if speaker_index is None and concepts:
-        speaker_index = _speaker_index(concepts, analyses, document.target_language, document)
+    speaker_index: _SpeakerIndex | None,
+) -> tuple[
+    dict[str, tuple[int, int]],
+    dict[str, DocumentBlock],
+    dict[str, DocumentBlock],
+    dict[str, list[SourceAnchor]],
+    dict[str, set[str]],
+]:
     positions = _block_positions(document)
     blocks_by_id: dict[str, DocumentBlock] = {}
     prev_block_by_id: dict[str, DocumentBlock] = {}
@@ -4797,73 +4811,392 @@ def _repeated_speech_style_ids(
         speaker_anchors.append(fact.subject_anchor)
         speaker_anchors.extend(fact.anchors)
         block_speakers.setdefault(fact.subject_anchor.block_id, set()).add(key)
+    return positions, blocks_by_id, prev_block_by_id, anchors_by_speaker, block_speakers
+
+
+def _resolve_speech_style_speaker_keys(
+    difficulty: Difficulty,
+    section_id: str,
+    plan: ContentPlan,
+    position: tuple[int, int, int, str],
+    scene_key: tuple[str, str | None],
+    *,
+    positions: Mapping[str, tuple[int, int]],
+    blocks_by_id: Mapping[str, DocumentBlock],
+    prev_block_by_id: Mapping[str, DocumentBlock],
+    anchors_by_speaker: Mapping[str, Sequence[SourceAnchor]],
+    block_speakers: Mapping[str, set[str]],
+    speaker_index: _SpeakerIndex | None,
+) -> tuple[list[str], set[str]]:
+    """Resolve canonical speaker key(s) for one `speech_style` difficulty."""
+    matched_keys = [
+        key
+        for key, anchors in anchors_by_speaker.items()
+        if _overlaps(difficulty.anchors, anchors)
+    ]
+    fallback_keys: set[str] = set()
+    if not matched_keys:
+        candidate_blocks = {
+            difficulty.owner_block_id,
+            *(anchor.block_id for anchor in difficulty.anchors),
+        }
+        for block_id in candidate_blocks:
+            speakers_in_block = block_speakers.get(block_id)
+            if speakers_in_block:
+                fallback_keys.update(speakers_in_block)
+        if len(fallback_keys) == 1:
+            matched_keys = list(fallback_keys)
+        elif not fallback_keys and speaker_index is not None:
+            owner_block = blocks_by_id.get(difficulty.owner_block_id)
+            if owner_block is None and difficulty.anchors:
+                owner_block = blocks_by_id.get(difficulty.anchors[0].block_id)
+            if owner_block is not None:
+                narrative_keys = _narrative_person_keys(owner_block.text, speaker_index)
+                if len(narrative_keys) == 1:
+                    matched_keys = list(narrative_keys)
+                elif not narrative_keys:
+                    prev_block = prev_block_by_id.get(owner_block.id)
+                    if prev_block is not None:
+                        prev_pos = positions.get(prev_block.id)
+                        if prev_pos is not None:
+                            prev_scene = _difficulty_scene_key(
+                                section_id,
+                                plan,
+                                (prev_pos[0], prev_pos[1], 0, ""),
+                                positions,
+                            )
+                            if prev_scene == scene_key:
+                                prev_keys = _narrative_person_keys(
+                                    prev_block.text, speaker_index
+                                )
+                                if len(prev_keys) == 1:
+                                    matched_keys = list(prev_keys)
+            if not matched_keys:
+                point_keys = _required_points_person_keys(difficulty, speaker_index)
+                if len(point_keys) == 1:
+                    matched_keys = list(point_keys)
+    return matched_keys, fallback_keys
+
+
+def _canon_person_source_patterns(
+    canon_key: str,
+    speaker_index: _SpeakerIndex,
+) -> tuple[str | None, tuple[re.Pattern[str], ...]]:
+    """Unambiguous source-language name patterns for `canon_key` (anti-spoiler checks)."""
+    entry = next(
+        (item for item in speaker_index.person_name_tokens if item[0] == canon_key),
+        None,
+    )
+    if entry is None:
+        return None, ()
+    _, canonical_source, tokens = entry
+    raw_candidates = list(dict.fromkeys((canonical_source, *tokens)))
+    patterns: list[re.Pattern[str]] = []
+    seen_exprs: set[str] = set()
+
+    def _add_pattern(expr: str) -> None:
+        if expr not in seen_exprs:
+            seen_exprs.add(expr)
+            patterns.append(re.compile(expr))
+
+    for raw in raw_candidates:
+        if not raw or _CYRILLIC.search(raw) is not None:
+            continue
+        for variant in _name_variants(raw):
+            if not variant or _CYRILLIC.search(variant) is not None:
+                continue
+            words = _WORD_TOKEN_RE.findall(variant)
+            if not words:
+                continue
+            if len(words) >= 2:
+                parts: list[str] = []
+                for idx, word in enumerate(words):
+                    escaped = re.escape(word)
+                    if idx == 0 and glossary_key(word) in _SHORT_NAME_SKIP_PREFIXES:
+                        parts.append(rf"{escaped}\.?")
+                    else:
+                        parts.append(escaped)
+                _add_pattern(rf"(?<!\w){r'\s+'.join(parts)}(?!\w)")
+            for word in words:
+                key = glossary_key(word)
+                if (
+                    len(key) < 2
+                    or key in _SHORT_NAME_STOPWORDS
+                    or key in _SHORT_NAME_SKIP_PREFIXES
+                    or key in _RUSSIAN_TITLES
+                ):
+                    continue
+                if speaker_index.canonical_person_by_key.get(key) == canon_key:
+                    _add_pattern(rf"(?<!\w){re.escape(word)}(?!\w)")
+    return canonical_source, tuple(patterns)
+
+
+def _text_mentions_canon_person(
+    text: str,
+    patterns: Sequence[re.Pattern[str]],
+) -> bool:
+    if not text or not patterns:
+        return False
+    return any(pattern.search(text) is not None for pattern in patterns)
+
+
+def _build_book_speech_guides(
+    document: CanonicalDocument,
+    analyses: Sequence[ChapterAnalysis],
+    results: Mapping[str, BlockProcessingResult],
+    facts: Sequence[ContextFact],
+    *,
+    plans: Mapping[str, ContentPlan],
+    numbers: Mapping[str, int],
+    concepts: Sequence[TermConcept],
+    speaker_index: _SpeakerIndex | None,
+) -> tuple[dict[str, tuple[SpeechGuide, ...]], dict[str, frozenset[str]]]:
+    """Build per-chapter speech guides and cumulative explained marker sets per section."""
+    if document.source_language.strip().lower() != "en":
+        return {}, {}
+    positions, blocks_by_id, prev_block_by_id, anchors_by_speaker, block_speakers = (
+        _index_speech_style_context(document, facts, speaker_index)
+    )
+    content_sections = tuple(
+        section for section in document.ordered_sections if section.id in numbers
+    )
+
+    def _resolve_title(
+        section: DocumentSection,
+        plan: ContentPlan | None,
+        first_dialect_pos: tuple[int, int],
+        dialect_block_ids: frozenset[str],
+    ) -> str:
+        if plan is None or speaker_index is None:
+            return DEFAULT_SPEECH_GUIDE_TITLE
+        speech_diffs = [item for item in plan.difficulties if item.kind == "speech_style"]
+        if not speech_diffs:
+            return DEFAULT_SPEECH_GUIDE_TITLE
+        resolved_canons: set[str] = set()
+        for difficulty in speech_diffs:
+            position = _appearance(difficulty, positions)
+            scene_key = _difficulty_scene_key(section.id, plan, position, positions)
+            matched_keys, _ = _resolve_speech_style_speaker_keys(
+                difficulty,
+                section.id,
+                plan,
+                position,
+                scene_key,
+                positions=positions,
+                blocks_by_id=blocks_by_id,
+                prev_block_by_id=prev_block_by_id,
+                anchors_by_speaker=anchors_by_speaker,
+                block_speakers=block_speakers,
+                speaker_index=speaker_index,
+            )
+            if len(matched_keys) != 1:
+                return DEFAULT_SPEECH_GUIDE_TITLE
+            resolved_canons.add(matched_keys[0])
+        if len(resolved_canons) != 1:
+            return DEFAULT_SPEECH_GUIDE_TITLE
+        canon_key = next(iter(resolved_canons))
+        for block_id in dialect_block_ids:
+            other_speakers = block_speakers.get(block_id)
+            if other_speakers and any(key != canon_key for key in other_speakers):
+                return DEFAULT_SPEECH_GUIDE_TITLE
+
+        canonical_source, patterns = _canon_person_source_patterns(canon_key, speaker_index)
+        if canonical_source is None or not patterns:
+            return DEFAULT_SPEECH_GUIDE_TITLE
+
+        named_in_prior = any(
+            _text_mentions_canon_person(block.text, patterns)
+            for earlier in content_sections
+            if earlier.order < section.order
+            for block in earlier.ordered_blocks
+        )
+        if not named_in_prior:
+            return DEFAULT_SPEECH_GUIDE_TITLE
+
+        first_block_idx, first_char_offset = first_dialect_pos
+        named_before_first_dialect = False
+        for idx, block in enumerate(section.ordered_blocks):
+            if idx < first_block_idx:
+                if _text_mentions_canon_person(block.text, patterns):
+                    named_before_first_dialect = True
+                    break
+            elif idx == first_block_idx:
+                if _text_mentions_canon_person(block.text[:first_char_offset], patterns):
+                    named_before_first_dialect = True
+                break
+        if not named_before_first_dialect:
+            return DEFAULT_SPEECH_GUIDE_TITLE
+
+        display_name = _speaker_name(
+            canonical_source,
+            concepts,
+            analyses,
+            document.target_language,
+            document=document,
+            section_order=section.order,
+            _index=speaker_index,
+        )
+        if not display_name:
+            return DEFAULT_SPEECH_GUIDE_TITLE
+        return f"Особенности разговорной речи: {display_name}"
+
+    guides_by_section: dict[str, tuple[SpeechGuide, ...]] = {}
+    explained_by_section: dict[str, frozenset[str]] = {}
+    previously_shown: set[str] = set()
+    for section in document.ordered_sections:
+        if section.id not in numbers:
+            explained_by_section[section.id] = frozenset(previously_shown)
+            continue
+        guide = build_chapter_speech_guide(
+            section,
+            plan=plans.get(section.id),
+            results=results,
+            previously_shown_markers=frozenset(previously_shown),
+            source_language=document.source_language,
+            resolve_title=_resolve_title,
+        )
+        if guide is not None:
+            guides_by_section[section.id] = (guide,)
+            previously_shown.update(guide.explained_markers)
+        explained_by_section[section.id] = frozenset(previously_shown)
+    return guides_by_section, explained_by_section
+
+
+def _repeated_speech_style_ids(
+    document: CanonicalDocument,
+    analyses: Sequence[ChapterAnalysis],
+    facts: Sequence[ContextFact],
+    *,
+    concepts: Sequence[TermConcept] = (),
+    speaker_index: _SpeakerIndex | None = None,
+    guide_explained_by_section: Mapping[str, frozenset[str]] | None = None,
+    results: Mapping[str, BlockProcessingResult] = {},
+) -> dict[str, frozenset[str]]:
+    """Repeated speech-style difficulties of one speaker, by owning section.
+
+    The same canonical person is one speaker across chapters, whether the fact is
+    explicit, inferred, or recovered from block narrative or `required_points`.
+    The earliest anchor wins, not the difficulty id. Difficulties whose markers
+    are already covered by a chapter speech guide are dropped up front. Nameless
+    non-multispeaker difficulties whose markers uniquely overlap one named speaker
+    are merged into that speaker's group. Each speaker keeps at most
+    `_SPEECH_STYLE_FIRST_SCENE_KEEP` difficulties in their first scene and at most
+    `_SPEECH_STYLE_BOOK_CAP` across the book; remaining speakerless non-multispeaker
+    difficulties are deduplicated by `_speech_style_lexemes`.
+    """
+    if speaker_index is None and concepts:
+        speaker_index = _speaker_index(concepts, analyses, document.target_language, document)
+    positions, blocks_by_id, prev_block_by_id, anchors_by_speaker, block_speakers = (
+        _index_speech_style_context(document, facts, speaker_index)
+    )
+    sections_by_id = {section.id: section for section in document.ordered_sections}
+    guide_dropped: set[tuple[str, str]] = set()
+    speech_markers_by_id: dict[tuple[str, str], frozenset[str]] = {}
     grouped: dict[
         str,
         list[tuple[tuple[int, int, int, str], str, Difficulty, tuple[str, str | None]]],
     ] = {}
+    speaker_section_markers: dict[tuple[str, str], set[str]] = {}
+    speaker_book_markers: dict[str, set[str]] = {}
+    nameless_entries: list[
+        tuple[
+            tuple[int, int, int, str],
+            str,
+            Difficulty,
+            tuple[str, str | None],
+            frozenset[str],
+        ]
+    ] = []
     for analysis in analyses:
         plan = analysis.content_plan
         if plan is None:
             continue
+        section = sections_by_id.get(analysis.section_id)
+        linked_by_diff = (
+            linked_result_texts_by_difficulty(section, plan, results)
+            if section is not None and results
+            else {}
+        )
+        section_guide_markers = (
+            guide_explained_by_section.get(analysis.section_id, frozenset())
+            if guide_explained_by_section is not None
+            else frozenset()
+        )
         for difficulty in plan.difficulties:
             if difficulty.kind != "speech_style":
                 continue
+            extra_texts = tuple(
+                text for _, text in linked_by_diff.get(difficulty.id, ())
+            )
+            speech_markers = difficulty_speech_markers(
+                difficulty, extra_texts=extra_texts
+            )
+            speech_markers_by_id[(analysis.section_id, difficulty.id)] = speech_markers
+            if (
+                section_guide_markers
+                and speech_markers
+                and speech_markers <= section_guide_markers
+            ):
+                guide_dropped.add((analysis.section_id, difficulty.id))
+                continue
             position = _appearance(difficulty, positions)
             scene_key = _difficulty_scene_key(analysis.section_id, plan, position, positions)
-            matched_keys = [
-                key
-                for key, anchors in anchors_by_speaker.items()
-                if _overlaps(difficulty.anchors, anchors)
-            ]
-            fallback_keys: set[str] = set()
-            if not matched_keys:
-                candidate_blocks = {
-                    difficulty.owner_block_id,
-                    *(anchor.block_id for anchor in difficulty.anchors),
-                }
-                for block_id in candidate_blocks:
-                    speakers_in_block = block_speakers.get(block_id)
-                    if speakers_in_block:
-                        fallback_keys.update(speakers_in_block)
-                if len(fallback_keys) == 1:
-                    matched_keys = list(fallback_keys)
-                elif not fallback_keys and speaker_index is not None:
-                    owner_block = blocks_by_id.get(difficulty.owner_block_id)
-                    if owner_block is None and difficulty.anchors:
-                        owner_block = blocks_by_id.get(difficulty.anchors[0].block_id)
-                    if owner_block is not None:
-                        narrative_keys = _narrative_person_keys(owner_block.text, speaker_index)
-                        if len(narrative_keys) == 1:
-                            matched_keys = list(narrative_keys)
-                        elif not narrative_keys:
-                            prev_block = prev_block_by_id.get(owner_block.id)
-                            if prev_block is not None:
-                                prev_pos = positions.get(prev_block.id)
-                                if prev_pos is not None:
-                                    prev_scene = _difficulty_scene_key(
-                                        analysis.section_id,
-                                        plan,
-                                        (prev_pos[0], prev_pos[1], 0, ""),
-                                        positions,
-                                    )
-                                    if prev_scene == scene_key:
-                                        prev_keys = _narrative_person_keys(
-                                            prev_block.text, speaker_index
-                                        )
-                                        if len(prev_keys) == 1:
-                                            matched_keys = list(prev_keys)
-                    if not matched_keys:
-                        point_keys = _required_points_person_keys(difficulty, speaker_index)
-                        if len(point_keys) == 1:
-                            matched_keys = list(point_keys)
-                if not matched_keys and len(fallback_keys) <= 1:
-                    lexemes = _speech_style_lexemes(difficulty)
-                    if lexemes:
-                        matched_keys = [f"lexeme:{lex}" for lex in sorted(lexemes)]
-            for key in matched_keys:
-                grouped.setdefault(key, []).append(
-                    (position, analysis.section_id, difficulty, scene_key)
+            matched_keys, fallback_keys = _resolve_speech_style_speaker_keys(
+                difficulty,
+                analysis.section_id,
+                plan,
+                position,
+                scene_key,
+                positions=positions,
+                blocks_by_id=blocks_by_id,
+                prev_block_by_id=prev_block_by_id,
+                anchors_by_speaker=anchors_by_speaker,
+                block_speakers=block_speakers,
+                speaker_index=speaker_index,
+            )
+            overlap_markers = speech_markers or _speech_style_lexemes(difficulty)
+            if matched_keys:
+                for key in matched_keys:
+                    grouped.setdefault(key, []).append(
+                        (position, analysis.section_id, difficulty, scene_key)
+                    )
+                    if overlap_markers:
+                        speaker_section_markers.setdefault(
+                            (analysis.section_id, key), set()
+                        ).update(overlap_markers)
+                        speaker_book_markers.setdefault(key, set()).update(overlap_markers)
+            elif len(fallback_keys) <= 1:
+                nameless_entries.append(
+                    (position, analysis.section_id, difficulty, scene_key, overlap_markers)
                 )
+
+    for position, section_id, difficulty, scene_key, overlap_markers in nameless_entries:
+        target_keys: list[str] = []
+        if overlap_markers:
+            same_section_matches = [
+                spk
+                for (sec_id, spk), markers in speaker_section_markers.items()
+                if sec_id == section_id and (markers & overlap_markers)
+            ]
+            if len(same_section_matches) == 1:
+                target_keys = same_section_matches
+            elif not same_section_matches:
+                book_matches = [
+                    spk
+                    for spk, markers in speaker_book_markers.items()
+                    if markers & overlap_markers
+                ]
+                if len(book_matches) == 1:
+                    target_keys = book_matches
+        if not target_keys:
+            lexemes = _speech_style_lexemes(difficulty)
+            if lexemes:
+                target_keys = [f"lexeme:{lex}" for lex in sorted(lexemes)]
+        for key in target_keys:
+            grouped.setdefault(key, []).append(
+                (position, section_id, difficulty, scene_key)
+            )
+
     kept: set[tuple[str, str]] = set()
     later: set[tuple[str, str]] = set()
     for items in grouped.values():
@@ -4873,22 +5206,34 @@ def _repeated_speech_style_ids(
         speaker_kept = 0
         shown_lexemes: set[str] = set()
         for _, section_id, difficulty, scene_key in items:
+            section_guide_markers = (
+                guide_explained_by_section.get(section_id, frozenset())
+                if guide_explained_by_section is not None
+                else frozenset()
+            )
             lexemes = _speech_style_lexemes(difficulty)
+            speech_markers = speech_markers_by_id.get(
+                (section_id, difficulty.id), frozenset()
+            )
+            combined = lexemes | speech_markers
+            effective_lexemes = (
+                combined - section_guide_markers if section_guide_markers else combined
+            )
             if speaker_kept >= _SPEECH_STYLE_BOOK_CAP:
                 later.add((section_id, difficulty.id))
             elif scene_key == first_scene and first_scene_kept < _SPEECH_STYLE_FIRST_SCENE_KEEP:
                 kept.add((section_id, difficulty.id))
                 first_scene_kept += 1
                 speaker_kept += 1
-                shown_lexemes.update(lexemes)
-            elif lexemes and not (lexemes & shown_lexemes):
+                shown_lexemes.update(effective_lexemes)
+            elif effective_lexemes and not (effective_lexemes & shown_lexemes):
                 kept.add((section_id, difficulty.id))
                 speaker_kept += 1
-                shown_lexemes.update(lexemes)
+                shown_lexemes.update(effective_lexemes)
             else:
                 later.add((section_id, difficulty.id))
     dropped: dict[str, set[str]] = {}
-    for section_id, difficulty_id in later - kept:
+    for section_id, difficulty_id in guide_dropped | (later - kept):
         dropped.setdefault(section_id, set()).add(difficulty_id)
     return {section_id: frozenset(ids) for section_id, ids in dropped.items()}
 
@@ -4997,6 +5342,8 @@ def _features(
         sections.add("who_is_who")
     if any(chapter.review for chapter in chapters.values()):
         sections.add("review")
+    if any(chapter.speech_guides for chapter in chapters.values()):
+        sections.add("speech_guide")
     if (reader_level != "a2" or english_help) and any(
         analysis.before_you_read and analysis.section_id in content_ids for analysis in analyses
     ):

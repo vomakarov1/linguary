@@ -18,6 +18,7 @@ from linguary.application.layout.ipa_reference import (
     ipa_symbol_display,
 )
 from linguary.application.layout.review import ReviewEntry
+from linguary.application.layout.speech_guide import SpeechGuide
 from linguary.application.layout.who_is_who import WhoEntry
 from linguary.domain import ConceptType
 
@@ -44,6 +45,9 @@ _IPA_FALLBACK_GROUP_LABEL = "Прочие знаки"
 _REVIEW_INTRO = (
     "Эти слова уже объяснялись и снова встретятся в главе. "
     "В тексте главы примечания к ним не повторяются."
+)
+_SPEECH_GUIDE_INTRO = (
+    "В репликах этой главы встречаются разговорные и диалектные сокращения:"
 )
 _GROUP_LABELS = {
     ConceptType.PERSON: "Персонажи",
@@ -401,6 +405,41 @@ def append_review(
         head.text = entry.expression
         head.tail = f" — {entry.translation} "
         _sub(item, "span", {"class": "lg-src-ref"}).text = f"(гл. {_roman(entry.first_chapter)})"
+
+
+def append_speech_guides(
+    parent: etree._Element,
+    guides: Sequence[SpeechGuide],
+    *,
+    source_language: str,
+    language: str = "ru",
+) -> None:
+    """Chapter speech-style guide sections. An empty tuple adds nothing."""
+    if not guides:
+        return
+    for guide in guides:
+        if not guide.entries:
+            continue
+        section = _sub(
+            parent,
+            "section",
+            {"class": "lg-speech-guide", **_lang_attrs(language)},
+        )
+        _sub(section, "h3").text = guide.title
+        _sub(section, "p").text = guide.intro.strip() or _SPEECH_GUIDE_INTRO
+        listing = _sub(section, "ul", {"class": "lg-entries"})
+        for entry in guide.entries:
+            item = _sub(listing, "li")
+            head = _sub(item, "span", {"class": "lg-head", **_lang_attrs(source_language)})
+            head.text = entry.form
+            head.tail = " = "
+            standard = _sub(item, "span", _lang_attrs(source_language))
+            standard.text = entry.standard
+            if entry.example:
+                standard.tail = " ("
+                example = _sub(item, "span", _lang_attrs(source_language))
+                example.text = entry.example
+                example.tail = ")"
 
 
 def _append_who_groups(
