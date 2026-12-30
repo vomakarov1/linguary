@@ -436,6 +436,10 @@ _RUSSIAN_TITLES = {
     **{glossary_key(translation): translation for translation in _TITLE_TRANSLATIONS.values()},
     "тетя": "тётя",
     "святая": "святая",
+    "проф": "профессор",
+    "д-р": "доктор",
+    "г-н": "господин",
+    "г-жа": "госпожа",
 }
 _SHORT_NAME_SKIP_PREFIXES = frozenset(
     {
@@ -3469,12 +3473,19 @@ def _approved_proper_name_translations(
                 else:
                     en_cap = [e for e in en_t if any(ch.isupper() for ch in e) and len(glossary_key(e)) >= 3]
                     ru_cap = [r for r in ru_t if any(ch.isupper() for ch in r) and len(glossary_key(r)) >= 2]
-                    for e in en_cap:
-                        for r in ru_cap:
-                            pairs.append((e, r))
-                    if len(en_cap) >= 2 and len(ru_cap) >= 2:
-                        pairs.append((" ".join(en_cap), " ".join(ru_cap)))
-                        pairs.append((f"{en_cap[0]} {en_cap[-1]}", f"{ru_cap[0]} {ru_cap[-1]}"))
+                    if len(en_cap) == len(ru_cap) and en_cap:
+                        pairs.extend(zip(en_cap, ru_cap, strict=True))
+                        if len(en_cap) >= 2:
+                            pairs.append((" ".join(en_cap), " ".join(ru_cap)))
+                    elif len(en_cap) >= 2 and len(ru_cap) >= 2:
+                        pairs.extend((
+                            (en_cap[0], ru_cap[0]),
+                            (en_cap[-1], ru_cap[-1]),
+                            (f"{en_cap[0]} {en_cap[-1]}", f"{ru_cap[0]} {ru_cap[-1]}"),
+                            (" ".join(en_cap), " ".join(ru_cap)),
+                        ))
+                    elif len(en_cap) >= 2 and len(ru_cap) == 1:
+                        pairs.extend(((en_cap[0], ru_cap[0]), (en_cap[-1], ru_cap[0])))
         for src, dst in pairs:
             if (key := glossary_key(src)) and dst.strip():
                 mapping.setdefault(key, set()).add(dst.strip())
@@ -3988,33 +3999,26 @@ _FALSE_FRIEND_PREFIXES = (
 
 
 def _is_false_friend_note_text(text: str | None) -> bool:
-    if not text or not text.strip():
-        return False
-    return text.lstrip().casefold().startswith(_FALSE_FRIEND_PREFIXES) or (
-        _FALSE_FRIEND_WARNING_RE.search(text) is not None
+    return bool(text and text.strip()) and (
+        text.lstrip().casefold().startswith(_FALSE_FRIEND_PREFIXES)
+        or _FALSE_FRIEND_WARNING_RE.search(text) is not None
     )
 
 
 def _hint_linked_kinds(
-    hint: GlossaryHint,
-    block_id: str,
-    evidences: Sequence[HelpEvidence],
-    known: Mapping[str, Difficulty],
-    dropped_difficulty_ids: frozenset[str],
+    hint: GlossaryHint, block_id: str, evidences: Sequence[HelpEvidence],
+    known: Mapping[str, Difficulty], dropped_difficulty_ids: frozenset[str],
 ) -> frozenset[str]:
     if not known:
         return frozenset()
     return frozenset(
-        known[item_id].kind
-        for item_id in _ids_for(evidences, _hint_evidence_keys(hint, block_id))
-        if item_id in known and item_id not in dropped_difficulty_ids
+        known[i].kind for i in _ids_for(evidences, _hint_evidence_keys(hint, block_id))
+        if i in known and i not in dropped_difficulty_ids
     )
 
 
 def _normalized_hint_note_key(note: str | None) -> str:
-    if not note or not note.strip():
-        return ""
-    return re.sub(r"\s+", " ", note.casefold().replace("ё", "е")).strip(" .!?;:«»\"'()—–-")
+    return "" if not note or not note.strip() else re.sub(r"\s+", " ", note.casefold().replace("ё", "е")).strip(" .!?;:«»\"'()—–-")
 
 
 def _glossary_hint_dedup_info(
@@ -4024,80 +4028,64 @@ def _glossary_hint_dedup_info(
     raw_key = adverb_dedup_key(hint.original)
     if not raw_key:
         return "", "", False
-    is_ff_explicit = "false_friend" in hint_kinds or _is_false_friend_note_text(hint.note)
+    is_ff = "false_friend" in hint_kinds or _is_false_friend_note_text(hint.note)
     ff_term_key, exact_uk_us_key, _ = _grammar_note_term_key(
         hint.original,
-        allow_false_friend_wrappers=True,
-        is_false_friend=is_ff_explicit,
+        allow_false_friend_wrappers=("cultural_reference" not in hint_kinds and "idiom" not in hint_kinds),
+        is_false_friend=is_ff,
         note_text=hint.note or "",
     )
     if ff_term_key and ff_term_key != exact_uk_us_key:
-        key = folded_key = ff_term_key
-    else:
-        key, folded_key = raw_key, exact_uk_us_key or raw_key
-        words = expression_words(hint.original)
-        if len(words) >= 2:
-            start = 0
-            while start < len(words) - 1 and words[start] in _HINT_LEADING_INTENSIFIER_WRAPPERS:
-                start += 1
-            if start > 0 and len(words) - start == 1:
-                candidate = adverb_dedup_key(words[start])
-                if len(candidate) >= 4 and not is_trivial_a1_hint(candidate):
-                    key, folded_key = candidate, _fold_uk_us_vocab_key(words[start]) or candidate
-    is_ff = is_ff_explicit or (
-        folded_key in _FALSE_FRIEND_WRAPPER_CORES and bool(hint.note and hint.note.strip())
-    )
+        return ff_term_key, ff_term_key, is_ff
+    key, folded_key = raw_key, exact_uk_us_key or raw_key
+    words = expression_words(hint.original)
+    if len(words) >= 2:
+        start = 0
+        while start < len(words) - 1 and words[start] in _HINT_LEADING_INTENSIFIER_WRAPPERS:
+            start += 1
+        if start > 0 and len(words) - start == 1:
+            candidate = adverb_dedup_key(words[start])
+            if len(candidate) >= 4 and not is_trivial_a1_hint(candidate):
+                key, folded_key = candidate, _fold_uk_us_vocab_key(words[start]) or candidate
     return key, folded_key, is_ff
 
 
 def _record_false_friend_in_grammar_history(
-    grammar_history: dict[str, _GrammarSeen] | None,
-    *,
-    folded_key: str,
-    chapter_num: int,
-    block_seq: int,
-    hint: GlossaryHint,
+    grammar_history: dict[str, _GrammarSeen] | None, folded_key: str,
+    chapter_num: int, block_seq: int, hint: GlossaryHint,
 ) -> None:
     if grammar_history is None or not folded_key:
         return
-    g_key = f"term:{folded_key}"
-    sense_stems = _ru_note_excerpt_stems(hint.translation) | _ru_note_excerpt_stems(hint.note)
-    verb_words = _ru_note_verb_words(hint.translation) | _ru_note_verb_words(hint.note)
-    existing = grammar_history.get(g_key)
+    stems = _ru_note_excerpt_stems(hint.translation) | _ru_note_excerpt_stems(hint.note)
+    verbs = _ru_note_verb_words(hint.translation) | _ru_note_verb_words(hint.note)
+    existing = grammar_history.get(g_key := f"term:{folded_key}")
     if existing is None:
         grammar_history[g_key] = _GrammarSeen(
-            count=1, last_chapter=chapter_num, last_block_seq=block_seq,
-            note_sense_stems=set(sense_stems), note_verb_words=set(verb_words), is_false_friend=True,
+            1, chapter_num, last_block_seq=block_seq,
+            note_sense_stems=set(stems), note_verb_words=set(verbs), is_false_friend=True,
         )
         return
     existing.is_false_friend = True
     existing.last_chapter = max(existing.last_chapter, chapter_num)
     if existing.last_block_seq is None or block_seq > existing.last_block_seq:
         existing.last_block_seq = block_seq
-    existing.note_sense_stems.update(sense_stems)
-    existing.note_verb_words.update(verb_words)
+    existing.note_sense_stems.update(stems)
+    existing.note_verb_words.update(verbs)
 
 
 def _can_rescue_glossary_only_hint(
-    *,
-    state: _HintSeen | None,
-    term_state: _GrammarSeen | None,
-    block_seq: int,
-    chapter_num: int,
+    state: _HintSeen | None, term_state: _GrammarSeen | None, block_seq: int, chapter_num: int,
 ) -> bool:
     if state is not None and state.last_shown_chapter == chapter_num:
         gap = block_seq - state.last_shown_block
         if gap <= 1 or (gap <= _HINT_LOCAL_WINDOW_BLOCKS and state.short_window_shows >= 2):
             return False
-    if (
+    return not (
         term_state is not None
         and term_state.last_block_seq is not None
         and term_state.last_chapter == chapter_num
-    ):
-        term_gap = block_seq - term_state.last_block_seq
-        if term_gap <= 1 or (term_gap <= _HINT_LOCAL_WINDOW_BLOCKS and term_state.count >= 2):
-            return False
-    return True
+        and (block_seq - term_state.last_block_seq) <= 1
+    )
 
 
 def _deduplicate_glossary_hints(
@@ -4186,32 +4174,22 @@ def _deduplicate_glossary_hints(
     suppressed: set[int] = set(pre_suppressed_a1)
     stripped: set[int] = set()
     glossary_only_indices_by_bucket: dict[int | None, set[int]] = {}
-    glossary_only_rescue_by_bucket: dict[int | None, list[tuple[int, int, int, str, str, bool]]] = {}
+    glossary_only_rescue_by_bucket: dict[int | None, list[tuple[int, int, int, str]]] = {}
 
     def _record_shown(
-        st: _HintSeen,
-        *,
-        h: GlossaryHint,
-        h_key: str,
-        h_folded: str,
-        h_expr: str,
-        h_note: str,
-        h_senses: frozenset[str],
-        h_pos: str | None,
-        h_single_ru: bool,
-        h_ff: bool,
-        update_counted: bool = True,
-        record_ff_grammar: bool = True,
+        st: _HintSeen, h_key: str, h_expr: str, h_note: str, h_senses: frozenset[str],
+        h_pos: str | None, h_single_ru: bool, *, update_counted: bool = True,
     ) -> None:
         st.seen_translations.update({s: chapter_num for s in h_senses})
         if h_pos is not None:
             st.seen_pos_formats[h_pos] = chapter_num
             if h_single_ru:
                 st.seen_single_word_ru_pos.add(h_pos)
-        if st.last_shown_chapter == chapter_num and (block_seq - st.last_shown_block) <= _HINT_LOCAL_WINDOW_BLOCKS:
-            st.short_window_shows += 1
-        else:
-            st.short_window_shows = 1
+        st.short_window_shows = (
+            st.short_window_shows + 1
+            if st.last_shown_chapter == chapter_num and (block_seq - st.last_shown_block) <= _HINT_LOCAL_WINDOW_BLOCKS
+            else 1
+        )
         st.last_shown_block, st.last_shown_chapter = block_seq, chapter_num
         if update_counted:
             st.last_counted_block, st.last_counted_chapter = block_seq, chapter_num
@@ -4219,29 +4197,6 @@ def _deduplicate_glossary_hints(
             st.seen_expr_notes.setdefault((chapter_num, h_key), set()).add(h_note)
             if h_expr and h_expr != h_key:
                 st.seen_expr_notes.setdefault((chapter_num, h_expr), set()).add(h_note)
-        if h_ff:
-            st.has_false_friend = True
-            if record_ff_grammar:
-                _record_false_friend_in_grammar_history(
-                    grammar_history, folded_key=h_folded, chapter_num=chapter_num, block_seq=block_seq, hint=h,
-                )
-
-    def _queue_rescue(
-        bkt: int | None,
-        *,
-        idx: int,
-        only_drop: bool,
-        cnt: int,
-        h_key: str,
-        h_folded: str,
-        h_ff: bool,
-        st: _HintSeen | None,
-        t_st: _GrammarSeen | None,
-    ) -> None:
-        if _can_rescue_glossary_only_hint(state=st, term_state=t_st, block_seq=block_seq, chapter_num=chapter_num):
-            glossary_only_rescue_by_bucket.setdefault(bkt, []).append(
-                (1 if only_drop else 0, cnt, idx, h_key, h_folded, h_ff)
-            )
 
     for index, hint in enumerate(result.glossary_hints):
         if index in pre_suppressed_a1:
@@ -4305,25 +4260,19 @@ def _deduplicate_glossary_hints(
                 is_pure and 0 < ch_gap <= _PURE_GLOSS_REPEAT_CHAPTER_WINDOW and bool(tr_senses) and bool(term_state.note_sense_stems) and same_note_sense
             ):
                 suppressed.add(index)
-                if hint_glossary_only:
-                    _queue_rescue(
-                        bucket, idx=index, only_drop=only_dropped,
-                        cnt=state.count if state is not None else term_state.count,
-                        h_key=key, h_folded=folded_key, h_ff=is_false_friend_hint,
-                        st=state, t_st=term_state,
+                if hint_glossary_only and _can_rescue_glossary_only_hint(state, term_state, block_seq, chapter_num):
+                    count = state.count if state is not None else term_state.count
+                    glossary_only_rescue_by_bucket.setdefault(bucket, []).append(
+                        (1 if only_dropped else 0, count, index, key)
                     )
                 continue
         if state is None:
-            new_state = _HintSeen(
-                count=1, last_shown_block=block_seq, last_shown_chapter=chapter_num,
-                last_counted_block=block_seq, last_counted_chapter=chapter_num, short_window_shows=0,
-            )
-            history[key] = new_state
-            _record_shown(
-                new_state, h=hint, h_key=key, h_folded=folded_key, h_expr=norm_expr,
-                h_note=norm_note, h_senses=tr_senses, h_pos=pos_format,
-                h_single_ru=has_single_word_ru, h_ff=is_false_friend_hint,
-            )
+            state = _HintSeen(1, block_seq, chapter_num, block_seq, chapter_num, short_window_shows=0)
+            history[key] = state
+            _record_shown(state, key, norm_expr, norm_note, tr_senses, pos_format, has_single_word_ru)
+            if is_false_friend_hint:
+                state.has_false_friend = True
+                _record_false_friend_in_grammar_history(grammar_history, folded_key, chapter_num, block_seq, hint)
             continue
         if is_false_friend_hint and state.has_false_friend:
             suppressed.add(index)
@@ -4351,11 +4300,10 @@ def _deduplicate_glossary_hints(
             or (bool(norm_expr) and norm_note in state.seen_expr_notes.get((chapter_num, norm_expr), ()))
         )
         if tr_senses and state.seen_translations and not matched_chs and not same_pos_pure_synonym and not same_chapter_same_note:
-            _record_shown(
-                state, h=hint, h_key=key, h_folded=folded_key, h_expr=norm_expr,
-                h_note=norm_note, h_senses=tr_senses, h_pos=pos_format,
-                h_single_ru=has_single_word_ru, h_ff=is_false_friend_hint,
-            )
+            _record_shown(state, key, norm_expr, norm_note, tr_senses, pos_format, has_single_word_ru)
+            if is_false_friend_hint:
+                state.has_false_friend = True
+                _record_false_friend_in_grammar_history(grammar_history, folded_key, chapter_num, block_seq, hint)
             continue
         if matched_chs:
             matched_ch = max(matched_chs)
@@ -4370,11 +4318,10 @@ def _deduplicate_glossary_hints(
         ):
             state.count = 3
             state.reintroductions += 1
-            _record_shown(
-                state, h=hint, h_key=key, h_folded=folded_key, h_expr=norm_expr,
-                h_note=norm_note, h_senses=tr_senses, h_pos=pos_format,
-                h_single_ru=has_single_word_ru, h_ff=is_false_friend_hint,
-            )
+            _record_shown(state, key, norm_expr, norm_note, tr_senses, pos_format, has_single_word_ru)
+            if is_false_friend_hint:
+                state.has_false_friend = True
+                _record_false_friend_in_grammar_history(grammar_history, folded_key, chapter_num, block_seq, hint)
             continue
         window_anchor = state.last_shown_block if hint_glossary_only else state.last_counted_block
         if (
@@ -4390,20 +4337,16 @@ def _deduplicate_glossary_hints(
                 state.last_counted_block = block_seq
                 state.last_counted_chapter = chapter_num
             suppressed.add(index)
-            if hint_glossary_only:
-                _queue_rescue(
-                    bucket, idx=index, only_drop=only_dropped, cnt=state.count,
-                    h_key=key, h_folded=folded_key, h_ff=is_false_friend_hint,
-                    st=state, t_st=term_state,
+            if hint_glossary_only and _can_rescue_glossary_only_hint(state, term_state, block_seq, chapter_num):
+                glossary_only_rescue_by_bucket.setdefault(bucket, []).append(
+                    (1 if only_dropped else 0, state.count, index, key)
                 )
             continue
         if state.count >= 3:
             suppressed.add(index)
-            if hint_glossary_only:
-                _queue_rescue(
-                    bucket, idx=index, only_drop=only_dropped, cnt=state.count,
-                    h_key=key, h_folded=folded_key, h_ff=is_false_friend_hint,
-                    st=state, t_st=term_state,
+            if hint_glossary_only and _can_rescue_glossary_only_hint(state, term_state, block_seq, chapter_num):
+                glossary_only_rescue_by_bucket.setdefault(bucket, []).append(
+                    (1 if only_dropped else 0, state.count, index, key)
                 )
             continue
         # 2nd or 3rd occurrence outside the 20-block local window.
@@ -4412,21 +4355,17 @@ def _deduplicate_glossary_hints(
         state.last_counted_chapter = chapter_num
         if same_pos_pure_synonym:
             suppressed.add(index)
-            if hint_glossary_only:
-                _queue_rescue(
-                    bucket, idx=index, only_drop=only_dropped, cnt=state.count,
-                    h_key=key, h_folded=folded_key, h_ff=is_false_friend_hint,
-                    st=state, t_st=term_state,
+            if hint_glossary_only and _can_rescue_glossary_only_hint(state, term_state, block_seq, chapter_num):
+                glossary_only_rescue_by_bucket.setdefault(bucket, []).append(
+                    (1 if only_dropped else 0, state.count, index, key)
                 )
         elif hint_glossary_only:
             if not tr_senses or bool(matched_chs):
                 stripped.add(index)
-            _record_shown(
-                state, h=hint, h_key=key, h_folded=folded_key, h_expr=norm_expr,
-                h_note=norm_note, h_senses=tr_senses, h_pos=pos_format,
-                h_single_ru=has_single_word_ru, h_ff=is_false_friend_hint,
-                update_counted=False,
-            )
+            _record_shown(state, key, norm_expr, norm_note, tr_senses, pos_format, has_single_word_ru, update_counted=False)
+            if is_false_friend_hint:
+                state.has_false_friend = True
+                _record_false_friend_in_grammar_history(grammar_history, folded_key, chapter_num, block_seq, hint)
         else:
             suppressed.add(index)
     for bucket, bucket_indices in glossary_only_indices_by_bucket.items():
@@ -4438,7 +4377,7 @@ def _deduplicate_glossary_hints(
             dropped_difficulty_ids=dropped_difficulty_ids, suppressed_note_indices=suppressed_note_indices,
         ):
             continue
-        _, _, rescue_index, rescue_key, rescue_folded_key, rescue_is_ff = min(bucket_rescue)
+        _, _, rescue_index, rescue_key = min(bucket_rescue)
         suppressed.discard(rescue_index)
         rescued_hint = result.glossary_hints[rescue_index]
         rescue_senses = _normalized_translation_senses(rescued_hint.translation, rescued_hint.original)
@@ -4459,38 +4398,15 @@ def _deduplicate_glossary_hints(
                 bool(rescue_norm_note)
                 and (
                     rescue_norm_note in state.seen_expr_notes.get((chapter_num, rescue_key), ())
-                    or (
-                        bool(rescue_norm_expr)
-                        and rescue_norm_note in state.seen_expr_notes.get((chapter_num, rescue_norm_expr), ())
-                    )
+                    or (bool(rescue_norm_expr) and rescue_norm_note in state.seen_expr_notes.get((chapter_num, rescue_norm_expr), ()))
                 )
             )
         ):
             stripped.add(rescue_index)
         if state is None:
-            rescue_term_state = (
-                grammar_history.get(f"term:{rescue_folded_key}") or grammar_history.get(f"term:{rescue_key}")
-                if grammar_history is not None
-                else None
-            )
-            prior_in_short_window = (
-                rescue_term_state is not None
-                and rescue_term_state.last_chapter == chapter_num
-                and rescue_term_state.last_block_seq is not None
-                and (block_seq - rescue_term_state.last_block_seq) <= _HINT_LOCAL_WINDOW_BLOCKS
-            )
-            state = _HintSeen(
-                count=1, last_shown_block=block_seq, last_shown_chapter=chapter_num,
-                last_counted_block=block_seq, last_counted_chapter=chapter_num,
-                short_window_shows=1 if prior_in_short_window else 0,
-            )
+            state = _HintSeen(1, block_seq, chapter_num, block_seq, chapter_num, short_window_shows=0)
             history[rescue_key] = state
-        _record_shown(
-            state, h=rescued_hint, h_key=rescue_key, h_folded=rescue_folded_key,
-            h_expr=rescue_norm_expr, h_note=rescue_norm_note, h_senses=rescue_senses,
-            h_pos=rescue_pos, h_single_ru=rescue_single_ru, h_ff=rescue_is_ff,
-            record_ff_grammar=False,
-        )
+        _record_shown(state, rescue_key, rescue_norm_expr, rescue_norm_note, rescue_senses, rescue_pos, rescue_single_ru)
     return frozenset(suppressed), frozenset(stripped)
 
 
@@ -4701,22 +4617,14 @@ def _strip_term_wrappers(
 
 
 def _extract_coordinating_false_friend_core(
-    core: tuple[str, ...],
-    *,
-    is_false_friend: bool,
-    allow_false_friend_wrappers: bool,
-    note_text: str = "",
+    core: tuple[str, ...], *, is_false_friend: bool, allow_false_friend_wrappers: bool, note_text: str = "",
 ) -> str | None:
     """Extract a single false-friend keyword from a coordinating pair (e.g. `excited and nervous`)."""
     if len(core) < 3 or not any(tok in _COORDINATING_CONJUNCTIONS for tok in core[1:-1]):
         return None
     parts: list[list[str]] = [[]]
     for tok in core:
-        if tok in _COORDINATING_CONJUNCTIONS:
-            if parts[-1]:
-                parts.append([])
-        else:
-            parts[-1].append(tok)
+        (parts.append([]) if parts[-1] else None) if tok in _COORDINATING_CONJUNCTIONS else parts[-1].append(tok)
     non_empty = [tuple(part) for part in parts if part]
     if len(non_empty) < 2:
         return None
@@ -4733,8 +4641,8 @@ def _extract_coordinating_false_friend_core(
         if len(ff_matches) == 1:
             return ff_matches[0]
     if is_false_friend and note_text:
-        note_tokens = _WORD_TOKEN_RE.findall(note_text)
-        note_words = {_fold_uk_us_vocab_key(t) for t in note_tokens} | {t.casefold() for t in note_tokens}
+        tokens = _WORD_TOKEN_RE.findall(note_text)
+        note_words = {_fold_uk_us_vocab_key(t) for t in tokens} | {t.casefold() for t in tokens}
         mentioned = list(dict.fromkeys(f for raw, f in candidates if raw in note_words or f in note_words))
         if len(mentioned) == 1:
             return mentioned[0]
@@ -4925,7 +4833,8 @@ def _deduplicate_grammar_notes(
                 )
                 if hint_state is not None and (block_seq is None or hint_state.last_shown_block < block_seq):
                     same_ch_dup = (
-                        (not linked_kinds or is_false_friend)
+                        not linked_kinds
+                        and not is_false_friend
                         and hint_state.last_shown_chapter == chapter_num
                         and (
                             not hint_state.seen_translations
@@ -4939,7 +4848,7 @@ def _deduplicate_grammar_notes(
                         )
                     )
                     ff_hint_dup = is_false_friend and hint_state.has_false_friend
-                    pure_dup = any(
+                    pure_dup = not is_false_friend and any(
                         note_matches_translation_gloss(note.note, note.original_excerpt, tr)
                         and 0 <= (chapter_num - shown_ch) <= _PURE_GLOSS_REPEAT_CHAPTER_WINDOW
                         for tr, shown_ch in hint_state.seen_translations.items()

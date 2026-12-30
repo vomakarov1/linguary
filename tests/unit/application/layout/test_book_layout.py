@@ -6816,6 +6816,138 @@ def test_mr_p1_fillers_and_compound_approved_proper_names_skip_keep_idx_rescue()
     assert _notes(layout, b_vernon.id) == ()
 
 
+def test_mr_p1_review_regressions_bare_hint_false_friend_polysemy_and_proper_name_alignment() -> None:
+    """MR P1 review regressions:
+    1) Bare GlossaryHint in Ch1 does NOT suppress the only `false_friend` LanguageNote in the same chapter;
+    2) Polysemous `_FALSE_FRIEND_WRAPPER_CORES` word (`familiar`: знакомый vs фамильяр) keeps both senses;
+    3) Capitalized `Проф. Минерва Макгонагалл` aligns `Minerva McGonagall`, while `The Fat Lady` -> `Полная Дама` never registers `fat`.
+    """
+    from linguary.domain import ConceptType, LanguageNote, TermConcept, TermStatus, TermVariant
+    from linguary.domain.content_plan import ContentEvidence, HelpEvidence, artifact_key
+
+    def _note_ev(diff: Difficulty, note: LanguageNote) -> HelpEvidence:
+        key = artifact_key(
+            "language_note.note",
+            note.block_id,
+            {
+                "original_excerpt": note.original_excerpt,
+                "note": note.note,
+                "translated_excerpt": note.translated_excerpt,
+            },
+        )
+        return HelpEvidence(diff.id, diff.required_points[0].id, "language_note.note", note.block_id, key, note.note)
+
+    # 1. Bare GlossaryHint("nervous", "взволнованный") in Ch1 MUST NOT suppress the sole false_friend LanguageNote in Ch1;
+    #    a 2nd false_friend LanguageNote afterwards IS suppressed.
+    b_bare = _block("c1", 0, "He looked nervous before the test.")
+    b_ff1 = _block("c1", 1, "She felt nervous on the train.")
+    b_ff2 = _block("c1", 2, "He was still nervous inside.")
+    d_ff1 = _difficulty(b_ff1, "nervous", "false_friend", "d-ff1")
+    d_ff2 = _difficulty(b_ff2, "nervous", "false_friend", "d-ff2")
+    n_ff1 = LanguageNote("ln-ff1", b_ff1.id, "nervous", "«nervous» — взволнованный.")
+    n_ff2 = LanguageNote("ln-ff2", b_ff2.id, "nervous", "Повтор: «nervous» — взволнованный.")
+    plan_c1 = _plan(d_ff1, d_ff2)
+
+    # 2. Polysemous `familiar` (`знакомый` vs `фамильяр` with ordinary notes, not false_friend) keeps BOTH senses!
+    b_fam1 = _block("c1", 3, "A familiar voice called from the hall.")
+    b_fam2 = _block("c1", 4, "Every witch kept a familiar beside her.")
+
+    # 3. Capitalized `Проф.` strips cleanly (`Minerva McGonagall` -> `Минерва Макгонагалл`),
+    #    and `The Fat Lady` -> `Полная Дама` does NOT register `fat` as an approved proper name!
+    concepts = (
+        TermConcept(
+            "c-prof-mc",
+            DOCUMENT_ID,
+            ConceptType.PERSON,
+            "Professor Minerva McGonagall",
+            TermStatus.APPROVED,
+            (TermVariant("c-prof-mc", "ru", "Проф. Минерва Макгонагалл", TermStatus.APPROVED),),
+        ),
+        TermConcept(
+            "c-fat-lady",
+            DOCUMENT_ID,
+            ConceptType.PERSON,
+            "The Fat Lady",
+            TermStatus.APPROVED,
+            (TermVariant("c-fat-lady", "ru", "Полная Дама", TermStatus.APPROVED),),
+        ),
+    )
+    b_prof = _block("c1", 5, "Minerva McGonagall entered the room.")
+    b_fat_lady = _block("c1", 6, "The Fat Lady guarded the portrait hole.")
+    b_fat_word = _block("c1", 7, "Fat cats slept beside the hearth.")
+
+    results = {
+        b_bare.id: BlockProcessingResult(
+            b_bare.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("nervous", "взволнованный"),),
+        ),
+        b_ff1.id: BlockProcessingResult(
+            b_ff1.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Она волновалась в поезде.",
+            language_notes=(n_ff1,),
+            content_evidence=ContentEvidence(plan_c1.sha256, (_note_ev(d_ff1, n_ff1),)),
+        ),
+        b_ff2.id: BlockProcessingResult(
+            b_ff2.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Он всё ещё волновался внутри.",
+            language_notes=(n_ff2,),
+            content_evidence=ContentEvidence(plan_c1.sha256, (_note_ev(d_ff2, n_ff2),)),
+        ),
+        b_fam1.id: BlockProcessingResult(
+            b_fam1.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("familiar", "знакомый", "Привычный, хорошо известный."),),
+        ),
+        b_fam2.id: BlockProcessingResult(
+            b_fam2.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("familiar", "фамильяр", "Волшебное животное-спутник."),),
+        ),
+        b_prof.id: BlockProcessingResult(
+            b_prof.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("Minerva McGonagall", "Минерва Макгонагалл"),),
+        ),
+        b_fat_lady.id: BlockProcessingResult(
+            b_fat_lady.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("The Fat Lady", "Полная Дама"),),
+        ),
+        b_fat_word.id: BlockProcessingResult(
+            b_fat_word.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("Fat", "Полная"),),
+        ),
+    }
+    sec = _section("c1", 0, "Chapter 1", (b_bare, b_ff1, b_ff2, b_fam1, b_fam2, b_prof, b_fat_lady, b_fat_word))
+    layout = build_book_layout(
+        _inputs(_document((sec,)), results=results, analyses=(_analysis("a-c1", "c1", plan=plan_c1),), concepts=concepts, reader_level="a2")
+    )
+
+    # 1. Bare hint did NOT kill the only false_friend LanguageNote, while the 2nd false_friend note WAS suppressed.
+    assert [(n.origin, n.body) for n in _notes(layout, b_ff1.id)] == [("language_note", ("«nervous» — взволнованный.",))]
+    assert _notes(layout, b_ff2.id) == ()
+
+    # 2. Both senses of polysemous `familiar` survive.
+    assert [(n.term, n.body) for n in _notes(layout, b_fam1.id)] == [("familiar", ("знакомый", "Привычный, хорошо известный."))]
+    assert [(n.term, n.body) for n in _notes(layout, b_fam2.id)] == [("familiar", ("фамильяр", "Волшебное животное-спутник."))]
+
+    # 3. `Проф. Минерва Макгонагалл` drops `Minerva McGonagall`, `The Fat Lady` drops full name, and `"fat"` is NOT registered!
+    assert _notes(layout, b_prof.id) == ()
+    assert _notes(layout, b_fat_lady.id) == ()
+    assert [(n.term, n.body) for n in _notes(layout, b_fat_word.id)] == [("Fat", ("Полная",))]
+    from linguary.application.layout.book import _approved_proper_name_translations
+
+    approved = _approved_proper_name_translations(concepts, "ru")
+    assert "fat" not in approved
+    assert "Минерва Макгонагалл" in approved["minerva mcgonagall"]
+    assert "Полная Дама" in approved["the fat lady"]
+
+
+
 
 
 
