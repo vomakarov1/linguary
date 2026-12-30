@@ -1286,6 +1286,33 @@ def _export_html(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_model_flagged_breakdown(items: Sequence[Any]) -> str:
+    """Format mutually exclusive status breakdown for ``model_flagged_review`` items."""
+    pending = 0
+    suggested = 0
+    decided = 0
+    auto_mandatory = 0
+    for item in items:
+        if not item.model_flagged_review:
+            continue
+        if item.is_decided:
+            decided += 1
+        elif item.is_auto_mandatory:
+            auto_mandatory += 1
+        elif item.awaits_decision:
+            pending += 1
+        else:
+            suggested += 1
+    parts = [
+        f"pending={pending}",
+        f"suggested={suggested}",
+        f"decided={decided}",
+    ]
+    if auto_mandatory > 0:
+        parts.append(f"auto_mandatory={auto_mandatory}")
+    return ", ".join(parts)
+
+
 def _glossary_list(args: argparse.Namespace) -> int:
     """List glossary review items for a book."""
     application = _application(args)
@@ -1357,13 +1384,15 @@ def _glossary_list(args: argparse.Namespace) -> int:
             f"auto_mandatory: {auto_mandatory_count}, awaiting_review: {awaiting_review_count}, "
             f"suggested: {suggested_count})"
         )
+        flagged_breakdown = _format_model_flagged_breakdown(review.items)
         print(
             "Policy summary: "
             f"total_items={policy_summary['total_items']}, "
             f"approved_explicit={policy_summary['approved_explicit']}, "
             f"auto_approved_by_policy={policy_summary['auto_approved_by_policy']}, "
             f"awaiting_decision={policy_summary['awaiting_decision']}, "
-            f"model_flagged_review={policy_summary['model_flagged_review']}"
+            f"model_flagged_review={policy_summary['model_flagged_review']} "
+            f"({flagged_breakdown})"
         )
         note_max_chars = None if getattr(args, "full", False) else 80
         for item in items:
