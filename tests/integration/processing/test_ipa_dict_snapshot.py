@@ -147,12 +147,16 @@ def test_snapshot_notice_and_licenses_cover_uk_and_us():
 def test_uk_snapshot_phonological_invariants_zero_sanity_issues_and_non_rhotic():
     rows = _load_uk_rows()
     assert len(rows) > 100_000
+    uk_ing_hard_g_raw_count = 0
     for form, (ipas, _flag) in rows.items():
         for ipa in ipas:
+            all_raw_issues = ipa_sanity_issues(f'/{ipa}/', variant='uk')
+            if 'uk_ing_hard_g' in all_raw_issues:
+                uk_ing_hard_g_raw_count += 1
             raw_issues = tuple(
                 issue
-                for issue in ipa_sanity_issues(f'/{ipa}/', variant='uk')
-                if issue != 'secondary_without_primary_stress'
+                for issue in all_raw_issues
+                if issue not in {'secondary_without_primary_stress', 'uk_ing_hard_g'}
             )
             assert raw_issues == (), f'Raw sanity issues for {form} /{ipa}/: {raw_issues}'
             normalized = normalize_display_ipa(ipa, variant='uk', form=form)
@@ -169,6 +173,7 @@ def test_uk_snapshot_phonological_invariants_zero_sanity_issues_and_non_rhotic()
                 else:
                     assert ipa[idx] in _ASCII_CONSONANTS, f'Uncovered symbol {ipa[idx]!r} in {form} /{ipa}/'
                     idx += 1
+    assert uk_ing_hard_g_raw_count == 40
 
 
 def test_all_uk_and_us_rows_normalized_zero_secondary_without_primary_and_zero_new_stressed_schwa():

@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import re
 from bisect import bisect_right
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
 from linguary.application.a2_core_vocab import is_core_a2_word, is_trivial_a1_hint
@@ -97,6 +97,8 @@ from linguary.domain.pronunciation_normalize import (
 _logger = logging.getLogger(__name__)
 
 MAX_STANDALONE_IPA_PER_CHAPTER = 15
+_LONG_CHAPTER_WORD_THRESHOLD = 3_500
+_MAX_LONG_CHAPTER_STANDALONE_IPA = 24
 _STANDALONE_IPA_BUCKETS = 5
 _MIN_STANDALONE_IPA_SCORE = 2
 _CORE_A2_IPA_PENALTY = 3
@@ -120,7 +122,6 @@ _OPAQUE_A1_IPA_EXCEPTIONS: frozenset[str] = frozenset(
         "climb",
         "comb",
         "knife",
-        "knee",
         "knock",
         "honest",
         "autumn",
@@ -130,10 +131,7 @@ _OPAQUE_A1_IPA_EXCEPTIONS: frozenset[str] = frozenset(
         "busy",
         "business",
         "calm",
-        "caught",
         "taught",
-        "bought",
-        "brought",
         "blood",
         "flood",
         "shoe",
@@ -815,10 +813,34 @@ def build_layout_inputs(unit_of_work, book_id: str) -> LayoutInputs:
 
 
 def standalone_ipa_limit_for_section(word_count: int) -> int:
-    """Scale standalone IPA budget by chapter word count, bounded by `[2, MAX_STANDALONE_IPA_PER_CHAPTER]`."""
+    """Scale standalone IPA budget by chapter word count.
+
+    Chapters up to 3,500 words stay in `[2, MAX_STANDALONE_IPA_PER_CHAPTER]`;
+    longer chapters scale linearly up to 24.
+    """
     if word_count <= 0:
         return 0
-    return min(MAX_STANDALONE_IPA_PER_CHAPTER, max(2, word_count // 180))
+    if word_count <= _LONG_CHAPTER_WORD_THRESHOLD:
+        return min(MAX_STANDALONE_IPA_PER_CHAPTER, max(2, word_count // 180))
+    return min(
+        _MAX_LONG_CHAPTER_STANDALONE_IPA,
+        MAX_STANDALONE_IPA_PER_CHAPTER + (word_count - _LONG_CHAPTER_WORD_THRESHOLD) // 350,
+    )
+
+
+def _should_attach_a2_hint_ipa(occ: PronunciationOccurrence) -> bool:
+    """In CEFR A2 mode, skip attaching trivial A1 or score-0 core A2 IPA to glossary hints."""
+    if _is_glossary_approved_occ(occ) or occ.preserve_case:
+        return True
+    folded = occ.quote.strip().casefold()
+    lemma = pronunciation_lemma_key(occ.quote)
+    if lemma in _OPAQUE_A1_IPA_EXCEPTIONS or folded in _OPAQUE_A1_IPA_EXCEPTIONS:
+        return True
+    if is_trivial_a1_hint(occ.quote):
+        return False
+    if is_core_a2_word(occ.quote) and phonetic_difficulty_score(occ.quote, occ.ipa) == 0:
+        return False
+    return True
 
 
 def _occ_is_read_as_is(
@@ -1039,6 +1061,7 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
         isinstance(inputs.reader_level, str)
         and inputs.reader_level.strip().lower() == "a2"
     )
+    hint_ipa_filter = _should_attach_a2_hint_ipa if is_a2 else None
     chapters: dict[str, ChapterLayout] = {}
     hint_history: dict[str, _HintSeen] = {}
     grammar_history: dict[str, _GrammarSeen] = {}
@@ -1116,6 +1139,7 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                     seen_ipa_lemmas=seen_ipa_lemmas,
                     source_language=document.source_language,
                     target_language=document.target_language,
+                    attach_hint_ipa_filter=hint_ipa_filter,
                 )
                 for occ in unmatched:
                     lemma = pronunciation_lemma_key(occ.quote)
@@ -1223,6 +1247,7 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
             seen_ipa_before_section=seen_ipa_before_section,
             seen_ipa_lemmas=seen_ipa_lemmas,
             glossary_selected_by_block=glossary_selected_by_block,
+            attach_hint_ipa_filter=hint_ipa_filter,
         )
         # Pass 2: select chapter standalone IPA across 5 quintiles and build block units.
         chapter_candidates = [
@@ -3713,7 +3738,10 @@ def _hint_transfer_forms(
     if not vkey or " " in vkey:
         return None
     if len(parts) == 1 and _IPA_WORD_RE.fullmatch(parts[0]):
-        return vkey, parts[0], (parts[0],)
+        headword = parts[0]
+        if len(headword) > 2 and headword[-2] in "'’‘ʼ" and headword[-1] in "sS":
+            return vkey, headword, (headword, headword[:-2])
+        return vkey, headword, (headword,)
     if len(parts) == 2 and _IPA_WORD_RE.fullmatch(parts[1]):
         prefix, headword = parts[0].casefold(), parts[1]
         if prefix == "to" and vkey == vocabulary_dedup_key(headword):
@@ -3768,6 +3796,7 @@ def _transfer_chapter_ipa_to_first_glossary_hints(
     seen_ipa_before_section: frozenset[str],
     seen_ipa_lemmas: set[str],
     glossary_selected_by_block: dict[str, list[PronunciationOccurrence]],
+    attach_hint_ipa_filter: Callable[[PronunciationOccurrence], bool] | None = None,
 ) -> None:
     """Move later-block verified IPA onto the first visible `glossary_hint` of that form in the chapter."""
     if not pronunciations or not staged_blocks:
@@ -3832,6 +3861,7 @@ def _transfer_chapter_ipa_to_first_glossary_hints(
             and occ_lemma not in seen_ipa_before_section
             and earliest_shown_by_lemma.get(occ_lemma, (10**9, 0)) > target_pos
             and _occ_matches_hint_transfer(occ, headword, allowed)
+            and (attach_hint_ipa_filter is None or attach_hint_ipa_filter(occ))
         ]
         if not matching:
             continue

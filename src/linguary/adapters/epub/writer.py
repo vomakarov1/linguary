@@ -663,6 +663,7 @@ def _insert_book_pages(
                     has_translation=layout.features.has_translation,
                     has_standalone_ipa=layout.features.has_standalone_ipa,
                     has_speakers=layout.features.has_speakers,
+                    ipa_variants=layout.features.ipa_variants,
                 ),
                 language=target,
             )

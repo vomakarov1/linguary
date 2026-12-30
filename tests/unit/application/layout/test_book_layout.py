@@ -5215,17 +5215,17 @@ def test_chapter_ipa_transfer_rejects_alien_inflections_non_hint_notes_irregular
         )
 
     # 1. Blocker 1: alien inflections (`whispered` vs `whispering`, `a mutter` vs `muttered`,
-    #    `a whisper` vs `whispered`) & `to creep (crept)` double-parens guard.
+    #    `a whisper` vs `whispered`) & `to weep (wept)` double-parens guard.
     b_wh_ed = _block("s1", 0, "He whispered softly in the dark.")
     b_wh_ing = _block("s1", 1, "She kept whispering behind the curtain.")
     b_noun_wh = _block("s1", 2, "Only a mutter reached the doorway.")
     b_verb_wh = _block("s1", 3, "Someone muttered again.")
-    b_crept_only = _block("s1", 4, "He crept silently down the hall.")
-    b_creep_later = _block("s1", 5, "A cat tried to creep past the door.")
+    b_wept_only = _block("s1", 4, "He wept silently in the hall.")
+    b_weep_later = _block("s1", 5, "She tried not to weep near the door.")
 
     layout_b1 = build_book_layout(
         _inputs(
-            _document((_section("s1", 0, "Chapter 1", (b_wh_ed, b_wh_ing, b_noun_wh, b_verb_wh, b_crept_only, b_creep_later)),)),
+            _document((_section("s1", 0, "Chapter 1", (b_wh_ed, b_wh_ing, b_noun_wh, b_verb_wh, b_wept_only, b_weep_later)),)),
             results={
                 b_wh_ed.id: BlockProcessingResult(
                     b_wh_ed.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("to whisper", "шептаться"),)
@@ -5239,11 +5239,11 @@ def test_chapter_ipa_transfer_rejects_alien_inflections_non_hint_notes_irregular
                 b_verb_wh.id: BlockProcessingResult(
                     b_verb_wh.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(_p(b_verb_wh, "muttered", "mˈʌtəd", "p-ed"),)
                 ),
-                b_crept_only.id: BlockProcessingResult(
-                    b_crept_only.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("to creep", "красться"),)
+                b_wept_only.id: BlockProcessingResult(
+                    b_wept_only.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("to weep", "рыдать"),)
                 ),
-                b_creep_later.id: BlockProcessingResult(
-                    b_creep_later.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(_p(b_creep_later, "creep", "kɹˈiːp", "p-creep"),)
+                b_weep_later.id: BlockProcessingResult(
+                    b_weep_later.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(_p(b_weep_later, "weep", "wˈiːp", "p-weep"),)
                 ),
             },
             reader_level="a2",
@@ -5251,43 +5251,43 @@ def test_chapter_ipa_transfer_rejects_alien_inflections_non_hint_notes_irregular
     )
     assert [(n.term, n.ipa, n.ipa_form) for n in _notes(layout_b1, b_wh_ed.id)] == [("to whisper", None, None)]
     assert [(n.term, n.ipa, n.ipa_form) for n in _notes(layout_b1, b_noun_wh.id)] == [("a mutter", None, None)]
-    assert [(n.term, n.ipa, n.ipa_form) for n in _notes(layout_b1, b_crept_only.id)] == [("to creep (crept)", None, None)]
+    assert [(n.term, n.ipa, n.ipa_form) for n in _notes(layout_b1, b_wept_only.id)] == [("to weep (wept)", None, None)]
 
-    # Matching irregular form `crept` DOES transfer onto `to creep (crept)` cleanly without double parentheses.
-    b_crept_1 = _block("s1b", 0, "He crept quietly across the room.")
-    b_crept_2 = _block("s1b", 1, "She crept after him.")
-    layout_crept_ok = build_book_layout(
+    # Matching irregular form `wept` DOES transfer onto `to weep (wept)` cleanly without double parentheses.
+    b_wept_1 = _block("s1b", 0, "He wept quietly across the room.")
+    b_wept_2 = _block("s1b", 1, "She wept after him.")
+    layout_wept_ok = build_book_layout(
         _inputs(
-            _document((_section("s1b", 0, "Chapter 1", (b_crept_1, b_crept_2)),)),
+            _document((_section("s1b", 0, "Chapter 1", (b_wept_1, b_wept_2)),)),
             results={
-                b_crept_1.id: BlockProcessingResult(
-                    b_crept_1.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("to creep", "красться"),)
+                b_wept_1.id: BlockProcessingResult(
+                    b_wept_1.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("to weep", "рыдать"),)
                 ),
-                b_crept_2.id: BlockProcessingResult(
-                    b_crept_2.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(_p(b_crept_2, "crept", "kɹˈɛpt", "p-crept-ok"),)
+                b_wept_2.id: BlockProcessingResult(
+                    b_wept_2.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(_p(b_wept_2, "wept", "wˈɛpt", "p-wept-ok"),)
                 ),
             },
             reader_level="a2",
         )
     )
-    assert [(n.term, n.ipa, n.ipa_form) for n in _notes(layout_crept_ok, b_crept_1.id)] == [("to creep (crept)", "/krɛpt/", None)]
-    assert _notes(layout_crept_ok, b_crept_2.id) == ()
+    assert [(n.term, n.ipa, n.ipa_form) for n in _notes(layout_wept_ok, b_wept_1.id)] == [("to weep (wept)", "/wɛpt/", None)]
+    assert _notes(layout_wept_ok, b_wept_2.id) == ()
 
-    # 2. Blocker 2 & 3: `lucky` never clears `unlucky`, never steals from LanguageNote/Assistance,
-    #    and transferring `creep` never clears `/krept/` or poisons `seen_ipa_lemmas`.
-    b_lucky_0 = _block("s2", 0, "He felt lucky to escape.")
-    b_unlucky_1 = _block("s2", 1, "She seemed unlucky that day.")
-    b_lucky_2 = _block("s2", 2, "What a lucky break indeed.")
+    # 2. Blocker 2 & 3: `worthy` never clears `unworthy`, never steals from LanguageNote/Assistance,
+    #    and transferring `weep` never clears `/wɛpt/` or poisons `seen_ipa_lemmas`.
+    b_worthy_0 = _block("s2", 0, "He felt worthy of the task.")
+    b_unworthy_1 = _block("s2", 1, "She seemed unworthy that day.")
+    b_worthy_2 = _block("s2", 2, "What a worthy effort indeed.")
     b_nimble_0 = _block("s2", 3, "It was a nimble leap.")
     b_nimble_ln = _block("s2", 4, "Her nimble hands moved fast.")
     b_sturdy_0 = _block("s2", 5, "A sturdy oak stood there.")
     b_sturdy_fa = _block("s2", 6, "The sturdy door held.")
-    b_creep_0 = _block("s2", 7, "He began to creep along the wall.")
-    b_crept_1b = _block("s2", 8, "She crept down the steps.")
-    b_creep_2 = _block("s2", 9, "A mouse tried to creep past.")
+    b_weep_0 = _block("s2", 7, "He began to weep along the wall.")
+    b_wept_1b = _block("s2", 8, "She wept down the steps.")
+    b_weep_2 = _block("s2", 9, "The child tried not to weep.")
     b_potter_common = _block("s2", 10, "The potter shaped a clay bowl.")
     b_potter_proper = _block("s2", 11, "Potter walked into the great hall.")
-    b_ch2_crept = _block("s3", 0, "Later he crept across the yard.")
+    b_ch2_wept = _block("s3", 0, "Later he wept across the yard.")
 
     d_nimble = _difficulty(b_nimble_ln, "nimble", "vocabulary", "d-nimble")
     d_sturdy = _difficulty(b_sturdy_fa, "sturdy", "vocabulary", "d-sturdy")
@@ -5325,26 +5325,26 @@ def test_chapter_ipa_transfer_rejects_alien_inflections_non_hint_notes_irregular
         _inputs(
             _document((
                 _section("s2", 0, "Chapter 1", (
-                    b_lucky_0, b_unlucky_1, b_lucky_2,
+                    b_worthy_0, b_unworthy_1, b_worthy_2,
                     b_nimble_0, b_nimble_ln,
                     b_sturdy_0, b_sturdy_fa,
-                    b_creep_0, b_crept_1b, b_creep_2,
+                    b_weep_0, b_wept_1b, b_weep_2,
                     b_potter_common, b_potter_proper,
                 )),
-                _section("s3", 1, "Chapter 2", (b_ch2_crept,)),
+                _section("s3", 1, "Chapter 2", (b_ch2_wept,)),
             )),
             results={
-                b_lucky_0.id: BlockProcessingResult(
-                    b_lucky_0.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("lucky", "удачливый"),)
+                b_worthy_0.id: BlockProcessingResult(
+                    b_worthy_0.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("worthy", "достойный"),)
                 ),
-                b_unlucky_1.id: BlockProcessingResult(
-                    b_unlucky_1.id,
+                b_unworthy_1.id: BlockProcessingResult(
+                    b_unworthy_1.id,
                     BlockTreatment.GLOSSARY_ONLY,
-                    glossary_hints=(GlossaryHint("unlucky", "неудачливый"),),
-                    pronunciation_assistances=(_p(b_unlucky_1, "unlucky", "ʌnlˈʌki", "p-unlucky"),),
+                    glossary_hints=(GlossaryHint("unworthy", "недостойный"),),
+                    pronunciation_assistances=(_p(b_unworthy_1, "unworthy", "ʌnwˈɜːði", "p-unworthy"),),
                 ),
-                b_lucky_2.id: BlockProcessingResult(
-                    b_lucky_2.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(_p(b_lucky_2, "lucky", "lˈʌki", "p-lucky"),)
+                b_worthy_2.id: BlockProcessingResult(
+                    b_worthy_2.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(_p(b_worthy_2, "worthy", "wˈɜːði", "p-worthy"),)
                 ),
                 b_nimble_0.id: BlockProcessingResult(
                     b_nimble_0.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("nimble", "ловкий"),)
@@ -5377,17 +5377,17 @@ def test_chapter_ipa_transfer_rejects_alien_inflections_non_hint_notes_irregular
                     fragment_assistances=(_assistance(d_sturdy, "strong and solid", "lexical_hint"),),
                     pronunciation_assistances=(_p(b_sturdy_fa, "sturdy", "stˈɜːdi", "p-sturdy"),),
                 ),
-                b_creep_0.id: BlockProcessingResult(
-                    b_creep_0.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("to creep", "красться"),)
+                b_weep_0.id: BlockProcessingResult(
+                    b_weep_0.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("to weep", "рыдать"),)
                 ),
-                b_crept_1b.id: BlockProcessingResult(
-                    b_crept_1b.id,
+                b_wept_1b.id: BlockProcessingResult(
+                    b_wept_1b.id,
                     BlockTreatment.GLOSSARY_ONLY,
-                    glossary_hints=(GlossaryHint("to creep", "красться"),),
-                    pronunciation_assistances=(_p(b_crept_1b, "crept", "kɹˈɛpt", "p-crept"),),
+                    glossary_hints=(GlossaryHint("to weep", "рыдать"),),
+                    pronunciation_assistances=(_p(b_wept_1b, "wept", "wˈɛpt", "p-wept"),),
                 ),
-                b_creep_2.id: BlockProcessingResult(
-                    b_creep_2.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(_p(b_creep_2, "creep", "kɹˈiːp", "p-creep2"),)
+                b_weep_2.id: BlockProcessingResult(
+                    b_weep_2.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(_p(b_weep_2, "weep", "wˈiːp", "p-weep2"),)
                 ),
                 b_potter_common.id: BlockProcessingResult(
                     b_potter_common.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("potter", "гончар"),)
@@ -5395,8 +5395,8 @@ def test_chapter_ipa_transfer_rejects_alien_inflections_non_hint_notes_irregular
                 b_potter_proper.id: BlockProcessingResult(
                     b_potter_proper.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(gl_potter,)
                 ),
-                b_ch2_crept.id: BlockProcessingResult(
-                    b_ch2_crept.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(_p(b_ch2_crept, "crept", "kɹˈɛpt", "p-crept-c2"),)
+                b_ch2_wept.id: BlockProcessingResult(
+                    b_ch2_wept.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(_p(b_ch2_wept, "wept", "wˈɛpt", "p-wept-c2"),)
                 ),
             },
             analyses=(_analysis("a-s2", "s2", plan=s2_plan),),
@@ -5404,20 +5404,20 @@ def test_chapter_ipa_transfer_rejects_alien_inflections_non_hint_notes_irregular
         )
     )
 
-    # Blocker 2: `lucky` gets `/ˈlʌki/` while `unlucky` keeps `/ʌnˈlʌki/`; LanguageNote & FragmentAssistance keep their IPA.
-    assert [(n.term, n.ipa) for n in _notes(layout_b234, b_lucky_0.id)] == [("lucky", "/ˈlʌki/")]
-    assert [(n.term, n.ipa) for n in _notes(layout_b234, b_unlucky_1.id)] == [("unlucky", "/ʌnˈlʌki/")]
-    assert _notes(layout_b234, b_lucky_2.id) == ()
+    # Blocker 2: `worthy` gets `/ˈwɜːði/` while `unworthy` keeps `/ʌnˈwɜːði/`; LanguageNote & FragmentAssistance keep their IPA.
+    assert [(n.term, n.ipa) for n in _notes(layout_b234, b_worthy_0.id)] == [("worthy", "/ˈwɜːði/")]
+    assert [(n.term, n.ipa) for n in _notes(layout_b234, b_unworthy_1.id)] == [("unworthy", "/ʌnˈwɜːði/")]
+    assert _notes(layout_b234, b_worthy_2.id) == ()
     assert [(n.term, n.ipa) for n in _notes(layout_b234, b_nimble_0.id)] == [("nimble", None)]
     assert [(n.origin, n.ipa) for n in _notes(layout_b234, b_nimble_ln.id)] == [("language_note", "/ˈnɪmbəl/")]
     assert [(n.term, n.ipa) for n in _notes(layout_b234, b_sturdy_0.id)] == [("sturdy", None)]
     assert [(n.origin, n.ipa) for n in _notes(layout_b234, b_sturdy_fa.id)] == [("assistance", "/ˈstɜːdi/")]
 
-    # Blocker 3: transferring `creep` to b_creep_0 does NOT erase `/krept/` on b_crept_1b, and ch2 skips already-shown `crept`.
-    assert [(n.term, n.ipa, n.ipa_form) for n in _notes(layout_b234, b_creep_0.id)] == [("to creep", "/kriːp/", "creep")]
-    assert [(n.term, n.ipa, n.ipa_form) for n in _notes(layout_b234, b_crept_1b.id)] == [("to creep (crept)", "/krɛpt/", None)]
-    assert _notes(layout_b234, b_creep_2.id) == ()
-    assert _notes(layout_b234, b_ch2_crept.id) == ()
+    # Blocker 3: transferring `weep` to b_weep_0 does NOT erase `/wɛpt/` on b_wept_1b, and ch2 skips already-shown `wept`.
+    assert [(n.term, n.ipa, n.ipa_form) for n in _notes(layout_b234, b_weep_0.id)] == [("to weep", "/wiːp/", "weep")]
+    assert [(n.term, n.ipa, n.ipa_form) for n in _notes(layout_b234, b_wept_1b.id)] == [("to weep (wept)", "/wɛpt/", None)]
+    assert _notes(layout_b234, b_weep_2.id) == ()
+    assert _notes(layout_b234, b_ch2_wept.id) == ()
 
     # Blocker 4: `glossary_approved` `"Potter"` is NOT stolen onto common noun `"potter"`.
     assert [(n.term, n.ipa) for n in _notes(layout_b234, b_potter_common.id)] == [("potter", None)]
