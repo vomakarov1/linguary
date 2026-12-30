@@ -98,7 +98,7 @@ _EXTRA_DIALECT_ING_VERBS: frozenset[str] = frozenset(
 )
 
 _ING_VERB_ROOTS: frozenset[str] = (
-    _VERB_INFLECT_ROOTS | frozenset({"do", "be"}) | _EXTRA_DIALECT_ING_VERBS
+    _VERB_INFLECT_ROOTS | frozenset({"do", "be", "have"}) | _EXTRA_DIALECT_ING_VERBS
 )
 
 #: Unambiguous phonetic/orthographic marker specs: `(marker_key, regex, form, standard)`.
@@ -160,28 +160,85 @@ _STANDARD_ENGLISH_CONTRACTION_RE = re.compile(
     r"|(?:is|are|was|were|do|does|did|have|has|had|wo|would|ca|could|should|sha|must|might|need|dare|ought)n't"
     r"|(?:i|you|he|she|it|we|they|who|what|where|when|why|how|that|there|here)'(?:m|re|s|ve|d|ll)"
     r"|let's"
+    r"|ma'am"
     r"|o'clock"
     r")$",
     re.IGNORECASE,
 )
 
+#: Closed set of non-apostrophe dialectal pronoun/function-word/phonetic substitutions
+#: allowed from LLM `speech_style` explanations (excluding lexical slang).
+_ALLOWED_LLM_DIALECT_SUBSTITUTIONS: frozenset[str] = frozenset({
+    "me",
+    "us",
+    "ya",
+    "ye",
+    "youse",
+    "cos",
+    "cuz",
+    "bin",
+    "wot",
+    "wi",
+    "ma",
+    "mi",
+    "tha",
+    "nuff",
+    "oughta",
+    "hafta",
+    "kinda",
+    "sorta",
+    "betcha",
+    "gotcha",
+    "whatcha",
+    "dontcha",
+})
+_RESTRICTED_SUBSTITUTION_TARGETS: Mapping[str, frozenset[str]] = {
+    "me": frozenset({"my", "i"}),
+    "us": frozenset({"me"}),
+}
+_PHONETIC_A_RHS_CUES: frozenset[str] = frozenset({"have", "to", "of", "you"})
+
+_RU_REPLACEMENT_MODIFIERS = (
+    r"(?:\s+(?:стандартн\w*|обычн\w*|литературн\w*|притяжательн\w*|личн\w*|разговорн\w*|местоимен\w*)){0,3}"
+)
+_RU_PAIR_CONNECTOR = (
+    rf"(?:=|→|->|=>|—|–"
+    rf"|(?:(?:используется|употребляется|стоит|звучит|идёт|идет)\s+)?вместо{_RU_REPLACEMENT_MODIFIERS}"
+    rf"|(?:(?:используется|употребляется|стоит|звучит|идёт|идет)\s+)?в\s+значении{_RU_REPLACEMENT_MODIFIERS}"
+    rf"|означает|значит)"
+)
+_LHS_QUOTED = r"-?['’]?[A-Za-z][A-Za-z'’-]{0,20}['’]?(?:\s+[A-Za-z][A-Za-z'’-]{0,12})?"
+_RHS_QUOTED = r"-?[A-Za-z][A-Za-z\s'’/-]{0,28}"
+_RHS_UNQUOTED = (
+    r"-?[A-Za-z][A-Za-z'’-]{0,20}"
+    r"(?:\s+(?:have|not|know|to|of|me|you|my|your|his|her|their|our|them|are|were|was|be|got|would|had|will|a|the|ing)\b){0,2}"
+)
+
 _LLM_QUOTED_PAIR_RE = re.compile(
-    r"[«\"'‘“](-?['’]?[A-Za-z][A-Za-z'’-]{0,20}['’]?)[»\"'’”]\s*"
-    r"(?:=|→|->|=>|(?:(?:используется|употребляется|стоит|звучит|идёт|идет)\s+)?вместо(?:\s+(?:стандартн\w*|обычн\w*|литературн\w*))?|означает|значит)\s*"
-    r"[«\"'‘“](-?[A-Za-z][A-Za-z\s'’/-]{0,28})[»\"'’”]",
+    rf"[«\"'‘“](?P<lhs>{_LHS_QUOTED})[»\"'’”]\s*{_RU_PAIR_CONNECTOR}\s*[«\"'‘“](?P<rhs>{_RHS_QUOTED})[»\"'’”]",
+    re.IGNORECASE,
+)
+_LLM_QUOTED_PAREN_PAIR_RE = re.compile(
+    rf"[«\"'‘“](?P<lhs>{_LHS_QUOTED})[»\"'’”]\s*\(\s*{_RU_PAIR_CONNECTOR}\s*"
+    rf"(?:[«\"'‘“](?P<rhs_q>{_RHS_QUOTED})[»\"'’”]|(?P<rhs_u>{_RHS_UNQUOTED}))\s*\)",
     re.IGNORECASE,
 )
 _LLM_UNQUOTED_EQ_RE = re.compile(
-    r"(?<![\w'‘’«\"“-])(-?['’]?[A-Za-z][A-Za-z'’-]{0,20}['’]?)\s*"
-    r"(?:=|→|->|=>)\s*"
-    r"(-?[A-Za-z][A-Za-z'’-]{0,20}(?:\s+(?:have|not|know|to|of|me|you|my|your|his|her|their|our|them|are|were|was|be|got|would|had|will|a|the|ing)\b){0,2})",
+    rf"(?<![\w'‘’«\"“-])(?:[«\"'‘“](?P<lhs_q>{_LHS_QUOTED})[»\"'’”]|(?P<lhs_u>(?:you|we|they)\s+was|-?['’]?[A-Za-z][A-Za-z'’-]{{0,20}}['’]?))\s*"
+    rf"(?:=|→|->|=>)\s*"
+    rf"(?:[«\"'‘“](?P<rhs_q>{_RHS_QUOTED})[»\"'’”]|(?P<rhs_u>{_RHS_UNQUOTED}))",
     re.IGNORECASE,
 )
 _LLM_UNQUOTED_VMESTO_RE = re.compile(
-    r"(?<![\w'‘’«\"“-])([A-Za-z]{2,15}['’]?)\s+вместо(?:\s+(?:стандартн\w*|обычн\w*|литературн\w*))?\s+([A-Za-z]{2,15})(?!\w)",
+    rf"(?<![\w'‘’«\"“-])(?:[«\"'‘“](?P<lhs_q>{_LHS_QUOTED})[»\"'’”]|(?P<lhs_u>(?:you|we|they)\s+was|[A-Za-z]{{2,15}}['’]?))\s*"
+    rf"(?:\(\s*)?(?:(?:(?:используется|употребляется|стоит|звучит|идёт|идет)\s+)?(?:вместо|в\s+значении)){_RU_REPLACEMENT_MODIFIERS}\s*"
+    rf"(?:[«\"'‘“](?P<rhs_q>{_RHS_QUOTED})[»\"'’”]|(?P<rhs_u>{_RHS_UNQUOTED}))(?:\s*\))?(?!\w)",
     re.IGNORECASE,
 )
-_ASCII_TOKEN_RE = re.compile(r"[A-Za-z]+(?:['’][A-Za-z]*)*")
+_QUOTED_SINGLE_ASCII_RE = re.compile(
+    r"[«\"'‘“](-?['’]?[A-Za-z][A-Za-z'’-]{0,20}['’]?)[»\"'’”]"
+)
+_ASCII_TOKEN_RE = re.compile(r"['’]?[A-Za-z]+(?:['’][A-Za-z]*)*")
 _CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
 _EXTRA_ANCHOR_STOPWORDS: frozenset[str] = frozenset({
     "a", "an", "the", "and", "or", "but", "if", "so", "as", "at", "by", "for", "from",
@@ -338,7 +395,12 @@ def _normalize_llm_pair(
         return None
 
     if lhs_ascii == "-in'" or (
-        lhs_ascii.endswith("in'") and is_valid_in_reduction(lhs_ascii[:-1])
+        lhs_ascii.endswith("in'")
+        and len(lhs_ascii) >= 5
+        and (
+            is_valid_in_reduction(lhs_ascii[:-1])
+            or rhs_ascii == f"{lhs_ascii[:-1]}g"
+        )
     ):
         return ("-in'", "-in’", "-ing", False)
     if lhs_ascii in {"yeh", "yeh're", "yeh've", "yeh'll", "yeh'd", "yeh'd've"}:
@@ -362,6 +424,8 @@ def _normalize_llm_pair(
         )
     if lhs_ascii.startswith("-") and lhs_ascii != "-in'":
         return None
+    if not _is_allowed_llm_phonetic_pair(lhs_ascii, rhs_ascii):
+        return None
     return (
         lhs_ascii,
         _to_curly_apostrophe(lhs_ascii),
@@ -370,19 +434,55 @@ def _normalize_llm_pair(
     )
 
 
+def _is_allowed_llm_phonetic_pair(lhs_ascii: str, rhs_ascii: str) -> bool:
+    """Allow only phonetic/orthographic reductions and closed dialectal pronoun/function swaps."""
+    if " " in lhs_ascii:
+        return False
+    if lhs_ascii in _ALLOWED_LLM_DIALECT_SUBSTITUTIONS:
+        allowed_targets = _RESTRICTED_SUBSTITUTION_TARGETS.get(lhs_ascii)
+        return allowed_targets is None or rhs_ascii in allowed_targets
+    if "'" in lhs_ascii and len(lhs_ascii) >= 3:
+        return True
+    if (
+        len(lhs_ascii) >= 5
+        and lhs_ascii.endswith("a")
+        and any(word in _PHONETIC_A_RHS_CUES for word in rhs_ascii.split())
+    ):
+        return True
+    return False
+
+
+def _iter_llm_pair_matches(text: str) -> tuple[tuple[int, int, str, str], ...]:
+    """Return raw `(start, end, lhs, rhs)` pair matches in priority order."""
+    raw_matches: list[tuple[int, int, str, str]] = []
+    for match in _LLM_QUOTED_PAIR_RE.finditer(text):
+        raw_matches.append((match.start(), match.end(), match.group("lhs"), match.group("rhs")))
+    for match in _LLM_QUOTED_PAREN_PAIR_RE.finditer(text):
+        rhs = match.group("rhs_q") if match.group("rhs_q") is not None else match.group("rhs_u")
+        raw_matches.append((match.start(), match.end(), match.group("lhs"), rhs))
+    for match in _LLM_UNQUOTED_EQ_RE.finditer(text):
+        lhs = match.group("lhs_q") if match.group("lhs_q") is not None else match.group("lhs_u")
+        rhs = match.group("rhs_q") if match.group("rhs_q") is not None else match.group("rhs_u")
+        raw_matches.append((match.start(), match.end(), lhs, rhs))
+    for match in _LLM_UNQUOTED_VMESTO_RE.finditer(text):
+        lhs = match.group("lhs_q") if match.group("lhs_q") is not None else match.group("lhs_u")
+        rhs = match.group("rhs_q") if match.group("rhs_q") is not None else match.group("rhs_u")
+        raw_matches.append((match.start(), match.end(), lhs, rhs))
+    return tuple(raw_matches)
+
+
 def extract_speech_style_pairs(text: str) -> tuple[tuple[str, str, str, bool], ...]:
     """Extract normalized `(marker_key, form, standard, is_supplementary)` pairs from LLM text."""
     if not text:
         return ()
     found: list[tuple[str, str, str, bool]] = []
     seen_keys: set[str] = set()
-    for pattern in (_LLM_QUOTED_PAIR_RE, _LLM_UNQUOTED_EQ_RE, _LLM_UNQUOTED_VMESTO_RE):
-        for match in pattern.finditer(text):
-            normalized = _normalize_llm_pair(match.group(1), match.group(2))
-            if normalized is None or normalized[0] in seen_keys:
-                continue
-            seen_keys.add(normalized[0])
-            found.append(normalized)
+    for _, _, raw_lhs, raw_rhs in _iter_llm_pair_matches(text):
+        normalized = _normalize_llm_pair(raw_lhs, raw_rhs)
+        if normalized is None or normalized[0] in seen_keys:
+            continue
+        seen_keys.add(normalized[0])
+        found.append(normalized)
     return tuple(found)
 
 
@@ -405,17 +505,50 @@ def _scan_text_markers(text: str) -> tuple[set[str], set[str]]:
     return unambiguous, supplementary
 
 
-def difficulty_speech_markers(difficulty: Difficulty) -> frozenset[str]:
-    """Speech-style marker keys explained by `difficulty` (phonetic, LLM pairs, and slang)."""
+def _mask_spans(text: str, spans: Sequence[tuple[int, int]]) -> str:
+    if not spans:
+        return text
+    chars = list(text)
+    limit = len(chars)
+    for start, end in spans:
+        for idx in range(max(0, start), min(limit, end)):
+            chars[idx] = " "
+    return "".join(chars)
+
+
+def difficulty_speech_markers(
+    difficulty: Difficulty,
+    *,
+    extra_texts: Sequence[str] = (),
+) -> frozenset[str]:
+    """Speech-style marker keys explained by `difficulty` and linked note/assistance texts."""
     markers: set[str] = set()
-    points_text = " ".join(
+    explanation_parts = [
         point.description.strip()
         for point in difficulty.required_points
         if point.description and point.description.strip()
+    ]
+    explanation_parts.extend(
+        text.strip() for text in extra_texts if text and text.strip()
     )
-    for marker_key, _, _, _ in extract_speech_style_pairs(points_text):
-        markers.add(marker_key)
+    explanation_text = " ".join(explanation_parts)
 
+    accepted_spans: list[tuple[int, int]] = []
+    rejected_lhs_tokens: set[str] = set()
+    rejected_spans: list[tuple[int, int]] = []
+    if explanation_text:
+        for start, end, raw_lhs, raw_rhs in _iter_llm_pair_matches(explanation_text):
+            normalized = _normalize_llm_pair(raw_lhs, raw_rhs)
+            if normalized is not None:
+                markers.add(normalized[0])
+                accepted_spans.append((start, end))
+            else:
+                lhs_norm = _to_ascii_key(raw_lhs.strip(".,;:!?()[]"))
+                if lhs_norm and len(lhs_norm) >= 2 and " " not in lhs_norm:
+                    rejected_lhs_tokens.add(lhs_norm)
+                    rejected_spans.append((start, end))
+
+    all_anchor_tokens: set[str] = set()
     anchor_words: set[str] = set()
     for anchor in difficulty.anchors:
         cleaned = _strip_outer_quotes(anchor.quote)
@@ -424,29 +557,57 @@ def difficulty_speech_markers(difficulty: Difficulty) -> frozenset[str]:
         markers.update(supplementary)
         for token in _ASCII_TOKEN_RE.findall(cleaned):
             norm = _to_ascii_key(token)
+            if not norm:
+                continue
+            all_anchor_tokens.add(norm)
             if norm in LEXICAL_DIALECT_SLANG_WORDS:
                 markers.add(norm)
-            elif norm and norm not in _EXTRA_ANCHOR_STOPWORDS:
+            elif norm not in _EXTRA_ANCHOR_STOPWORDS:
                 anchor_words.add(norm)
 
-    if points_text and anchor_words:
-        points_tokens = {
-            _to_ascii_key(tok) for tok in _ASCII_TOKEN_RE.findall(points_text)
-        }
+    if explanation_text and all_anchor_tokens:
         covered_expanded = expand_explained_markers(markers)
-        for word in anchor_words & points_tokens:
+        residual_text = _mask_spans(explanation_text, accepted_spans + rejected_spans)
+
+        # Preserve explicitly quoted anchor tokens (including 2-letter `me`/`us` and rejected slang LHS)
+        # so any note explaining an unguided feature is never silently dropped by `guide_dropped`.
+        candidate_quoted = {
+            _to_ascii_key(match.group(1).strip(".,;:!?()[]"))
+            for match in _QUOTED_SINGLE_ASCII_RE.finditer(residual_text)
+        } | rejected_lhs_tokens
+        for word in candidate_quoted & all_anchor_tokens:
             if (
-                word in covered_expanded
-                or word in PHONETIC_DIALECT_WORDS
-                or word in COLLOQUIAL_SPEECH_CONTRACTIONS
-                or word in A2_CORE_VOCABULARY
+                len(word) < 2
+                or word in covered_expanded
                 or _STANDARD_ENGLISH_CONTRACTION_RE.fullmatch(word) is not None
             ):
                 continue
-            if word.endswith("in'") and is_valid_in_reduction(word[:-1]):
+            if word.endswith("in'") and (
+                is_valid_in_reduction(word[:-1]) or "-in'" in markers
+            ):
                 continue
-            if len(word) >= 3:
-                markers.add(word)
+            markers.add(word)
+
+        if anchor_words:
+            points_tokens = {
+                _to_ascii_key(tok) for tok in _ASCII_TOKEN_RE.findall(residual_text)
+            }
+            covered_expanded = expand_explained_markers(markers)
+            for word in anchor_words & points_tokens:
+                if (
+                    word in covered_expanded
+                    or word in PHONETIC_DIALECT_WORDS
+                    or word in COLLOQUIAL_SPEECH_CONTRACTIONS
+                    or word in A2_CORE_VOCABULARY
+                    or _STANDARD_ENGLISH_CONTRACTION_RE.fullmatch(word) is not None
+                ):
+                    continue
+                if word.endswith("in'") and (
+                    is_valid_in_reduction(word[:-1]) or "-in'" in markers
+                ):
+                    continue
+                if len(word) >= 3:
+                    markers.add(word)
     return frozenset(markers)
 
 
@@ -461,58 +622,48 @@ def expand_explained_markers(keys: Sequence[str] | set[str] | frozenset[str]) ->
     return frozenset(expanded)
 
 
-def _linked_speech_style_texts(
+def linked_result_texts_by_difficulty(
     section: DocumentSection,
     plan: ContentPlan | None,
     results: Mapping[str, BlockProcessingResult],
-) -> tuple[tuple[int, str], ...]:
-    """Collect `(block_index, text)` explanations from `speech_style` difficulties and linked notes."""
-    if plan is None:
-        return ()
+) -> dict[str, tuple[tuple[int, str], ...]]:
+    """Map each `speech_style` difficulty id in `plan` to linked `(block_index, text)` result notes."""
+    if plan is None or not results:
+        return {}
     speech_diffs = [item for item in plan.difficulties if item.kind == "speech_style"]
     if not speech_diffs:
-        return ()
-    block_index_by_id = {block.id: idx for idx, block in enumerate(section.ordered_blocks)}
+        return {}
     speech_ids = {item.id for item in speech_diffs}
-    collected: list[tuple[int, str]] = []
-    for difficulty in speech_diffs:
-        idx = block_index_by_id.get(difficulty.owner_block_id, len(section.ordered_blocks))
-        parts = [
-            pt.description.strip()
-            for pt in difficulty.required_points
-            if pt.description and pt.description.strip()
-        ]
-        if parts:
-            collected.append((idx, " ".join(parts)))
-    speech_block_ids = {
-        block_id
-        for item in speech_diffs
-        for block_id in (item.owner_block_id, *(anchor.block_id for anchor in item.anchors))
-    }
+    diffs_by_block: dict[str, list[str]] = {}
+    for item in speech_diffs:
+        for block_id in {item.owner_block_id, *(anchor.block_id for anchor in item.anchors)}:
+            diffs_by_block.setdefault(block_id, []).append(item.id)
+    collected: dict[str, list[tuple[int, str]]] = {}
     for idx, block in enumerate(section.ordered_blocks):
         result = results.get(block.id)
         if result is None:
             continue
         for assistance in result.fragment_assistances:
             if assistance.difficulty_id in speech_ids and assistance.text:
-                collected.append((idx, assistance.text))
+                collected.setdefault(assistance.difficulty_id, []).append(
+                    (idx, assistance.text)
+                )
         evidence_obj = result.content_evidence
         evidences: tuple[HelpEvidence, ...] = (
             tuple(item for item in evidence_obj.evidence if isinstance(item, HelpEvidence))
             if isinstance(evidence_obj, ContentEvidence)
             else ()
         )
-        speech_note_keys: set[str] = {
-            ev.artifact_key
-            for ev in evidences
-            if ev.difficulty_id in speech_ids and ev.artifact_kind == "language_note.note"
-        }
-        speech_hint_keys: set[str] = {
-            ev.artifact_key
-            for ev in evidences
-            if ev.difficulty_id in speech_ids and ev.artifact_kind == "glossary_hint.note"
-        }
-        if speech_note_keys:
+        note_diff_ids_by_key: dict[str, set[str]] = {}
+        hint_diff_ids_by_key: dict[str, set[str]] = {}
+        for ev in evidences:
+            if ev.difficulty_id not in speech_ids:
+                continue
+            if ev.artifact_kind == "language_note.note":
+                note_diff_ids_by_key.setdefault(ev.artifact_key, set()).add(ev.difficulty_id)
+            elif ev.artifact_kind == "glossary_hint.note":
+                hint_diff_ids_by_key.setdefault(ev.artifact_key, set()).add(ev.difficulty_id)
+        if note_diff_ids_by_key:
             for note in result.language_notes:
                 note_key = artifact_key(
                     "language_note.note",
@@ -523,13 +674,14 @@ def _linked_speech_style_texts(
                         "translated_excerpt": note.translated_excerpt,
                     },
                 )
-                if note_key in speech_note_keys:
-                    collected.append((idx, note.note))
-        elif not evidences and block.id in speech_block_ids:
+                for diff_id in note_diff_ids_by_key.get(note_key, ()):
+                    collected.setdefault(diff_id, []).append((idx, note.note))
+        elif not evidences and block.id in diffs_by_block:
             for note in result.language_notes:
                 if note.note:
-                    collected.append((idx, note.note))
-        if speech_hint_keys:
+                    for diff_id in diffs_by_block[block.id]:
+                        collected.setdefault(diff_id, []).append((idx, note.note))
+        if hint_diff_ids_by_key:
             for hint in result.glossary_hints:
                 if not hint.note:
                     continue
@@ -542,8 +694,35 @@ def _linked_speech_style_texts(
                         "note": hint.note,
                     },
                 )
-                if hint_key in speech_hint_keys:
-                    collected.append((idx, hint.note))
+                for diff_id in hint_diff_ids_by_key.get(hint_key, ()):
+                    collected.setdefault(diff_id, []).append((idx, hint.note))
+    return {diff_id: tuple(items) for diff_id, items in collected.items()}
+
+
+def _linked_speech_style_texts(
+    section: DocumentSection,
+    plan: ContentPlan | None,
+    results: Mapping[str, BlockProcessingResult],
+) -> tuple[tuple[int, str], ...]:
+    """Collect `(block_index, text)` explanations from `speech_style` difficulties and linked notes."""
+    if plan is None:
+        return ()
+    speech_diffs = [item for item in plan.difficulties if item.kind == "speech_style"]
+    if not speech_diffs:
+        return ()
+    block_index_by_id = {block.id: idx for idx, block in enumerate(section.ordered_blocks)}
+    collected: list[tuple[int, str]] = []
+    for difficulty in speech_diffs:
+        idx = block_index_by_id.get(difficulty.owner_block_id, len(section.ordered_blocks))
+        parts = [
+            pt.description.strip()
+            for pt in difficulty.required_points
+            if pt.description and pt.description.strip()
+        ]
+        if parts:
+            collected.append((idx, " ".join(parts)))
+    for items in linked_result_texts_by_difficulty(section, plan, results).values():
+        collected.extend(items)
     return tuple(collected)
 
 

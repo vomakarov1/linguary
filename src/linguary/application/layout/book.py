@@ -55,6 +55,7 @@ from linguary.application.layout.speech_guide import (
     SpeechGuide,
     build_chapter_speech_guide,
     difficulty_speech_markers,
+    linked_result_texts_by_difficulty,
 )
 from linguary.application.layout.units import LayoutUnit, _whole_block_translation, block_units
 from linguary.application.layout.who_is_who import WhoEntry, _content_chapter_numbers
@@ -1028,6 +1029,7 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
         concepts=inputs.concepts,
         speaker_index=speaker_index,
         guide_explained_by_section=guide_explained_by_section,
+        results=inputs.results,
     )
     block_positions = _block_positions(document)
     pronunciations = project_pronunciations(tuple(document.blocks()), inputs.results)
@@ -5068,6 +5070,7 @@ def _repeated_speech_style_ids(
     concepts: Sequence[TermConcept] = (),
     speaker_index: _SpeakerIndex | None = None,
     guide_explained_by_section: Mapping[str, frozenset[str]] | None = None,
+    results: Mapping[str, BlockProcessingResult] = {},
 ) -> dict[str, frozenset[str]]:
     """Repeated speech-style difficulties of one speaker, by owning section.
 
@@ -5086,7 +5089,9 @@ def _repeated_speech_style_ids(
     positions, blocks_by_id, prev_block_by_id, anchors_by_speaker, block_speakers = (
         _index_speech_style_context(document, facts, speaker_index)
     )
+    sections_by_id = {section.id: section for section in document.ordered_sections}
     guide_dropped: set[tuple[str, str]] = set()
+    speech_markers_by_id: dict[tuple[str, str], frozenset[str]] = {}
     grouped: dict[
         str,
         list[tuple[tuple[int, int, int, str], str, Difficulty, tuple[str, str | None]]],
@@ -5106,6 +5111,12 @@ def _repeated_speech_style_ids(
         plan = analysis.content_plan
         if plan is None:
             continue
+        section = sections_by_id.get(analysis.section_id)
+        linked_by_diff = (
+            linked_result_texts_by_difficulty(section, plan, results)
+            if section is not None and results
+            else {}
+        )
         section_guide_markers = (
             guide_explained_by_section.get(analysis.section_id, frozenset())
             if guide_explained_by_section is not None
@@ -5114,7 +5125,13 @@ def _repeated_speech_style_ids(
         for difficulty in plan.difficulties:
             if difficulty.kind != "speech_style":
                 continue
-            speech_markers = difficulty_speech_markers(difficulty)
+            extra_texts = tuple(
+                text for _, text in linked_by_diff.get(difficulty.id, ())
+            )
+            speech_markers = difficulty_speech_markers(
+                difficulty, extra_texts=extra_texts
+            )
+            speech_markers_by_id[(analysis.section_id, difficulty.id)] = speech_markers
             if (
                 section_guide_markers
                 and speech_markers
@@ -5195,8 +5212,12 @@ def _repeated_speech_style_ids(
                 else frozenset()
             )
             lexemes = _speech_style_lexemes(difficulty)
+            speech_markers = speech_markers_by_id.get(
+                (section_id, difficulty.id), frozenset()
+            )
+            combined = lexemes | speech_markers
             effective_lexemes = (
-                lexemes - section_guide_markers if section_guide_markers else lexemes
+                combined - section_guide_markers if section_guide_markers else combined
             )
             if speaker_kept >= _SPEECH_STYLE_BOOK_CAP:
                 later.add((section_id, difficulty.id))

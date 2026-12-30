@@ -200,6 +200,7 @@ def test_in_reduction_verb_stemming_and_anti_fp() -> None:
         "goin",
         "doin",
         "bein",
+        "havin",
         "lyin",
         "runnin",
         "deliverin",
@@ -647,3 +648,259 @@ def test_legend_speech_guide_section_order_and_chapter_layout_default() -> None:
     assert "«Особенности разговорной речи» — памятка по нестандартным сокращениям в диалогах" in sections_line
     assert sections_line.index("Previously in…") < sections_line.index("Особенности разговорной речи")
     assert sections_line.index("Особенности разговорной речи") < sections_line.index("Before You Read")
+
+
+def test_llm_pair_parsing_russian_phrasings_in_folding_and_slang_rejection() -> None:
+    """Supports Russian LLM phrasings & 2-word `you was`, folds `snivellin'` into `-in'`, and rejects lexical slang."""
+    for phrasing in (
+        "Просторечное «me» — «my».",
+        "Просторечное «me» – «my».",
+        "«me» в значении «my».",
+        "«me» (вместо «my»).",
+        "«me» (вместо my).",
+        "«me» вместо притяжательного «my».",
+        "«me» вместо притяжательного местоимения «my».",
+    ):
+        assert extract_speech_style_pairs(phrasing) == (("me", "me", "my", False),), phrasing
+
+    assert extract_speech_style_pairs("Разговорное «us» вместо личного «me».") == (
+        ("us", "us", "me", False),
+    )
+    assert extract_speech_style_pairs("«you was» = «you were»") == (
+        ("you/we was", "you was", "you were", False),
+    )
+    assert extract_speech_style_pairs("you was = you were") == (
+        ("you/we was", "you was", "you were", False),
+    )
+    assert extract_speech_style_pairs("«snivellin’» = «snivelling»") == (
+        ("-in'", "-in’", "-ing", False),
+    )
+    assert extract_speech_style_pairs("«cos» = «because», «bin» = «been», «’tis» = «it is»") == (
+        ("cos", "cos", "because", False),
+        ("bin", "bin", "been", False),
+        ("'tis", "’tis", "it is", False),
+    )
+
+    # Lexical slang outside `LEXICAL_DIALECT_SLANG_WORDS` is rejected and never counts toward >= 3 threshold.
+    for slang_text in (
+        "«reckon» = «think»",
+        "«proper» = «real»",
+        "«bloke» = «man»",
+        "«fella» = «man»",
+        "«cuppa» = «tea»",
+    ):
+        assert extract_speech_style_pairs(slang_text) == (), slang_text
+
+    # Only 2 unambiguous markers (`yeh`, `fer`) + 3 lexical slang LLM pairs -> must NOT trigger guide.
+    slang_blocks = (
+        _block("ch-slang", 0, "‘Yeh reckon that’s proper, fer sure?’"),
+        _block("ch-slang", 1, "‘That bloke knows fer certain, yeh see.’"),
+        _block("ch-slang", 2, "‘Yeh better ask fer help.’"),
+        _block("ch-slang", 3, "‘Fer yeh I’ll wait.’"),
+    )
+    d_slang = _speech_diff(
+        slang_blocks[0],
+        "Yeh reckon that’s proper",
+        "d-sl",
+        "«yeh» = «you», «reckon» = «think», «proper» = «real», «bloke» = «man».",
+    )
+    assert (
+        build_chapter_speech_guide(
+            _section("ch-slang", 0, "Chapter 1", slang_blocks),
+            plan=_plan(d_slang),
+        )
+        is None
+    )
+
+    # `«snivellin’» = «snivelling»` merges into existing `-in'` row without duplicating it.
+    in_blocks = (
+        _block("ch-in", 0, "‘Stop snivellin’, yeh’re havin’ a laugh fer sure.’"),
+        _block("ch-in", 1, "‘I’m comin’ fer yeh right now.’"),
+        _block("ch-in", 2, "‘Havin’ tea fer supper.’"),
+        _block("ch-in", 3, "‘Yeh wait fer me.’"),
+    )
+    d_snivel = _speech_diff(
+        in_blocks[0],
+        "snivellin’",
+        "d-sniv",
+        "«snivellin’» = «snivelling».",
+    )
+    guide_in = build_chapter_speech_guide(
+        _section("ch-in", 0, "Chapter 1", in_blocks),
+        plan=_plan(d_snivel),
+    )
+    assert guide_in is not None
+    in_entries = [e for e in guide_in.entries if e.marker_key == "-in'" or "snivellin" in e.form]
+    assert len(in_entries) == 1
+    assert in_entries[0].marker_key == "-in'"
+
+
+def test_me_and_us_explanations_never_lost_from_both_guide_and_footnotes() -> None:
+    """`me = my` and `us = me` either appear in the speech guide OR survive in chapter footnotes (never lost from both)."""
+    # Scenario A: Russian-only gloss (`«me» означает «мой»`, `«us» в значении «мне»`) does not enter EN-EN guide,
+    # so `difficulty_speech_markers` preserves `me`/`us` and BOTH footnotes survive `guide_dropped`!
+    a0 = _block("ch-a", 0, "‘Couldn’t make us a cup o’ tea, could yeh?’")
+    a1 = _block("ch-a", 1, "‘Shouldn’ta lost me temper, fer sure.’")
+    a2 = _block("ch-a", 2, "‘I’m havin’ a look fer yeh, comin’ soon.’")
+    a3 = _block("ch-a", 3, "‘Yeh wait fer a cup o’ tea.’")
+    d_us = _speech_diff(
+        a0,
+        "Couldn’t make us a cup o’ tea, could yeh?",
+        "d-us",
+        "Пояснить просторечие: «o’» = «of», «yeh» = «you», а «us» здесь означает «мне».",
+    )
+    d_me = _speech_diff(
+        a1,
+        "Shouldn’ta lost me temper",
+        "d-me",
+        "Пояснить «shouldn’ta» = «shouldn’t have» и просторечное «me» в значении «мой».",
+    )
+    f_a0 = _speaker_fact("fa0", a0, "‘Couldn’t make us a cup o’ tea, could yeh?’", "Barnaby")
+    f_a1 = _speaker_fact("fa1", a1, "‘Shouldn’ta lost me temper, fer sure.’", "Barnaby")
+    plan_a = _plan(d_us, d_me, facts=(f_a0, f_a1))
+    sec_a = _section("ch-a", 0, "Chapter 1", (a0, a1, a2, a3))
+    results_a = {
+        a0.id: BlockProcessingResult(
+            a0.id,
+            BlockTreatment.READ_AS_IS,
+            fragment_assistances=(
+                FragmentAssistance(
+                    d_us.id,
+                    (d_us.required_points[0].id,),
+                    "russian_explanation",
+                    "Здесь «us» означает «мне».",
+                    (d_us.anchors[0],),
+                ),
+            ),
+        ),
+        a1.id: BlockProcessingResult(
+            a1.id,
+            BlockTreatment.READ_AS_IS,
+            fragment_assistances=(
+                FragmentAssistance(
+                    d_me.id,
+                    (d_me.required_points[0].id,),
+                    "russian_explanation",
+                    "Просторечное «me» означает «мой».",
+                    (d_me.anchors[0],),
+                ),
+            ),
+        ),
+    }
+    layout_a = build_book_layout(
+        LayoutInputs(
+            _document((sec_a,)),
+            results_a,
+            (_analysis("an-a", sec_a.id, plan=plan_a),),
+            (_concept("c-b", "Barnaby", "Барнаби"),),
+            reader_level="a2",
+        )
+    )
+    assert len(layout_a.chapters[sec_a.id].speech_guides) == 1
+    guide_a_keys = {e.marker_key for e in layout_a.chapters[sec_a.id].speech_guides[0].entries}
+    assert "me" not in guide_a_keys and "us" not in guide_a_keys
+    # Both uncovered `us` and `me` notes survived (respecting `_SPEECH_STYLE_BOOK_CAP = 2`)!
+    a0_notes = [i.note for u in layout_a.chapters[sec_a.id].units[a0.id] for i in u.notes if i.note.origin != "speaker"]
+    a1_notes = [i.note for u in layout_a.chapters[sec_a.id].units[a1.id] for i in u.notes if i.note.origin != "speaker"]
+    assert [n.body for n in a0_notes] == [("Здесь «us» означает «мне».",)]
+    assert [n.body for n in a1_notes] == [("Просторечное «me» означает «мой».",)]
+
+    # Scenario B: Generic `required_points`, `me = my` ONLY in `LanguageNote.note`, and > 10 higher-frequency markers
+    # push `me` past `SPEECH_GUIDE_MAX_ENTRIES = 10` -> `_repeated_speech_style_ids` sees `results` and keeps the note,
+    # even when another speech_style note already exists for the same speaker (`effective_lexemes` retains `me`).
+    b0 = _block("ch-b", 0, "‘Yeh, fer sure, fer yeh, ter tell ’em, ter tell ’em an’ an’ o’ course, o’ course!’")
+    b1 = _block("ch-b", 1, "‘Comin’ fer yeh, comin’ fast, shouldn’ta shouldn’ta, wouldn’ta wouldn’ta, blimey!’")
+    b2 = _block("ch-b", 2, "‘Couldn’ta couldn’ta, summat summat, meself meself, mighta mighta, yer yer!’")
+    b3 = _block("ch-b", 3, "‘Shouldn’ta lost me temper!’")
+    d_b_slang = _speech_diff(b1, "blimey", "d-b-slang", "Пояснить разговорное восклицание blimey.")
+    # Anchor spans `"Shouldn’ta lost me temper"` with generic required_points while note explains `«me» — «my»`.
+    d_b_me = Difficulty(
+        "d-b-me",
+        (_anchor(b3, "Shouldn’ta lost me temper"),),
+        b3.id,
+        "speech_style",
+        "useful",
+        "explanation",
+        (RequiredPoint("p-b-me", "Пояснить разговорную речь персонажа."),),
+    )
+    f_b1 = _speaker_fact("fb1", b1, "‘Comin’ fer yeh, comin’ fast, shouldn’ta shouldn’ta, wouldn’ta wouldn’ta, blimey!’", "Barnaby")
+    f_b3 = _speaker_fact("fb3", b3, "‘Shouldn’ta lost me temper!’", "Barnaby")
+    plan_b = _plan(d_b_slang, d_b_me, facts=(f_b1, f_b3))
+    sec_b = _section("ch-b", 0, "Chapter 1", (b0, b1, b2, b3))
+    note_b_me = LanguageNote("n-b-me", b3.id, "me temper", "В просторечии «me» — «my».")
+    results_b = {
+        b1.id: BlockProcessingResult(
+            b1.id,
+            BlockTreatment.READ_AS_IS,
+            fragment_assistances=(
+                FragmentAssistance(
+                    d_b_slang.id,
+                    (d_b_slang.required_points[0].id,),
+                    "russian_explanation",
+                    "Восклицание blimey.",
+                    (d_b_slang.anchors[0],),
+                ),
+            ),
+        ),
+        b3.id: BlockProcessingResult(
+            b3.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="— Не стоило мне выходить из себя!",
+            language_notes=(note_b_me,),
+            content_evidence=ContentEvidence(
+                plan_b.sha256,
+                (
+                    HelpEvidence(
+                        d_b_me.id,
+                        d_b_me.required_points[0].id,
+                        "language_note.note",
+                        b3.id,
+                        artifact_key(
+                            "language_note.note",
+                            b3.id,
+                            {
+                                "original_excerpt": note_b_me.original_excerpt,
+                                "note": note_b_me.note,
+                                "translated_excerpt": note_b_me.translated_excerpt,
+                            },
+                        ),
+                        note_b_me.note,
+                    ),
+                ),
+            ),
+        ),
+    }
+    layout_b = build_book_layout(
+        LayoutInputs(
+            _document((sec_b,)),
+            results_b,
+            (_analysis("an-b", sec_b.id, plan=plan_b),),
+            (_concept("c-b", "Barnaby", "Барнаби"),),
+            reader_level="a2",
+        )
+    )
+    guide_b = layout_b.chapters[sec_b.id].speech_guides[0]
+    assert len(guide_b.entries) == SPEECH_GUIDE_MAX_ENTRIES
+    assert "me" not in guide_b.explained_markers
+    b3_notes = [i.note for u in layout_b.chapters[sec_b.id].units[b3.id] for i in u.notes if i.note.origin != "speaker"]
+    assert [n.body for n in b3_notes] == [("В просторечии «me» — «my».",)]
+
+    # Scenario C: When anchor contains only a guide-covered marker plus stopword `me` (`"yeh me"`),
+    # `_speech_style_lexemes` drops `me`, so `effective_lexemes` MUST union `speech_markers` to keep the 2nd note!
+    c0 = _block("ch-c", 0, "‘Blimey, yeh!’")
+    c1 = _block("ch-c", 1, "‘Yeh me!’")
+    dc0 = _speech_diff(c0, "Blimey, yeh", "dc0", "Восклицание blimey.")
+    dc1 = _speech_diff(c1, "Yeh me", "dc1", "Просторечное «me» (вместо «my»).")
+    fc0 = _speaker_fact("fc0", c0, "‘Blimey, yeh!’", "Barnaby")
+    fc1 = _speaker_fact("fc1", c1, "‘Yeh me!’", "Barnaby")
+    sec_c = _section("ch-c", 0, "Chapter 1", (c0, c1))
+    dropped_c = _repeated_speech_style_ids(
+        _document((sec_c,)),
+        (_analysis("an-c", sec_c.id, plan=_plan(dc0, dc1, facts=(fc0, fc1))),),
+        (fc0, fc1),
+        concepts=(_concept("c-b", "Barnaby", "Барнаби"),),
+        guide_explained_by_section={sec_c.id: frozenset({"yeh"})},
+    )
+    assert "dc0" not in dropped_c.get(sec_c.id, frozenset())
+    assert "dc1" not in dropped_c.get(sec_c.id, frozenset())
+
