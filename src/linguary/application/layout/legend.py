@@ -59,6 +59,10 @@ _SECTION_ORDER: tuple[tuple[str, str], ...] = (
     ("previously", "«Previously in…» — короткое напоминание на языке оригинала перед главой"),
     ("who_is_who", "«Кто есть кто» — новые персонажи"),
     ("review", "«Повторим» — знакомые слова, которые снова встретятся"),
+    (
+        "speech_guide",
+        "«Особенности разговорной речи» — памятка по нестандартным сокращениям в диалогах",
+    ),
     ("before_you_read", "«Before You Read» — трудные места главы"),
 )
 
@@ -69,7 +73,7 @@ class LayoutFeatures:
 
     `labels` holds Russian note labels (`Игра слов.`) or difficulty kind ids
     (`wordplay`). `vocabulary` has no legend label. `sections` holds
-    `previously`, `who_is_who`, `review`, and `before_you_read`.
+    `previously`, `who_is_who`, `review`, `speech_guide`, and `before_you_read`.
     """
 
     has_translation: bool

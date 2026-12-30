@@ -141,6 +141,14 @@ img {
   color: inherit;
 }
 
+.lg-speech-guide {
+  margin: 0.8em 0 1.2em;
+  padding: 0.45em 0;
+  border-top: 0.06em solid;
+  border-bottom: 0.06em solid;
+  color: inherit;
+}
+
 .lg-unit {
   margin: 0 0 0.7em;
   page-break-inside: avoid;
@@ -577,6 +585,7 @@ _CHAPTER_SECTION_CLASSES: Mapping[str, str] = {
     "previously": "linguary-previously",
     "before_you_read": "linguary-before-you-read",
     "review": "lg-review",
+    "speech_guide": "lg-speech-guide",
 }
 
 
@@ -1446,7 +1455,7 @@ class _ChapterRenderer:
             self._append_previously(container, previous)
             self._append_before_you_read(container, section)
             return
-        from linguary.adapters.epub.book_pages import append_review
+        from linguary.adapters.epub.book_pages import append_review, append_speech_guides
 
         front = _element("section", {"class": "lg-front"})
         self._append_previously(front, previous)
@@ -1457,6 +1466,13 @@ class _ChapterRenderer:
         )
         if chapter is not None and show_review:
             append_review(front, chapter.review, source_language=self._document.source_language)
+        if chapter is not None and chapter.speech_guides:
+            append_speech_guides(
+                front,
+                chapter.speech_guides,
+                source_language=self._document.source_language,
+                language=self._document.target_language,
+            )
         if "before_you_read" in self._request.layout.features.sections:
             self._append_before_you_read(front, section)
         if len(front):

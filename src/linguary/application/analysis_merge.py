@@ -5309,15 +5309,22 @@ _SHORT_B1_WORD_LIMIT = 10
 _SINGLE_B1_REPORTING_VERBS = frozenset({
     "winked", "chuckled", "groaned", "peered", "sniggered", "moaned",
 })
-_DIALECT_WORDS = frozenset({
-    "yeh", "yer", "ter", "summat", "fer", "meself", "mighta", "dunno",
+PHONETIC_DIALECT_WORDS: frozenset[str] = frozenset({
+    "yeh", "yer", "ter", "summat", "fer", "meself", "mighta",
+})
+LEXICAL_DIALECT_SLANG_WORDS: frozenset[str] = frozenset({
     "shan't", "blimey", "codswallop",
 })
-_EDGE_APOSTROPHE_DIALECT_RE = re.compile(
+COLLOQUIAL_SPEECH_CONTRACTIONS: frozenset[str] = frozenset({
+    "dunno", "gotta", "outta", "gonna", "wanna", "lemme", "gimme", "ain't",
+})
+_DIALECT_WORDS = PHONETIC_DIALECT_WORDS | LEXICAL_DIALECT_SLANG_WORDS | frozenset({"dunno"})
+EDGE_APOSTROPHE_DIALECT_RE = re.compile(
     r"(?i:(?<![\w'‘’])(?:an|o|las|don)['’](?=\s|$|[,.!?;:—–-]))"
     r"|(?<=['‘])(?:An|O|Las|Don)['’](?=\s+\w)"
     r"|(?i:(?<!\w)['’]em\b)"
 )
+_EDGE_APOSTROPHE_DIALECT_RE = EDGE_APOSTROPHE_DIALECT_RE
 _SHORT_B1_WORDS = frozenset({
     "winked", "groaned", "chuckled", "peered", "sniggered", "moaned", "sweetums",
     "cannon", "budge", "lump", "shack", "shivered", "uneasy", "nervous",
