@@ -961,3 +961,195 @@ def test_gender_clause_inheritance_to_owner_scoping_and_case_parentheses_regress
         == "1. Тон."
     )
     assert kept_note(ollivander_paren, ollivander_paren, ollivanders) == ollivander_paren.note
+
+
+def test_prior_book_address_rules_earliest_wins_ignores_realia_and_respects_glossary() -> None:
+    """MR Q2: `prior_book_address_rules` aggregates 1..K-1 pairs deterministically, earliest wins, no realia."""
+    from linguary.application.chapter_instructions import (
+        prior_book_address_rules,
+        prior_story_analyses,
+    )
+    from linguary.domain import (
+        BlockTreatment,
+        BlockType,
+        BookMetadata,
+        CanonicalDocument,
+        ChapterAnalysis,
+        DocumentBlock,
+        DocumentSection,
+        SourceReference,
+        TreatmentPlan,
+    )
+
+    def _sec(sec_id: str, order: int, title: str, *, kind: BlockType = BlockType.PARAGRAPH) -> DocumentSection:
+        blk = DocumentBlock.create(
+            document_id="book-q2",
+            section_id=sec_id,
+            type=kind,
+            order=0,
+            text=f"Text of {title}.",
+            source_reference=SourceReference(f"{sec_id}.xhtml", "/body/p[1]"),
+        )
+        return DocumentSection(
+            id=sec_id,
+            document_id="book-q2",
+            title=title,
+            order=order,
+            source_resource_path=f"{sec_id}.xhtml",
+            blocks=(blk,),
+        )
+
+    def _an(sec: DocumentSection, instructions: str) -> ChapterAnalysis:
+        blk = sec.ordered_blocks[0]
+        plan = TreatmentPlan.of_treatments(sec.id, ((blk.id, BlockTreatment.TRANSLATE),))
+        return ChapterAnalysis.create(
+            id=f"an-{sec.id}",
+            section_id=sec.id,
+            treatment_plan=plan,
+            translation_instructions=instructions,
+            chapter_summary=f"Summary {sec.title}",
+            expected_block_ids=(blk.id,),
+        )
+
+    front = _sec("titlepage", 0, "Title Page")
+    notes = _sec("notes", 1, "Notes", kind=BlockType.FOOTNOTE)
+    ch1 = _sec("ch-1", 2, "Chapter 1")
+    ch4 = _sec("ch-4", 3, "Chapter 4")
+    ch5 = _sec("ch-5", 4, "Chapter 5")
+    ch6 = _sec("ch-6", 5, "Chapter 6")
+    doc = CanonicalDocument(
+        id="book-q2",
+        metadata=BookMetadata(title="Novel", authors=("Author",)),
+        source_language="en",
+        target_language="ru",
+        sections=(front, notes, ch1, ch4, ch5, ch6),
+    )
+
+    harry = GlossarySnapshotEntry(
+        source_text="Harry Potter",
+        translation="Гарри Поттер",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+    )
+    hagrid = GlossarySnapshotEntry(
+        source_text="Hagrid",
+        translation="Хагрид",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+    )
+    malkin = GlossarySnapshotEntry(
+        source_text="Madam Malkin",
+        translation="мадам Малкин",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+        note="К Гарри обращается на «ты», Гарри к ней — на «вы».",
+    )
+    decisions = (harry, hagrid, malkin)
+
+    an_front = _an(front, "- Гарри → Хагрид: на «ты».")
+    an_notes = _an(notes, "- Гарри → Хагрид: на «ты».")
+    an1 = _an(
+        ch1,
+        "- Голос рассказчика: лёгкая ирония.\n"
+        "- Сквозные реалии: term переводить как «триместр», не «семестр».\n"
+        "- Пары «ты/вы»: мистер и миссис Дёрсли между собой и с Дадли на «ты», с незнакомцами на «вы».",
+    )
+    an4 = _an(
+        ch4,
+        "- Хагрид обращается к Гарри на «ты», Гарри к Хагриду — на «вы».\n"
+        "- Реалия: term — «триместр».\n"
+        "- Мадам Малкин к Гарри обращается на «вы».",  # Contradicts malkin glossary decision -> pruned!
+    )
+    an5 = _an(
+        ch5,
+        "- Гарри → Хагрид: на «ты».\n"  # Conflicts with Ch4 -> ignored for Ch6!
+        "- Мадам Малкин → Гарри: на «ты», а он к ней — на «вы».",
+    )
+    an6 = _an(ch6, "- Новая пара: А → Б: вы.")
+
+    # Shuffled input: prior_story_analyses returns strictly 1..K-1 in reading order without front/notes/future.
+    shuffled = (an6, an5, an_notes, an4, an_front, an1)
+    assert prior_story_analyses(doc, ch1, shuffled) == ()
+    assert [a.section_id for a in prior_story_analyses(doc, ch4, shuffled)] == ["ch-1"]
+    assert [a.section_id for a in prior_story_analyses(doc, ch5, shuffled)] == ["ch-1", "ch-4"]
+    assert [a.section_id for a in prior_story_analyses(doc, ch6, shuffled)] == ["ch-1", "ch-4", "ch-5"]
+
+    rules_for_ch5 = prior_book_address_rules(
+        prior_story_analyses(doc, ch5, shuffled),
+        decisions=decisions,
+    )
+    assert "Хагрид → Гарри Поттер: на «ты»" in rules_for_ch5
+    assert "Гарри Поттер → Хагрид: на «вы»" in rules_for_ch5
+    assert "мистер Дёрсли → миссис Дёрсли: на «ты»" in rules_for_ch5
+    # Glossary-contradicting Ch4 rule for Madam Malkin was pruned; realia & generic interlocutors excluded.
+    assert not any("Малкин" in r for r in rules_for_ch5)
+    assert not any("триместр" in r or "семестр" in r or "незнаком" in r for r in rules_for_ch5)
+
+    # For Ch6, Ch4's Гарри → Хагрид («вы») wins over Ch5's conflicting «ты», while Ch5's new Malkin pairs survive.
+    rules_for_ch6 = prior_book_address_rules(
+        prior_story_analyses(doc, ch6, shuffled),
+        decisions=decisions,
+    )
+    assert "Гарри Поттер → Хагрид: на «вы»" in rules_for_ch6
+    assert "Гарри Поттер → Хагрид: на «ты»" not in rules_for_ch6
+    assert "мадам Малкин → Гарри Поттер: на «ты»" in rules_for_ch6
+    assert "Гарри Поттер → мадам Малкин: на «вы»" in rules_for_ch6
+
+    # Bare `: вы` syntax and uncataloged names (decisions=()) work cleanly with nominative preference.
+    bare_an = _an(
+        ch4,
+        "- A → B: вы.\n"
+        "- Алиса обращается к Бобу на «ты», Боб к Алисе — на «вы».",
+    )
+    bare_rules = prior_book_address_rules((bare_an,), decisions=())
+    assert bare_rules == (
+        "A → B: на «вы»",
+        "Алиса → Боб: на «ты»",
+        "Боб → Алиса: на «вы»",
+    )
+
+
+def test_instructions_respecting_glossary_suppresses_conflicting_prior_address_rules() -> None:
+    """MR Q2: conflicting current-chapter ты/вы items are suppressed while local non-conflicting items survive."""
+    harry = GlossarySnapshotEntry(
+        source_text="Harry Potter",
+        translation="Гарри Поттер",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+    )
+    hagrid = GlossarySnapshotEntry(
+        source_text="Hagrid",
+        translation="Хагрид",
+        type=ConceptType.PERSON,
+        status=TermStatus.APPROVED,
+    )
+    prior_rules = (
+        "Хагрид → Гарри Поттер: на «ты»",
+        "Гарри Поттер → Хагрид: на «вы»",
+    )
+    ch5_instructions = (
+        "- Сохранять живой просторечный регистр Хагрида.\n"
+        "- Гарри → Хагрид: на «ты».\n"
+        "- Гарри и Хагрид между собой на «ты».\n"
+        "- Гарри говорит со всеми на «ты».\n"
+        "- Хагрид обращается к Гарри на «ты».\n"
+        "- Гарри обращается к Рону на «ты»."
+    )
+    filtered = instructions_respecting_glossary(
+        ch5_instructions,
+        decisions=(harry, hagrid),
+        prior_address_rules=prior_rules,
+    )
+    assert filtered == (
+        "- Сохранять живой просторечный регистр Хагрида.\n"
+        "- Хагрид обращается к Гарри на «ты».\n"
+        "- Гарри обращается к Рону на «ты»."
+    )
+
+    # Works even when decisions=() (no glossary entries yet).
+    filtered_no_decisions = instructions_respecting_glossary(
+        "- Держи ритм.\n- A → B: ты.\n- B → A: ты.",
+        decisions=(),
+        prior_address_rules=("A → B: на «вы»",),
+    )
+    assert filtered_no_decisions == "- Держи ритм.\n- B → A: ты."

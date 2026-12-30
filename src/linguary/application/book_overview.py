@@ -786,6 +786,7 @@ def book_overview(
                     analyses=analyses,
                     stored_results=stored_results,
                     states={"awaiting_human"},
+                    analyses_complete=True,
                 )
                 pending_corrections = sum(c["state"] == "awaiting_human" for c in candidates)
             except WorkStateError:
@@ -1115,6 +1116,7 @@ def book_result(
                         analyses=analyses,
                         stored_results=stored_results or None,
                         states={"awaiting_human"},
+                        analyses_complete=True,
                     )
                     if include_quality
                     else ()
@@ -1144,7 +1146,7 @@ def book_result(
             reading_support = _saved_reading_support(transaction, run)
             candidates = _correction_candidates_projection(
                 transaction, book_id, run, document=document, analyses=analyses,
-                stored_results=stored_results,
+                stored_results=stored_results, analyses_complete=True,
             )
             selected_sections = (
                 tuple(enumerate(document.ordered_sections, start=1))
@@ -1166,6 +1168,8 @@ def book_result(
                     for _, section in selected_sections
                     if (analysis := get_for_section(book_id, section.id)) is not None
                 )
+                projection_analyses = analyses
+                projection_analyses_complete = False
             else:
                 all_analyses = transaction.analyses.list_for_book(book_id)
                 analyses = (
@@ -1173,6 +1177,8 @@ def book_result(
                     if include_quality
                     else tuple(a for a in all_analyses if a.section_id in target_section_ids)
                 )
+                projection_analyses = all_analyses
+                projection_analyses_complete = True
             max_target_number = max((number for number, _ in selected_sections), default=0)
             target_block_ids_seq = tuple(
                 block.id
@@ -1259,9 +1265,10 @@ def book_result(
                     book_id,
                     run,
                     document=document,
-                    analyses=analyses,
+                    analyses=projection_analyses,
                     stored_results=stored_results,
                     section_id=selected_sections[0][1].id,
+                    analyses_complete=projection_analyses_complete,
                 )
             elif selected_sections:
                 collected_candidates = []
@@ -1272,9 +1279,10 @@ def book_result(
                             book_id,
                             run,
                             document=document,
-                            analyses=analyses,
+                            analyses=projection_analyses,
                             stored_results=stored_results,
                             section_id=section.id,
+                            analyses_complete=projection_analyses_complete,
                         )
                     )
                 candidates = tuple(collected_candidates)
@@ -1475,8 +1483,14 @@ def _reading_support_coverage(analysis, section, results, *, english_help):
 
 
 def _correction_candidates_projection(transaction, book_id, run, *, document, analyses,
-                                      stored_results=None, section_id=None, states=None):
-    from linguary.application.correction import CorrectionInputs, candidate_is_current
+                                      stored_results=None, section_id=None, states=None,
+                                      analyses_complete: bool = False):
+    from linguary.application.chapter_instructions import prior_story_section_ids
+    from linguary.application.correction import (
+        CorrectionInputs,
+        book_translation_rules_for_section,
+        candidate_is_current,
+    )
     from linguary.application.correction_dto import parse_correction_snapshot
     from linguary.domain.book_conditions import WorkStateError, thaw
     from linguary.domain.correction import correction_policy, is_candidate_correction_policy
@@ -1548,6 +1562,30 @@ def _correction_candidates_projection(transaction, book_id, run, *, document, an
         bindings = transaction.work.result_bindings(run.id)
     generations = transaction.work.correction_input_generations(run.id)
     analyses_by_section = {analysis.section_id: analysis for analysis in analyses if analysis is not None}
+    if not analyses_complete:
+        missing_prior_ids = tuple(
+            dict.fromkeys(
+                prior_sid
+                for pending_section_id in affected_section_ids
+                for prior_sid in prior_story_section_ids(
+                    document, sections_by_id[pending_section_id]
+                )
+                if prior_sid not in analyses_by_section
+            )
+        )
+        if missing_prior_ids:
+            list_for_book = getattr(transaction.analyses, "list_for_book", None)
+            if callable(list_for_book):
+                for loaded in list_for_book(book_id):
+                    if loaded is not None:
+                        analyses_by_section.setdefault(loaded.section_id, loaded)
+            else:
+                get_for_section = getattr(transaction.analyses, "get_for_section", None)
+                if callable(get_for_section):
+                    for prior_sid in missing_prior_ids:
+                        loaded = get_for_section(book_id, prior_sid)
+                        if loaded is not None and loaded.section_id == prior_sid:
+                            analyses_by_section[prior_sid] = loaded
     sections = {}
     for pending_section_id, blocks in section_blocks_by_id.items():
         section = sections_by_id[pending_section_id]
@@ -1556,6 +1594,9 @@ def _correction_candidates_projection(transaction, book_id, run, *, document, an
             blocks, {block.id: results[block.id] for block in blocks if block.id in results},
             {block.id: bindings.get(block.id) for block in blocks},
             {block.id: generations.get(block.id, 0) for block in blocks},
+            book_translation_rules=book_translation_rules_for_section(
+                document, section, run, analyses_by_section
+            ),
         )
     projected = []
     for candidate in pending:

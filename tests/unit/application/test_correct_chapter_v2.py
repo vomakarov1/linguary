@@ -5326,6 +5326,95 @@ def test_mr_q2_propose_input_propagates_segmented_dialogue_seam_warning_to_valid
     assert "validator_warnings" not in propose_fixed["blocks"][0]
 
 
+def test_mr_q2_correction_inputs_and_propose_review_prior_address_rules() -> None:
+    """MR Q2: zero checksum drift without rules, `with_updated_state` preserves rules, Propose/Review place rules above analysis and suppress conflicts."""
+    from linguary.application.correction import book_translation_rules_for_section
+    from linguary.application.use_cases.correct_chapter import (
+        _build_propose_input_text,
+        _build_review_input_text,
+        _filtered_chapter_context,
+    )
+
+    sec4 = make_analysis_section(section_id="sec-4", title="Chapter 4", order=0, texts=("Harry asked Hagrid.",))
+    sec5 = make_analysis_section(section_id="sec-5", title="Chapter 5", order=1, texts=("Harry spoke to Hagrid.",))
+    doc = make_analysis_document((sec4, sec5))
+    (b4,) = sec4.ordered_blocks
+    (b5,) = sec5.ordered_blocks
+    an4 = ChapterAnalysis.create(
+        id="an-4",
+        section_id=sec4.id,
+        treatment_plan=TreatmentPlan.of_treatments(sec4.id, ((b4.id, BlockTreatment.TRANSLATE),)),
+        translation_instructions="- Гарри → Хагрид: на «вы».\n- Хагрид → Гарри: на «ты».",
+        chapter_summary="Summary 4.",
+        expected_block_ids=(b4.id,),
+    )
+    an5 = ChapterAnalysis.create(
+        id="an-5",
+        section_id=sec5.id,
+        treatment_plan=TreatmentPlan.of_treatments(sec5.id, ((b5.id, BlockTreatment.TRANSLATE),)),
+        translation_instructions="- Сохранять живой тон.\n- Гарри → Хагрид: на «ты».",
+        chapter_summary="Summary 5.",
+        expected_block_ids=(b5.id,),
+    )
+    run = SimpleNamespace(id="run-1", glossary_snapshot=GlossarySnapshot(entries=()))
+    conditions = SimpleNamespace(id="cond-1", payload={"schema_version": 1})
+    snapshot = SimpleNamespace(to_payload=lambda: {"model": "correction"})
+    res4 = BlockProcessingResult(block_id=b4.id, treatment=BlockTreatment.TRANSLATE, translated_text="Гарри спросил.")
+    res5 = BlockProcessingResult(block_id=b5.id, treatment=BlockTreatment.TRANSLATE, translated_text="Гарри сказал.")
+
+    # Chapter 4 has no prior chapters -> empty rules, key omitted from context (zero checksum drift).
+    rules_ch4 = book_translation_rules_for_section(doc, sec4, run, (an4, an5))  # type: ignore[arg-type]
+    assert rules_ch4 == ()
+    inputs4_default = CorrectionInputs(
+        doc, sec4, an4, run, conditions, snapshot, sec4.ordered_blocks, {b4.id: res4}, {b4.id: None}  # type: ignore[arg-type]
+    )
+    inputs4_empty = CorrectionInputs(
+        doc, sec4, an4, run, conditions, snapshot, sec4.ordered_blocks, {b4.id: res4}, {b4.id: None},  # type: ignore[arg-type]
+        book_translation_rules=rules_ch4,
+    )
+    assert "book_translation_rules" not in inputs4_empty.context
+    assert inputs4_empty.context_sha256 == inputs4_default.context_sha256
+    assert inputs4_empty.checksums == inputs4_default.checksums
+
+    # Chapter 5 inherits Ch. 4 rules; raw persisted chapter_analysis stays untouched; with_updated_state keeps rules.
+    rules_ch5 = book_translation_rules_for_section(doc, sec5, run, (an4, an5))  # type: ignore[arg-type]
+    assert rules_ch5 == ("Гарри → Хагрид: на «вы»", "Хагрид → Гарри: на «ты»")
+    inputs5 = CorrectionInputs(
+        doc, sec5, an5, run, conditions, snapshot, sec5.ordered_blocks, {b5.id: res5}, {b5.id: None},  # type: ignore[arg-type]
+        book_translation_rules=rules_ch5,
+    )
+    assert inputs5.context["book_translation_rules"] == list(rules_ch5)
+    assert "Гарри → Хагрид: на «ты»." in inputs5.context["chapter_analysis"]["translation_instructions"]
+    updated5 = inputs5.with_updated_state(
+        updated_results=(replace(res5, translated_text="Гарри ответил."),),
+    )
+    assert updated5.book_translation_rules == rules_ch5
+    assert updated5.context_sha256 == inputs5.context_sha256
+    assert updated5.context["book_translation_rules"] == list(rules_ch5)
+
+    # LLM context filters Ch. 5 conflict even with empty mandatory_glossary, and places rules before chapter_analysis.
+    filtered = _filtered_chapter_context(inputs5, (b5.id,))
+    assert filtered["book_translation_rules"] == list(rules_ch5)
+    assert filtered["chapter_analysis"]["translation_instructions"] == "- Сохранять живой тон."
+
+    propose_raw = _build_propose_input_text(inputs5, (b5.id,), is_v2=True)
+    assert propose_raw.index('"book_translation_rules"') < propose_raw.index('"chapter_analysis"')
+    assert json.loads(propose_raw)["chapter_analysis"]["translation_instructions"] == "- Сохранять живой тон."
+
+    cand = SimpleNamespace(
+        block_id=b5.id,
+        payload={
+            "current_result": asdict(res5),
+            "result": asdict(replace(res5, translated_text="Гарри обратился к Хагриду.")),
+            "proposal": {"issues": [{"kind": "register", "message": "ты/вы"}]},
+        },
+    )
+    review_raw = _build_review_input_text(inputs5, (cand,))
+    assert review_raw.index('"book_translation_rules"') < review_raw.index('"chapter_analysis"')
+    assert json.loads(review_raw)["book_translation_rules"] == list(rules_ch5)
+    assert json.loads(review_raw)["chapter_analysis"]["translation_instructions"] == "- Сохранять живой тон."
+
+
 
 
 

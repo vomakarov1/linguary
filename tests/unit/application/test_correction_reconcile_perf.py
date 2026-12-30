@@ -426,3 +426,133 @@ def test_observe_correction_inputs_updates_generations_without_rebuilding_inputs
     assert staled_blocks == [("run-1", (b2.id,))]
     assert updated.checksums == inputs.checksums
     assert updated.context_sha256 == inputs.context_sha256
+
+
+def test_mr_q2_reconcile_reuses_single_analyses_query_with_prior_rules_and_supports_get_for_section_fallback() -> None:
+    """MR Q2: prior address rules reuse one `list_for_book` call in reconcile/coverage and fall back cleanly to `get_for_section`."""
+    from linguary.application.correction import _section_correction_inputs, correction_inputs
+
+    sections = tuple(
+        make_analysis_section(
+            section_id=f"section-{idx}",
+            title=f"Chapter {idx}",
+            order=idx - 1,
+            texts=(f"Chapter {idx} dialogue.",),
+        )
+        for idx in (1, 2, 3)
+    )
+    document = make_analysis_document(sections)
+    snapshot = _make_v2_snapshot()
+    run = SimpleNamespace(id="run-1", book_id=BOOK_ID, glossary_snapshot=GlossarySnapshot())
+    conditions = SimpleNamespace(id="cond-1", payload={"schema_version": 1})
+
+    instructions_by_sec = {
+        "section-1": "- Алиса → Боб: на «вы».",
+        "section-2": "- Алиса → Боб: на «ты».",
+        "section-3": "",
+    }
+    analyses_by_section = {
+        sec.id: ChapterAnalysis.create(
+            id=f"an-{sec.id}",
+            section_id=sec.id,
+            treatment_plan=TreatmentPlan.of_treatments(
+                sec.id, tuple((b.id, BlockTreatment.TRANSLATE) for b in sec.ordered_blocks)
+            ),
+            translation_instructions=instructions_by_sec[sec.id],
+            chapter_summary="",
+            expected_block_ids=tuple(b.id for b in sec.ordered_blocks),
+        )
+        for sec in sections
+    }
+    results_by_section = {
+        sec.id: tuple(
+            BlockProcessingResult(block_id=b.id, treatment=BlockTreatment.TRANSLATE, translated_text=f"Текст {b.id}")
+            for b in sec.ordered_blocks
+        )
+        for sec in sections
+    }
+    bindings_by_block = {
+        b.id: {"book_id": BOOK_ID, "conditions_id": conditions.id, "attempt_id": f"att-{b.id}", "artifact_revision_id": f"art-{b.id}"}
+        for sec in sections
+        for b in sec.ordered_blocks
+    }
+    generations_by_block = {b.id: 1 for sec in sections for b in sec.ordered_blocks}
+
+    list_calls = 0
+
+    class StrictListAnalyses:
+        def list_for_book(self, book_id: str):
+            nonlocal list_calls
+            list_calls += 1
+            return tuple(analyses_by_section.values())
+
+        def get_for_section(self, book_id: str, section_id: str):
+            raise AssertionError("get_for_section must not be called when list_for_book is available")
+
+    class FakeWork:
+        def get_binding(self, kind: str, entity_id: str):
+            if kind == "run" and entity_id == run.id:
+                return {"book_id": BOOK_ID, "conditions_id": conditions.id, "payload_json": {"correction": snapshot.to_payload()}}
+            return None
+
+        def result_bindings(self, run_id: str):
+            return dict(bindings_by_block)
+
+        def latest_conditions(self, book_id: str):
+            return conditions
+
+        def correction_input_generations(self, run_id: str):
+            return dict(generations_by_block)
+
+        def observe_correction_input(self, run_id: str, block_id: str, fingerprint: str) -> int:
+            return generations_by_block[block_id]
+
+        def list_correction_candidates(self, run_id: str, *, section_id=None, states=None):
+            return ()
+
+        def correction_checks(self, run_id: str, section_id: str):
+            return ()
+
+        def bind(self, kind: str, entity_id: str, **kwargs) -> None:
+            return None
+
+    tx = SimpleNamespace(
+        runs=SimpleNamespace(active_for_book=lambda _bid: run),
+        documents=SimpleNamespace(get=lambda _bid: document),
+        analyses=StrictListAnalyses(),
+        results=SimpleNamespace(list_for_section=lambda _rid, sid: results_by_section[sid]),
+        work=FakeWork(),
+        tasks=SimpleNamespace(list_for_book=lambda _bid: (), find_by_identity=lambda _id: None, add=lambda _t: None),
+        books=SimpleNamespace(get=lambda _bid: make_book_record(BookStatus.PROCESSING), save=lambda _b: None),
+    )
+
+    pending = reconcile_corrections(tx, BOOK_ID)
+    assert len(pending) == 3
+    assert list_calls == 1
+
+    list_calls = 0
+    assert correction_coverage_complete(tx, BOOK_ID) is False
+    assert list_calls == 1
+
+    # Minimal stub without `list_for_book` (only `get_for_section`) still computes prior rules cleanly.
+    fallback_tx = SimpleNamespace(
+        runs=tx.runs,
+        documents=tx.documents,
+        analyses=SimpleNamespace(get_for_section=lambda _bid, sid: analyses_by_section.get(sid)),
+        results=tx.results,
+        work=tx.work,
+    )
+    inputs_sec1 = correction_inputs(fallback_tx, BOOK_ID, "section-1")
+    inputs_sec2 = correction_inputs(fallback_tx, BOOK_ID, "section-2")
+    inputs_sec3 = _section_correction_inputs(
+        fallback_tx,
+        document=document,
+        section=sections[2],
+        run=run,
+        conditions=conditions,
+        snapshot=snapshot,
+    )
+    assert inputs_sec1 is not None and inputs_sec1.book_translation_rules == ()
+    assert "book_translation_rules" not in inputs_sec1.context
+    assert inputs_sec2 is not None and inputs_sec2.book_translation_rules == ("Алиса → Боб: на «вы»",)
+    assert inputs_sec3.book_translation_rules == ("Алиса → Боб: на «вы»",)

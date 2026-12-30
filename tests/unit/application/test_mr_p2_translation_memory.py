@@ -799,3 +799,214 @@ def test_book_false_friends_from_analyses_folds_safe_adverb_forms() -> None:
         ("hardly", "«hardly» — едва ли, а не «тяжело»."),
     )
 
+
+async def test_mr_q2_prior_address_rules_in_context_builder_process_chapter_and_regenerate_block(
+    tmp_path: Path,
+) -> None:
+    """MR Q2: parallel Ch. 4 (`Гарри → Хагрид: вы`) propagates above Ch. 5 local instructions and suppresses Ch. 5 conflicts in ProcessChapter, RegenerateBlock, and lazy context."""
+    from linguary.domain import ConceptType, GlossarySnapshotEntry, TermStatus
+
+    ch4_b0 = _block("sec-4", 0, "‘Who are you?’ Harry asked politely.")
+    ch5_b0 = _block("sec-5", 0, "‘Where are we going?’ Harry asked Hagrid.")
+    ch6_b0 = _block("sec-6", 0, "‘Hello again,’ Ron said to Harry.")
+    sec4 = _section("sec-4", 0, "Chapter 4", (ch4_b0,))
+    sec5 = _section("sec-5", 1, "Chapter 5", (ch5_b0,))
+    sec6 = _section("sec-6", 2, "Chapter 6", (ch6_b0,))
+    doc = CanonicalDocument(
+        id="book-p2",
+        metadata=BookMetadata(title="Test Novel", authors=("Author",)),
+        source_language="en",
+        target_language="ru",
+        sections=(sec4, sec5, sec6),
+    )
+
+    def _an_with_instr(aid: str, sec: DocumentSection, instr: str) -> ChapterAnalysis:
+        blk = sec.ordered_blocks[0]
+        plan = TreatmentPlan.of_treatments(sec.id, ((blk.id, BlockTreatment.TRANSLATE),))
+        return ChapterAnalysis.create(
+            id=aid,
+            section_id=sec.id,
+            treatment_plan=plan,
+            translation_instructions=instr,
+            chapter_summary=f"Summary of {sec.title}.",
+            expected_block_ids=(blk.id,),
+        )
+
+    an4 = _an_with_instr(
+        "an-4",
+        sec4,
+        "- Хагрид обращается к Гарри на «ты», Гарри к Хагриду — на «вы».",
+    )
+    an5 = _an_with_instr(
+        "an-5",
+        sec5,
+        "- Сохранять живой просторечный регистр Хагрида.\n"
+        "- Гарри → Хагрид: на «ты».\n"
+        "- Мадам Малкин → Гарри: на «ты».",
+    )
+    an6 = _an_with_instr("an-6", sec6, "- Рон ↔ Гарри: на «ты».")
+
+    glossary = GlossarySnapshot(
+        entries=(
+            GlossarySnapshotEntry(
+                source_text="Harry",
+                translation="Гарри",
+                type=ConceptType.PERSON,
+                status=TermStatus.APPROVED,
+            ),
+            GlossarySnapshotEntry(
+                source_text="Hagrid",
+                translation="Хагрид",
+                type=ConceptType.PERSON,
+                status=TermStatus.APPROVED,
+            ),
+        )
+    )
+
+    # 1) Direct ContextBuilder check (including future chapter exclusion and _LazyTranslationInput)
+    builder = ContextBuilder(content_plan_profile="content-plan-v3", reader_level="a2")
+    unit5 = TranslationUnit.of_blocks(id="u-5", blocks=(ch5_b0,), plan=an5.treatment_plan)
+    ctx5 = builder.for_translation_unit(
+        document=doc,
+        section=sec5,
+        unit=unit5,
+        analysis=an5,
+        glossary=glossary,
+        policy_version=CURRENT_TRANSLATION_POLICY,
+        prior_analyses=(an6, an5, an4),  # Unordered + includes self & future -> must filter to 1..4 only!
+    )
+    for prompt in (ctx5.request.input_text, ctx5.without_optional_neighbours().request.input_text):
+        header_pos = prompt.index("Установленные в предыдущих главах обращения «ты/вы»")
+        local_pos = prompt.index("Указания переводчику этой главы:")
+        assert header_pos < local_pos
+        assert "- Гарри → Хагрид: на «вы»" in prompt
+        assert "- Хагрид → Гарри: на «ты»" in prompt
+        assert "- Гарри → Хагрид: на «ты»." not in prompt
+        assert "- Сохранять живой просторечный регистр Хагрида." in prompt
+        assert "- Мадам Малкин → Гарри: на «ты»." in prompt
+        assert "Рон → Гарри" not in prompt  # Future Ch. 6 never leaks into Ch. 5!
+
+    # 2) Real SQLite end-to-end check for ProcessChapter (Ch. 4 and Ch. 5) and RegenerateBlock (Ch. 5)
+    db_path = tmp_path / "mr_q2_e2e.db"
+    apply_migrations(db_path)
+    engine = create_database_engine(db_path)
+    uow = SqlAlchemyUnitOfWork.for_engine(engine)
+    epub_path = tmp_path / "book.epub"
+    epub_path.write_bytes(b"fake-epub")
+    book = BookRecord(
+        id=doc.id,
+        metadata=doc.metadata,
+        source_language="en",
+        target_language="ru",
+        status=BookStatus.PROCESSING,
+        source_epub_path=str(epub_path),
+        created_at=datetime.now(UTC),
+    )
+    settings = AppSettings(
+        llm=LLMSettings(provider="fake", model="fake-m", api_key="k", max_unit_blocks=1),
+        checks=CheckSettings(extract_scene_visual_facts=False),
+    )
+    cond_payload = conditions_payload(book, settings, revision=1)
+    cond_payload["source_sha256"] = sha256(epub_path.read_bytes()).hexdigest()
+    cond = BookConditions(
+        id=str(uuid4()),
+        book_id=doc.id,
+        revision=1,
+        payload=cond_payload,
+        created_at=datetime.now(UTC),
+    )
+    run = ProcessingRun(
+        id="run-q2",
+        book_id=doc.id,
+        status=ProcessingRunStatus.ACTIVE,
+        glossary_snapshot=glossary,
+        llm_settings_snapshot=LLMSettingsSnapshot(provider="fake", model="fake-m"),
+    )
+    with uow.transaction() as tx:
+        tx.books.add(book)
+        tx.documents.save(doc)
+        tx.analyses.save(doc.id, an4)
+        tx.analyses.save(doc.id, an5)
+        tx.analyses.save(doc.id, an6)
+        tx.work.add_conditions(cond)
+        tx.runs.add(run)
+
+    def _wrap_client(inner: FakeLLMClient) -> ProvenanceClient:
+        service = BookConditionsService(
+            uow,
+            lambda _book, _rev: {},
+            lambda: 1,
+            lambda path: sha256(Path(path).read_bytes()).hexdigest(),
+        )
+        logged = LoggingLLMClient(
+            inner=inner,
+            unit_of_work=uow,
+            provider="fake",
+            model="fake-m",
+            debug_payloads=False,
+        )
+        return ProvenanceClient(logged, service, cond.id)
+
+    validator = TranslationResultValidator(
+        target_language_min_share=0.6,
+        language_check_min_length=25,
+        repetition_ngram_size=4,
+        repetition_min_repeats=3,
+    )
+    reply_payload = {
+        "blocks": [
+            {
+                "source_block_id": "b1",
+                "treatment": "TRANSLATE",
+                "translated_text": "— Куда мы идём? — вежливо спросил Гарри у Хагрида.",
+                "glossary_hints": [],
+            }
+        ],
+        "language_notes": [],
+    }
+    proc_client = FakeLLMClient([FakeReply.of_payload(reply_payload), FakeReply.of_payload(reply_payload)])
+    proc = ProcessChapter(
+        unit_of_work=uow,
+        llm_client=_wrap_client(proc_client),
+        retry_policy=RetryPolicy(max_attempts=1),
+        validator=validator,
+        max_unit_blocks=1,
+        context_builder=ContextBuilder(max_unit_blocks=1),
+    )
+    await proc(ProcessChapterCommand(book_id=doc.id, section_id="sec-4"))
+    await proc(ProcessChapterCommand(book_id=doc.id, section_id="sec-5"))
+
+    # Ch. 4 has no prior chapters -> no inherited block and no leak from Ch. 5/6.
+    ch4_prompt = proc_client.requests[0].input_text
+    assert "Установленные в предыдущих главах обращения «ты/вы»" not in ch4_prompt
+    assert "Мадам Малкин" not in ch4_prompt
+
+    # Ch. 5 receives Ch. 4 matrix above local instructions, suppresses conflict, ignores Ch. 6.
+    ch5_prompt = proc_client.requests[1].input_text
+    assert ch5_prompt.index("Установленные в предыдущих главах обращения «ты/вы»") < ch5_prompt.index(
+        "Указания переводчику этой главы:"
+    )
+    assert "- Гарри → Хагрид: на «вы»" in ch5_prompt
+    assert "- Гарри → Хагрид: на «ты»." not in ch5_prompt
+    assert "Рон → Гарри" not in ch5_prompt
+
+    # RegenerateBlock on Ch. 5 receives the exact same canonical matrix and suppression.
+    regen_client = FakeLLMClient([FakeReply.of_payload(reply_payload)])
+    regen = RegenerateBlock(
+        unit_of_work=uow,
+        llm_client=_wrap_client(regen_client),
+        retry_policy=RetryPolicy(max_attempts=1),
+        validator=validator,
+        context_builder=ContextBuilder(max_unit_blocks=1),
+    )
+    regen_res = await regen(RegenerateBlockCommand(book_id=doc.id, block_id=ch5_b0.id))
+    assert regen_res.saved is True
+    regen_prompt = regen_client.requests[0].input_text
+    assert regen_prompt.index("Установленные в предыдущих главах обращения «ты/вы»") < regen_prompt.index(
+        "Указания переводчику этой главы:"
+    )
+    assert "- Гарри → Хагрид: на «вы»" in regen_prompt
+    assert "- Гарри → Хагрид: на «ты»." not in regen_prompt
+    assert "Рон → Гарри" not in regen_prompt
+    engine.dispose()
+

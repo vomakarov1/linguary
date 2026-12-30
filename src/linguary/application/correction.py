@@ -12,6 +12,11 @@ from uuid import uuid4
 
 from linguary.application.a2_core_vocab import non_core_a2_words
 from linguary.application.block_processing import note_numbering_from_binding
+from linguary.application.chapter_instructions import (
+    prior_book_address_rules,
+    prior_story_analyses,
+    prior_story_section_ids,
+)
 from linguary.application.context_builder import (
     _extract_word_stems,
     _matches_chapter_text,
@@ -221,6 +226,27 @@ def _block_checksum(prefix, block, result_obj) -> str:
     return digest.hexdigest()
 
 
+def book_translation_rules_for_section(
+    document: CanonicalDocument,
+    section: DocumentSection,
+    run: ProcessingRun,
+    analyses: Sequence[ChapterAnalysis] | Mapping[str, ChapterAnalysis] | None,
+) -> tuple[str, ...]:
+    """Canonical prior-chapter (`1..K-1`) «ты/вы» rules for correction context."""
+    if not analyses:
+        return ()
+    prior = prior_story_analyses(document, section, analyses)
+    if not prior:
+        return ()
+    glossary = getattr(run, "glossary_snapshot", None)
+    decisions = (
+        tuple(getattr(glossary, "mandatory_entries", ()) or ())
+        if glossary is not None
+        else ()
+    )
+    return prior_book_address_rules(prior, decisions=decisions)
+
+
 @dataclass(frozen=True, slots=True)
 class CorrectionInputs:
     document: CanonicalDocument
@@ -236,6 +262,7 @@ class CorrectionInputs:
     note_numbering: str | None = None
     correction_mode: str = "full"
     retried_block_ids: frozenset[str] = field(default_factory=frozenset)
+    book_translation_rules: tuple[str, ...] = ()
     _precomputed: dict | None = field(default=None, kw_only=True, repr=False, compare=False)
     _context: dict = field(init=False, repr=False, compare=False)
     _context_sha256: str = field(init=False, repr=False, compare=False)
@@ -284,7 +311,14 @@ class CorrectionInputs:
         )
         filtered_glossary = replace(self.run.glossary_snapshot, entries=filtered_entries)
 
-        context = dict(
+        rules = tuple(
+            rule
+            for rule in self.book_translation_rules
+            if isinstance(rule, str) and rule.strip()
+        )
+        if rules != self.book_translation_rules:
+            object.__setattr__(self, 'book_translation_rules', rules)
+        context: dict[str, Any] = dict(
             schema_version=1,
             book_id=self.document.id,
             source_language=self.document.source_language,
@@ -294,6 +328,8 @@ class CorrectionInputs:
             chapter_analysis=None if self.analysis is None else asdict(self.analysis),
             run_glossary=_glossary_snapshot_payload(filtered_glossary),
         )
+        if rules:
+            context['book_translation_rules'] = list(rules)
 
         context_bytes = _encoded_json_bytes(context)
         # Preserve the existing canonical JSON checksum while hashing the shared context once.
@@ -353,6 +389,7 @@ class CorrectionInputs:
             note_numbering=self.note_numbering,
             correction_mode=self.correction_mode,
             retried_block_ids=self.retried_block_ids,
+            book_translation_rules=self.book_translation_rules,
             _precomputed=dict(
                 context=self._context,
                 context_sha256=self._context_sha256,
@@ -495,11 +532,34 @@ def _section_correction_inputs(
             if isinstance(snapshot, CorrectionSnapshotV2)
             else {}
         )
-    analysis = (
-        analyses_by_section.get(section.id)
-        if analyses_by_section is not None
-        else tx.analyses.get_for_section(document.id, section.id)
-    )
+    loaded_analyses = analyses_by_section
+    if loaded_analyses is None:
+        list_analyses = getattr(tx.analyses, 'list_for_book', None)
+        if callable(list_analyses):
+            loaded_analyses = {
+                ch.section_id: ch
+                for ch in list_analyses(document.id)
+                if ch is not None
+            }
+    if loaded_analyses is not None:
+        analysis = loaded_analyses.get(section.id)
+        book_rules = book_translation_rules_for_section(
+            document, section, run, loaded_analyses
+        )
+    else:
+        analysis = tx.analyses.get_for_section(document.id, section.id)
+        prior_ids = prior_story_section_ids(document, section)
+        if prior_ids:
+            prior_map: dict[str, ChapterAnalysis] = {}
+            for prior_sid in prior_ids:
+                prior_ch = tx.analyses.get_for_section(document.id, prior_sid)
+                if prior_ch is not None and prior_ch.section_id == prior_sid:
+                    prior_map[prior_sid] = prior_ch
+            book_rules = book_translation_rules_for_section(
+                document, section, run, prior_map
+            )
+        else:
+            book_rules = ()
     return CorrectionInputs(
         document,
         section,
@@ -514,6 +574,7 @@ def _section_correction_inputs(
         note_numbering=note_numbering,
         correction_mode=correction_mode,
         retried_block_ids=frozenset(retried_block_ids),
+        book_translation_rules=book_rules,
     )
 
 
@@ -541,23 +602,16 @@ def _load_book_correction_inputs_state(
         analyses_by_section = (
             dict(analyses)
             if isinstance(analyses, Mapping)
-            else {analysis.section_id: analysis for analysis in analyses}
+            else {analysis.section_id: analysis for analysis in analyses if analysis is not None}
         )
-    elif section_id is not None:
-        get_for_section = getattr(tx.analyses, 'get_for_section', None)
-        if callable(get_for_section):
-            try:
-                single_analysis = get_for_section(book_id, section_id)
-                analyses_by_section = {section_id: single_analysis} if single_analysis is not None else {}
-            except Exception:
-                analyses_by_section = None
-    if analyses_by_section is None:
+    else:
         list_analyses = getattr(tx.analyses, 'list_for_book', None)
-        analyses_by_section = (
-            {analysis.section_id: analysis for analysis in list_analyses(book_id)}
-            if callable(list_analyses)
-            else None
-        )
+        if callable(list_analyses):
+            analyses_by_section = {
+                analysis.section_id: analysis
+                for analysis in list_analyses(book_id)
+                if analysis is not None
+            }
     if result_bindings is None:
         list_result_bindings = getattr(tx.work, 'result_bindings', None)
         result_bindings = (
