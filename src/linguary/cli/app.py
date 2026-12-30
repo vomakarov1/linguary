@@ -477,6 +477,11 @@ def _parser() -> argparse.ArgumentParser:
             )
         if action == "purge":
             command.add_argument("--call-id")
+            command.add_argument(
+                "--vacuum",
+                action="store_true",
+                help="checkpoint WAL and run SQLite VACUUM after purging diagnostic bodies",
+            )
         if action == "summary":
             command.add_argument("--json", dest="json_output", action="store_true")
             command.add_argument(
@@ -630,6 +635,28 @@ def _parser() -> argparse.ArgumentParser:
     )
     ill_embed.add_argument("--json", dest="json_output", action="store_true")
     ill_embed.set_defaults(handler=_illustrations_embed)
+
+    maintenance = subparsers.add_parser(
+        "maintenance",
+        parents=[common_parent],
+        help="offline database maintenance and storage compaction",
+    )
+    maint_actions = maintenance.add_subparsers(
+        dest="maintenance_action", required=True
+    )
+    maint_compact = maint_actions.add_parser(
+        "compact",
+        parents=[common_parent],
+        help="compact completed book storage and reclaim SQLite disk space via VACUUM",
+    )
+    maint_compact.add_argument(
+        "book_id",
+        nargs="?",
+        default=None,
+        help="optional completed book ID to compact (defaults to all eligible completed books)",
+    )
+    maint_compact.add_argument("--json", dest="json_output", action="store_true")
+    maint_compact.set_defaults(handler=_maintenance_compact)
     return parser
 
 
@@ -1944,7 +1971,25 @@ def _diagnostics(args: argparse.Namespace) -> int:
                 _print_diagnostics_summary(value)
                 return 0
         else:
-            value = dict(purged=service.purge(args.book_id, call_id=args.call_id))
+            vacuum = bool(getattr(args, 'vacuum', False))
+            if vacuum:
+                size_fn = getattr(
+                    getattr(application, 'unit_of_work', None),
+                    'database_size_bytes',
+                    None,
+                )
+                bytes_before = int(size_fn()) if callable(size_fn) else None
+                purged = service.purge(args.book_id, call_id=args.call_id, vacuum=True)
+                bytes_after = int(size_fn()) if callable(size_fn) else None
+                value = dict(purged=purged, vacuumed=True)
+                if bytes_before is not None and bytes_after is not None:
+                    value.update(
+                        bytes_before=bytes_before,
+                        bytes_after=bytes_after,
+                        saved_bytes=bytes_before - bytes_after,
+                    )
+            else:
+                value = dict(purged=service.purge(args.book_id, call_id=args.call_id))
         if getattr(args, 'pretty', False):
             print(json.dumps(value, ensure_ascii=False, indent=2))
         else:
@@ -2278,6 +2323,41 @@ def _illustrations_embed(args: argparse.Namespace) -> int:
         print(f"CSS updated: {result.css_updated}")
         for failed in result.failed_embeds:
             print(f"- Failed {failed.moment_id} ({failed.section_id}): {failed.error}")
+        return 0
+    finally:
+        asyncio.run(application.aclose())
+
+
+def _maintenance_compact(args: argparse.Namespace) -> int:
+    application = _application(args)
+    try:
+        result = application.diagnostics.compact(book_id=args.book_id)
+        if getattr(args, "json_output", False):
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+        compacted = result.get("compacted_book_ids") or ()
+        skipped = result.get("skipped_books") or ()
+        print(f"Compacted books: {', '.join(compacted) if compacted else 'none'}")
+        if skipped:
+            print(f"Skipped books: {len(skipped)}")
+            for item in skipped:
+                print(f"- {item.get('book_id')}: {item.get('reason')}")
+        print(f"Purged LLM bodies: {result.get('purged_llm_bodies', 0)}")
+        print(
+            "Compacted correction bindings: "
+            f"requests={result.get('compacted_request_bindings', 0)}, "
+            f"groups={result.get('compacted_group_bindings', 0)}"
+        )
+        print(
+            "Compacted illustration summaries: "
+            f"{result.get('compacted_illustration_summaries', 0)}"
+        )
+        print(f"Re-encoded UTF-8 JSON rows: {result.get('reencoded_utf8_rows', 0)}")
+        print(
+            f"Database size: {result.get('bytes_before', 0)} -> "
+            f"{result.get('bytes_after', 0)} bytes "
+            f"(saved {result.get('saved_bytes', 0)} bytes)"
+        )
         return 0
     finally:
         asyncio.run(application.aclose())

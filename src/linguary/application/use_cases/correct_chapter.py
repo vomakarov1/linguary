@@ -31,8 +31,9 @@ from linguary.application.correction import (
     _glossary_snapshot_payload,
     correction_inputs, flagged_correction_stats, reconcile_corrections, task_matches_inputs,
     unchecked_blocks, current_correction_candidates, candidate_is_current, model_correction_blocks,
-    correction_input_fingerprint, matches_glossary_entry_in_text, merge_corrected_segments,
-    segments_for_correction_request, translation_covers_anchor,
+    correction_input_fingerprint, correction_manifest_sha256, correction_receipt_matches_manifest,
+    matches_glossary_entry_in_text, merge_corrected_segments,
+    segments_for_correction_request, slice_correction_manifest, translation_covers_anchor,
 )
 from linguary.application.correction_dto import (
     ChapterCorrectionResponse, CorrectedBlockResponse, ChapterCorrectionV2Response,
@@ -1929,7 +1930,8 @@ class CorrectChapter:
                 expected = inputs.manifest
                 tx.work.bind('correction_request', context.attempt_id, book_id=command.book_id,
                     conditions_id=inputs.conditions.id, payload=dict(schema_version=1,
-                        run_id=inputs.run.id, section_id=command.section_id, manifest=expected,
+                        run_id=inputs.run.id, section_id=command.section_id,
+                        manifest_sha256=correction_manifest_sha256(expected),
                         task_id=task.id, task_attempt=task.attempts,
                         input_generation=payload['input_generation'], block_ids=list(block_ids)))
             batch_expectation = _batch_expectation(inputs, block_ids)
@@ -1954,8 +1956,8 @@ class CorrectChapter:
                     attempt = tx.work.get_attempt(context.attempt_id)
                     persisted = tx.work.get_binding('correction_request', context.attempt_id)
                     if (current.manifest != expected or current.run.id != inputs.run.id
-                            or current.conditions.id != inputs.conditions.id or persisted is None
-                            or persisted['payload_json']['manifest'] != expected
+                            or current.conditions.id != inputs.conditions.id
+                            or not correction_receipt_matches_manifest(persisted, expected)
                             or current_payload['input_generation'] != payload['input_generation']
                             or attempt is None or attempt.state != 'validated'
                             or attempt.task_id != owned_task.id or attempt.run_id != current.run.id
@@ -2794,7 +2796,8 @@ class CorrectChapterV2(CorrectChapter):
                           max_completion_tokens=self.snapshot.parameters['max_output_tokens'])
         tx.work.bind(kind, context.attempt_id, book_id=task.book_id, conditions_id=inputs.conditions.id,
             payload=dict(schema_version=1, run_id=inputs.run.id, section_id=inputs.section.id,
-                manifest=inputs.manifest, task_id=task.id, task_attempt=task.attempts,
+                manifest_sha256=correction_manifest_sha256(inputs.manifest),
+                task_id=task.id, task_attempt=task.attempts,
                 input_generation=payload['input_generation'], candidate_refs=[list(r) for r in refs]))
         return request, context
 
@@ -2825,8 +2828,7 @@ class CorrectChapterV2(CorrectChapter):
             )
         if (
             not manifest_ok
-            or receipt is None
-            or receipt['payload_json']['manifest'] != expected
+            or not correction_receipt_matches_manifest(receipt, expected)
             or attempt is None
             or attempt.state != 'validated'
             or attempt.task_id != owned.id
@@ -3027,7 +3029,8 @@ class CorrectChapterV2(CorrectChapter):
                     tx.work.bind('correction_group', attempt.id, book_id=command.book_id,
                         conditions_id=current.conditions.id, attempt_id=attempt.id, artifact_revision_id=artifact,
                         payload=dict(schema_version=1, run_id=current.run.id, section_id=command.section_id,
-                            manifest=expected, block_ids=list(block_ids), unchanged_block_ids=unchanged,
+                            manifest=slice_correction_manifest(expected, block_ids),
+                            block_ids=list(block_ids), unchanged_block_ids=unchanged,
                             candidate_ids=[c.candidate_id for c in candidates]))
                     tx.work.transition_attempt(attempt.id, 'accepted', expected_state='validated')
                     has_awaiting_review = any(c.state == 'awaiting_review' for c in candidates)

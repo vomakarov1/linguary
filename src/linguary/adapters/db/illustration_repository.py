@@ -12,6 +12,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from linguary.adapters.db.engine import reencode_table_json_utf8
 from linguary.adapters.db.illustration_models import (
     IllustrationAttemptRow,
     IllustrationGenerationRow,
@@ -53,6 +54,42 @@ from linguary.domain.illustrations import (
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+_COMPACTED_SUMMARY_KEYS: frozenset[str] = frozenset({
+    "extract_rules_version",
+    "form_key_rules_version",
+    "card_rules_version",
+    "instructions_sha256",
+    "registry_sha256",
+    "cand_set_sha",
+    "reused_from_scope_id",
+    "kind",
+})
+
+
+def _compact_scope_summary(stage: str, summary: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip heavy request payloads from completed non-chapter scope summaries."""
+    compacted: dict[str, Any] = {}
+    for key, value in summary.items():
+        if key in _COMPACTED_SUMMARY_KEYS or key.endswith("_version"):
+            compacted[key] = thaw(value)
+    if stage == IllustrationScopeStage.DESIGN.value:
+        raw_cards = summary.get("cards")
+        if isinstance(raw_cards, Sequence) and not isinstance(raw_cards, (str, bytes)):
+            compact_cards = [
+                {
+                    "card_id": card["card_id"],
+                    "card_input_sha256": card["card_input_sha256"],
+                }
+                for card in raw_cards
+                if isinstance(card, Mapping)
+                and "card_id" in card
+                and "card_input_sha256" in card
+            ]
+            if compact_cards:
+                compacted["cards"] = compact_cards
+    return compacted
 
 
 def _to_settings_revision(row: IllustrationSettingsRow) -> IllustrationSettingsRevision:
@@ -1835,6 +1872,48 @@ class SqlAlchemyIllustrationRepository:
                 results.extend(_to_registry_item(row) for row in rows)
             return tuple(results)
         return ()
+
+    def compact_completed_scope_summaries(self, book_id: str) -> int:
+        """Offline-compact `summary_json` for non-chapter scopes of READY/REVOKED generations."""
+        completed_gen_ids = select(IllustrationGenerationRow.id).where(
+            IllustrationGenerationRow.book_id == book_id,
+            IllustrationGenerationRow.state.in_(
+                (
+                    IllustrationGenerationState.READY.value,
+                    IllustrationGenerationState.REVOKED.value,
+                )
+            ),
+        )
+        rows = self._session.scalars(
+            select(IllustrationScopeRow).where(
+                IllustrationScopeRow.generation_id.in_(completed_gen_ids),
+                IllustrationScopeRow.stage != IllustrationScopeStage.CHAPTER.value,
+            )
+        ).all()
+        updated = 0
+        for row in rows:
+            summary = row.summary_json if isinstance(row.summary_json, Mapping) else {}
+            compacted = _compact_scope_summary(row.stage, summary)
+            if compacted != summary:
+                row.summary_json = compacted
+                updated += 1
+        if updated:
+            self._session.flush()
+        return updated
+
+    def compact_utf8_json(self, book_id: str) -> int:
+        """Rewrite `illustration_scopes` JSON columns for `book_id` to compact UTF-8."""
+        gen_ids = select(IllustrationGenerationRow.id).where(
+            IllustrationGenerationRow.book_id == book_id
+        )
+        return reencode_table_json_utf8(
+            self._session,
+            table_name="illustration_scopes",
+            pk_column="id",
+            json_columns=("payload_json", "summary_json"),
+            where_column="generation_id",
+            where_value=gen_ids,
+        )
 
 
 __all__ = ["SqlAlchemyIllustrationRepository"]

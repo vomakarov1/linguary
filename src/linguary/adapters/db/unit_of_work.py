@@ -17,12 +17,13 @@ operations to fail with "transaction already opened".
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from itertools import count
+from pathlib import Path
 
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
 from sqlalchemy.exc import OperationalError
 from time import sleep
 
@@ -172,6 +173,80 @@ class SqlAlchemyUnitOfWork:
     def illustrations(self) -> SqlAlchemyIllustrationRepository:
         """Optional book illustration preparation storage."""
         return SqlAlchemyIllustrationRepository(self._active_session())
+
+    def _resolve_engine(self) -> Engine:
+        kw = getattr(self._session_factory, "kw", None)
+        bind = kw.get("bind") if isinstance(kw, Mapping) else None
+        if isinstance(bind, Engine):
+            return bind
+        if bind is not None and isinstance(getattr(bind, "engine", None), Engine):
+            return bind.engine
+        session = self._session_factory()
+        try:
+            bind = session.get_bind()
+            if isinstance(bind, Engine):
+                return bind
+            if isinstance(getattr(bind, "engine", None), Engine):
+                return bind.engine
+        finally:
+            session.close()
+        raise PersistenceError("не удалось получить подключение к базе данных")
+
+    def database_size_bytes(self) -> int:
+        """Current database footprint on disk in bytes, including any `-wal` journal."""
+        engine = self._resolve_engine()
+        database = engine.url.database
+        if database and database != ":memory:":
+            db_path = Path(database)
+            wal_path = Path(f"{db_path}-wal")
+            total = db_path.stat().st_size if db_path.exists() else 0
+            if wal_path.exists():
+                total += wal_path.stat().st_size
+            return total
+        with engine.connect() as connection:
+            page_count = int(connection.execute(text("PRAGMA page_count")).scalar() or 0)
+            page_size = int(connection.execute(text("PRAGMA page_size")).scalar() or 0)
+            return page_count * page_size
+
+    def vacuum(self) -> None:
+        """Checkpoint WAL (`TRUNCATE`) and run `VACUUM` outside any transaction."""
+        if self._current.get() is not None:
+            raise PersistenceError(
+                "VACUUM нельзя выполнять внутри активной транзакции"
+            )
+        engine = self._resolve_engine()
+        try:
+            with engine.connect().execution_options(
+                isolation_level="AUTOCOMMIT"
+            ) as connection:
+                pre_row = connection.execute(
+                    text("PRAGMA wal_checkpoint(TRUNCATE)")
+                ).fetchone()
+                if pre_row is not None and int(pre_row[0]) != 0:
+                    raise PersistenceError(
+                        "база данных занята активным подключением "
+                        "(например, открыт Web UI или работает воркер): "
+                        "остановите активные процессы и повторите операцию"
+                    )
+                connection.execute(text("VACUUM"))
+                post_row = connection.execute(
+                    text("PRAGMA wal_checkpoint(TRUNCATE)")
+                ).fetchone()
+                if post_row is not None and int(post_row[0]) != 0:
+                    raise PersistenceError(
+                        "база данных занята активным подключением после VACUUM "
+                        "(например, открыт Web UI или работает воркер): "
+                        "остановите активные процессы и повторите операцию"
+                    )
+        except OperationalError as error:
+            lowered = str(error).lower()
+            if "locked" in lowered or "busy" in lowered:
+                raise PersistenceError(
+                    "база данных заблокирована другим процессом "
+                    "(например, открыт Web UI или работает воркер): "
+                    "остановите активные процессы и повторите операцию"
+                ) from None
+            raise
 
     def _active_session(self) -> Session:
         """Active transaction session in current execution context."""

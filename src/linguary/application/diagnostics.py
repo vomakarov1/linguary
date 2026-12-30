@@ -8,11 +8,15 @@ from typing import Any
 from linguary.application.ports.llm import LLMConfigurationError
 from linguary.application.ports.persistence import PersistenceError
 from linguary.application.errors import ApplicationError
-from linguary.domain import TaskType
+from linguary.domain import BookStatus, TaskStatus, TaskType
 
 
 class DiagnosticNotFoundError(ApplicationError):
     """Absent or foreign diagnostic call; contains no information about its owner."""
+
+
+class CompactionPreconditionError(ApplicationError):
+    """Requested book is not eligible for offline storage compaction."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,14 +265,127 @@ class Diagnostics:
             return dict(metadata=self._metadata(entry), body=record['body'],
                 body_status=body_status or ('available' if record['body'] is not None else 'unavailable'))
 
-    def purge(self, book_id, *, call_id=None):
+    def purge(self, book_id, *, call_id=None, vacuum: bool = False):
         with self.uow.transaction() as transaction:
             self._require_book(transaction, book_id)
             if call_id is not None:
                 record = transaction.llm_calls.diagnostic_record(call_id=call_id)
                 if record is None or record['book_id'] != book_id:
                     raise DiagnosticNotFoundError('диагностическая запись не найдена')
-            return transaction.llm_calls.purge_diagnostic_bodies(book_id, call_id=call_id)
+            purged = transaction.llm_calls.purge_diagnostic_bodies(book_id, call_id=call_id)
+        if vacuum:
+            self.uow.vacuum()
+        return purged
+
+    @staticmethod
+    def _book_compaction_blocker(transaction, book) -> str | None:
+        if book.status is not BookStatus.COMPLETED:
+            return f"книга имеет статус {book.status.value}, ожидался COMPLETED"
+        tasks_repo = getattr(transaction, "tasks", None)
+        if tasks_repo is not None and callable(getattr(tasks_repo, "list_for_book", None)):
+            active_tasks = [
+                task
+                for task in tasks_repo.list_for_book(book.id)
+                if task.status in {TaskStatus.PENDING, TaskStatus.RUNNING}
+            ]
+            if active_tasks:
+                return f"у книги есть активные задачи ({len(active_tasks)})"
+        runs_repo = getattr(transaction, "runs", None)
+        work_repo = getattr(transaction, "work", None)
+        run = (
+            runs_repo.active_for_book(book.id)
+            if runs_repo is not None and callable(getattr(runs_repo, "active_for_book", None))
+            else None
+        )
+        if run is not None and work_repo is not None:
+            list_candidates = getattr(work_repo, "list_correction_candidates", None)
+            if callable(list_candidates):
+                awaiting = tuple(list_candidates(run.id, states={"awaiting_human"}))
+                if awaiting:
+                    return f"у книги есть неразрешённые кандидаты корректуры (awaiting_human={len(awaiting)})"
+        return None
+
+    def compact(self, book_id: str | None = None) -> dict[str, Any]:
+        """Offline-compact eligible COMPLETED books and reclaim SQLite space via VACUUM."""
+        from linguary.application.book_overview import BookNotFoundError
+
+        size_fn = getattr(self.uow, "database_size_bytes", None)
+        bytes_before = int(size_fn()) if callable(size_fn) else 0
+        compacted_book_ids: list[str] = []
+        skipped_books: list[dict[str, str]] = []
+        purged_llm_bodies = 0
+        compacted_request_bindings = 0
+        compacted_group_bindings = 0
+        compacted_illustration_summaries = 0
+        reencoded_utf8_rows = 0
+
+        with self.uow.transaction() as transaction:
+            if book_id is not None:
+                book = transaction.books.get(book_id)
+                if book is None:
+                    raise BookNotFoundError("книга не найдена")
+                blocker = self._book_compaction_blocker(transaction, book)
+                if blocker is not None:
+                    raise CompactionPreconditionError(
+                        f"невозможно сжать книгу {book_id}: {blocker}"
+                    )
+                eligible_books = (book,)
+            else:
+                eligible_list = []
+                for book in transaction.books.list_all():
+                    blocker = self._book_compaction_blocker(transaction, book)
+                    if blocker is None:
+                        eligible_list.append(book)
+                    else:
+                        skipped_books.append({"book_id": book.id, "reason": blocker})
+                eligible_books = tuple(eligible_list)
+
+            for book in eligible_books:
+                compacted_book_ids.append(book.id)
+                purged_llm_bodies += int(
+                    transaction.llm_calls.purge_diagnostic_bodies(book.id)
+                )
+                work_repo = getattr(transaction, "work", None)
+                compact_bindings = getattr(work_repo, "compact_correction_bindings", None)
+                if callable(compact_bindings):
+                    stats = compact_bindings(book.id)
+                    compacted_request_bindings += int(stats.get("request_bindings", 0))
+                    compacted_group_bindings += int(stats.get("group_bindings", 0))
+
+                illustrations_repo = getattr(transaction, "illustrations", None)
+                compact_summaries = getattr(
+                    illustrations_repo, "compact_completed_scope_summaries", None
+                )
+                if callable(compact_summaries):
+                    compacted_illustration_summaries += int(compact_summaries(book.id))
+
+                for repo in (
+                    work_repo,
+                    getattr(transaction, "results", None),
+                    getattr(transaction, "analyses", None),
+                    illustrations_repo,
+                ):
+                    compact_utf8 = getattr(repo, "compact_utf8_json", None)
+                    if callable(compact_utf8):
+                        reencoded_utf8_rows += int(compact_utf8(book.id))
+
+        vacuum_fn = getattr(self.uow, "vacuum", None)
+        if callable(vacuum_fn):
+            vacuum_fn()
+        bytes_after = int(size_fn()) if callable(size_fn) else 0
+        return {
+            "book_id": book_id,
+            "compacted_book_ids": compacted_book_ids,
+            "skipped_books": skipped_books,
+            "purged_llm_bodies": purged_llm_bodies,
+            "compacted_request_bindings": compacted_request_bindings,
+            "compacted_group_bindings": compacted_group_bindings,
+            "compacted_illustration_summaries": compacted_illustration_summaries,
+            "reencoded_utf8_rows": reencoded_utf8_rows,
+            "bytes_before": bytes_before,
+            "bytes_after": bytes_after,
+            "saved_bytes": bytes_before - bytes_after,
+        }
 
     def summary(self, book_id: str) -> dict[str, Any]:
         """Read-only run-level diagnostic summary without full block result deserialization."""

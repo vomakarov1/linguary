@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.dialects.sqlite import insert
 
 from linguary.adapters.db import mapping
+from linguary.adapters.db.engine import reencode_table_json_utf8
 from linguary.adapters.db.models import (
     ArtifactRevisionRow,
     BlockResultRow,
@@ -463,6 +464,26 @@ class SqlAlchemyChapterAnalysisRepository:
         self._session.execute(delete(ChapterAnalysisRow).where(ChapterAnalysisRow.book_id == book_id))
         self._session.flush()
 
+    def compact_utf8_json(self, book_id: str) -> int:
+        """Rewrite `chapter_analyses` and `analysis_pass_results` JSON columns to compact UTF-8."""
+        updated = reencode_table_json_utf8(
+            self._session,
+            table_name="chapter_analyses",
+            pk_column="id",
+            json_columns=("before_you_read_json", "content_plan_json"),
+            where_column="book_id",
+            where_value=book_id,
+        )
+        updated += reencode_table_json_utf8(
+            self._session,
+            table_name="analysis_pass_results",
+            pk_column="id",
+            json_columns=("payload_json",),
+            where_column="book_id",
+            where_value=book_id,
+        )
+        return updated
+
 
 class SqlAlchemyProcessingRunRepository:
     """Book processing runs."""
@@ -879,6 +900,25 @@ class SqlAlchemyBlockResultRepository:
             )
             .order_by(ResultWarningRow.id)
         ).all()
+
+    def compact_utf8_json(self, book_id: str) -> int:
+        """Rewrite `block_results` JSON columns for `book_id` to compact UTF-8."""
+        run_ids = select(ProcessingRunRow.id).where(ProcessingRunRow.book_id == book_id)
+        return reencode_table_json_utf8(
+            self._session,
+            table_name="block_results",
+            pk_column="id",
+            json_columns=(
+                "glossary_hints_json",
+                "content_evidence_json",
+                "pronunciation_assistances_json",
+                "fragment_assistance_json",
+                "segment_treatments_json",
+                "segment_translations_json",
+            ),
+            where_column="run_id",
+            where_value=run_ids,
+        )
 
 
 class SqlAlchemyTaskRepository:
