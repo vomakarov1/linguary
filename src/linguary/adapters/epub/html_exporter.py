@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import html
 import json
@@ -11,6 +12,7 @@ import stat
 import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
@@ -21,18 +23,37 @@ _EPUB_TYPE_ATTR = "{http://www.idpf.org/2007/ops}type"
 _XML_LANG_ATTR = "{http://www.w3.org/XML/1998/namespace}lang"
 _XLINK_HREF_ATTR = "{http://www.w3.org/1999/xlink}href"
 _XHTML_TYPES = frozenset({"application/xhtml+xml", "text/html"})
-_ASSET_PREFIXES = ("image/", "text/css", "font/", "audio/", "video/")
-_ASSET_EXTRA_TYPES = frozenset({"application/vnd.ms-opentype"})
-_ASSET_ATTRS: dict[str, tuple[str, ...]] = {
+_INLINE_IMAGE_TYPES = frozenset(
+    {"image/png", "image/jpeg", "image/webp", "image/gif", "image/avif"}
+)
+_EXT_MIME_MAP: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".avif": "image/avif",
+    ".svg": "image/svg+xml",
+    ".woff2": "font/woff2",
+    ".woff": "font/woff",
+    ".ttf": "font/ttf",
+    ".otf": "font/otf",
+    ".sfnt": "font/sfnt",
+}
+_INLINE_ASSET_ATTRS: dict[str, tuple[str, ...]] = {
     "img": ("src",),
     "source": ("src",),
-    "audio": ("src",),
-    "video": ("src", "poster"),
-    "object": ("data",),
+    "video": ("poster",),
     "image": ("href",),
 }
+_NON_INLINE_ASSET_ATTRS: dict[str, tuple[str, ...]] = {
+    "audio": ("src",),
+    "video": ("src",),
+    "object": ("data",),
+}
+_SVG_INLINE_TAGS = frozenset({"img", "source", "image"})
 _EXT_LINK_SCHEMES = frozenset({"http", "https", "mailto", "tel"})
-_EXT_ASSET_SCHEMES = frozenset({"http", "https", "data"})
+_EXT_HTTP_SCHEMES = frozenset({"http", "https"})
 _STRIPPED_TAGS = frozenset({"script", "iframe", "style"})
 _CANONICAL_URL_ATTRS = frozenset(
     {
@@ -52,16 +73,28 @@ _STRICT_NAV_URL_ATTRS = frozenset({"action", "formaction"})
 _SKIP_TITLE_CLASSES = frozenset(
     {"lg-front", "linguary-previously", "linguary-before-you-read", "lg-speech-guide"}
 )
+_KICKER_SKIP_CLASSES = frozenset({"lg-front", "lg-speech-guide"})
 _XML_ENC_RE = re.compile(r"(<\?xml\b[^>]*\bencoding\s*=\s*['\"])([^'\"]+)(['\"])", re.IGNORECASE)
 _CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
 _CTRL_WS_RE = re.compile(r"[\x00-\x1f]+")
-_DANGEROUS_DATA_URI_RE = re.compile(
-    r"^data\s*:\s*(?:text/html|application/xhtml\+xml)(?:\s*[;,]|$)",
-    re.IGNORECASE,
+_MIME_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*$")
+_SAFE_FRAGMENT_RE = re.compile(r"^#[A-Za-z0-9_.:-]+$")
+_CLOSE_STYLE_RE = re.compile(r"</style", re.IGNORECASE)
+_CSS_COMMENT_OR_STRING_RE = re.compile(
+    r'"(?:\\[\s\S]|[^"\\\r\n])*"|\'(?:\\[\s\S]|[^\'\\\r\n])*\'|/\*[\s\S]*?(?:\*/|\Z)'
 )
-_DANGEROUS_DATA_URI_ANYWHERE_RE = re.compile(
-    r"data\s*:\s*(?:text/html|application/xhtml\+xml)(?:\s*[;,]|$)",
-    re.IGNORECASE,
+_CSS_ESCAPE_RE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|\r\n|([\s\S]))")
+_CSS_TOKEN_RE = re.compile(
+    r'"(?:\\[\s\S]|[^"\\\r\n])*"'
+    r"|\'(?:\\[\s\S]|[^\'\\\r\n])*\'"
+    r"|@((?:\\[0-9a-fA-F]{1,6}[ \t\r\n\f]?|\\[^\r\n\f]|[^\s;{}()\"'])+)"
+    r"|((?:\\[0-9a-fA-F]{1,6}[ \t\r\n\f]?|\\[^\r\n\f]|[A-Za-z0-9_-])+)\s*\("
+)
+_CSS_IMPORT_TAIL_RE = re.compile(
+    r'''(?:[^;"'{}]|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')*;?'''
+)
+_CSS_QUOTED_URL_ARG_RE = re.compile(
+    r'''\s*(?:"((?:\\[\s\S]|[^"\\\r\n])*)"|'((?:\\[\s\S]|[^'\\\r\n])*)')\s*\)'''
 )
 _BOM_ENCODINGS: tuple[tuple[tuple[bytes, ...], str], ...] = (
     ((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff"), "utf-32"),
@@ -92,22 +125,33 @@ _WRAPPER_CSS = (
     ".lg-html-top-link { text-decoration: none; padding: 0.15rem 0.45rem; "
     "border: 1px solid color-mix(in srgb, currentColor 22%, transparent); "
     "border-radius: 4px; color: inherit; }\n"
-    ".lg-html-tr-toggle { cursor: pointer; flex-shrink: 0; white-space: nowrap; font: inherit; "
-    "padding: 0.2rem 0.6rem; border: 1px solid color-mix(in srgb, currentColor 45%, transparent); "
+    ".lg-html-tr-toggle, .lg-html-return-btn { cursor: pointer; flex-shrink: 0; "
+    "white-space: nowrap; font: inherit; padding: 0.2rem 0.6rem; "
+    "border: 1px solid color-mix(in srgb, currentColor 45%, transparent); "
     "border-radius: 4px; background: transparent; color: inherit; }\n"
     '.lg-html-tr-toggle[aria-pressed="true"] { background: CanvasText; color: Canvas; border-color: CanvasText; }\n'
-    ".lg-tr-toggle { display: block; cursor: pointer; margin: 0.35em 0 0 1.3em; "
+    ".lg-tr-toggle { display: none; cursor: pointer; margin: 0.35em 0 0 1.3em; "
     "padding: 0.2em 0.6em; font-family: system-ui, -apple-system, sans-serif; font-size: 0.8rem; "
     "line-height: 1.4; border: 1px solid color-mix(in srgb, CanvasText 46%, Canvas); "
     "border-radius: 4px; background: transparent; color: var(--lg-muted); }\n"
     ".lg-tr-toggle.lg-tr-toggle-heading { margin-left: 0; }\n"
+    ".lg-poem-group > .lg-poem-tr-toggle { margin-top: 0.5em; margin-bottom: 0.7em; }\n"
     '.lg-tr-toggle[aria-expanded="true"] { color: inherit; '
     "border-color: color-mix(in srgb, currentColor 65%, transparent); }\n"
-    ".lg-html-tr-toggle:hover, .lg-tr-toggle:hover { border-color: currentColor; }\n"
-    ".lg-html-tr-toggle:focus-visible, .lg-tr-toggle:focus-visible, .lg-html-top-link:focus-visible, "
+    'html[data-hide-tr="1"] .lg-tr { display: none; }\n'
+    'html[data-hide-tr="1"] .lg-tr-toggle { display: block; }\n'
+    'html[data-hide-tr="1"] .lg-unit.lg-tr-revealed > .lg-tr, '
+    'html[data-hide-tr="1"] .lg-poem-group.lg-tr-revealed .lg-tr, '
+    'html[data-hide-tr="1"] .lg-tr.lg-tr-revealed { display: block; }\n'
+    ".lg-html-tr-toggle:hover, .lg-html-return-btn:hover, .lg-tr-toggle:hover { border-color: currentColor; }\n"
+    ".lg-html-tr-toggle:focus-visible, .lg-html-return-btn:focus-visible, "
+    ".lg-tr-toggle:focus-visible, .lg-html-top-link:focus-visible, "
     ".lg-html-toc-menu summary:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }\n"
-    ".lg-tr[hidden], .lg-tr-toggle[hidden], .lg-html-tr-toggle[hidden] { display: none !important; }\n"
+    ".lg-tr[hidden], .lg-tr-toggle[hidden], .lg-html-tr-toggle[hidden], "
+    ".lg-html-return-btn[hidden] { display: none !important; }\n"
     ".lg-illustration-caption { color: var(--lg-muted); opacity: 1; }\n"
+    ".lg-chapter-kicker { font-size: 0.95em; font-weight: 600; letter-spacing: 0.06em; "
+    "color: var(--lg-muted); margin: 0.6em 0 0.25em; }\n"
     ".lg-html-nav { margin: 0 0 2rem; padding: 1rem 1.25rem; "
     "border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 6px; }\n"
     ".lg-html-nav h1 { margin: 0 0 0.6rem; font-size: 1.35rem; }\n"
@@ -121,105 +165,150 @@ _WRAPPER_CSS = (
     ".lg-html-section [id], .lg-tr-toggle { scroll-margin-top: 5.5rem; }\n"
     "@media (max-width: 40rem) { "
     ".lg-html-section, .lg-html-section [id], .lg-tr-toggle { scroll-margin-top: 7rem; } }\n"
-    ".lg-backref { margin-left: 0.35em; text-decoration: none; font-size: 0.85em; opacity: 0.7; }\n"
-    ".lg-backref:hover { opacity: 1; }\n"
 )
-_VIEWER_JS = (
-    "(() => {\n"
+_NAV_JS = (
+    "  const findClosest = (node, selector) => {\n"
+    "    if (!node) return null;\n"
+    '    if (typeof node.closest === "function") return node.closest(selector);\n'
+    '    return node.parentElement && typeof node.parentElement.closest === "function"\n'
+    "      ? node.parentElement.closest(selector)\n"
+    "      : null;\n"
+    "  };\n"
+    '  const findTocLink = (node) => findClosest(node, "a[href]") || (node && node.tagName === "A" ? node : null);\n'
     '  const tocMenu = document.querySelector(".lg-html-toc-menu");\n'
+    '  const navEl = document.querySelector(".lg-html-nav");\n'
+    '  const returnBtn = document.querySelector(".lg-html-return-btn");\n'
+    "  let savedScrollY = null;\n"
+    '  const getScrollY = () => (typeof window !== "undefined" && typeof window.scrollY === "number" ? window.scrollY : 0);\n'
+    '  const hideReturn = () => { savedScrollY = null; if (returnBtn) returnBtn.hidden = true; };\n'
+    "  const handleTocLink = (link) => {\n"
+    "    if (!link || !returnBtn) return;\n"
+    '    if (link.getAttribute("data-lg-ref-target") === "1") {\n'
+    "      if (savedScrollY === null) savedScrollY = getScrollY();\n"
+    "      returnBtn.hidden = false;\n"
+    "    } else hideReturn();\n"
+    "  };\n"
+    '  if (returnBtn && typeof returnBtn.addEventListener === "function") {\n'
+    '    returnBtn.addEventListener("click", () => {\n'
+    "      const y = savedScrollY;\n"
+    "      hideReturn();\n"
+    '      if (y !== null && typeof window !== "undefined" && typeof window.scrollTo === "function") window.scrollTo(0, y);\n'
+    "    });\n"
+    "  }\n"
+    '  if (navEl && typeof navEl.addEventListener === "function") {\n'
+    '    navEl.addEventListener("click", (e) => { const link = findTocLink(e && e.target); if (link) handleTocLink(link); });\n'
+    "  }\n"
     "  if (tocMenu) {\n"
     "    const closeToc = () => {\n"
     "      tocMenu.open = false;\n"
     '      if (typeof tocMenu.removeAttribute === "function") tocMenu.removeAttribute("open");\n'
     "    };\n"
-    "    const findTocLink = (node) => {\n"
-    "      if (!node) return null;\n"
-    '      if (typeof node.closest === "function") return node.closest("a[href]");\n'
-    '      if (node.parentElement && typeof node.parentElement.closest === "function") {\n'
-    '        return node.parentElement.closest("a[href]");\n'
-    "      }\n"
-    '      return node.tagName === "A" ? node : null;\n'
-    "    };\n"
     '    if (typeof tocMenu.addEventListener === "function") {\n'
-    '      tocMenu.addEventListener("click", (event) => {\n'
-    "        if (findTocLink(event && event.target)) closeToc();\n"
+    '      tocMenu.addEventListener("click", (e) => {\n'
+    "        const link = findTocLink(e && e.target);\n"
+    "        if (link) { handleTocLink(link); closeToc(); }\n"
     "      });\n"
     "    }\n"
     '    if (typeof document.addEventListener === "function") {\n'
-    '      document.addEventListener("click", (event) => {\n'
+    '      document.addEventListener("click", (e) => {\n'
     "        if (!tocMenu.open) return;\n"
-    "        const target = event && event.target;\n"
-    "        if (target === tocMenu) return;\n"
-    '        if (target && typeof tocMenu.contains === "function" && tocMenu.contains(target)) return;\n'
+    "        const t = e && e.target;\n"
+    '        if (t === tocMenu || (t && typeof tocMenu.contains === "function" && tocMenu.contains(t))) return;\n'
     "        closeToc();\n"
     "      });\n"
-    '      document.addEventListener("keydown", (event) => {\n'
-    "        if (!tocMenu.open) return;\n"
-    '        if (event && (event.key === "Escape" || event.key === "Esc")) {\n'
-    "          closeToc();\n"
-    '          const summary = typeof tocMenu.querySelector === "function" ? tocMenu.querySelector("summary") : null;\n'
-    '          if (summary && typeof summary.focus === "function") summary.focus();\n'
-    "        }\n"
+    '      document.addEventListener("keydown", (e) => {\n'
+    '        if (!tocMenu.open || !e || (e.key !== "Escape" && e.key !== "Esc")) return;\n'
+    "        closeToc();\n"
+    '        const s = typeof tocMenu.querySelector === "function" ? tocMenu.querySelector("summary") : null;\n'
+    '        if (s && typeof s.focus === "function") s.focus();\n'
     "      });\n"
     "    }\n"
     "  }\n"
+)
+_TR_TOGGLE_JS = (
     "  const STORAGE_KEY = __STORAGE_KEY__;\n"
     '  const globalBtn = document.querySelector(".lg-html-tr-toggle");\n'
-    '  const trs = Array.from(document.querySelectorAll(".lg-tr"));\n'
-    "  if (!globalBtn || !trs.length) return;\n"
+    "  if (!globalBtn) return;\n"
+    "  let buttonsReady = false;\n"
     "  let seq = 0;\n"
-    "  const pairs = trs.map((tr) => {\n"
+    "  const ensureTrId = (tr) => {\n"
     "    if (!tr.id) {\n"
     '      while (document.getElementById("lg-tr-" + seq)) seq += 1;\n'
     '      tr.id = "lg-tr-" + seq++;\n'
     "    }\n"
+    "    return tr.id;\n"
+    "  };\n"
+    "  const makeToggleBtn = (cls, controls, label) => {\n"
     '    const btn = document.createElement("button");\n'
     '    btn.type = "button";\n'
-    '    btn.className = tr.classList.contains("lg-heading-tr") ? "lg-tr-toggle lg-tr-toggle-heading" : "lg-tr-toggle";\n'
+    "    btn.className = cls;\n"
     '    btn.lang = "ru";\n'
-    "    btn.hidden = true;\n"
     '    btn.setAttribute("aria-expanded", "false");\n'
-    '    btn.setAttribute("aria-controls", tr.id);\n'
-    '    btn.textContent = "Показать перевод";\n'
-    '    btn.addEventListener("click", () => {\n'
-    "      const open = tr.hidden;\n"
-    "      tr.hidden = !open;\n"
-    '      btn.setAttribute("aria-expanded", String(open));\n'
-    '      btn.textContent = open ? "Скрыть перевод" : "Показать перевод";\n'
+    '    btn.setAttribute("aria-controls", controls);\n'
+    "    btn.textContent = label;\n"
+    "    return btn;\n"
+    "  };\n"
+    "  const ensureToggleButtons = () => {\n"
+    "    if (buttonsReady) return;\n"
+    "    buttonsReady = true;\n"
+    '    for (const group of Array.from(document.querySelectorAll(".lg-poem-group"))) {\n'
+    '      const groupTrs = Array.from(group.querySelectorAll(".lg-tr"));\n'
+    "      if (!groupTrs.length) continue;\n"
+    '      group.appendChild(makeToggleBtn("lg-tr-toggle lg-poem-tr-toggle", groupTrs.map(ensureTrId).join(" "), "Показать перевод стиха"));\n'
+    "    }\n"
+    '    for (const tr of Array.from(document.querySelectorAll(".lg-tr"))) {\n'
+    '      if (typeof tr.closest === "function" && tr.closest(".lg-poem-group")) continue;\n'
+    '      const cls = tr.classList.contains("lg-heading-tr") ? "lg-tr-toggle lg-tr-toggle-heading" : "lg-tr-toggle";\n'
+    '      tr.before(makeToggleBtn(cls, ensureTrId(tr), "Показать перевод"));\n'
+    "    }\n"
+    "  };\n"
+    "  const resetRevealed = () => {\n"
+    '    Array.from(document.querySelectorAll(".lg-tr-revealed")).forEach((el) => el.classList.remove("lg-tr-revealed"));\n'
+    '    Array.from(document.querySelectorAll(\'button.lg-tr-toggle[aria-expanded="true"]\')).forEach((btn) => {\n'
+    '      btn.setAttribute("aria-expanded", "false");\n'
+    '      btn.textContent = btn.classList.contains("lg-poem-tr-toggle") ? "Показать перевод стиха" : "Показать перевод";\n'
     "    });\n"
-    "    tr.before(btn);\n"
-    "    return [tr, btn];\n"
-    "  });\n"
+    "  };\n"
+    '  const mainEl = document.querySelector("main");\n'
+    '  if (mainEl && typeof mainEl.addEventListener === "function") {\n'
+    '    mainEl.addEventListener("click", (e) => {\n'
+    '      const btn = findClosest(e && e.target, "button.lg-tr-toggle");\n'
+    "      if (!btn) return;\n"
+    '      const isPoem = btn.classList.contains("lg-poem-tr-toggle");\n'
+    '      const target = isPoem ? findClosest(btn, ".lg-poem-group") : document.getElementById(btn.getAttribute("aria-controls") || "");\n'
+    "      if (!target) return;\n"
+    '      const open = target.classList.toggle("lg-tr-revealed");\n'
+    '      btn.setAttribute("aria-expanded", String(open));\n'
+    '      btn.textContent = isPoem ? (open ? "Скрыть перевод стиха" : "Показать перевод стиха") : (open ? "Скрыть перевод" : "Показать перевод");\n'
+    "    });\n"
+    "  }\n"
+    "  const rootEl = document.documentElement;\n"
+    "  const setHideAttr = (hide) => {\n"
+    "    if (!rootEl) return;\n"
+    '    if (rootEl.dataset) { if (hide) rootEl.dataset.hideTr = "1"; else delete rootEl.dataset.hideTr; }\n'
+    '    else if (hide && typeof rootEl.setAttribute === "function") rootEl.setAttribute("data-hide-tr", "1");\n'
+    '    else if (!hide && typeof rootEl.removeAttribute === "function") rootEl.removeAttribute("data-hide-tr");\n'
+    "  };\n"
     "  let hiddenMode = false;\n"
     "  const readHiddenPref = () => {\n"
-    "    try {\n"
-    '      if (typeof localStorage !== "undefined" && localStorage) return localStorage.getItem(STORAGE_KEY) === "1";\n'
-    "    } catch (_) {}\n"
+    '    try { if (typeof localStorage !== "undefined" && localStorage) return localStorage.getItem(STORAGE_KEY) === "1"; } catch (_) {}\n'
     "    return false;\n"
     "  };\n"
     "  const writeHiddenPref = (hide) => {\n"
-    "    try {\n"
-    '      if (typeof localStorage !== "undefined" && localStorage) {\n'
-    '        if (hide) localStorage.setItem(STORAGE_KEY, "1"); else localStorage.removeItem(STORAGE_KEY);\n'
-    "      }\n"
-    "    } catch (_) {}\n"
+    '    try { if (typeof localStorage !== "undefined" && localStorage) { if (hide) localStorage.setItem(STORAGE_KEY, "1"); else localStorage.removeItem(STORAGE_KEY); } } catch (_) {}\n'
     "  };\n"
     "  const applyMode = (hide, persist) => {\n"
+    "    if (hide) ensureToggleButtons();\n"
+    "    resetRevealed();\n"
     "    hiddenMode = hide;\n"
+    "    setHideAttr(hide);\n"
     '    globalBtn.setAttribute("aria-pressed", String(hide));\n'
     '    globalBtn.textContent = hide ? "Показать переводы" : "Скрыть переводы";\n'
-    "    for (const [tr, btn] of pairs) {\n"
-    "      tr.hidden = hide;\n"
-    "      btn.hidden = !hide;\n"
-    '      btn.setAttribute("aria-expanded", "false");\n'
-    '      btn.textContent = "Показать перевод";\n'
-    "    }\n"
     "    if (persist) writeHiddenPref(hide);\n"
     "  };\n"
     "  globalBtn.hidden = false;\n"
     "  if (readHiddenPref()) applyMode(true, false);\n"
     '  globalBtn.addEventListener("click", () => applyMode(!hiddenMode, true));\n'
-    "})();\n"
 )
 
 
@@ -248,14 +337,194 @@ def _clean(text: str) -> str:
     return " ".join(text.split())
 
 
-def _is_dangerous_data_uri(value: str) -> bool:
+def _normalize_inline_mime(
+    media_type: str, *, zpath: str = "", allow_svg: bool = True
+) -> str | None:
+    """Allow only safe image and font MIME types for data: URI inlining."""
+    mt = (media_type or "").split(";", 1)[0].strip().lower()
+    if not mt and zpath:
+        mt = _EXT_MIME_MAP.get(posixpath.splitext(zpath)[1].lower(), "")
+    if mt == "image/jpg":
+        mt = "image/jpeg"
+    if not mt or not _MIME_TOKEN_RE.fullmatch(mt):
+        return None
+    if mt in _INLINE_IMAGE_TYPES:
+        return mt
+    if mt == "image/svg+xml":
+        return mt if allow_svg else None
+    if mt.startswith("font/") or mt == "application/vnd.ms-opentype":
+        return mt
+    if (
+        mt.startswith("application/")
+        and "font" in mt
+        and not any(bad in mt for bad in ("html", "xml", "script"))
+    ):
+        return mt
+    return None
+
+
+def _is_safe_data_uri(value: str, *, allow_svg: bool = True) -> bool:
     cleaned = _CTRL_WS_RE.sub("", value).strip()
-    return bool(_DANGEROUS_DATA_URI_RE.match(cleaned))
+    if not cleaned.lower().startswith("data:"):
+        return False
+    header, sep, _ = cleaned[5:].partition(",")
+    if not sep:
+        return False
+    return _normalize_inline_mime(header.split(";", 1)[0], allow_svg=allow_svg) is not None
 
 
-def _contains_dangerous_data_uri(value: str) -> bool:
-    cleaned = _CTRL_WS_RE.sub("", value)
-    return bool(_DANGEROUS_DATA_URI_ANYWHERE_RE.search(cleaned))
+def _unescape_css(text: str) -> str:
+    """Decode CSS backslash escape sequences (CSS Syntax Level 3) for security validation."""
+
+    def _repl(match: re.Match[str]) -> str:
+        hex_part = match.group(1)
+        if hex_part is not None:
+            code = int(hex_part, 16)
+            return "\ufffd" if code == 0 or code > 0x10FFFF or 0xD800 <= code <= 0xDFFF else chr(code)
+        escaped = match.group(2)
+        return "" if escaped in {"\n", "\r", "\f"} else (escaped or "")
+
+    return _CSS_ESCAPE_RE.sub(_repl, text)
+
+
+def _escape_css_str(value: str) -> str:
+    return (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r", "\\d ")
+        .replace("\n", "\\a ")
+    )
+
+
+def _rewrite_css_url(
+    raw_arg: str | None,
+    *,
+    base_dir: str,
+    inline_asset: Callable[[str, bool], str | None],
+) -> str:
+    if raw_arg is None:
+        return "none"
+    unescaped = _CTRL_WS_RE.sub("", _unescape_css(raw_arg)).strip()
+    if not unescaped:
+        return "none"
+    if unescaped.startswith("#"):
+        return f"url({unescaped})" if _SAFE_FRAGMENT_RE.fullmatch(unescaped) else f'url("{_escape_css_str(unescaped)}")'
+    parts = urlsplit(unescaped)
+    scheme = parts.scheme.lower()
+    if scheme == "data":
+        return f'url("{_escape_css_str(unescaped)}")' if _is_safe_data_uri(unescaped, allow_svg=True) else "none"
+    if scheme in _EXT_HTTP_SCHEMES:
+        return f'url("{_escape_css_str(unescaped)}")'
+    if scheme or parts.netloc:
+        return "none"
+    target, frag = _resolve_href(base_dir, unescaped, ctx="CSS url()")
+    data_uri = inline_asset(target, True)
+    if data_uri is None:
+        return "none"
+    full_uri = f"{data_uri}#{quote(frag, safe='')}" if frag else data_uri
+    return f"url({full_uri})"
+
+
+def _consume_unquoted_css_url(text: str, pos: int) -> tuple[str | None, int]:
+    """Consume an unquoted CSS `url(...)` argument with balanced parentheses."""
+    n, depth = len(text), 0
+    while pos < n and text[pos] in " \t\r\n\f":
+        pos += 1
+    if pos >= n or text[pos] in {'"', "'"}:
+        close_idx = text.find(")", pos)
+        return None, n if close_idx == -1 else close_idx + 1
+    start = pos
+    while pos < n:
+        ch = text[pos]
+        if ch == "\\":
+            pos += 2
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth == 0:
+                return text[start:pos].strip(), pos + 1
+            depth -= 1
+        pos += 1
+    return None, n
+
+
+def _sanitize_css(
+    css_text: str,
+    *,
+    base_dir: str,
+    inline_asset: Callable[[str, bool], str | None],
+    escape_close_style: bool = False,
+) -> str:
+    """Strip `@import`, sanitize/inline `url(...)` with strict allowlist, and escape `</style`."""
+    cleaned = _CSS_COMMENT_OR_STRING_RE.sub(
+        lambda m: " " if m.group(0).startswith("/*") else m.group(0), css_text
+    )
+    out: list[str] = []
+    pos, n = 0, len(cleaned)
+    while pos < n:
+        match = _CSS_TOKEN_RE.search(cleaned, pos)
+        if match is None:
+            out.append(cleaned[pos:])
+            break
+        out.append(cleaned[pos : match.start()])
+        at_name, fn_name = match.group(1), match.group(2)
+        if at_name is not None and _unescape_css(at_name).lower() == "import":
+            tail = _CSS_IMPORT_TAIL_RE.match(cleaned, match.end())
+            pos = tail.end() if tail is not None else match.end()
+        elif fn_name is not None and _unescape_css(fn_name).lower() == "url":
+            arg_match = _CSS_QUOTED_URL_ARG_RE.match(cleaned, match.end())
+            if arg_match is not None:
+                raw_arg: str | None = (
+                    arg_match.group(1) if arg_match.group(1) is not None else arg_match.group(2)
+                )
+                pos = arg_match.end()
+            else:
+                raw_arg, pos = _consume_unquoted_css_url(cleaned, match.end())
+            out.append(_rewrite_css_url(raw_arg, base_dir=base_dir, inline_asset=inline_asset))
+        else:
+            out.append(match.group(0))
+            pos = match.end()
+    result = "".join(out)
+    return _CLOSE_STYLE_RE.sub(r"<\/style", result) if escape_close_style else result
+
+
+def _decode_css(data: bytes) -> str:
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
+
+
+def _sanitize_srcset(value: str, *, base_dir: str, ctx: str) -> str | None:
+    """Drop relative/unsafe `srcset` entries (checking ZipSlip first); keep safe http(s)/data images."""
+    kept: list[str] = []
+    pos, n = 0, len(value)
+    while pos < n:
+        while pos < n and value[pos] in " \t\r\n\f,":
+            pos += 1
+        if pos >= n:
+            break
+        start = pos
+        while pos < n and value[pos] not in " \t\r\n\f":
+            pos += 1
+        url_tok, desc = value[start:pos], ""
+        if url_tok.endswith(","):
+            url_tok = url_tok.rstrip(",")
+        else:
+            comma_idx = value.find(",", pos)
+            desc = (value[pos:] if comma_idx == -1 else value[pos:comma_idx]).strip()
+            pos = n if comma_idx == -1 else comma_idx + 1
+        cleaned = _CTRL_WS_RE.sub("", url_tok).strip()
+        if not cleaned:
+            continue
+        parts = urlsplit(cleaned)
+        scheme = parts.scheme.lower()
+        if (scheme == "data" and _is_safe_data_uri(cleaned, allow_svg=True)) or scheme in _EXT_HTTP_SCHEMES:
+            kept.append(f"{cleaned} {desc}".strip())
+        elif not scheme and not parts.netloc:
+            _resolve_href(base_dir, url_tok, ctx=ctx)
+    return ", ".join(kept) if kept else None
 
 
 def _safe_zip_path(path: str, *, allow_dotdot: bool = False, ctx: str = "ZIP path") -> str:
@@ -341,11 +610,6 @@ def _resolve_href(base_dir: str, href: str, *, ctx: str = "EPUB href") -> tuple[
     return _safe_zip_path(joined, allow_dotdot=True, ctx=ctx), unquote(parts.fragment)
 
 
-def _asset_url(zip_path: str, fragment: str = "") -> str:
-    url = quote(f"assets/{zip_path}", safe="/")
-    return f"{url}#{quote(fragment, safe='')}" if fragment else url
-
-
 def _parse_nav_titles(nav_root: ET.Element, nav_zpath: str) -> dict[str, str]:
     """Extract chapter/section titles from an EPUB 3 `nav.xhtml` TOC, preferring fragment-less links."""
     nav_dir = posixpath.dirname(nav_zpath)
@@ -428,61 +692,82 @@ def _find_section_heading(root: ET.Element) -> str:
     return ""
 
 
-def _attach_footnote_backrefs(section_el: ET.Element, *, idx: int) -> None:
-    """Attach zero-JS `↩` back-links on footnote `<li>` targets referenced by `.lg-ref`/`noteref`."""
-    li_by_id: dict[str, ET.Element] = {}
-    used_ids: set[str] = set()
-    for el in section_el.iter():
-        el_id = (el.attrib.get("id") or "").strip()
-        if el_id:
-            used_ids.add(el_id)
-            if el.tag == "li":
-                li_by_id[el_id] = el
-
-    if not li_by_id:
-        return
-
-    linked_targets: set[str] = set()
-    ref_seq = 1
-    for el in section_el.iter():
-        if el.tag != "a":
+def _iter_chapter_flow(root: ET.Element) -> Iterator[ET.Element]:
+    for child in root:
+        classes = set((child.attrib.get("class") or "").split())
+        if child.tag == "aside" or classes & _KICKER_SKIP_CLASSES:
             continue
+        yield child
+        yield from _iter_chapter_flow(child)
+
+
+def _normalize_chapter_kickers(section_el: ET.Element) -> None:
+    """Convert decorative `<h4>`–`<h6>` kickers preceding chapter `<h2>` into `<p class="lg-chapter-kicker">`."""
+    pending: list[ET.Element] = []
+    found_h2 = False
+    for el in _iter_chapter_flow(section_el):
         classes = set((el.attrib.get("class") or "").split())
-        epub_types = set((el.attrib.get("data-epub-type") or "").split())
-        if "lg-ref" not in classes and "noteref" not in epub_types:
-            continue
-        href = (el.attrib.get("href") or "").strip()
-        if not href.startswith("#"):
-            continue
-        target_id = href[1:]
-        target_li = li_by_id.get(target_id)
-        if target_li is None or target_id in linked_targets:
-            continue
-        ref_id = (el.attrib.get("id") or "").strip()
-        if not ref_id:
-            while f"ref-{idx}-{ref_seq}" in used_ids:
-                ref_seq += 1
-            ref_id = f"ref-{idx}-{ref_seq}"
-            ref_seq += 1
-            el.attrib["id"] = ref_id
-            used_ids.add(ref_id)
-        linked_targets.add(target_id)
-        if len(target_li):
-            last_child = target_li[-1]
-            last_child.tail = f"{last_child.tail or ''} "
+        if el.tag == "h2":
+            found_h2 = True
+            break
+        if el.tag == "p" and "lg-src" in classes:
+            break
+        if el.tag in {"h4", "h5", "h6"}:
+            pending.append(el)
+    if found_h2 and pending:
+        for el in pending:
+            el.tag = "p"
+            existing = [
+                c for c in (el.attrib.get("class") or "").split() if c != "lg-chapter-kicker"
+            ]
+            el.attrib["class"] = " ".join(["lg-chapter-kicker", *existing])
+
+
+def _is_poem_unit(elem: ET.Element) -> bool:
+    return elem.tag == "div" and {"lg-unit", "lg-poem"} <= set((elem.attrib.get("class") or "").split())
+
+
+def _group_poem_units(parent: ET.Element) -> None:
+    """Recursively wrap contiguous runs of >= 2 `div.lg-unit.lg-poem` siblings in `div.lg-poem-group`."""
+    children = list(parent)
+    for child in children:
+        _group_poem_units(child)
+    if len(children) < 2:
+        return
+    new_children: list[ET.Element] = []
+    run: list[ET.Element] = []
+
+    def _flush() -> None:
+        if len(run) >= 2:
+            group = ET.Element("div", {"class": "lg-poem-group"})
+            group.tail = run[-1].tail
+            run[-1].tail = None
+            group.extend(run)
+            new_children.append(group)
         else:
-            target_li.text = f"{target_li.text or ''} "
-        backref = ET.SubElement(
-            target_li,
-            "a",
-            {
-                "class": "lg-backref",
-                "href": f"#{ref_id}",
-                "lang": "ru",
-                "aria-label": "Вернуться к тексту",
-            },
-        )
-        backref.text = "↩"
+            new_children.extend(run)
+        run.clear()
+
+    for child in children:
+        if _is_poem_unit(child):
+            run.append(child)
+            if (child.tail or "").strip():
+                _flush()
+        else:
+            _flush()
+            new_children.append(child)
+    _flush()
+    if len(new_children) != len(children):
+        parent[:] = new_children
+
+
+def _is_reference_section(zpath: str, section_el: ET.Element) -> bool:
+    if "linguary" in zpath.lower().split("/")[:-1]:
+        return True
+    return any(
+        el.tag == "section" and "lg-sec" in (el.attrib.get("class") or "").split()
+        for el in section_el.iter()
+    )
 
 
 def _rewrite_section(
@@ -491,21 +776,28 @@ def _rewrite_section(
     idx: int,
     zpath: str,
     doc_lang: str,
-    entries: dict[str, zipfile.ZipInfo],
     sec_anchors: dict[str, str],
     id_maps: dict[str, dict[str, str]],
-    extractable: set[str],
-    to_extract: set[str],
+    inline_asset: Callable[[str, bool], str | None],
 ) -> tuple[ET.Element, bool]:
     sec_dir = posixpath.dirname(zpath)
     own_ids = id_maps[zpath]
     has_translations = False
 
-    def _walk(elem: ET.Element, *, is_root: bool = False, in_cover: bool = False) -> None:
+    def _walk(
+        elem: ET.Element,
+        *,
+        is_root: bool = False,
+        in_cover: bool = False,
+        in_previously: bool = False,
+    ) -> None:
         nonlocal has_translations
         tag = "section" if is_root else _local(elem.tag).lower()
-        if not is_root and tag == "h1":
-            tag = "h2"
+        if not is_root:
+            if tag == "h1":
+                tag = "h2"
+            if in_previously and tag == "h2":
+                tag = "h3"
         elem.tag = tag
         attrs: dict[str, str] = {}
         for key, val in elem.attrib.items():
@@ -519,7 +811,7 @@ def _rewrite_section(
                 key_lower = key.lower()
                 if key_lower.startswith("on") or key_lower == "srcdoc":
                     continue
-                if key_lower in _CANONICAL_URL_ATTRS:
+                if key_lower in _CANONICAL_URL_ATTRS or key_lower == "style":
                     attrs[key_lower] = val
                 else:
                     attrs[key] = val
@@ -538,6 +830,18 @@ def _rewrite_section(
             has_translations = True
         epub_types = set((attrs.get("data-epub-type") or "").split())
         child_in_cover = in_cover or "lg-cover" in elem_classes or "cover" in epub_types
+        child_in_previously = in_previously or (
+            tag == "aside" and "linguary-previously" in elem_classes
+        )
+
+        if "style" in attrs:
+            sanitized_style = _sanitize_css(
+                attrs["style"], base_dir=sec_dir, inline_asset=inline_asset
+            )
+            if sanitized_style.strip():
+                attrs["style"] = sanitized_style
+            else:
+                attrs.pop("style", None)
 
         if tag == "a" and "href" in attrs:
             raw = _CTRL_WS_RE.sub("", attrs["href"]).strip()
@@ -558,53 +862,67 @@ def _rewrite_section(
                     if target in sec_anchors:
                         anchor = id_maps.get(target, {}).get(frag) if frag else None
                         attrs["href"] = f"#{anchor or sec_anchors[target]}"
-                    elif target in extractable and target in entries:
-                        to_extract.add(target)
-                        attrs["href"] = _asset_url(target, frag)
                     else:
                         attrs.pop("href", None)
 
-        asset_attr_names = _ASSET_ATTRS.get(tag, ())
-        for attr_name in asset_attr_names:
+        inline_attr_names = _INLINE_ASSET_ATTRS.get(tag, ())
+        non_inline_names = list(_NON_INLINE_ASSET_ATTRS.get(tag, ()))
+        if "background" in attrs:
+            non_inline_names.append("background")
+
+        for attr_name in (*inline_attr_names, *non_inline_names):
+            is_inlineable = attr_name in inline_attr_names
             raw = (attrs.get(attr_name) or "").strip()
             if not raw:
+                if not is_inlineable:
+                    attrs.pop(attr_name, None)
                 continue
             cleaned = _CTRL_WS_RE.sub("", raw).strip()
             parts = urlsplit(cleaned)
             scheme = parts.scheme.lower()
+            allow_svg = is_inlineable and tag in _SVG_INLINE_TAGS
             if scheme == "data":
-                if _is_dangerous_data_uri(cleaned):
+                allow_data = is_inlineable or tag == "object" or attr_name == "background"
+                if not (allow_data and _is_safe_data_uri(cleaned, allow_svg=allow_svg)):
                     attrs.pop(attr_name, None)
                 continue
-            if scheme in _EXT_ASSET_SCHEMES:
+            if scheme in _EXT_HTTP_SCHEMES:
                 continue
             if scheme or parts.netloc:
-                raise ValueError(f"Unsafe asset URI in <{tag} {attr_name}>: {raw!r}")
+                if is_inlineable:
+                    raise ValueError(f"Unsafe asset URI in <{tag} {attr_name}>: {raw!r}")
+                attrs.pop(attr_name, None)
+                continue
             target, frag = _resolve_href(sec_dir, raw, ctx=f"<{tag} {attr_name}>")
-            if target in entries:
-                to_extract.add(target)
-                attrs[attr_name] = _asset_url(target, frag)
+            data_uri = inline_asset(target, allow_svg) if is_inlineable else None
+            if data_uri is not None:
+                attrs[attr_name] = f"{data_uri}#{quote(frag, safe='')}" if frag else data_uri
+            else:
+                attrs.pop(attr_name, None)
 
+        handled_url_attrs = set(inline_attr_names) | set(non_inline_names)
         for url_attr in list(attrs):
-            if url_attr not in _CANONICAL_URL_ATTRS:
+            if url_attr not in _CANONICAL_URL_ATTRS or url_attr in handled_url_attrs:
                 continue
             if url_attr == "href" and tag == "a":
                 continue
-            if url_attr in asset_attr_names:
-                continue
             val = attrs[url_attr]
             if url_attr == "srcset":
-                if _contains_dangerous_data_uri(val):
+                rewritten = _sanitize_srcset(val, base_dir=sec_dir, ctx=f"<{tag} srcset>")
+                if rewritten is not None:
+                    attrs[url_attr] = rewritten
+                else:
                     attrs.pop(url_attr, None)
                 continue
             cleaned = _CTRL_WS_RE.sub("", val).strip()
-            if _is_dangerous_data_uri(cleaned):
-                attrs.pop(url_attr, None)
-                continue
             scheme = urlsplit(cleaned).scheme.lower()
-            if scheme and (
-                url_attr in _STRICT_NAV_URL_ATTRS or url_attr == "href"
-            ) and scheme not in _EXT_LINK_SCHEMES:
+            if scheme == "data" and not _is_safe_data_uri(cleaned, allow_svg=False):
+                attrs.pop(url_attr, None)
+            elif (
+                scheme
+                and (url_attr in _STRICT_NAV_URL_ATTRS or url_attr == "href")
+                and scheme not in _EXT_LINK_SCHEMES
+            ):
                 attrs.pop(url_attr, None)
 
         if tag == "img":
@@ -627,16 +945,23 @@ def _rewrite_section(
                         elem.text = (elem.text or "") + child.tail
                 elem.remove(child)
                 continue
-            _walk(child, in_cover=child_in_cover)
+            _walk(child, in_cover=child_in_cover, in_previously=child_in_previously)
             prev = child
 
     _walk(body, is_root=True)
-    _attach_footnote_backrefs(body, idx=idx)
+    _normalize_chapter_kickers(body)
+    _group_poem_units(body)
     return body, has_translations
 
 
+def _toc_item_html(idx: int, title: str, link_lang: str, is_ref: bool) -> str:
+    lang_attr = f' lang="{html.escape(link_lang, quote=True)}"' if link_lang else ""
+    ref_attr = ' data-lg-ref-target="1"' if is_ref else ""
+    return f'<li><a href="#sec-{idx}"{lang_attr}{ref_attr}>{html.escape(title)}</a></li>'
+
+
 def export_epub_to_html(epub_path: str | Path, output_dir: str | Path) -> dict[str, Any]:
-    """Export an EPUB archive to a self-contained static HTML bundle (`index.html` + `assets/`)."""
+    """Export an EPUB archive to a single self-contained static HTML file (`index.html`)."""
     epub_file = Path(epub_path).expanduser().resolve()
     if not epub_file.is_file():
         raise FileNotFoundError(f"EPUB file not found: {epub_file}")
@@ -692,16 +1017,16 @@ def export_epub_to_html(epub_path: str | Path, output_dir: str | Path) -> dict[s
         book_identifier = raw_identifier or fallback_identifier or ""
 
         manifest: dict[str, tuple[str, str]] = {}
+        manifest_mime: dict[str, str] = {}
         nav_zpath: str | None = None
         manifest_el = next((el for el in opf_root if _local(el.tag) == "manifest"), None)
         if manifest_el is not None:
             for el in manifest_el:
                 if _local(el.tag) == "item" and el.attrib.get("id") and el.attrib.get("href"):
                     zpath, _ = _resolve_href(opf_dir, el.attrib["href"], ctx="OPF manifest href")
-                    manifest[el.attrib["id"].strip()] = (
-                        zpath,
-                        (el.attrib.get("media-type") or "").strip(),
-                    )
+                    mt = (el.attrib.get("media-type") or "").strip()
+                    manifest[el.attrib["id"].strip()] = (zpath, mt)
+                    manifest_mime[zpath] = mt
                     if nav_zpath is None and "nav" in (el.attrib.get("properties") or "").split():
                         nav_zpath = zpath
 
@@ -727,17 +1052,6 @@ def export_epub_to_html(epub_path: str | Path, output_dir: str | Path) -> dict[s
                 raise ValueError(f"Invalid EPUB: spine item missing from archive: {item[0]!r}")
             spine_paths.append(item[0])
 
-        extractable = {
-            zp
-            for zp, mt in manifest.values()
-            if zp in entries
-            and (
-                (norm_mt := mt.split(";", 1)[0].strip().lower()).startswith(_ASSET_PREFIXES)
-                or "font" in norm_mt
-                or norm_mt in _ASSET_EXTRA_TYPES
-            )
-        }
-        to_extract = set(extractable)
         css_paths: list[str] = []
         parsed: list[tuple[int, str, str, str, ET.Element]] = []
         sec_anchors: dict[str, str] = {}
@@ -763,7 +1077,6 @@ def export_epub_to_html(epub_path: str | Path, output_dir: str | Path) -> dict[s
                                 cz, _ = _resolve_href(sec_dir, href, ctx="stylesheet href")
                                 if cz in entries and cz not in css_paths:
                                     css_paths.append(cz)
-                                    to_extract.add(cz)
                 elif cname == "body":
                     body = child
             body = doc if body is None else body
@@ -795,9 +1108,40 @@ def export_epub_to_html(epub_path: str | Path, output_dir: str | Path) -> dict[s
             ):
                 if posixpath.basename(zp) == "linguary.css" or not css_paths:
                     css_paths.append(zp)
-                    to_extract.add(zp)
 
-        rendered: list[tuple[int, str, str]] = []
+        data_uri_cache: dict[str, str] = {}
+        embedded_assets: set[str] = set()
+
+        def _inline_asset(target_zpath: str, allow_svg: bool) -> str | None:
+            if target_zpath not in entries:
+                return None
+            norm_mt = _normalize_inline_mime(
+                manifest_mime.get(target_zpath, ""),
+                zpath=target_zpath,
+                allow_svg=allow_svg,
+            )
+            if norm_mt is None:
+                return None
+            cached = data_uri_cache.get(target_zpath)
+            if cached is None:
+                b64 = base64.b64encode(zf.read(entries[target_zpath])).decode("ascii")
+                cached = f"data:{norm_mt};base64,{b64}"
+                data_uri_cache[target_zpath] = cached
+            embedded_assets.add(target_zpath)
+            return cached
+
+        inlined_css_blocks: list[str] = []
+        for css_zp in css_paths:
+            css_text = _sanitize_css(
+                _decode_css(zf.read(entries[css_zp])),
+                base_dir=posixpath.dirname(css_zp),
+                inline_asset=_inline_asset,
+                escape_close_style=True,
+            )
+            embedded_assets.add(css_zp)
+            inlined_css_blocks.append(f"  <style>\n{css_text}\n  </style>\n")
+
+        rendered: list[tuple[int, str, str, bool, str]] = []
         has_translations = False
         for idx, zp, title, doc_lang, body in parsed:
             sec_el, sec_has_tr = _rewrite_section(
@@ -805,57 +1149,62 @@ def export_epub_to_html(epub_path: str | Path, output_dir: str | Path) -> dict[s
                 idx=idx,
                 zpath=zp,
                 doc_lang=doc_lang,
-                entries=entries,
                 sec_anchors=sec_anchors,
                 id_maps=id_maps,
-                extractable=extractable,
-                to_extract=to_extract,
+                inline_asset=_inline_asset,
             )
             has_translations = has_translations or sec_has_tr
-            rendered.append((idx, title, ET.tostring(sec_el, encoding="unicode", method="html")))
+            is_ref = _is_reference_section(zp, sec_el)
+            rendered.append(
+                (
+                    idx,
+                    title,
+                    doc_lang or book_lang,
+                    is_ref,
+                    ET.tostring(sec_el, encoding="unicode", method="html"),
+                )
+            )
 
-        for asset_zip in sorted(to_extract):
-            dest = _safe_out_path(output_root, f"assets/{asset_zip}")
-            write_bytes_atomic(dest, zf.read(entries[asset_zip]))
-
-    css_urls = [_asset_url(zp) for zp in css_paths]
-    css_block = "".join(
-        f'  <link rel="stylesheet" href="{html.escape(u, quote=True)}">\n' for u in css_urls
-    )
+    css_block = "".join(inlined_css_blocks)
     nav_tags = "\n".join(
-        f'      <li><a href="#sec-{i}">{html.escape(t)}</a></li>' for i, t, _ in rendered
+        f"      {_toc_item_html(i, t, lang, is_ref)}" for i, t, lang, is_ref, _ in rendered
     )
     topbar_nav_tags = "\n".join(
-        f'        <li><a href="#sec-{i}">{html.escape(t)}</a></li>' for i, t, _ in rendered
+        f"        {_toc_item_html(i, t, lang, is_ref)}" for i, t, lang, is_ref, _ in rendered
     )
-    sections_html = "\n".join(body_html for _, _, body_html in rendered)
+    sections_html = "\n".join(body_html for _, _, _, _, body_html in rendered)
     escaped_title = html.escape(book_title)
+    escaped_lang = html.escape(book_lang, quote=True)
     tr_toggle_html = (
         '    <button type="button" class="lg-html-tr-toggle" lang="ru" aria-pressed="false" hidden>'
         "Скрыть переводы</button>\n"
         if has_translations
         else ""
     )
-    storage_key = _build_storage_key(book_identifier, book_title, book_lang, epub_file.name)
-    viewer_js = _VIEWER_JS.replace("__STORAGE_KEY__", json.dumps(storage_key))
-    script_html = f"  <script>\n{viewer_js}  </script>\n" if has_translations else ""
+    js_body = _NAV_JS
+    if has_translations:
+        storage_key = _build_storage_key(book_identifier, book_title, book_lang, epub_file.name)
+        js_body += _TR_TOGGLE_JS.replace("__STORAGE_KEY__", json.dumps(storage_key))
+    viewer_js = f"(() => {{\n{js_body}}})();\n"
+    script_html = f"  <script>\n{viewer_js}  </script>\n"
     index_path = _safe_out_path(output_root, "index.html")
     index_html = (
-        f'<!DOCTYPE html>\n<html lang="{html.escape(book_lang, quote=True)}">\n<head>\n'
+        f'<!DOCTYPE html>\n<html lang="{escaped_lang}">\n<head>\n'
         '  <meta charset="utf-8">\n  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
         f"  <title>{escaped_title}</title>\n{css_block}  <style>\n{_WRAPPER_CSS}  </style>\n"
         '</head>\n<body id="top">\n'
-        '  <header class="lg-html-topbar">\n'
+        '  <header class="lg-html-topbar" lang="ru">\n'
         '    <details class="lg-html-toc-menu">\n'
         '      <summary lang="ru">Содержание</summary>\n'
         f"      <ol>\n{topbar_nav_tags}\n      </ol>\n"
         "    </details>\n"
-        f'    <span class="lg-html-topbar-title">{escaped_title}</span>\n'
+        f'    <span class="lg-html-topbar-title" lang="{escaped_lang}">{escaped_title}</span>\n'
+        '    <button type="button" class="lg-html-return-btn" lang="ru" hidden>← Вернуться</button>\n'
         f"{tr_toggle_html}"
         '    <a class="lg-html-top-link" href="#top" lang="ru" aria-label="Наверх">↑</a>\n'
         "  </header>\n"
-        '  <nav class="lg-html-nav" aria-label="Contents">\n'
-        f"    <h1>{escaped_title}</h1>\n    <ol>\n{nav_tags}\n    </ol>\n  </nav>\n"
+        '  <nav class="lg-html-nav" lang="ru" aria-label="Содержание">\n'
+        f'    <h1 lang="{escaped_lang}">{escaped_title}</h1>\n    <ol>\n{nav_tags}\n    </ol>\n  </nav>\n'
         f"  <main>\n{sections_html}\n  </main>\n{script_html}</body>\n</html>\n"
     )
     write_bytes_atomic(index_path, index_html.encode("utf-8"))
@@ -866,8 +1215,8 @@ def export_epub_to_html(epub_path: str | Path, output_dir: str | Path) -> dict[s
         "title": book_title,
         "sections_count": len(rendered),
         "skipped_non_linear": skipped_non_linear,
-        "assets_count": len(to_extract),
-        "stylesheets": css_urls,
+        "assets_count": len(embedded_assets),
+        "stylesheets": list(css_paths),
     }
 
 
