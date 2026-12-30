@@ -387,7 +387,11 @@ def test_bilingual_legend_example_shows_standalone_ipa_and_separate_speaker_unit
         el for el in narrative_uls[0].iter() if _local(el) == "li" and "lg-ipa-group" in _classes(el)
     ]
     assert len(ipa_group) == 1
-    assert "".join(ipa_group[0].itertext()) == "mysterious /mɪˈstɪərɪəs/"
+    assert "".join(ipa_group[0].itertext()) == "mysterious /mɪˈstɪərɪəs/ — таинственный"
+    gloss_spans = [
+        el for el in ipa_group[0].iter() if _local(el) == "span" and "lg-ipa-gloss" in _classes(el)
+    ]
+    assert ["".join(el.itertext()) for el in gloss_spans] == ["таинственный"]
 
     # Separate untranslated dialogue unit for speaker attribution uses ul.lg-notes-aux (no ol.lg-notes).
     assert speaker_unit.get("class") == "lg-unit lg-end"

@@ -1868,3 +1868,72 @@ def test_english_help_checkbox_copy_states_no_translation_in_detail_and_reanalyz
         assert expected_hint in " ".join(smalls[0].text_content().split())
 
 
+def test_result_block_standalone_ipa_renders_gloss_only_when_body_nonempty() -> None:
+    """MR Q4: `result_block.html` renders ` — <span class="lg-ipa-gloss">` inside `.lg-ipa-item` only when `body` is present."""
+    from linguary.web.views import templates
+
+    def _render(show_variant: bool):
+        block = {
+            "block_id": "sec-1:b-ipa",
+            "block_type": "paragraph",
+            "treatment_label": "Перевод",
+            "regeneration_task": None,
+            "correction_candidates": (),
+            "show_ipa_variant": show_variant,
+            "units": (
+                {
+                    "start": 0,
+                    "end": 29,
+                    "original": "A mysterious colonel arrived.",
+                    "translation": "Прибыл таинственный полковник.",
+                    "speaker": None,
+                    "continues": False,
+                    "ends_paragraph": True,
+                    "lines": False,
+                    "notes": (
+                        {
+                            "number": None,
+                            "labels": (),
+                            "term": "mysterious",
+                            "ipa": "/mɪˈstɪəriəs/",
+                            "ipa_form": None,
+                            "variant": "uk",
+                            "body": ("таинственный",),
+                            "marker_end": 12,
+                            "is_standalone_ipa": True,
+                            "origin": "pronunciation",
+                        },
+                        {
+                            "number": None,
+                            "labels": (),
+                            "term": "colonel",
+                            "ipa": "/ˈkɜːnəl/",
+                            "ipa_form": None,
+                            "variant": "uk",
+                            "body": (),
+                            "marker_end": 20,
+                            "is_standalone_ipa": True,
+                            "origin": "pronunciation",
+                        },
+                    ),
+                },
+            ),
+        }
+        return html.fromstring(
+            templates.env.get_template("partials/result_block.html").render(
+                block=block, book_id="book-ipa-gloss"
+            )
+        )
+
+    single_tree = _render(show_variant=False)
+    li_single, = single_tree.xpath('//ol[@class="lg-notes"]/li')
+    assert li_single.text_content().strip() == "mysterious /mɪˈstɪəriəs/ — таинственный; colonel /ˈkɜːnəl/"
+    items_single = li_single.xpath('./span[@class="lg-ipa-item"]')
+    assert [el.text for el in items_single[0].xpath('./span[@class="lg-ipa-gloss"]')] == ["таинственный"]
+    assert items_single[1].xpath('./span[@class="lg-ipa-gloss"]') == []
+
+    mixed_tree = _render(show_variant=True)
+    li_mixed, = mixed_tree.xpath('//ol[@class="lg-notes"]/li')
+    assert li_mixed.text_content().strip() == "mysterious /mɪˈstɪəriəs/ (UK) — таинственный; colonel /ˈkɜːnəl/ (UK)"
+
+

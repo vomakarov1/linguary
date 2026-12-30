@@ -79,6 +79,7 @@ from linguary.domain import (
     DocumentBlock,
     DocumentSection,
     GlossaryHint,
+    GlossarySnapshot,
     LanguageNote,
     TermConcept,
     glossary_key,
@@ -774,6 +775,7 @@ class LayoutInputs:
     concepts: Sequence[TermConcept]
     reader_level: str | None
     english_help: bool = False
+    glossary_snapshot: GlossarySnapshot | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -828,7 +830,16 @@ def build_layout_inputs(unit_of_work, book_id: str) -> LayoutInputs:
         analyses = tuple(transaction.analyses.list_for_book(book_id))
         concepts = tuple(transaction.glossary.list_for_book(book_id))
         reader_level, english_help = _reader_settings(transaction.work.latest_conditions(book_id))
-    return LayoutInputs(document, results, analyses, concepts, reader_level, english_help)
+        glossary_snapshot = getattr(run, "glossary_snapshot", None) if run is not None else None
+    return LayoutInputs(
+        document,
+        results,
+        analyses,
+        concepts,
+        reader_level,
+        english_help,
+        glossary_snapshot=glossary_snapshot,
+    )
 
 
 def standalone_ipa_limit_for_section(word_count: int) -> int:
@@ -1044,6 +1055,129 @@ def _proper_name_lookup_token(text: str) -> str:
     return cleaned
 
 
+def _person_token_pairs(base_en: str, base_ru: str, *, include_joined: bool = False) -> list[tuple[str, str]]:
+    """Pair individual name tokens from a multi-word PERSON source/translation entry."""
+    en_raw = [tok.strip(",;/") for tok in base_en.split() if tok.strip(",;/")]
+    ru_raw = [tok.strip(",;/") for tok in base_ru.split() if tok.strip(",;/")]
+    en_t = [t for t in en_raw if glossary_key(t.rstrip(".")) not in _GLOSSARY_PROPER_NAME_STOPWORDS]
+    ru_t = [t for t in ru_raw if glossary_key(t.rstrip(".")) not in _RUSSIAN_TITLES]
+    pairs: list[tuple[str, str]] = []
+    if not en_t or not ru_t:
+        return pairs
+    if len(en_t) == len(ru_t):
+        if len(en_t) >= 2 or len(en_t) < len(en_raw):
+            pairs.extend((e, r) for e, r in zip(en_t, ru_t, strict=True) if len(glossary_key(e)) >= 3)
+        if include_joined and len(en_t) >= 2 and (len(en_t) < len(en_raw) or len(ru_t) < len(ru_raw)):
+            pairs.append((" ".join(en_t), " ".join(ru_t)))
+        return pairs
+    en_cap = [e for e in en_t if any(c.isupper() for c in e) and len(glossary_key(e)) >= 3]
+    ru_cap = [r for r in ru_t if any(c.isupper() for c in r) and len(glossary_key(r)) >= 2]
+    if len(en_cap) == len(ru_cap) and en_cap:
+        pairs.extend(zip(en_cap, ru_cap, strict=True))
+        if include_joined and len(en_cap) >= 2:
+            pairs.append((" ".join(en_cap), " ".join(ru_cap)))
+    elif len(en_cap) >= 2 and len(ru_cap) >= 2:
+        pairs.extend(((en_cap[0], ru_cap[0]), (en_cap[-1], ru_cap[-1])))
+        if include_joined:
+            pairs.extend(((f"{en_cap[0]} {en_cap[-1]}", f"{ru_cap[0]} {ru_cap[-1]}"), (" ".join(en_cap), " ".join(ru_cap))))
+    elif include_joined and len(en_cap) >= 2 and len(ru_cap) == 1:
+        pairs.extend(((en_cap[0], ru_cap[0]), (en_cap[-1], ru_cap[0])))
+    return pairs
+
+
+def _standalone_ipa_lookup_keys(quote: str) -> tuple[str, ...]:
+    """Candidate normalized glossary keys for a standalone IPA surface form."""
+    cleaned = canonicalize_pronunciation_apostrophes(quote).strip()
+    if not cleaned:
+        return ()
+    forms = [cleaned]
+    if cleaned.casefold().endswith("'s") and len(cleaned) > 2:
+        forms.append(cleaned[:-2].strip())
+    elif cleaned.endswith("'") and len(cleaned) > 2 and cleaned[-2].isalpha():
+        forms.append(cleaned[:-1].strip())
+    keys: list[str] = []
+    for form in forms:
+        key = glossary_key(form)
+        if key and key not in keys:
+            keys.append(key)
+        if not key or key.endswith(("'s", "'")):
+            continue
+        for cand in (
+            f"{key[:-3]}y" if len(key) > 4 and key.endswith("ies") else "",
+            key[:-2] if len(key) > 4 and key.endswith(("shes", "ches", "xes", "zes", "ses")) else "",
+            key[:-1] if len(key) > 3 and key.endswith("s") and not key.endswith("ss") else "",
+        ):
+            if cand and cand not in keys:
+                keys.append(cand)
+    return tuple(keys)
+
+
+def _build_standalone_ipa_glossary_lookup(
+    concepts: Sequence[TermConcept],
+    language: str,
+    *,
+    glossary_snapshot: GlossarySnapshot | None = None,
+) -> Callable[[PronunciationOccurrence], str | None]:
+    """Tier-2 approved glossary translation lookup for standalone IPA notes."""
+    norm_lang = _normalized_language(language)
+    exact: dict[tuple[bool, str], set[str]] = {}
+    tokens: dict[tuple[bool, str], set[str]] = {}
+    aliases_map: dict[tuple[bool, str], set[str]] = {}
+
+    def _put(bucket: dict[tuple[bool, str], set[str]], is_proper: bool, text: str, dst: str) -> None:
+        if key := glossary_key(text):
+            bucket.setdefault((is_proper, key), set()).add(dst)
+            if key.startswith("the ") and len(key) > 4:
+                bucket.setdefault((is_proper, key[4:]), set()).add(dst)
+
+    def _register(raw_src: str, raw_tr: str, kind: ConceptType, aliases: Sequence[str] = ()) -> None:
+        base_en = raw_src.strip().partition("(")[0].strip() or raw_src.strip()
+        base_ru = raw_tr.strip().partition("(")[0].strip() or raw_tr.strip()
+        if not base_en or not base_ru:
+            return
+        is_proper = kind in _GLOSSARY_PROPER_NAME_TYPES and base_en[:1].isupper()
+        _put(exact, is_proper, raw_src, base_ru)
+        _put(exact, is_proper, base_en, base_ru)
+        if kind is ConceptType.PERSON:
+            for en_tok, ru_tok in _person_token_pairs(base_en, base_ru):
+                _put(tokens, is_proper, en_tok, ru_tok.strip())
+        for alias in aliases:
+            _put(aliases_map, is_proper, alias.partition("(")[0].strip() or alias, base_ru)
+
+    seen_sources: set[str] = set()
+    if glossary_snapshot is not None:
+        for entry in glossary_snapshot.entries:
+            if entry.status.is_user_decision and entry.translation.strip():
+                _register(entry.source_text, entry.translation, entry.type, entry.aliases)
+                if src_key := glossary_key(entry.source_text):
+                    seen_sources.add(src_key)
+    for concept in concepts:
+        if not concept.status.is_user_decision or glossary_key(concept.canonical_source_text) in seen_sources:
+            continue
+        chosen = concept.variant_for(norm_lang)
+        if chosen is not None and chosen.status.is_user_decision and chosen.text.strip():
+            _register(concept.canonical_source_text, chosen.text, concept.type)
+
+    def _lookup(occ: PronunciationOccurrence) -> str | None:
+        keys = _standalone_ipa_lookup_keys(occ.quote)
+        if not keys:
+            return None
+        lower = occ.quote.casefold()
+        allow_proper = occ.preserve_case or (
+            occ.quote[:1].isupper() and not is_trivial_a1_hint(lower) and not is_core_a2_word(lower)
+        )
+        proper_flags = (True, False) if allow_proper else (False,)
+        for bucket in (exact, tokens, aliases_map):
+            for is_proper in proper_flags:
+                for key in keys:
+                    vals = bucket.get((is_proper, key))
+                    if vals and len(vals) == 1:
+                        return next(iter(vals))
+        return None
+
+    return _lookup
+
+
 def _glossary_proper_name_tokens(concepts: Sequence[TermConcept]) -> frozenset[str]:
     """Tokens of approved/locked `PERSON`/`PLACE`/`ORGANIZATION` glossary concepts."""
     tokens: set[str] = set()
@@ -1237,6 +1371,15 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
     pronunciations = project_pronunciations(tuple(document.blocks()), inputs.results)
     glossary_proper_tokens = _glossary_proper_name_tokens(inputs.concepts)
     approved_proper_names = _approved_proper_name_translations(inputs.concepts, document.target_language)
+    standalone_gloss_lookup = (
+        None
+        if inputs.english_help
+        else _build_standalone_ipa_glossary_lookup(
+            inputs.concepts,
+            document.target_language,
+            glossary_snapshot=inputs.glossary_snapshot,
+        )
+    )
     is_a2 = (
         isinstance(inputs.reader_level, str)
         and inputs.reader_level.strip().lower() == "a2"
@@ -1490,6 +1633,8 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                 final_notes = finalize_block_notes_with_standalone(
                     staged.base_notes,
                     selected_by_block.get(staged.block.id, ()),
+                    english_help=inputs.english_help,
+                    gloss_lookup=standalone_gloss_lookup,
                 )
             units[staged.block.id] = block_units(
                 staged.block,
@@ -3655,32 +3800,7 @@ def _approved_proper_name_translations(
             [(base_en, base_ru)] if base_en and base_ru and ("(" in canonical or "(" in tr) else []
         )
         if concept.type is ConceptType.PERSON:
-            en_raw = [tok.strip(",;/") for tok in base_en.split() if tok.strip(",;/")]
-            ru_raw = [tok.strip(",;/") for tok in base_ru.split() if tok.strip(",;/")]
-            en_t = [t for t in en_raw if glossary_key(t.rstrip(".")) not in _GLOSSARY_PROPER_NAME_STOPWORDS]
-            ru_t = [t for t in ru_raw if glossary_key(t.rstrip(".")) not in _RUSSIAN_TITLES]
-            if en_t and ru_t:
-                if len(en_t) == len(ru_t):
-                    if len(en_t) >= 2 or len(en_t) < len(en_raw):
-                        pairs.extend((e, r) for e, r in zip(en_t, ru_t, strict=True) if len(glossary_key(e)) >= 3)
-                    if len(en_t) >= 2 and (len(en_t) < len(en_raw) or len(ru_t) < len(ru_raw)):
-                        pairs.append((" ".join(en_t), " ".join(ru_t)))
-                else:
-                    en_cap = [e for e in en_t if any(ch.isupper() for ch in e) and len(glossary_key(e)) >= 3]
-                    ru_cap = [r for r in ru_t if any(ch.isupper() for ch in r) and len(glossary_key(r)) >= 2]
-                    if len(en_cap) == len(ru_cap) and en_cap:
-                        pairs.extend(zip(en_cap, ru_cap, strict=True))
-                        if len(en_cap) >= 2:
-                            pairs.append((" ".join(en_cap), " ".join(ru_cap)))
-                    elif len(en_cap) >= 2 and len(ru_cap) >= 2:
-                        pairs.extend((
-                            (en_cap[0], ru_cap[0]),
-                            (en_cap[-1], ru_cap[-1]),
-                            (f"{en_cap[0]} {en_cap[-1]}", f"{ru_cap[0]} {ru_cap[-1]}"),
-                            (" ".join(en_cap), " ".join(ru_cap)),
-                        ))
-                    elif len(en_cap) >= 2 and len(ru_cap) == 1:
-                        pairs.extend(((en_cap[0], ru_cap[0]), (en_cap[-1], ru_cap[0])))
+            pairs.extend(_person_token_pairs(base_en, base_ru, include_joined=True))
         for src, dst in pairs:
             if (key := glossary_key(src)) and dst.strip():
                 mapping.setdefault(key, set()).add(dst.strip())

@@ -40,6 +40,9 @@ _IPA_UK_ONLY = "Все транскрипции даны в британском
 _IPA_US_ONLY = "Все транскрипции даны в американском варианте (US)."
 _IPA_BOTH = "UK и US — британское и американское произношение."
 _IPA_STANDALONE = (
+    "Слова с произношением и кратким переводом (без цифры в тексте) идут отдельной строкой под абзацем."
+)
+_IPA_STANDALONE_ENGLISH_HELP = (
     "Слова только с произношением (без перевода) идут отдельной строкой под абзацем."
 )
 _IPA_KEY_TAIL = "Ключ к знакам — в следующем разделе."
@@ -160,7 +163,11 @@ def _ipa_line(features: LayoutFeatures) -> str:
     else:
         parts.append(_IPA_BOTH)
     if features.has_standalone_ipa:
-        parts.append(_IPA_STANDALONE)
+        parts.append(
+            _IPA_STANDALONE_ENGLISH_HELP
+            if features.english_help
+            else _IPA_STANDALONE
+        )
     parts.append(_IPA_KEY_TAIL)
     return " ".join(parts)
 

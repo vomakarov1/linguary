@@ -2838,6 +2838,39 @@ def test_adverb_dedup_key_folds_only_safe_suffixes_without_changing_vocabulary_d
         assert is_core_a2_word(word) is False
 
 
+def test_standalone_ipa_draft_two_tier_gloss_and_english_help_suppression() -> None:
+    """MR Q4: standalone IPA uses Tier-1 `occ.gloss`, falls back to Tier-2 `gloss_lookup`, and stays empty under `english_help`."""
+    from dataclasses import replace
+    from linguary.application.layout.notes import finalize_block_notes_with_standalone
+
+    text = "A mysterious colonel met Hermione."
+    block = _block(text)
+    myst = replace(_pron(block, "mysterious", "/mɪˈstɪəriəs/", "uk"), gloss="таинственный")
+    colonel = _pron(block, "colonel", "/ˈkɜːnəl/", "uk")
+    hermione = replace(_pron(block, "Hermione", "/həˈmaɪəni/", "uk"), preserve_case=True)
+
+    def lookup(occ):
+        return {"mysterious": "загадочный", "Hermione": "Гермиона"}.get(occ.quote)
+
+    bilingual = finalize_block_notes_with_standalone(
+        (), (myst, colonel, hermione), english_help=False, gloss_lookup=lookup
+    )
+    assert [(n.term, n.body) for n in bilingual] == [
+        ("mysterious", ("таинственный",)),
+        ("colonel", ()),
+        ("Hermione", ("Гермиона",)),
+    ]
+
+    eh_notes = finalize_block_notes_with_standalone(
+        (), (myst, colonel, hermione), english_help=True, gloss_lookup=lookup
+    )
+    assert [(n.term, n.body) for n in eh_notes] == [
+        ("mysterious", ()),
+        ("colonel", ()),
+        ("Hermione", ()),
+    ]
+
+
 
 
 

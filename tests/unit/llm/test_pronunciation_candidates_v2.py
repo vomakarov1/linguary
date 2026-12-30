@@ -64,8 +64,8 @@ def test_v2_strict_json_schema_has_flat_block_id_and_quote_only(contract_version
     ref_name = items["$ref"].rsplit("/", 1)[-1]
     assert ref_name == "CompactPronunciationCandidateSchema"
     candidate_def = v2_schema["$defs"][ref_name]
-    assert set(candidate_def["properties"]) == {"block_id", "quote"}
-    assert set(candidate_def["required"]) == {"block_id", "quote"}
+    assert set(candidate_def["properties"]) == {"block_id", "quote", "gloss"}
+    assert set(candidate_def["required"]) == {"block_id", "quote", "gloss"}
     assert candidate_def["additionalProperties"] is False
     for forbidden in ("anchor", "context", "selection_reason", "form"):
         assert forbidden not in candidate_def["properties"]
@@ -273,8 +273,8 @@ def test_openai_compatible_body_wires_compact_pronunciation_v2_schema(
     ref_name = items["$ref"].rsplit("/", 1)[-1]
     assert ref_name == "CompactPronunciationCandidateSchema"
     candidate_def = schema["$defs"][ref_name]
-    assert set(candidate_def["properties"]) == {"block_id", "quote"}
-    assert set(candidate_def["required"]) == {"block_id", "quote"}
+    assert set(candidate_def["properties"]) == {"block_id", "quote", "gloss"}
+    assert set(candidate_def["required"]) == {"block_id", "quote", "gloss"}
     assert "PronunciationContextSchema" not in schema.get("$defs", {})
 
 
@@ -306,3 +306,70 @@ async def test_fake_llm_client_parses_compact_pronunciation_v2_candidates(
             selection_reason="unpredictable_spelling",
         ),
     )
+
+
+def test_v2_and_v1_gloss_empty_string_coerced_to_none_without_dropping_candidate() -> None:
+    """MR Q4: empty/blank `gloss` coerces to `None` instead of dropping candidates via ValidationError."""
+    v2_data = _compact_payload(
+        4,
+        [
+            {"block_id": "b1", "quote": "mysterious", "gloss": "  таинственный  "},
+            {"block_id": "b1", "quote": "colonel", "gloss": ""},
+            {"block_id": "b2", "quote": "chaos", "gloss": "   "},
+            {"block_id": "b2", "quote": "queue", "gloss": None},
+            {"block_id": "b2", "quote": "subtle"},
+        ],
+    )
+    v2_parsed = parse_payload(
+        LLMResponseKind.TRANSLATION_RESULT,
+        as_content(v2_data),
+        contract_version=4,
+        pronunciation_candidates_version=2,
+    )
+    assert [(c.anchor.quote, c.gloss) for c in v2_parsed.pronunciation_candidates] == [
+        ("mysterious", "таинственный"),
+        ("colonel", None),
+        ("chaos", None),
+        ("queue", None),
+        ("subtle", None),
+    ]
+
+    v1_ctx = {
+        "meaning_in_context": None,
+        "part_of_speech": "adjective",
+        "grammatical_form": "base",
+        "is_proper_name": False,
+    }
+    v1_data = _compact_payload(
+        4,
+        [
+            {
+                "anchor": {"block_id": "b1", "quote": "mysterious"},
+                "context": v1_ctx,
+                "selection_reason": "unpredictable_stress",
+                "gloss": "таинственный",
+            },
+            {
+                "anchor": {"block_id": "b2", "quote": "colonel"},
+                "context": v1_ctx,
+                "selection_reason": "unpredictable_spelling",
+                "gloss": "",
+            },
+        ],
+    )
+    v1_parsed = parse_payload(
+        LLMResponseKind.TRANSLATION_RESULT,
+        as_content(v1_data),
+        contract_version=4,
+        pronunciation_candidates_version=1,
+    )
+    assert [(c.anchor.quote, c.gloss) for c in v1_parsed.pronunciation_candidates] == [
+        ("mysterious", "таинственный"),
+        ("colonel", None),
+    ]
+
+    v2_rule = pronunciation_candidates_compact_rule("a2")
+    assert '{"block_id": "bN", "quote": "слово", "gloss": "..."} — без других полей.' in v2_rule
+    assert "english_help" in v2_rule
+    v1_rule = pronunciation_candidates_rule("a2")
+    assert "gloss" in v1_rule and "english_help" in v1_rule

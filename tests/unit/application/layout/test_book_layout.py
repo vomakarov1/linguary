@@ -6947,6 +6947,174 @@ def test_mr_p1_review_regressions_bare_hint_false_friend_polysemy_and_proper_nam
     assert "Полная Дама" in approved["the fat lady"]
 
 
+def test_mr_q4_standalone_ipa_two_tier_gloss_fallback_no_cross_chapter_hint_reuse_and_english_help() -> None:
+    """MR Q4: Tier-1 LLM gloss + Tier-2 approved glossary (names/possessive/plural/old DB), no Tier-3 hint reuse, empty in english_help."""
+    from linguary.domain import GlossarySnapshot, GlossarySnapshotEntry
+
+    def _p(
+        blk: DocumentBlock,
+        word: str,
+        ipa: str,
+        pid: str,
+        *,
+        proper: bool = False,
+        gloss: str | None = None,
+    ) -> PronunciationAssistance:
+        start = blk.text.index(word)
+        pos = "proper_noun" if proper else None
+        ev = PronunciationEvidence(
+            "wiktionary-kaikki",
+            "wiktionary-kaikki@2026-10-30:parser-1",
+            f"uk:1:{word}",
+            None,
+            pos,
+            word,
+            ipa,
+            "Wiktionary / Kaikki",
+            kind="lexicon_form",
+            license_id="CC-BY-SA-4.0",
+            source_uri="https://kaikki.org/dictionary/English/kaikki.org-dictionary-English.jsonl.gz",
+        )
+        return PronunciationAssistance(
+            SourceAnchor(blk.id, start, start + len(word), word),
+            word,
+            ipa,
+            "uk",
+            pid,
+            ev,
+            gloss=gloss,
+        )
+
+    filler = " ".join(["quiet"] * 350)
+    c1_b0 = _block("c1", 0, f"A mysterious owl flew from Surrey. {filler}")
+    c1_b1 = _block("c1", 1, f"Hermione’s book lay beside Seamus and the Phoenixes. {filler}")
+    c1_b2 = _block("c1", 2, f"He felt a cold draught from the window. {filler}")
+    c2_b0 = _block("c2", 0, f"She drank a strange draught with Unapproved and brown. {filler}")
+
+    def _tc(cid: str, kind: ConceptType, src: str, tr: str, status: TermStatus) -> TermConcept:
+        return TermConcept(
+            id=cid,
+            book_id="book-1",
+            type=kind,
+            canonical_source_text=src,
+            status=status,
+            variants=(TermVariant(cid, "ru", tr, status),),
+        )
+
+    concepts = (
+        _tc("c-hermione", ConceptType.PERSON, "Hermione Granger", "Гермиона Грейнджер", TermStatus.APPROVED),
+        _tc("c-surrey", ConceptType.PLACE, "Surrey", "Суррей", TermStatus.LOCKED),
+        _tc("c-phoenix", ConceptType.FICTIONAL_CONCEPT, "Phoenix", "феникс", TermStatus.APPROVED),
+        _tc("c-brown", ConceptType.PERSON, "Brown", "Браун", TermStatus.APPROVED),
+        _tc("c-unapp", ConceptType.PERSON, "Unapproved", "Неутверждённый", TermStatus.SUGGESTED),
+    )
+    snapshot = GlossarySnapshot(
+        entries=(
+            GlossarySnapshotEntry(
+                source_text="Seamus Finnigan",
+                translation="Симус Финниган",
+                type=ConceptType.PERSON,
+                status=TermStatus.APPROVED,
+            ),
+        )
+    )
+    results = {
+        c1_b0.id: BlockProcessingResult(
+            c1_b0.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Таинственная сова прилетела из Суррея.",
+            pronunciation_assistances=(
+                _p(c1_b0, "mysterious", "mɪˈstɪəriəs", "p-myst", gloss="таинственный"),
+                # Simulates old DB entry without `proper_noun` POS (preserve_case=False, capitalized quote)
+                _p(c1_b0, "Surrey", "ˈsʌri", "p-surrey", proper=False, gloss=None),
+            ),
+        ),
+        c1_b1.id: BlockProcessingResult(
+            c1_b1.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Книга Гермионы лежала рядом с Симусом и фениксами.",
+            pronunciation_assistances=(
+                _p(c1_b1, "Hermione’s", "həˈmaɪəniz", "p-herm", proper=True, gloss=None),
+                _p(c1_b1, "Seamus", "ˈʃeɪməs", "p-seam", proper=True, gloss=None),
+                _p(c1_b1, "Phoenixes", "ˈfiːnɪksɪz", "p-phx", proper=False, gloss=None),
+            ),
+        ),
+        c1_b2.id: BlockProcessingResult(
+            c1_b2.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("draught", "сквозняк"),),
+        ),
+        c2_b0.id: BlockProcessingResult(
+            c2_b0.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Она выпила странное зелье.",
+            pronunciation_assistances=(
+                # Homonym `draught` in Ch2 must NOT reuse Ch1's glossary_hint `"сквозняк"` (no Tier 3!).
+                _p(c2_b0, "draught", "drɑːft", "p-draught", proper=False, gloss=None),
+                _p(c2_b0, "Unapproved", "ˌʌnəˈpruːvd", "p-unapp", proper=True, gloss=None),
+                # Lowercase `brown` must NOT pick up approved PERSON `Brown -> Браун`.
+                _p(c2_b0, "brown", "braʊn", "p-brown", proper=False, gloss=None),
+            ),
+        ),
+    }
+    doc = _document((_section("c1", 0, "Chapter 1", (c1_b0, c1_b1, c1_b2)), _section("c2", 1, "Chapter 2", (c2_b0,))))
+    layout = build_book_layout(
+        LayoutInputs(
+            document=doc,
+            results=results,
+            analyses=(),
+            concepts=concepts,
+            reader_level="a2",
+            english_help=False,
+            glossary_snapshot=snapshot,
+        )
+    )
+    b0_standalone = {n.term: n.body for n in _notes(layout, c1_b0.id) if n.is_standalone_ipa}
+    assert b0_standalone == {
+        "mysterious": ("таинственный",),
+        "surrey": ("Суррей",),
+    }
+
+    b1_standalone = {n.term: n.body for n in _notes(layout, c1_b1.id) if n.is_standalone_ipa}
+    assert b1_standalone == {
+        "Hermione’s": ("Гермиона",),
+        "Seamus": ("Симус",),
+        "phoenixes": ("феникс",),
+    }
+
+    c2_standalone = {n.term: n.body for n in _notes(layout, c2_b0.id) if n.is_standalone_ipa}
+    assert c2_standalone["draught"] == ()
+    assert c2_standalone["Unapproved"] == ()
+    # Also verify directly that lowercase `brown` gets None from Tier-2 glossary lookup.
+    from linguary.application.layout.book import _build_standalone_ipa_glossary_lookup
+    from linguary.application.pronunciation_projection import PronunciationOccurrence
+
+    gloss_lookup = _build_standalone_ipa_glossary_lookup(concepts, "ru", glossary_snapshot=snapshot)
+    assert gloss_lookup(
+        PronunciationOccurrence("h-b", c2_b0.id, 0, 5, "brown", "/braʊn/", "uk", "S", None, True, preserve_case=False)
+    ) is None
+    assert gloss_lookup(
+        PronunciationOccurrence("h-B", c2_b0.id, 0, 5, "Brown", "/braʊn/", "uk", "S", None, True, preserve_case=True)
+    ) == "Браун"
+
+    # Under `english_help=True`, standalone IPA never receives Russian glosses.
+    eh_layout = build_book_layout(
+        LayoutInputs(
+            document=doc,
+            results=results,
+            analyses=(),
+            concepts=concepts,
+            reader_level="a2",
+            english_help=True,
+            glossary_snapshot=snapshot,
+        )
+    )
+    for blk in (c1_b0, c1_b1, c2_b0):
+        for note in _notes(eh_layout, blk.id):
+            if note.is_standalone_ipa:
+                assert note.body == ()
+
+
 
 
 

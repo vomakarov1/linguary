@@ -307,8 +307,8 @@ def test_pronunciation_provider_schema_stays_strict(version):
     assert objects and all(node['additionalProperties'] is False for node in objects)
     assert all(set(node['required']) == set(node['properties']) for node in objects)
     candidate = schema['$defs']['PronunciationCandidateSchema']
-    assert set(candidate['properties']) == {'anchor', 'context', 'selection_reason'}
-    assert set(candidate['required']) == {'anchor', 'context', 'selection_reason'}
+    assert set(candidate['properties']) == {'anchor', 'context', 'selection_reason', 'gloss'}
+    assert set(candidate['required']) == {'anchor', 'context', 'selection_reason', 'gloss'}
     assert schema['properties']['pronunciation_candidates']['items'] == {'$ref': '#/$defs/PronunciationCandidateSchema'}
 
 

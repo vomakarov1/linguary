@@ -171,6 +171,29 @@ _TITLE_ABBREV_BEFORE_DOT_RE = re.compile(
 )
 _INITIAL_BEFORE_DOT_RE = re.compile(r"(?<!\w)[A-Za-z]$")
 _ISOLATED_LINE_STRIP_CHARS = " \t\r.,;:!?\"'‘’“”"
+_MAX_PRONUNCIATION_GLOSS_CHARS = 60
+_IPA_SLASH_GLOSS_RE = re.compile(r"/[^/]*/")
+
+
+def sanitize_pronunciation_gloss(
+    raw: str | None,
+    form: str,
+    quote: str | None = None,
+) -> str | None:
+    """Clean optional brief translation gloss; drop malformed/IPA/echo values to None."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = " ".join(raw.split())
+    if not cleaned or len(cleaned) > _MAX_PRONUNCIATION_GLOSS_CHARS:
+        return None
+    if _IPA_SLASH_GLOSS_RE.search(cleaned) is not None:
+        return None
+    folded = canonical_pronunciation_form(cleaned)
+    if folded == canonical_pronunciation_form(form):
+        return None
+    if quote is not None and folded == canonical_pronunciation_form(quote):
+        return None
+    return cleaned
 
 
 def _is_isolated_line_non_core_proper_name(
@@ -670,9 +693,25 @@ async def verify_candidates(
         if item.evidence.rule_id is not None and (item.inflection_rule is None or not item.inflection_rule.confirms(item)):
             skipped.append(PronunciationSkip(candidate, 'unproven_inflection'))
             continue
+        resolved_gloss = next(
+            (
+                cleaned
+                for dup_cand, _ in duplicates
+                if (cleaned := sanitize_pronunciation_gloss(dup_cand.gloss, item.form, anchor.quote))
+                is not None
+            ),
+            None,
+        )
         try:
-            assistance = PronunciationAssistance(anchor, item.form, item.ipa, item.variant,
-                'ph-' + canonical_sha((scope_id, pronunciation_identity(item))), item.evidence)
+            assistance = PronunciationAssistance(
+                anchor,
+                item.form,
+                item.ipa,
+                item.variant,
+                'ph-' + canonical_sha((scope_id, pronunciation_identity(item))),
+                item.evidence,
+                gloss=resolved_gloss,
+            )
         except DomainError:
             skipped.append(PronunciationSkip(candidate, 'invalid_evidence'))
             continue
@@ -754,8 +793,8 @@ def match_glossary_pronunciations(
     """Deterministically match user-approved glossary IPA entries on whole-word spans."""
     if glossary is None or not glossary.entries or variant not in {'uk', 'us'}:
         return ()
-    by_folded: dict[str, list[tuple[str, str, bool]]] = {}
-    plural_by_folded: dict[str, list[tuple[str, str, bool]]] = {}
+    by_folded: dict[str, list[tuple[str, str, bool, str | None]]] = {}
+    plural_by_folded: dict[str, list[tuple[str, str, bool, str | None]]] = {}
     for entry in glossary.entries:
         if not entry.status.is_user_decision or entry.pronunciation_ipa is None:
             continue
@@ -769,9 +808,10 @@ def match_glossary_pronunciations(
         require_capital = (
             entry.type in _CAPITAL_SENSITIVE_GLOSSARY_TYPES and canonical_form[:1].isupper()
         )
+        entry_gloss = sanitize_pronunciation_gloss(entry.translation, canonical_form)
         folded_form = canonical_pronunciation_form(canonical_form)
         by_folded.setdefault(folded_form, []).append(
-            (canonical_form, bare_ipa, require_capital)
+            (canonical_form, bare_ipa, require_capital, entry_gloss)
         )
         if (
             entry.type in _PLURAL_GLOSSARY_TYPES
@@ -782,8 +822,9 @@ def match_glossary_pronunciations(
                 plural_ipa = validate_learner_ipa(_plural_s_ipa(bare_ipa), variant=variant).strip('/')
             except DomainError:
                 continue
+            plural_gloss = sanitize_pronunciation_gloss(entry.translation, plural_form)
             plural_by_folded.setdefault(f"{folded_form}s", []).append(
-                (plural_form, plural_ipa, require_capital)
+                (plural_form, plural_ipa, require_capital, plural_gloss)
             )
     if not by_folded:
         return ()
@@ -794,7 +835,7 @@ def match_glossary_pronunciations(
             quote = text[start:end]
             folded_quote = canonical_pronunciation_form(quote)
             canonical_quote = canonicalize_pronunciation_apostrophes(quote)
-            chosen: tuple[str, str, bool] | None = None
+            chosen: tuple[str, str, bool, str | None] | None = None
             for lookup in (by_folded, plural_by_folded):
                 specs = lookup.get(folded_quote)
                 if not specs:
@@ -811,7 +852,7 @@ def match_glossary_pronunciations(
                 break
             if chosen is None:
                 continue
-            canonical_form, bare_ipa, _ = chosen
+            canonical_form, bare_ipa, _, entry_gloss = chosen
             evidence = PronunciationEvidence(
                 source_id=GLOSSARY_PRONUNCIATION_SOURCE_ID,
                 source_version=GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
@@ -832,6 +873,7 @@ def match_glossary_pronunciations(
                     variant=variant,  # type: ignore[arg-type]
                     hint_id='ph-' + canonical_sha((scope_id, identity)),
                     evidence=evidence,
+                    gloss=entry_gloss,
                 )
             )
     return tuple(matched)

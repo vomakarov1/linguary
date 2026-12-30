@@ -255,21 +255,22 @@ def pronunciation_candidates_rule(reader_level: str | None) -> str:
     return "\n".join(
         [
             f"Независимый канал произношения (pronunciation-candidates-v1, уровень читателя: {level_label}):",
-            "- Верни pronunciation_candidates (допустим []) по всем целевым блокам b1..bN (включая READ_AS_IS, но не соседние абзацы). Отбирай только отдельные целые слова (не словосочетания) с реальным нетривиальным риском ошибочного чтения для данного уровня (необычная орфография, немое буквосочетание, неочевидное ударение, омографы вроде tear/bow/read/wind); длина и редкость сами по себе не причина.",
-            "- Не включай базовую высокочастотную лексику уровня A1 (числительные, местоимения, служебные глаголы и повседневные слова вроде one, eight, half, said, were, people, their, would, eye, head, son, walk, world, young, minutes, sure), даже если их написание нефонетично. Отбирай избирательно (обычно 0–3 действительно трудных слова на абзац, без сплошной разметки текста).",
-            "- Для каждого кандидата: anchor {block_id, quote (дословное целое слово)}, context {meaning_in_context на языке оригинала, part_of_speech, grammatical_form с временем/числом, is_proper_name (true/false)} и selection_reason (unpredictable_spelling, unpredictable_stress или context_dependent). Неизвестные текстовые поля — null.",
-            "- Не пиши IPA, транскрипцию, фонетическое ударение, вариант UK/US, hint_id, URL или словарные записи: всё подтверждается локально.",
+            "- Верни pronunciation_candidates (допустим []) по целевым блокам b1..bN (вкл. READ_AS_IS, без соседей). Отбирай только целые слова с риском ошибочного чтения (необычная орфография, немые буквы, ударение, омографы tear/bow/read/wind); длина и редкость сами по себе не причина.",
+            "- Не включай базовую высокочастотную лексику уровня A1 (one, eight, half, said, were, people, their, would, eye, head, son, walk, world, young, minutes, sure), даже при нефонетичном написании. Отбирай избирательно (0–3 действительно трудных слова на абзац).",
+            "- Поля кандидата: anchor {block_id, quote (дословное целое слово)}, context {meaning_in_context на языке оригинала, part_of_speech, grammatical_form, is_proper_name}, selection_reason (unpredictable_spelling, unpredictable_stress, context_dependent), gloss (краткий перевод в контексте: 1–3 слова на языке перевода без IPA; для имён и терминов глоссария — перевод из глоссария; в режиме english_help — null). Неизвестные поля — null.",
+            "- Не пиши IPA, транскрипцию, ударение, UK/US, hint_id, URL или словарные записи: всё подтверждается локально.",
         ]
     )
 
 
 def pronunciation_candidates_compact_rule(reader_level: str | None) -> str:
-    """Compact v9 pronunciation-candidates-v2 instruction block (`{block_id, quote}`)."""
+    """Compact v9 pronunciation-candidates-v2 instruction block (`{block_id, quote, gloss}`)."""
     level_label = reader_level or "не задан"
     return "\n".join(
         [
             f"Независимый канал произношения (pronunciation-candidates-v2, уровень читателя: {level_label}):",
-            '- Верни pronunciation_candidates (допустим []) по всем целевым блокам b1..bN (включая READ_AS_IS, но не соседние абзацы) в плоском формате {"block_id": "bN", "quote": "слово"} — без других полей.',
+            '- Верни pronunciation_candidates (допустим []) по всем целевым блокам b1..bN (включая READ_AS_IS, но не соседние абзацы) в плоском формате {"block_id": "bN", "quote": "слово", "gloss": "..."} — без других полей.',
+            "- В gloss укажи краткий перевод слова в контексте (1–3 слова на языке перевода, без IPA; для имён и терминов глоссария — перевод из глоссария; в режиме english_help — null).",
             "- Отбирай избирательно (0–2 слова на абзац) только отдельные целые слова (не словосочетания) с непредсказуемым произношением или ударением (необычная орфография, немые буквы, неочевидное ударение); длина и редкость сами по себе не причина.",
             "- Запрещено включать: обычные имена собственные, фамилии, топонимы и названия организаций (допустимы лишь реальные имена и топонимы с неочевидным чтением); базовую высокочастотную лексику уровня A1 (one, eight, half, said, were, people, their, would, eye, head, son, walk, world, young, minutes, sure); омографы с контекстно-зависимым произношением (read, tear, bow, wind, row, lead, live, close, minute, wound).",
             "- Не пиши IPA, транскрипцию, фонетическое ударение, вариант UK/US, hint_id, URL или словарные записи: всё подтверждается локально.",

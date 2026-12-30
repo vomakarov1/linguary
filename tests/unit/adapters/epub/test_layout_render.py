@@ -2569,6 +2569,86 @@ def test_mr_h1_multipart_note_uses_span_parts_with_lang_and_separates_ol_from_ul
     assert len(_elements(v_ul[0], "li")) == 2
 
 
+def test_standalone_ipa_renders_gloss_with_and_without_variant_and_omits_dash_when_empty() -> None:
+    """MR Q4: standalone IPA renders ` — <span class="lg-ipa-gloss">` only when `body` is non-empty."""
+    from linguary.adapters.epub.layout_render import _SectionState, render_unit
+
+    text = "A mysterious colonel arrived."
+    block = _block(text, block_id="b-gloss")
+    notes = (
+        NumberedNote(
+            None,
+            LayoutNote(
+                labels=(),
+                term="mysterious",
+                ipa="/mɪˈstɪəriəs/",
+                variant="uk",
+                body=("таинственный",),
+                marker_end=text.index("mysterious") + len("mysterious"),
+                origin="pronunciation",
+                difficulty_kinds=(),
+                is_standalone_ipa=True,
+            ),
+        ),
+        NumberedNote(
+            None,
+            LayoutNote(
+                labels=(),
+                term="colonel",
+                ipa="/ˈkɜːnəl/",
+                variant="uk",
+                body=(),
+                marker_end=text.index("colonel") + len("colonel"),
+                origin="pronunciation",
+                difficulty_kinds=(),
+                is_standalone_ipa=True,
+            ),
+        ),
+    )
+
+    section = DocumentSection(
+        id="sec-1",
+        document_id="book-1",
+        title="Chapter 1",
+        order=0,
+        source_resource_path="ch1.xhtml",
+        blocks=(block,),
+    )
+    unit = _unit(block, translation="Прибыл таинственный полковник.", notes=notes)
+
+    single_root = etree.Element(f"{{{_XHTML}}}div")
+    render_unit(
+        single_root,
+        block,
+        unit,
+        state=_SectionState(section=section, href="ch1.xhtml", number=1),
+        source_language="en",
+        target_language="ru",
+        show_ipa_variant=False,
+    )
+    group_li = next(li for li in _elements(single_root, "li") if "lg-ipa-group" in _classes(li))
+    assert "".join(group_li.itertext()) == "mysterious /mɪˈstɪəriəs/ — таинственный; colonel /ˈkɜːnəl/"
+    ipa_items = [el for el in _elements(group_li, "span") if "lg-ipa-item" in _classes(el)]
+    assert len(ipa_items) == 2
+    gloss_first = [el for el in _elements(ipa_items[0], "span") if "lg-ipa-gloss" in _classes(el)]
+    assert ["".join(el.itertext()) for el in gloss_first] == ["таинственный"]
+    assert [el for el in _elements(ipa_items[1], "span") if "lg-ipa-gloss" in _classes(el)] == []
+    assert "—" not in "".join(ipa_items[1].itertext())
+
+    mixed_root = etree.Element(f"{{{_XHTML}}}div")
+    render_unit(
+        mixed_root,
+        block,
+        unit,
+        state=_SectionState(section=section, href="ch1.xhtml", number=1),
+        source_language="en",
+        target_language="ru",
+        show_ipa_variant=True,
+    )
+    mixed_li = next(li for li in _elements(mixed_root, "li") if "lg-ipa-group" in _classes(li))
+    assert "".join(mixed_li.itertext()) == "mysterious /mɪˈstɪəriəs/ (UK) — таинственный; colonel /ˈkɜːnəl/ (UK)"
+
+
 
 
 

@@ -55,9 +55,10 @@ def test_pronunciation_projection_exposes_only_allowed_attribution():
     item, = project_pronunciations([block('first')], {'first': result('first', assistance('first'))})
     assert set(asdict(item)) == {
         'hint_id', 'block_id', 'start', 'end', 'quote', 'ipa', 'variant',
-        'source_label', 'source_ref', 'is_primary', 'preserve_case',
+        'source_label', 'source_ref', 'is_primary', 'preserve_case', 'gloss',
     }
     assert item.preserve_case is False
+    assert item.gloss is None
     assert item.source_label == 'Invented test data' and item.source_ref == 'entry-1'
     assert 'private' not in repr(asdict(item))
 
@@ -448,3 +449,35 @@ def test_pronunciation_projection_deduplicates_same_core_cognates_but_keeps_root
     )
     assert reprojected_manual[0].is_primary is True
     assert reprojected_manual[0].hint_id == 'h-manual-laughter'
+
+
+def test_pronunciation_projection_carries_gloss_from_primary_or_first_nonempty_in_group():
+    """MR Q4: `PronunciationOccurrence.gloss` preserves own gloss or falls back to primary / first non-empty in group."""
+    from dataclasses import replace
+
+    b1 = block('first', 0, 'zorp appears first')
+    b2 = block('second', 1, 'zorp appears again')
+
+    # 1. Primary has gloss, second has None -> both get primary's gloss.
+    first_with = replace(assistance('first', hint='h1'), gloss='загадочный')
+    second_none = assistance('second', hint='h2')
+    proj1 = project_pronunciations(
+        [b1, b2],
+        {'first': result('first', first_with), 'second': result('second', second_none)},
+    )
+    assert [(p.block_id, p.is_primary, p.gloss) for p in proj1] == [
+        ('first', True, 'загадочный'),
+        ('second', False, 'загадочный'),
+    ]
+
+    # 2. Primary has None, second has gloss -> primary inherits first non-empty in group.
+    first_none = assistance('first', hint='h1')
+    second_with = replace(assistance('second', hint='h2'), gloss='таинственный')
+    proj2 = project_pronunciations(
+        [b1, b2],
+        {'first': result('first', first_none), 'second': result('second', second_with)},
+    )
+    assert [(p.block_id, p.is_primary, p.gloss) for p in proj2] == [
+        ('first', True, 'таинственный'),
+        ('second', False, 'таинственный'),
+    ]

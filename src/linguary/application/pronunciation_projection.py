@@ -81,6 +81,7 @@ class PronunciationOccurrence:
     source_ref: str | None
     is_primary: bool
     preserve_case: bool = False
+    gloss: str | None = None
 
 
 def project_pronunciations(
@@ -144,13 +145,27 @@ def project_pronunciations(
         hint_id = prior_hint_id if prior_hint_id is not None else group.hint_id
         if prior_hint_id is None:
             seen_cognates.append((group.primary.form, primary_display_ipa, variant, hint_id))
+        group_gloss = next(
+            (
+                cleaned
+                for candidate in (group.primary, *group.occurrences)
+                if isinstance(candidate.gloss, str) and (cleaned := candidate.gloss.strip())
+            ),
+            None,
+        )
         for item in group.occurrences:
             anchor = item.anchor
             display_ipa = _display_ipa(item)
+            item_gloss = (
+                cleaned
+                if isinstance(item.gloss, str) and (cleaned := item.gloss.strip())
+                else group_gloss
+            )
             projected.append(PronunciationOccurrence(
                 hint_id, anchor.block_id, anchor.start, anchor.end, anchor.quote,
                 display_ipa, item.variant, item.evidence.attribution, item.evidence.entry_id,
                 prior_hint_id is None and item is group.primary,
                 _should_preserve_case(item),
+                gloss=item_gloss,
             ))
     return tuple(sorted(projected, key=lambda item: (order[item.block_id], item.start, item.end)))

@@ -337,7 +337,7 @@ def test_legend_honest_ipa_variants_and_standalone_ipa_description() -> None:
     assert len(uk_only) == 2
     assert "Все транскрипции даны в британском варианте (UK)." in uk_only[1]
     assert "US" not in uk_only[1]
-    assert "Слова только с произношением (без перевода) идут отдельной строкой под абзацем." in uk_only[1]
+    assert "Слова с произношением и кратким переводом (без цифры в тексте) идут отдельной строкой под абзацем." in uk_only[1]
     assert "Произношение:" not in uk_only[1]
     assert "a, b, c" not in uk_only[1]
     assert "Ключ к знакам — в следующем разделе." in uk_only[1]

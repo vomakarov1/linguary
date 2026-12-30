@@ -832,3 +832,75 @@ async def test_pronunciation_identity_unifies_curly_and_straight_apostrophes(tmp
         ]
     finally:
         await app.aclose()
+
+
+async def test_verify_candidates_sanitizes_gloss_without_dropping_candidate_and_glossary_match_sets_gloss():
+    """MR Q4: bad/echo/IPA/long gloss resets to `None` without skipping the word; glossary match sets `entry.translation`."""
+    from linguary.application.validators.pronunciation import (
+        match_glossary_pronunciations,
+        sanitize_pronunciation_gloss,
+    )
+    from linguary.domain import ConceptType, GlossarySnapshot, GlossarySnapshotEntry, TermStatus
+
+    assert sanitize_pronunciation_gloss("  таинственный \n человек  ", "mysterious") == "таинственный человек"
+    assert sanitize_pronunciation_gloss("он/она", "person") == "он/она"
+    assert sanitize_pronunciation_gloss("", "mysterious") is None
+    assert sanitize_pronunciation_gloss("   \n\t ", "mysterious") is None
+    assert sanitize_pronunciation_gloss("а" * 61, "mysterious") is None
+    assert sanitize_pronunciation_gloss("/mɪˈstɪəriəs/", "mysterious") is None
+    assert sanitize_pronunciation_gloss("таинственный /mɪˈstɪəriəs/", "mysterious") is None
+    assert sanitize_pronunciation_gloss("Mysterious", "mysterious") is None
+
+    source = SyntheticSource([
+        entry(form="zorp"),
+        entry(form="quix"),
+        entry(form="vulp"),
+        entry(form="brix"),
+        entry(form="norn"),
+    ])
+    texts = {"b1": "zorp quix vulp brix norn"}
+    cands = [
+        replace(candidate("zorp", start=0), gloss="  таинственный\n  зверь "),
+        replace(candidate("quix", start=5), gloss="а" * 61),
+        replace(candidate("vulp", start=10), gloss="лис /vʌlp/"),
+        replace(candidate("brix", start=15), gloss="BRIX"),
+        replace(candidate("norn", start=20), gloss="   "),
+    ]
+    selected = await verify_candidates(cands, source=source, texts=texts, variant="uk", scope_id="run-gloss")
+    assert selected.skipped == ()
+    assert [(item.form, item.gloss) for item in selected.accepted] == [
+        ("zorp", "таинственный зверь"),
+        ("quix", None),
+        ("vulp", None),
+        ("brix", None),
+        ("norn", None),
+    ]
+
+    snapshot = GlossarySnapshot(
+        entries=(
+            GlossarySnapshotEntry(
+                source_text="Hermione",
+                translation="Гермиона",
+                type=ConceptType.PERSON,
+                status=TermStatus.APPROVED,
+                pronunciation_ipa="/həˈmaɪəni/",
+            ),
+            GlossarySnapshotEntry(
+                source_text="Knut",
+                translation="кнат",
+                type=ConceptType.FICTIONAL_CONCEPT,
+                status=TermStatus.LOCKED,
+                pronunciation_ipa="/kəˈnʌt/",
+            ),
+        )
+    )
+    matched = match_glossary_pronunciations(
+        snapshot,
+        texts={"b1": "Hermione paid five Knuts."},
+        variant="uk",
+        scope_id="run-gloss",
+    )
+    assert [(item.anchor.quote, item.gloss) for item in matched] == [
+        ("Hermione", "Гермиона"),
+        ("Knuts", "кнат"),
+    ]

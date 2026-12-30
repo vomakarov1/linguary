@@ -117,13 +117,13 @@ async def _assert_small_book(tmp_path, monkeypatch, variant):
             actual = [item for chapter in whole['chapters'] for block in chapter['blocks']
                       for item in block['pronunciation_assistances']]
             public_projected = [
-                {k: v for k, v in asdict(item).items() if k != 'preserve_case'}
+                {k: v for k, v in asdict(item).items() if k not in {'preserve_case', 'gloss'}}
                 for item in projected
             ]
             assert actual == public_projected
             repeated = client.get(f'/books/book-1/blocks/{blocks[1].id}').json()
             assert repeated['pronunciation_assistances'] == [
-                {k: v for k, v in asdict(item).items() if k != 'preserve_case'}
+                {k: v for k, v in asdict(item).items() if k not in {'preserve_case', 'gloss'}}
                 for item in projected
                 if item.block_id == blocks[1].id
             ]
