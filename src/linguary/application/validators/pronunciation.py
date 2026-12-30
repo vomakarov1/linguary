@@ -545,14 +545,40 @@ async def verify_candidates(
         cache_key = _candidate_dedup_key(candidate)
         if (candidate.anchor.start is not None and candidate.anchor.end is not None
                 and cache_key in candidate_cache):
-            resolved_candidates.append(candidate_cache[cache_key])
+            cached_anchor = candidate_cache[cache_key][1]
+            resolved_candidates.append(
+                (
+                    replace(
+                        candidate,
+                        anchor=replace(
+                            candidate.anchor,
+                            start=cached_anchor.start,
+                            end=cached_anchor.end,
+                        ),
+                    ),
+                    cached_anchor,
+                )
+            )
             continue
 
         try:
             anchor = resolve_pronunciation_anchor(candidate.anchor, texts, used_spans=used_spans)
         except DomainError:
             if cache_key in candidate_cache:
-                resolved_candidates.append(candidate_cache[cache_key])
+                cached_anchor = candidate_cache[cache_key][1]
+                resolved_candidates.append(
+                    (
+                        replace(
+                            candidate,
+                            anchor=replace(
+                                candidate.anchor,
+                                start=cached_anchor.start,
+                                end=cached_anchor.end,
+                            ),
+                        ),
+                        cached_anchor,
+                    )
+                )
             else:
                 skipped.append(PronunciationSkip(candidate, 'invalid_anchor'))
             continue

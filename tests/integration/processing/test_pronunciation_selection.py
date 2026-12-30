@@ -904,3 +904,39 @@ async def test_verify_candidates_sanitizes_gloss_without_dropping_candidate_and_
         ("Hermione", "Гермиона"),
         ("Knuts", "кнат"),
     ]
+
+    # Regression: duplicate candidates hitting `candidate_cache` preserve the 2nd duplicate's valid `gloss`
+    # both with explicit `start`/`end` (v1) and in quote-only compact mode (v2).
+    from linguary.adapters.pronunciation.source import IpaDictPronunciationSource
+
+    dup_source = SyntheticSource([entry(form="mysterious")])
+    dup_texts = {"b1": "A mysterious smile."}
+    v1_dups = [
+        replace(candidate("mysterious", start=2), gloss=None),
+        replace(candidate("mysterious", start=2), gloss="таинственный"),
+    ]
+    v1_sel = await verify_candidates(v1_dups, source=dup_source, texts=dup_texts, variant="uk", scope_id="run-dup")
+    assert v1_sel.skipped == ()
+    assert [(item.form, item.gloss) for item in v1_sel.accepted] == [("mysterious", "таинственный")]
+
+    v2_dups = [
+        PronunciationCandidateResponse(
+            PronunciationAnchorResponse("b1", "mysterious"),
+            "mysterious",
+            PronunciationContextResponse(None, None, None, False),
+            "unpredictable_spelling",
+            gloss=None,
+        ),
+        PronunciationCandidateResponse(
+            PronunciationAnchorResponse("b1", "mysterious"),
+            "mysterious",
+            PronunciationContextResponse(None, None, None, False),
+            "unpredictable_spelling",
+            gloss="таинственный",
+        ),
+    ]
+    v2_sel = await verify_candidates(
+        v2_dups, source=IpaDictPronunciationSource(), texts=dup_texts, variant="uk", scope_id="run-dup"
+    )
+    assert v2_sel.skipped == ()
+    assert [(item.form, item.gloss) for item in v2_sel.accepted] == [("mysterious", "таинственный")]

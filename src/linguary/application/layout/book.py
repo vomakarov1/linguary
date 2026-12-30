@@ -1130,19 +1130,27 @@ def _build_standalone_ipa_glossary_lookup(
             if key.startswith("the ") and len(key) > 4:
                 bucket.setdefault((is_proper, key[4:]), set()).add(dst)
 
+    def _is_proper_surface(text: str, kind: ConceptType) -> bool:
+        if kind not in _GLOSSARY_PROPER_NAME_TYPES:
+            return False
+        stripped = text.strip()
+        if stripped.casefold().startswith("the ") and len(stripped) > 4:
+            stripped = stripped[4:].strip()
+        return stripped[:1].isupper()
+
     def _register(raw_src: str, raw_tr: str, kind: ConceptType, aliases: Sequence[str] = ()) -> None:
         base_en = raw_src.strip().partition("(")[0].strip() or raw_src.strip()
         base_ru = raw_tr.strip().partition("(")[0].strip() or raw_tr.strip()
         if not base_en or not base_ru:
             return
-        is_proper = kind in _GLOSSARY_PROPER_NAME_TYPES and base_en[:1].isupper()
-        _put(exact, is_proper, raw_src, base_ru)
-        _put(exact, is_proper, base_en, base_ru)
+        _put(exact, _is_proper_surface(raw_src, kind), raw_src, base_ru)
+        _put(exact, _is_proper_surface(base_en, kind), base_en, base_ru)
         if kind is ConceptType.PERSON:
             for en_tok, ru_tok in _person_token_pairs(base_en, base_ru):
-                _put(tokens, is_proper, en_tok, ru_tok.strip())
+                _put(tokens, _is_proper_surface(en_tok, kind), en_tok, ru_tok.strip())
         for alias in aliases:
-            _put(aliases_map, is_proper, alias.partition("(")[0].strip() or alias, base_ru)
+            alias_base = alias.partition("(")[0].strip() or alias
+            _put(aliases_map, _is_proper_surface(alias_base, kind), alias_base, base_ru)
 
     seen_sources: set[str] = set()
     if glossary_snapshot is not None:

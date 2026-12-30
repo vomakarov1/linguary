@@ -358,6 +358,7 @@ def test_legend_honest_ipa_variants_and_standalone_ipa_description() -> None:
     )
     assert "Все транскрипции даны в американском варианте (US)." in us_only[1]
     assert "UK" not in us_only[1]
+    assert "Слова с произношением" not in us_only[1]
     assert "Слова только с произношением" not in us_only[1]
 
 

@@ -7097,6 +7097,46 @@ def test_mr_q4_standalone_ipa_two_tier_gloss_fallback_no_cross_chapter_hint_reus
         PronunciationOccurrence("h-B", c2_b0.id, 0, 5, "Brown", "/braʊn/", "uk", "S", None, True, preserve_case=True)
     ) == "Браун"
 
+    # Regression: `"the <Proper Name>"` entries (`the Bloody Baron`, `the Fat Friar`, `the Leaky Cauldron`)
+    # must stay proper-only so lowercase common words (`bloody`, `friar`, `cauldron`) never leak capitalized glosses.
+    titled_concepts = (
+        _tc("c-baron", ConceptType.PERSON, "the Bloody Baron", "Кровавый Барон", TermStatus.APPROVED),
+        _tc("c-friar", ConceptType.PERSON, "the Fat Friar", "Толстый Монах", TermStatus.APPROVED),
+    )
+    titled_snapshot = GlossarySnapshot(
+        entries=(
+            GlossarySnapshotEntry(
+                source_text="the Leaky Cauldron",
+                translation="Дырявый котёл",
+                type=ConceptType.PLACE,
+                status=TermStatus.APPROVED,
+                aliases=("the Cauldron",),
+            ),
+        )
+    )
+    titled_lookup = _build_standalone_ipa_glossary_lookup(
+        titled_concepts, "ru", glossary_snapshot=titled_snapshot
+    )
+    for common_word in ("bloody", "friar", "cauldron"):
+        assert titled_lookup(
+            PronunciationOccurrence(
+                f"h-{common_word}", c2_b0.id, 0, len(common_word), common_word,
+                "/test/", "uk", "S", None, True, preserve_case=False,
+            )
+        ) is None
+    for proper_word, expected_ru in (
+        ("Bloody", "Кровавый"),
+        ("Baron", "Барон"),
+        ("Friar", "Монах"),
+        ("Cauldron", "Дырявый котёл"),
+    ):
+        assert titled_lookup(
+            PronunciationOccurrence(
+                f"h-{proper_word}", c2_b0.id, 0, len(proper_word), proper_word,
+                "/test/", "uk", "S", None, True, preserve_case=True,
+            )
+        ) == expected_ru
+
     # Under `english_help=True`, standalone IPA never receives Russian glosses.
     eh_layout = build_book_layout(
         LayoutInputs(
