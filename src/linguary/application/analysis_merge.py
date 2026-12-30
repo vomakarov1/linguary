@@ -5827,13 +5827,23 @@ _A2_ELLIPTICAL_AUX = (
     r"(?:am|is|are|was|were|do|does|did|have|has|had|"
     r"can|could|will|would|shall|should|may|might|must)"
 )
+_A2_SO_INVERTED_NON_IMPERATIVE_AUX = (
+    r"(?:am|is|are|was|were|did|does|has|had|"
+    r"can|could|will|would|shall|should|may|might|must)"
+)
 _A2_INVERTED_MODAL_AUX = r"(?:can|could|will|would|shall|should|may|might|must)"
-_A2_INVERTED_NOMINATIVE_PRONOUN = r"(?:i|you|he|she|we|they|there)"
+_A2_INVERTED_NOMINATIVE_PRONOUN = r"(?:i|you|he|she|we|they)"
 _A2_INVERTED_DET_NOUN = r"(?:the|my|your|his|her|its|our|their)\s+[a-z]{2,}"
-_A2_ELLIPTICAL_SUBJECT = rf"(?:i|you|he|she|it|we|they|there|{_A2_INVERTED_PROPER_SUBJECT})"
+_A2_CLEAN_PROPER_WORD = r"[A-Z][a-z]+(?:-[A-Z]?[a-z]+)*"
+_A2_CLEAN_PROPER_SUBJECT = (
+    rf"(?-i:(?:(?:Mr|Mrs|Ms|Miss|Dr|Prof|Sr|Jr|St|Uncle|Aunt|Sir|Madam|Lady|Lord)\.?\s+)?"
+    rf"{_A2_CLEAN_PROPER_WORD}"
+    rf"(?:\s+(?:and\s+)?{_A2_CLEAN_PROPER_WORD}){{0,2}})"
+)
+_A2_ELLIPTICAL_SUBJECT = rf"(?:i|you|he|she|it|we|they|there|{_A2_CLEAN_PROPER_SUBJECT})"
 _A2_INVERTED_FULL_SUBJECT = (
     rf"(?:i|you|he|she|it|we|they|there|everyone|everybody|anyone|anybody|"
-    rf"someone|somebody|{_A2_INVERTED_PROPER_SUBJECT}|{_A2_INVERTED_DET_NOUN})"
+    rf"someone|somebody|{_A2_CLEAN_PROPER_SUBJECT}|{_A2_INVERTED_DET_NOUN})"
 )
 _A2_CLAUSE_END_AFTER_WORD = r"(?=[.!?…—–,;:”\"]|[’'](?![A-Za-z])|\s+[—–]|$)"
 _A2_ELLIPTICAL_CONFIRMATION_RE = re.compile(
@@ -5842,17 +5852,18 @@ _A2_ELLIPTICAL_CONFIRMATION_RE = re.compile(
 )
 _A2_INVERTED_ADDITIVE_RE = re.compile(
     rf"(?:"
-    rf"\bso\s+{_A2_ELLIPTICAL_AUX}\s+{_A2_INVERTED_FULL_SUBJECT}{_A2_CLAUSE_END_AFTER_WORD}"
+    rf"\bso\s+(?:do|have)\s+(?:i|you|we|they){_A2_CLAUSE_END_AFTER_WORD}"
+    rf"|\bso\s+{_A2_SO_INVERTED_NON_IMPERATIVE_AUX}\s+{_A2_INVERTED_FULL_SUBJECT}{_A2_CLAUSE_END_AFTER_WORD}"
     rf"|\bnor\s+{_A2_ELLIPTICAL_AUX}\s+{_A2_INVERTED_FULL_SUBJECT}\b"
     rf"|\bneither\s+{_A2_ELLIPTICAL_AUX}\s+{_A2_INVERTED_NOMINATIVE_PRONOUN}\b"
     rf"|\bneither\s+{_A2_INVERTED_MODAL_AUX}\s+{_A2_INVERTED_FULL_SUBJECT}{_A2_CLAUSE_END_AFTER_WORD}"
-    rf"|\bneither\s+(?:am|is|are|was|were)\s+(?:it|{_A2_INVERTED_PROPER_SUBJECT}){_A2_CLAUSE_END_AFTER_WORD}"
-    rf"|\bneither\s+(?:do|does|did|have|has|had)\s+{_A2_INVERTED_PROPER_SUBJECT}{_A2_CLAUSE_END_AFTER_WORD}"
+    rf"|\bneither\s+(?:am|is|are|was|were)\s+(?:it|{_A2_CLEAN_PROPER_SUBJECT}){_A2_CLAUSE_END_AFTER_WORD}"
+    rf"|\bneither\s+(?:do|does|did|have|has|had)\s+{_A2_CLEAN_PROPER_SUBJECT}{_A2_CLAUSE_END_AFTER_WORD}"
     rf")",
     re.IGNORECASE,
 )
 _A2_FRONTED_TOPIC_SUBJECT = (
-    rf"(?:i|you|he|she|it|we|they|{_A2_INVERTED_PROPER_SUBJECT}|{_A2_INVERTED_DET_NOUN})"
+    rf"(?:i|you|he|she|it|we|they|{_A2_CLEAN_PROPER_SUBJECT}|{_A2_INVERTED_DET_NOUN})"
 )
 _A2_FRONTED_TOPIC_QUESTION_RE = re.compile(
     rf",\s*(?:"
@@ -5898,7 +5909,7 @@ def _a2_passive_voice_spans(text: str) -> list[tuple[int, int]]:
         if (
             participle in _A2_STATIVE_ED_ADJECTIVES
             and not match.group("after")
-            and match.group("aux").casefold() != "got"
+            and not (participle == "broken" and match.group("aux").casefold() == "got")
         ):
             continue
         spans.append(match.span())
@@ -6068,6 +6079,30 @@ def _a2_absolute_participle_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+_A2_INVERTED_TITLE_ABBREV_PERIOD_RE = re.compile(
+    r"(?:^|\W)(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St)\.$",
+    re.IGNORECASE,
+)
+
+
+def _a2_inverted_additive_spans(text: str) -> list[tuple[int, int]]:
+    """Find inverted additive clauses (`So did I.`, `Neither had she.`) without tripping on title abbreviations."""
+    spans: list[tuple[int, int]] = []
+    for match in _A2_INVERTED_ADDITIVE_RE.finditer(text):
+        end = match.end()
+        if (
+            end < len(text)
+            and text[end] == "."
+            and (
+                _abbreviation_period(text, end)
+                or _A2_INVERTED_TITLE_ABBREV_PERIOD_RE.search(text[: end + 1]) is not None
+            )
+        ):
+            continue
+        spans.append(match.span())
+    return spans
+
+
 def _a2_fronted_topic_question_spans(text: str) -> list[tuple[int, int]]:
     """Find fronted interrogative topics (`Potter, did she say?`) while skipping interjections and bare vocatives."""
     spans: list[tuple[int, int]] = []
@@ -6112,6 +6147,7 @@ def _a2_fronted_topic_question_spans(text: str) -> list[tuple[int, int]]:
             if (
                 len(words) == 1
                 or words[0] in _A2_FRONTED_TOPIC_INTRANSITIVE_INTRO_LEAD
+                or words in _A2_ABSOLUTE_INTRO_PHRASES
                 or (len(words) == 2 and words[0] in _A2_TAG_VOCATIVE_TITLES)
                 or (len(words) <= 2 and words[-1] in _A2_FRONTED_TOPIC_VOCATIVE_WORDS)
                 or _is_two_word_proper_vocative(topic)
@@ -6133,7 +6169,6 @@ def _a2_grammar_stoplist_spans(text: str) -> tuple[tuple[int, int], ...]:
         _A2_STATIVE_CONTINUOUS_RE,
         _A2_PLEASE_NOTE_THAT_RE,
         _A2_ELLIPTICAL_CONFIRMATION_RE,
-        _A2_INVERTED_ADDITIVE_RE,
     ):
         spans.extend(m.span() for m in pattern.finditer(text))
     for m in _A2_WOULD_RE.finditer(text):
@@ -6148,6 +6183,7 @@ def _a2_grammar_stoplist_spans(text: str) -> tuple[tuple[int, int], ...]:
     for m in _A2_CANT_HELP_VING_RE.finditer(text):
         if m.group("gerund").casefold() not in _A2_REMEMBER_NON_GERUND_ING:
             spans.append(m.span())
+    spans.extend(_a2_inverted_additive_spans(text))
     spans.extend(_a2_question_tag_spans(text))
     spans.extend(_a2_fronted_topic_question_spans(text))
     spans.extend(_a2_passive_voice_spans(text))

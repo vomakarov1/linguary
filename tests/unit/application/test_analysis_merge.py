@@ -6836,6 +6836,7 @@ def test_mr_p2_a2_short_phrase_calibration_and_hidden_traps() -> None:
     """MR P2: elliptical confirmation/inversion, fronted topic questions, stative broken/'s gone, bare quoted replies."""
     from linguary.application.analysis_merge import (
         _A2_STATIVE_ED_ADJECTIVES,
+        _a2_inverted_additive_spans,
         _has_a2_nonlexical_stoplist,
         normalize_pedagogical_response,
     )
@@ -6855,12 +6856,16 @@ def test_mr_p2_a2_short_phrase_calibration_and_hidden_traps() -> None:
         "So I am.",
         "And so Arthur did.",
         "So did I.",
+        "So do I.",
         "So do we.",
+        "So have we.",
         "So am I.",
         "So did Arthur.",
+        "So did Mr. Brown.",
         "So did my brother.",
         "Neither had she.",
         "Neither did I.",
+        "Neither did Mr. Brown.",
         "Nor did he.",
         "Nor could the boy see.",
         "Neither can my sister.",
@@ -6876,6 +6881,11 @@ def test_mr_p2_a2_short_phrase_calibration_and_hidden_traps() -> None:
     ):
         assert _has_a2_nonlexical_stoplist(pos) is True, pos
 
+    # Span accuracy on titled proper names: no trailing period swallowed.
+    assert _a2_inverted_additive_spans("So did Mr. Brown.") == [(0, 16)]
+    assert _a2_inverted_additive_spans("Neither did Mr. Brown.") == [(0, 21)]
+    assert _a2_inverted_additive_spans("So did I'd") == []
+
     for neg in (
         "So he had to leave.",
         "He left early so he had time.",
@@ -6888,6 +6898,16 @@ def test_mr_p2_a2_short_phrase_calibration_and_hidden_traps() -> None:
         "So did you ask him?",
         "So are you ready?",
         "So is he here?",
+        "So did Mr. Dursley ask him?",
+        "So is Mrs. Brown ready?",
+        "So did Prof. Jones ask?",
+        "Neither did Mr. Brown know.",
+        "So do it.",
+        "So have it.",
+        "So do your homework.",
+        "So have my coat.",
+        "Neither was there.",
+        "Neither is there when I look.",
         "Neither had it.",
         "Neither did it.",
         "Neither had the key.",
@@ -6911,10 +6931,13 @@ def test_mr_p2_a2_short_phrase_calibration_and_hidden_traps() -> None:
         "‘When you saw him, did you ask?’",
         "‘If you see him, could you ask?’",
         "‘In the shop, did you ask?’",
+        "‘Last night, did you ask?’",
+        "‘Right now, did you ask?’",
+        "‘One day, did you ask?’",
     ):
         assert _has_a2_nonlexical_stoplist(neg) is False, neg
 
-    # 2. Stative `broken` (excluding `got` passive and agentive `by`) and contracted `'s gone` at clause end.
+    # 2. Stative `broken` (excluding `got` passive only for `broken` and agentive `by`) and contracted `'s gone` at clause end.
     assert "broken" in _A2_STATIVE_ED_ADJECTIVES
     for unused in ("frozen", "stuck", "lost"):
         assert unused not in _A2_STATIVE_ED_ADJECTIVES
@@ -6922,6 +6945,12 @@ def test_mr_p2_a2_short_phrase_calibration_and_hidden_traps() -> None:
     for transparent in (
         "Nearly everything in here was broken.",
         "The window is broken.",
+        "He got dressed.",
+        "They got married.",
+        "He got tired.",
+        "She got scared.",
+        "He got worried.",
+        "She got excited.",
         "‘He’s gone!’",
         "He's gone.",
         "‘She’s gone,’ he said.",
