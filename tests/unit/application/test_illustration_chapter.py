@@ -7075,4 +7075,95 @@ async def test_mr_i3_prompt_prior_env_delivery_first_degradation_and_full_cache_
     ]
 
 
+async def test_mri1_underfootwear_read_time_guard_and_extract_prompt_budget(
+    tmp_path: Path,
+) -> None:
+    """MR I1 (audit): legacy cached state_change socks in footwear stay in the same scene and drop in the next scene,
+    permanent barefoot and outer footwear state_change cross scene boundaries, and EXTRACT prompt stays <= 1850 UTF-8 bytes."""
+    from linguary.application.prompts.illustrations import _V2_STAGE_INSTRUCTIONS
+
+    extract_instr = _V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.EXTRACT]
+    assert "ночная одежда/пижама/носки/босиком" in extract_instr
+    assert len(extract_instr.encode("utf-8")) <= 1850
+    for forbidden in ("Dursley", "Petunia", "Potter", "Privet Drive", "McGonagall", "Hagrid", "Гарри", "Хагрид", "Хогвартс", "Дурсль"):
+        assert forbidden not in extract_instr
+
+    sections = [
+        ("sec-0", "Chapter 1", 0, [("b-0", "Leo, Maya, and Sam stood beside the wardrobe.")]),
+        ("sec-1", "Chapter 2", 1, [("b-1", "Leo, Maya, and Sam walked across the sunny stone courtyard.")]),
+    ]
+    leo_ent, leo_card = _anchored_character_items(
+        _entity_item("ent-leo", "Leo"), sections, appearance_en="Slender boy silhouette"
+    )
+    maya_ent, maya_card = _anchored_character_items(
+        _entity_item("ent-maya", "Maya"), sections, appearance_en="Tall girl silhouette"
+    )
+    sam_ent, sam_card = _anchored_character_items(
+        _entity_item("ent-sam", "Sam"), sections, appearance_en="Sturdy boy silhouette"
+    )
+
+    def _v2_fact(
+        fid: str, eid: str, sec: int, char: int, scope: str, slots: list[str], desc_en: str,
+        *, extract_rules_version: int = 4,
+    ) -> RegistryItem:
+        base = _fact_item(fid, eid, section_order=sec, char_start=char, temporal_scope=scope, desc_ru="Деталь", desc_en=desc_en)
+        pay = {
+            **base.raw_payload(), "schema_version": 2, "slots": slots, "operation": "set",
+            "known_at_position_key": base.position_key, "form_key": "human",
+            "extract_rules_version": extract_rules_version,
+        }
+        return replace(base, payload=pay, payload_sha256=canonical_sha(pay))
+
+    def _handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            blk = data["blocks"][0]
+            return _chapter_candidates_v2(
+                req,
+                _chapter_event_v2(blk, action=blk["text"], participants=("Leo", "Maya", "Sam")),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=(cid,),
+                selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Ключевой кадр"),),
+            )
+        assert req.kind is LLMResponseKind.ILLUSTRATION_PROMPT
+        return _chapter_prompt_v2(
+            req,
+            "Subject 1, Subject 2, and Subject 3 stand together",
+            caption_en="Three children walk across the yard",
+        )
+
+    harness = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=sections,
+        registry_items_spec=[
+            leo_ent, leo_card, maya_ent, maya_card, sam_ent, sam_card,
+            # Legacy cached v4 state_change socks for Leo: visible in sec-0, dropped in sec-1!
+            _v2_fact("f-leo-socks", "ent-leo", 0, 1, "state_change", ["footwear"], "Puts on a pair of socks.", extract_rules_version=4),
+            # Permanent barefoot for Maya: survives into sec-1!
+            _v2_fact("f-maya-bare", "ent-maya", 0, 1, "permanent", ["footwear"], "Barefoot", extract_rules_version=4),
+            # Outer footwear + socks state_change for Sam: survives into sec-1!
+            _v2_fact("f-sam-shoes", "ent-sam", 0, 1, "state_change", ["footwear"], "White socks and leather shoes", extract_rules_version=4),
+        ],
+        handler=_handler,
+        book_id="book-mri1-underfootwear-guard",
+    )
+    await _drain_chapter_tasks(harness)
+
+    m0 = _fact_test_moment(harness, "sec-0")
+    m0_by_id = {c["entity_id"]: c["description_en"] for c in m0["character_descriptions"]}
+    assert "Puts on a pair of socks." in m0_by_id["ent-leo"]
+    assert "Barefoot" in m0_by_id["ent-maya"]
+    assert "White socks and leather shoes" in m0_by_id["ent-sam"]
+
+    m1 = _fact_test_moment(harness, "sec-1")
+    m1_by_id = {c["entity_id"]: c["description_en"] for c in m1["character_descriptions"]}
+    assert "socks" not in m1_by_id["ent-leo"].lower()
+    assert "Barefoot" in m1_by_id["ent-maya"]
+    assert "White socks and leather shoes" in m1_by_id["ent-sam"]
+
+
+
 

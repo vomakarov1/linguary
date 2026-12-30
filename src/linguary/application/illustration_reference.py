@@ -87,6 +87,7 @@ from linguary.domain.illustration_appearance import (
     TIME_JUMP_FORM_KEY,
     FormFamily,
     build_form_key,
+    is_underfootwear_only,
 )
 from linguary.domain.illustrations import (
     ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
@@ -222,7 +223,7 @@ _BLOCKING_STOPWORDS = frozenset(
 _VISUAL_SLOT_ORDER: tuple[VisualSlot, ...] = (
     "silhouette", "hair", "face", "upper", "lower", "footwear", "headwear", "accessory", "mark", "surface",
 )
-_EXTRACT_RULES_VERSION = 4
+_EXTRACT_RULES_VERSION = 5
 _DESIGN_CARD_RULES_VERSION = 3
 _DESIGN_BATCH_MAX_CARDS = 6
 _DESIGN_REUSE_HISTORY_LIMIT = 10
@@ -323,13 +324,13 @@ _HUMAN_EXACT_FORM_LABELS = frozenset({
 
 
 def _normalize_exact_human_form_family(family: FormFamily | None, form_class_en: str) -> FormFamily | None:
-    if family is not None:
-        return family
     norm = normalize_name_token(form_class_en)
     tokens = norm.split()
     if len(tokens) == 2 and tokens[0] in _LEADING_ARTICLES:
         norm = tokens[1]
-    return "human" if norm in _HUMAN_EXACT_FORM_LABELS else None
+    if norm in _HUMAN_EXACT_FORM_LABELS:
+        return "human"
+    return family
 
 
 def _nonhuman_class_tokens(form_class_en: str) -> tuple[str, ...]:
@@ -377,7 +378,20 @@ def _canonicalize_form_timeline(
     preserve_custom_keys: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, str | None], dict[str, set[str]], dict[str, dict[str, Any]], set[str]]:
     """Normalize chronological form_keys across mentions/forms, inject time-jump barriers, and collect card forms."""
-    ordered = sorted(entries, key=lambda i: (str(i[1]["known_at_position_key"]), i[0] or ""))
+    ordered: list[tuple[str | None, dict[str, Any]]] = []
+    remapped_human_exact: set[str] = set()
+    for mk, raw in sorted(entries, key=lambda i: (str(i[1]["known_at_position_key"]), i[0] or "")):
+        entry = dict(raw)
+        if entry.get("family") == "nonhuman":
+            form_class = str(entry.get("form_class_en") or "")
+            if _normalize_exact_human_form_family("nonhuman", form_class) == "human":
+                old_raw_key = str(entry["form_key"])
+                new_raw_key = build_form_key("human", form_class or "human", entry.get("age_band"))
+                entry["family"] = "human"
+                entry["form_key"] = new_raw_key
+                if old_raw_key != new_raw_key:
+                    remapped_human_exact.add(old_raw_key)
+        ordered.append((mk, entry))
     ages_by_key: dict[str, set[str]] = defaultdict(set)
     for _, raw in ordered:
         if raw.get("family") == "human" and raw.get("age_band") is not None:
@@ -503,7 +517,7 @@ def _canonicalize_form_timeline(
             mention_keys[mk] = str(form["form_key"])
         normalized.append(form)
     _maybe_jump("999999:999999:99999999")
-    return normalized, mention_keys, keys_at_pos, card_forms, colliding | remapped_nonhuman
+    return normalized, mention_keys, keys_at_pos, card_forms, colliding | remapped_nonhuman | remapped_human_exact
 _VALID_VISUAL_SLOTS: Mapping[str, VisualSlot] = {slot: slot for slot in _VISUAL_SLOT_ORDER}
 _CARD_NEUTRAL_COLOR_TOKENS = frozenset({"black", "white", "grey", "gray", "silver"})
 _CARD_EXTRA_GENERIC_TOKENS = frozenset(
@@ -1203,8 +1217,13 @@ def build_alias_candidate_pairs(
             cluster_has_hint.add(anc)
         if has_hint or (fact_counts or {}).get(mk, 0) > 0 or bool(m.get("form")):
             cluster_high_signal.add(anc)
-        if isinstance(form := m.get("form"), Mapping) and (fam := form.get("family")) in {"human", "nonhuman"}:
-            cluster_families[anc].add(str(fam))
+        if isinstance(form := m.get("form"), Mapping) and (raw_fam := form.get("family")) in {"human", "nonhuman"}:
+            fam = _normalize_exact_human_form_family(
+                "human" if raw_fam == "human" else "nonhuman",
+                str(form.get("form_class_en") or ""),
+            )
+            if fam is not None:
+                cluster_families[anc].add(fam)
         if (parsed_pos := _parse_section_block_order(m.get("position_key"))) is not None:
             cluster_positions[anc].append(parsed_pos)
         if ekind == "person":
@@ -3180,15 +3199,23 @@ class IllustrationReference:
                 )
             fact_ids.add(f.fact_id)
             fact_key = f"{scope.scope_key}::{f.fact_id}"
+            temporal_scope = f.temporal_scope
+            if (
+                isinstance(f, IllustrationFactV2DTO)
+                and temporal_scope == "state_change"
+                and "footwear" in f.slots
+                and is_underfootwear_only(f.description_en)
+            ):
+                temporal_scope = "episodic"
             back_applicable = not isinstance(f, IllustrationFactV2DTO) and f.back_applicable
             future_spoiler = not isinstance(f, IllustrationFactV2DTO) and f.reveals_future_spoiler
-            is_back_applicable = f.temporal_scope == "permanent" and back_applicable and not future_spoiler
+            is_back_applicable = temporal_scope == "permanent" and back_applicable and not future_spoiler
             resolved_facts.append(
                 {
                     "fact_id": fact_key,
                     "local_fact_id": f.fact_id,
                     "subject_mention_key": f"{scope.scope_key}::{f.subject_mention_id}",
-                    "temporal_scope": f.temporal_scope,
+                    "temporal_scope": temporal_scope,
                     "back_applicable": back_applicable,
                     "reveals_future_spoiler": future_spoiler,
                     "is_back_applicable": is_back_applicable,

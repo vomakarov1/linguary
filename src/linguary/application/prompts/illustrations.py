@@ -80,7 +80,7 @@ _V2_STAGE_INSTRUCTIONS: Mapping[IllustrationScopeStage, str] = {
         '"accessory" — носимое (очки, шарф), не реквизит в руках (палочка, письмо, книга). '
         'temporal_scope: "permanent" — анатомия, телосложение, волосы/глаза, постоянные accessory, '
         'стойкий шрам/headwear (коллективное описание не переноси в "permanent"); '
-        'смена одежды/headwear → "state_change"; примерка формы, парадный костюм, ночная одежда/пижама, '
+        'смена одежды/headwear → "state_change"; примерка формы, парадный костюм, ночная одежда/пижама/носки/босиком, '
         'родовое описание школьной/рабочей формы, разовый headwear, временная невидимость и травма на сцену → "episodic". '
         "Нет детали → operation=clear + slots; complete=true → все source_unit_id."
     ),

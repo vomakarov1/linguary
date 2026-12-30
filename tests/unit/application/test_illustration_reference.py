@@ -5582,7 +5582,7 @@ async def test_mr9b_extract_fingerprint_invalidates_pre_mr9b_cache_and_reuses_wa
             route_id=harness.runtime.route_id(), book_id=harness.book_id, conditions_id=snap.conditions_id,
         )
         assert new_spec.input_sha256 != old_sha
-        assert new_spec.summary["extract_rules_version"] == _EXTRACT_RULES_VERSION == 4
+        assert new_spec.summary["extract_rules_version"] == _EXTRACT_RULES_VERSION == 5
         assert new_spec.summary["form_key_rules_version"] == FORM_KEY_RULES_VERSION
         assert new_spec.summary["instructions_sha256"] == canonical_sha(_V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.EXTRACT])
         # Mutating instruction text MUST change input_sha256!
@@ -7081,6 +7081,206 @@ def test_mri1_duplicate_llm_time_jump_in_same_block_preserves_inferred_age_and_i
     )
     assert separate_res.form_key is None
     assert separate_res.parts == ()
+
+
+def test_mri1_exact_human_giant_normalization_timeline_alias_and_underfootwear_extract(
+    tmp_path: Path,
+) -> None:
+    """MR I1 (audit): exact human labels normalize nonhuman->human across EXTRACT/timeline/card_inputs/ALIAS
+    without affecting family=None or giant spider/squid, and EXTRACT coerces state_change underfootwear to episodic."""
+    from linguary.application.illustration_reference import (
+        _V2_CONTEXT_BLOCK_WINDOW,
+        _V2_LOW_SIGNAL_CONTEXT_NEIGHBORS,
+        _canonicalize_form_timeline,
+        _card_inputs,
+        _normalize_exact_human_form_family,
+    )
+    from linguary.domain.illustration_appearance import (
+        CharacterCard,
+        FormEvidence,
+        LEGACY_HUMAN_FORM_KEY,
+        VisualPart,
+        build_form_key,
+        resolve_character_appearance,
+    )
+    from linguary.domain.illustrations import IllustrationScope
+
+    # 1. Direct _normalize_exact_human_form_family checks.
+    for label in ("giant", "the giant", "a giant", "man", "a man", "stranger", "The Giant"):
+        assert _normalize_exact_human_form_family("nonhuman", label) == "human", label
+        assert _normalize_exact_human_form_family(None, label) == "human", label
+    for nonhuman_label in ("giant spider", "giant squid", "a giant spider", "troll", "goblin", "owl", "cat"):
+        assert _normalize_exact_human_form_family("nonhuman", nonhuman_label) == "nonhuman", nonhuman_label
+        assert _normalize_exact_human_form_family(None, nonhuman_label) is None, nonhuman_label
+
+    # 2. _canonicalize_form_timeline + _card_inputs unify human/man + nonhuman/giant,
+    #    recompute raw_key even with preserve_custom_keys=True, and return old_raw_key in 5th set.
+    fk_adult = build_form_key("human", "man", "adult")
+    fk_nh_giant = build_form_key("nonhuman", "giant", None)
+    fk_spider = build_form_key("nonhuman", "giant spider", None)
+
+    norm, mkeys, _, card_forms, remapped = _canonicalize_form_timeline(
+        [
+            ("m-ch1", {"form_key": fk_adult, "family": "human", "form_class_en": "man", "age_band": "adult", "known_at_position_key": "000000:000001:00000000"}),
+            ("m-ch4", {"form_key": fk_nh_giant, "family": "nonhuman", "form_class_en": "giant", "age_band": None, "known_at_position_key": "000003:000001:00000000"}),
+        ],
+    )
+    assert len(card_forms) == 1 and list(card_forms) == [fk_adult]
+    assert all(f["family"] == "human" and f["form_key"] == fk_adult for f in norm)
+    assert mkeys == {"m-ch1": fk_adult, "m-ch4": fk_adult}
+    assert fk_nh_giant in remapped
+
+    # Resolve appearance after Ch.4 giant mention: beard/hair/coat/boots all survive on the single human form!
+    domain_forms = [
+        FormEvidence(f["form_key"], f["family"], f["age_band"], f["known_at_position_key"], form_class_en=f["form_class_en"])
+        for f in norm
+    ]
+    beard_hair = VisualPart(("hair",), "Long tangled black hair and bushy beard", "source_fact", ("f-hair",), temporal_scope="permanent")
+    coat = VisualPart(("upper",), "Huge moleskin overcoat", "source_fact", ("f-coat",), temporal_scope="permanent")
+    boots = VisualPart(("footwear",), "Huge leather boots", "source_fact", ("f-boots",), temporal_scope="permanent")
+    card = CharacterCard(domain_forms[0], (beard_hair, coat, boots))
+    resolved = resolve_character_appearance(
+        domain_forms,
+        (card,),
+        [
+            ("000000:000001:00000000", fk_adult, beard_hair),
+            ("000000:000001:00000001", fk_adult, coat),
+            ("000000:000001:00000002", fk_adult, boots),
+        ],
+        event_position="000004:000001:00000000",
+    )
+    assert resolved.form_key == fk_adult
+    assert resolved.parts == (beard_hair, coat, boots)
+
+    # _card_inputs with preserve_custom_keys=True recomputes raw_key and retains permanent facts stored under old_raw_key.
+    legacy_giant_ent = {
+        "canonical_name": "Keeper",
+        "aliases": [],
+        "forms": [
+            {"form_key": "nonhuman:giant", "family": "nonhuman", "form_class_en": "giant", "age_band": "adult", "known_at_position_key": "000000:000001:00000000"},
+            {"form_key": fk_adult, "family": "human", "form_class_en": "man", "age_band": "adult", "known_at_position_key": "000001:000001:00000000"},
+        ],
+    }
+    legacy_giant_facts = [
+        {"fact_id": "f-beard", "temporal_scope": "permanent", "form_key": "nonhuman:giant", "position_key": "000000:000001:00000000", "slots": ["hair"], "operation": "set", "description_en": "Long bushy black beard"},
+        {"fact_id": "f-boots", "temporal_scope": "permanent", "form_key": "nonhuman:giant", "position_key": "000000:000001:00000000", "slots": ["footwear"], "operation": "set", "description_en": "Heavy leather boots"},
+    ]
+    card_reqs = _card_inputs(legacy_giant_ent, legacy_giant_facts, "ink_watercolor")
+    assert len(card_reqs) == 1
+    assert card_reqs[0][1]["form_key"] == fk_adult
+    assert card_reqs[0][1]["family"] == "human"
+    assert sorted(f["description_en"] for f in card_reqs[0][1]["facts"]) == [
+        "Heavy leather boots",
+        "Long bushy black beard",
+    ]
+
+    # Nonhuman compound species stay nonhuman in _canonicalize_form_timeline.
+    sp_norm, _, _, sp_cards, _ = _canonicalize_form_timeline([
+        ("s1", {"form_key": fk_spider, "family": "nonhuman", "form_class_en": "giant spider", "age_band": None, "known_at_position_key": "000000:000001:00000000"}),
+    ])
+    assert sp_norm[0]["family"] == "nonhuman" and list(sp_cards) == [fk_spider]
+
+    # 3. ALIAS candidate blocking normalizes nonhuman/giant -> human so giant<->human pairs beyond
+    #    _V2_NONHUMAN_TRANSFORM_BLOCK_WINDOW (15) but within _V2_CONTEXT_BLOCK_WINDOW (30) are KEPT,
+    #    while giant spider<->human pairs at the same 20-block distance are EXCLUDED.
+    alias_mentions = [
+        {"mention_key": "m-man", "name": "Keeper", "entity_kind": "person", "position_key": format_position_key(0, 1, 0), "form": {"form_key": fk_adult, "family": "human", "form_class_en": "man"}},
+        {"mention_key": "m-giant", "name": "the giant", "entity_kind": "person", "position_key": format_position_key(3, 50, 0), "form": {"form_key": fk_nh_giant, "family": "nonhuman", "form_class_en": "giant"}},
+        {"mention_key": "m-man-ch3", "name": "Keeper", "entity_kind": "person", "position_key": format_position_key(3, 70, 0)},
+        {"mention_key": "m-spider", "name": "giant spider", "entity_kind": "person", "position_key": format_position_key(5, 50, 0), "form": {"form_key": fk_spider, "family": "nonhuman", "form_class_en": "giant spider"}},
+        {"mention_key": "m-man-ch5", "name": "Keeper", "entity_kind": "person", "position_key": format_position_key(5, 70, 0)},
+    ]
+    alias_pairs = build_alias_candidate_pairs(
+        alias_mentions,
+        pre_merged_anchors={"m-man": "m-man", "m-man-ch3": "m-man", "m-man-ch5": "m-man"},
+        cluster_aware_context=True,
+        context_block_window=_V2_CONTEXT_BLOCK_WINDOW,
+        context_neighbors_low_signal=_V2_LOW_SIGNAL_CONTEXT_NEIGHBORS,
+    )
+    assert ("m-giant", "m-man") in alias_pairs
+    assert ("m-man", "m-spider") not in alias_pairs
+
+    # 4. _validate_extract: nonhuman giant/the giant -> human, giant spider/squid stay nonhuman;
+    #    footwear state_change with socks/barefoot -> episodic, while permanent barefoot & shoes/boots stay intact.
+    text = (
+        "The giant stood by a giant spider and a giant squid. "
+        "Leo pulled on a pair of socks, walked barefoot on the rug, then wore socks and brown shoes and heavy boots. "
+        "Maya went barefoot all her life."
+    )
+    blk = DocumentBlock(
+        id="b-mri1",
+        section_id="sec-0",
+        type=BlockType.PARAGRAPH,
+        order=0,
+        text=text,
+        source_reference=SourceReference("Text/sec-0.xhtml", "p[0]"),
+        support_status=SupportStatus.SUPPORTED,
+    )
+    harness = _seed_book_with_narrative(
+        tmp_path,
+        sections_blocks=[("sec-0", "Ch 1", [("b-mri1", text)])],
+        handler=lambda _r, _n: None,
+        book_id="book-mri1-audit-val",
+    )
+    ref = IllustrationReference(harness.uow, source=harness.source, runtime=harness.runtime)
+    scope = IllustrationScope(
+        id="sc-mri1",
+        generation_id="gen-1",
+        parent_scope_id=None,
+        stage=IllustrationScopeStage.EXTRACT,
+        scope_key="extract:p0000",
+        section_id="sec-0",
+        section_order=0,
+        section_title="Ch 1",
+        task_id=None,
+        input_sha256="d" * 64,
+        state=IllustrationScopeState.PENDING,
+        reason_code=None,
+        attempt_id=None,
+        output_sha256=None,
+        payload=None,
+        summary={"expected_source_unit_ids": ["u0"], "ordered_block_ids": ["b-mri1"]},
+        created_at=datetime(2026, 12, 30, tzinfo=UTC),
+        updated_at=datetime(2026, 12, 30, tzinfo=UTC),
+    )
+
+    def _ev(excerpt: str, occ: int = 1) -> TextEvidenceDTO:
+        return TextEvidenceDTO("b-mri1", text, excerpt, occ)
+
+    dto = IllustrationExtractV2Response(
+        mentions=(
+            IllustrationMentionV2DTO("m-giant", "The giant", "person", None, _ev("The giant"), IllustrationFormEvidenceDTO("nonhuman", "the giant", None, _ev("The giant"))),
+            IllustrationMentionV2DTO("m-spider", "giant spider", "person", None, _ev("giant spider"), IllustrationFormEvidenceDTO("nonhuman", "giant spider", None, _ev("giant spider"))),
+            IllustrationMentionV2DTO("m-squid", "giant squid", "person", None, _ev("giant squid"), IllustrationFormEvidenceDTO("nonhuman", "giant squid", None, _ev("giant squid"))),
+            IllustrationMentionV2DTO("m-leo", "Leo", "person", None, _ev("Leo"), IllustrationFormEvidenceDTO("human", "boy", "child", _ev("Leo"))),
+            IllustrationMentionV2DTO("m-maya", "Maya", "person", None, _ev("Maya"), IllustrationFormEvidenceDTO("human", "girl", "child", _ev("Maya"))),
+        ),
+        facts=(
+            IllustrationFactV2DTO("f-socks", "m-leo", "state_change", "Надевает носки", "Puts on a pair of socks.", ("footwear",), "set", _ev("a pair of socks")),
+            IllustrationFactV2DTO("f-bare-sc", "m-leo", "state_change", "Босиком", "Barefoot on the rug", ("footwear",), "set", _ev("walked barefoot")),
+            IllustrationFactV2DTO("f-socks-shoes", "m-leo", "state_change", "Носки и ботинки", "Socks and brown shoes", ("footwear",), "set", _ev("socks and brown shoes")),
+            IllustrationFactV2DTO("f-boots", "m-leo", "state_change", "Тяжёлые сапоги", "Heavy boots", ("footwear",), "set", _ev("heavy boots")),
+            IllustrationFactV2DTO("f-bare-perm", "m-maya", "permanent", "Всегда босиком", "Barefoot", ("footwear",), "set", _ev("went barefoot")),
+        ),
+        covered_source_unit_ids=("u0",),
+        complete=True,
+    )
+    res = ref._validate_extract(scope, dto, {"b-mri1": (0, 0, blk)})
+    assert res.ok and res.payload is not None
+    mentions_by_id = {m["mention_id"]: m["form"] for m in res.payload["mentions"]}
+    assert mentions_by_id["m-giant"]["family"] == "human"
+    assert mentions_by_id["m-giant"]["form_key"] == LEGACY_HUMAN_FORM_KEY
+    assert mentions_by_id["m-spider"]["family"] == "nonhuman"
+    assert mentions_by_id["m-squid"]["family"] == "nonhuman"
+
+    facts_by_id = {f["local_fact_id"]: f for f in res.payload["facts"]}
+    assert facts_by_id["f-socks"]["temporal_scope"] == "episodic"
+    assert facts_by_id["f-bare-sc"]["temporal_scope"] == "episodic"
+    assert facts_by_id["f-socks-shoes"]["temporal_scope"] == "state_change"
+    assert facts_by_id["f-boots"]["temporal_scope"] == "state_change"
+    assert facts_by_id["f-bare-perm"]["temporal_scope"] == "permanent"
+    assert facts_by_id["f-socks"]["extract_rules_version"] == 5
+
 
 
 
