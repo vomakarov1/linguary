@@ -2811,6 +2811,34 @@ def test_block_notes_drops_phantom_glossary_hints_but_preserves_anchored_and_ste
     assert stem_notes[0].marker_end is None
 
 
+def test_adverb_dedup_key_folds_only_safe_suffixes_without_changing_vocabulary_dedup_key() -> None:
+    """MR P1: `adverb_dedup_key` folds `-ously`/`-fully`/`-lessly` without touching `vocabulary_dedup_key` or `is_core_a2_word`."""
+    from linguary.application.a2_core_vocab import is_core_a2_word
+    from linguary.application.layout.notes import adverb_dedup_key, vocabulary_dedup_key
+
+    for adverb, adjective in (
+        ("nervously", "nervous"),
+        ("furiously", "furious"),
+        ("anxiously", "anxious"),
+        ("carefully", "careful"),
+        ("awfully", "awful"),
+        ("carelessly", "careless"),
+        ("helplessly", "helpless"),
+    ):
+        assert adverb_dedup_key(adverb) == adjective
+        assert vocabulary_dedup_key(adverb) == adverb
+
+    assert adverb_dedup_key("fully") == "fully"
+    assert adverb_dedup_key("to glance nervously") == "glance nervous"
+
+    # Non-transparent -ly adverbs MUST stay untouched and MUST NOT become `is_core_a2_word == True`.
+    for word in ("hardly", "elderly", "deadly", "repeatedly", "admittedly", "shortly", "namely"):
+        assert adverb_dedup_key(word) == word
+        assert vocabulary_dedup_key(word) == word
+        assert is_core_a2_word(word) is False
+
+
+
 
 
 

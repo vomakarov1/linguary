@@ -2197,20 +2197,21 @@ def test_vocab_dedup_no_translate_flip_or_double_count_and_mixed_segment_preserv
             BlockSegment(cut_1, len(mixed_text_1), 1),
         ),
     )
-    # Mixed block within 20-block window right after c3_mixed_strip:
+    c3_spacer = _block("c3", 1, "A quiet pause in the hall.")
+    # Mixed block within 20-block window after c3_mixed_strip (distance 2, non-adjacent):
     # segment 0 = TRANSLATE with brand-new hint "quill", segment 1 = GLOSSARY_ONLY with "lantern" (within window!)
     mixed_text_2 = "He held a quill. The lantern shone."
     cut_2 = mixed_text_2.index(" The lantern")
     c3_mixed_rescue = _block(
         "c3",
-        1,
+        2,
         mixed_text_2,
         segments=(
             BlockSegment(0, cut_2, 0),
             BlockSegment(cut_2, len(mixed_text_2), 1),
         ),
     )
-    c3_blocks = [c3_mixed_strip, c3_mixed_rescue]
+    c3_blocks = [c3_mixed_strip, c3_spacer, c3_mixed_rescue]
 
     c4_blocks = [_block("c4", 0, "Quiet chapter four.")]
 
@@ -2597,34 +2598,37 @@ def test_a2_dedup_filters_trivial_a1_hints_per_segment_with_fallbacks_and_protec
     )
     # 2. GLOSSARY_ONLY block with A1 + B1 -> A1 dropped, B1 kept.
     gl_with_b1 = _block("c1", 1, "She smiled while holding the cloak.")
-    # 3. GLOSSARY_ONLY block with A1 + repeated B1 (within 20 blocks -> rescued!) ->
+    gl_spacer_1 = _block("c1", 2, "The wind rattled the shutters.")
+    # 3. GLOSSARY_ONLY block with A1 + repeated B1 (within 20 blocks, distance 2 -> rescued!) ->
     #    A1 dropped BEFORE history/rescue, repeated B1 rescued as compact!
-    gl_rescue_b1 = _block("c1", 2, "He ate a hamburger under the cloak.")
+    gl_rescue_b1 = _block("c1", 3, "He ate a hamburger under the cloak.")
     # 4. GLOSSARY_ONLY block with ONLY A1 hints -> keeps 1 fallback, drops extra.
-    gl_only_a1 = _block("c1", 3, "He smiled at the hamburger.")
-    # 5. Another GLOSSARY_ONLY block within 20 blocks with the same sole A1 hint ->
+    gl_only_a1 = _block("c1", 4, "He smiled at the hamburger.")
+    gl_spacer_2 = _block("c1", 5, "A clock ticked softly.")
+    # 5. Another GLOSSARY_ONLY block within 20 blocks (distance 2) with the same sole A1 hint ->
     #    still keeps 1 fallback via rescue.
-    gl_only_a1_repeat = _block("c1", 4, "He smiled again.")
-    # 6. Mixed block [TRANSLATE (B1 wand + A1 hamburger), GLOSSARY_ONLY (ONLY A1 smiled + telescopes)]:
-    #    TRANSLATE drops A1 & keeps B1 wand; GLOSSARY_ONLY segment keeps 1 A1 fallback (smiled) and drops telescopes!
-    mix_1_text = "He held a wand and ate a hamburger. She smiled at telescopes."
-    mix_1_cut = mix_1_text.index(" She smiled")
+    gl_only_a1_repeat = _block("c1", 6, "He smiled again.")
+    # 6. Mixed block [TRANSLATE (B1 wand + A1 hamburger), GLOSSARY_ONLY (ONLY A1 danced + telescopes)]:
+    #    TRANSLATE drops A1 & keeps B1 wand; GLOSSARY_ONLY segment keeps 1 A1 fallback (danced) and drops telescopes!
+    mix_1_text = "He held a wand and ate a hamburger. She danced by telescopes."
+    mix_1_cut = mix_1_text.index(" She danced")
     mix_1 = _block(
         "c1",
-        5,
+        7,
         mix_1_text,
         segments=(
             BlockSegment(0, mix_1_cut, 0),
             BlockSegment(mix_1_cut, len(mix_1_text), 1),
         ),
     )
-    # 7. Mixed block [TRANSLATE (A1 airport), GLOSSARY_ONLY (A1 hamburger + repeated B1 cloak -> rescued!)]:
-    #    TRANSLATE drops airport; GLOSSARY_ONLY drops hamburger and rescues cloak!
-    mix_2_text = "They walked to the airport. The cloak hid her."
-    mix_2_cut = mix_2_text.index(" The cloak")
+    gl_spacer_3 = _block("c1", 8, "Footsteps echoed outside.")
+    # 7. Mixed block [TRANSLATE (A1 airport), GLOSSARY_ONLY (A1 hamburger + repeated B1 wand -> rescued!)]:
+    #    TRANSLATE drops airport; GLOSSARY_ONLY drops hamburger and rescues wand!
+    mix_2_text = "They walked to the airport. The wand glowed."
+    mix_2_cut = mix_2_text.index(" The wand")
     mix_2 = _block(
         "c1",
-        6,
+        9,
         mix_2_text,
         segments=(
             BlockSegment(0, mix_2_cut, 0),
@@ -2632,15 +2636,15 @@ def test_a2_dedup_filters_trivial_a1_hints_per_segment_with_fallbacks_and_protec
         ),
     )
     # 8. Mixed block with 2 GLOSSARY_ONLY segments:
-    #    seg 0 GLOSSARY_ONLY (only A1 smiled) -> keeps smiled fallback;
+    #    seg 0 GLOSSARY_ONLY (only A1 laughed) -> keeps laughed fallback;
     #    seg 1 TRANSLATE (A1 computer) -> drops computer;
     #    seg 2 GLOSSARY_ONLY (A1 hotel + B1 lantern) -> drops hotel, keeps lantern!
-    mix_3_text = "She smiled. He used a computer. He saw a hotel lantern."
+    mix_3_text = "She laughed. He used a computer. He saw a hotel lantern."
     mix_3_c1 = mix_3_text.index(" He used")
     mix_3_c2 = mix_3_text.index(" He saw")
     mix_3 = _block(
         "c1",
-        7,
+        10,
         mix_3_text,
         segments=(
             BlockSegment(0, mix_3_c1, 0),
@@ -2652,12 +2656,12 @@ def test_a2_dedup_filters_trivial_a1_hints_per_segment_with_fallbacks_and_protec
     #    while `vocabulary` kind does NOT protect an A1 hint when a B1 hint exists.
     prot_block = _block(
         "c1",
-        8,
+        11,
         "A doctor, bank, park, film, music, sport, taxi, coffee, and telephone stood by a cauldron.",
     )
     # 10. Later GLOSSARY_ONLY block in ch2 (> 20 blocks later) with `hamburger`:
     #     verify `hamburger` was NEVER added to history by earlier filtered blocks -> shown full!
-    filler_blocks = [_block("c1", idx, f"Filler {idx}.") for idx in range(9, 32)]
+    filler_blocks = [_block("c1", idx, f"Filler {idx}.") for idx in range(12, 35)]
     ch2_block = _block("c2", 0, "A hamburger sat on a desk.")
 
     non_vocab_kinds = (
@@ -2749,7 +2753,7 @@ def test_a2_dedup_filters_trivial_a1_hints_per_segment_with_fallbacks_and_protec
             glossary_hints=(
                 GlossaryHint("wand", "палочка", "Волшебная палочка."),
                 GlossaryHint("hamburger", "гамбургер"),
-                GlossaryHint("smiled", "улыбнулась"),
+                GlossaryHint("danced", "танцевала"),
                 GlossaryHint("telescopes", "телескопы"),
             ),
         ),
@@ -2762,7 +2766,7 @@ def test_a2_dedup_filters_trivial_a1_hints_per_segment_with_fallbacks_and_protec
             glossary_hints=(
                 GlossaryHint("airport", "аэропорт"),
                 GlossaryHint("hamburger", "гамбургер"),
-                GlossaryHint("cloak", "плащ", "Снова плащ."),
+                GlossaryHint("wand", "палочка", "Снова палочка."),
             ),
         ),
         mix_3.id: BlockProcessingResult(
@@ -2776,7 +2780,7 @@ def test_a2_dedup_filters_trivial_a1_hints_per_segment_with_fallbacks_and_protec
             ),
             segment_translations=(None, "Он пользовался компьютером.", None),
             glossary_hints=(
-                GlossaryHint("smiled", "улыбнулась"),
+                GlossaryHint("laughed", "смеялась"),
                 GlossaryHint("computer", "компьютер"),
                 GlossaryHint("hotel", "отель"),
                 GlossaryHint("lantern", "фонарь", "Переносной фонарь."),
@@ -2812,10 +2816,13 @@ def test_a2_dedup_filters_trivial_a1_hints_per_segment_with_fallbacks_and_protec
             (
                 tr_block,
                 gl_with_b1,
+                gl_spacer_1,
                 gl_rescue_b1,
                 gl_only_a1,
+                gl_spacer_2,
                 gl_only_a1_repeat,
                 mix_1,
+                gl_spacer_3,
                 mix_2,
                 mix_3,
                 prot_block,
@@ -2841,15 +2848,15 @@ def test_a2_dedup_filters_trivial_a1_hints_per_segment_with_fallbacks_and_protec
     assert [n.term for n in _notes(a2_layout, gl_only_a1.id)] == ["to smile"]
     assert [n.term for n in _notes(a2_layout, gl_only_a1_repeat.id)] == ["to smile"]
     # 6. Mixed block: TRANSLATE keeps B1 `wand` & drops `hamburger`;
-    #    GLOSSARY_ONLY seg has ONLY A1 -> keeps `to smile` fallback, drops `telescopes`!
-    assert [n.term for n in _notes(a2_layout, mix_1.id)] == ["wand", "to smile"]
-    # 7. Mixed block: TRANSLATE drops `airport`, GLOSSARY_ONLY drops `hamburger` and rescues `cloak`!
+    #    GLOSSARY_ONLY seg has ONLY A1 -> keeps `to dance` fallback, drops `telescopes`!
+    assert [n.term for n in _notes(a2_layout, mix_1.id)] == ["wand", "to dance"]
+    # 7. Mixed block: TRANSLATE drops `airport`, GLOSSARY_ONLY drops `hamburger` and rescues `wand`!
     assert [(n.term, n.body) for n in _notes(a2_layout, mix_2.id)] == [
-        ("cloak", ("плащ",)),
+        ("wand", ("палочка",)),
     ]
-    # 8. Mixed block with 2 GLOSSARY_ONLY segments: seg 0 keeps `to smile` fallback, seg 1 drops `computer`,
+    # 8. Mixed block with 2 GLOSSARY_ONLY segments: seg 0 keeps `to laugh` fallback, seg 1 drops `computer`,
     #    seg 2 drops `hotel` and keeps `lantern`!
-    assert [n.term for n in _notes(a2_layout, mix_3.id)] == ["to smile", "lantern"]
+    assert [n.term for n in _notes(a2_layout, mix_3.id)] == ["to laugh", "lantern"]
     # 9. All 8 non-vocabulary kinds survive alongside B1 `cauldron`, while `vocabulary` `telephone` is dropped
     assert [n.term for n in _notes(a2_layout, prot_block.id)] == [
         *(word for word, _ in non_vocab_kinds),
@@ -3077,14 +3084,15 @@ def test_mixed_segment_hint_anchor_consistent_between_dedup_and_layout_units() -
             diff.id, diff.required_points[0].id, "glossary_hint.translation", block_id, key, hint.translation
         )
 
-    # Prior block puts `cliff` into local dedup window so rescue depends on GLOSSARY_ONLY classification.
+    # Prior block puts `cliff` into local dedup window (distance 2) so rescue depends on GLOSSARY_ONLY classification.
     prior_block = _block("c1", 0, "They saw a cliff ahead.")
+    spacer_block = _block("c1", 1, "The trail narrowed gently.")
     seg0 = "They fell from the base of the cliff. "
     seg1 = "Now they lay at the base of the cliff."
     mixed_text = seg0 + seg1
     mixed_block = _block(
         "c1",
-        1,
+        2,
         mixed_text,
         segments=(
             BlockSegment(0, len(seg0), 0),
@@ -3111,7 +3119,7 @@ def test_mixed_segment_hint_anchor_consistent_between_dedup_and_layout_units() -
     assert _hint_segment_index(mixed_block, mixed_res, cliff_hint, plan=None) == 1
     assert _hint_is_glossary_only(mixed_block, mixed_res, cliff_hint, requires_hints=True, plan=None) is True
 
-    doc = _document((_section("c1", 0, "Chapter 1", (prior_block, mixed_block)),))
+    doc = _document((_section("c1", 0, "Chapter 1", (prior_block, spacer_block, mixed_block)),))
     layout = build_book_layout(
         _inputs(doc, {prior_block.id: prior_res, mixed_block.id: mixed_res}, reader_level="a2")
     )
@@ -4350,18 +4358,19 @@ def test_glossary_only_smart_reserve_respects_other_visible_help_per_segment() -
 
     gasp_h = GlossaryHint("to gasp", "ахнуть", "Вдохнуть от удивления.")
     cloak_h = GlossaryHint("cloak", "плащ", "Длинная накидка.")
+    satchel_h = GlossaryHint("satchel", "ранец", "Кожаная сумка.")
 
-    # Chapter 1: introduce `to gasp` (count=1) and `cloak` (count=1).
+    # Chapter 1: introduce `to gasp` (count=1), `cloak` (count=1), and `satchel` (count=1).
     # Then right within the 20-block local window (count=1 < 3):
     # - b_recent_with_ln: GLOSSARY_ONLY with `cloak` + visible LanguageNote -> NO rescue of `cloak`.
     # - b_recent_with_fa: GLOSSARY_ONLY with `cloak` + visible FragmentAssistance -> NO rescue of `cloak`.
     # - b_recent_no_help: GLOSSARY_ONLY with `cloak` + empty-body LanguageNote -> RESCUES `cloak` compact!
-    # - b_mixed_seg: seg 0 TRANSLATE (has LanguageNote), seg 1 GLOSSARY_ONLY (`cloak`, no note in seg 1) -> RESCUES `cloak`!
-    b_intro = _block("c1", 0, "He gasped and wrapped his cloak.")
+    # - b_mixed_seg: seg 0 TRANSLATE (has LanguageNote), seg 1 GLOSSARY_ONLY (`satchel`, no note in seg 1) -> RESCUES `satchel`!
+    b_intro = _block("c1", 0, "He gasped, wrapped his cloak, and lifted his satchel.")
     b_recent_with_ln = _block("c1", 1, "She pulled her cloak tighter and murmured softly.")
     b_recent_with_fa = _block("c1", 2, "He dropped his cloak near the marble arch.")
     b_recent_no_help = _block("c1", 3, "A dark cloak hung on the hook.")
-    mixed_text = "He spoke quite oddly in the hall. She clutched her cloak tightly."
+    mixed_text = "He spoke quite oddly in the hall. She clutched her satchel tightly."
     mixed_cut = mixed_text.index(" She clutched")
     b_mixed_seg = _block(
         "c1",
@@ -4388,8 +4397,8 @@ def test_glossary_only_smart_reserve_respects_other_visible_help_per_segment() -
         b_intro.id: BlockProcessingResult(
             b_intro.id,
             BlockTreatment.TRANSLATE,
-            translated_text="Он ахнул и закутался в плащ.",
-            glossary_hints=(gasp_h, cloak_h),
+            translated_text="Он ахнул, закутался в плащ и поднял ранец.",
+            glossary_hints=(gasp_h, cloak_h, satchel_h),
         ),
         b_recent_with_ln.id: BlockProcessingResult(
             b_recent_with_ln.id,
@@ -4426,7 +4435,7 @@ def test_glossary_only_smart_reserve_respects_other_visible_help_per_segment() -
             b_mixed_seg.id,
             BlockTreatment.TRANSLATE,
             translated_text="Он говорил довольно странно в зале.",
-            glossary_hints=(cloak_h,),
+            glossary_hints=(satchel_h,),
             language_notes=(
                 LanguageNote("ln-seg0", b_mixed_seg.id, "quite oddly", "Наречие quite здесь усиливает значение."),
             ),
@@ -4484,7 +4493,7 @@ def test_glossary_only_smart_reserve_respects_other_visible_help_per_segment() -
     assert len(mixed_units) == 2
     assert [item.note.origin for item in mixed_units[0].notes] == ["language_note"]
     assert [(item.note.origin, item.note.term, item.note.body) for item in mixed_units[1].notes] == [
-        ("glossary_hint", "cloak", ("плащ",)),
+        ("glossary_hint", "satchel", ("ранец",)),
     ]
 
     # 4th repeat (`count >= 3`) on GLOSSARY_ONLY with visible LanguageNote: NO rescue of `to gasp`!
@@ -5037,13 +5046,15 @@ def test_chapter_ipa_transfers_to_first_visible_glossary_hint_across_suppressed_
     b0 = _block("c1", 0, "He whispered quietly in the hall.")
     b1 = _block("c1", 1, "She whispered near the parchment.")
     b2 = _block("c1", 2, "He began to shiver in the draft.")
-    b3 = _block("c1", 3, "She tried not to shiver once more.")
-    b4 = _block("c1", 4, "A heavy cauldron stood in the corner.")
-    b5 = _block("c1", 5, "The cauldron bubbled slowly.")
-    b6 = _block("c1", 6, "A lantern hung from the beam.")
-    b7 = _block("c1", 7, "The lantern flickered.")
-    b8 = _block("c1", 8, "Another lantern glowed nearby.")
-    b9 = _block("c1", 9, "He raised the silver goblet.")
+    b2_sp = _block("c1", 3, "A breeze stirred the curtain.")
+    b3 = _block("c1", 4, "She tried not to shiver once more.")
+    b4 = _block("c1", 5, "A heavy cauldron stood in the corner.")
+    b5 = _block("c1", 6, "The cauldron bubbled slowly.")
+    b6 = _block("c1", 7, "A lantern hung from the beam.")
+    b6_sp = _block("c1", 8, "Shadows danced on the stone.")
+    b7 = _block("c1", 9, "The lantern flickered.")
+    b8 = _block("c1", 10, "Another lantern glowed nearby.")
+    b9 = _block("c1", 11, "He raised the silver goblet.")
 
     # Chapter 2:
     # - c2_b0: `whisper` standalone IPA must NOT reappear (already in seen_ipa_lemmas via Variant 1 transfer!)
@@ -5132,7 +5143,7 @@ def test_chapter_ipa_transfers_to_first_visible_glossary_hint_across_suppressed_
     }
 
     sections = (
-        _section("c1", 0, "Chapter 1", (b0, b1, b2, b3, b4, b5, b6, b7, b8, b9)),
+        _section("c1", 0, "Chapter 1", (b0, b1, b2, b2_sp, b3, b4, b5, b6, b6_sp, b7, b8, b9)),
         _section("c2", 1, "Chapter 2", (c2_b0, c2_b1, c2_b2)),
     )
     layout = build_book_layout(_inputs(_document(sections), results=results, reader_level="a2"))
@@ -5283,10 +5294,11 @@ def test_chapter_ipa_transfer_rejects_alien_inflections_non_hint_notes_irregular
     b_sturdy_0 = _block("s2", 5, "A sturdy oak stood there.")
     b_sturdy_fa = _block("s2", 6, "The sturdy door held.")
     b_weep_0 = _block("s2", 7, "He began to weep along the wall.")
-    b_wept_1b = _block("s2", 8, "She wept down the steps.")
-    b_weep_2 = _block("s2", 9, "The child tried not to weep.")
-    b_potter_common = _block("s2", 10, "The potter shaped a clay bowl.")
-    b_potter_proper = _block("s2", 11, "Potter walked into the great hall.")
+    b_weep_sp = _block("s2", 8, "Rain tapped against the glass.")
+    b_wept_1b = _block("s2", 9, "She wept down the steps.")
+    b_weep_2 = _block("s2", 10, "The child tried not to weep.")
+    b_potter_common = _block("s2", 11, "The potter shaped a clay bowl.")
+    b_potter_proper = _block("s2", 12, "Potter walked into the great hall.")
     b_ch2_wept = _block("s3", 0, "Later he wept across the yard.")
 
     d_nimble = _difficulty(b_nimble_ln, "nimble", "vocabulary", "d-nimble")
@@ -5328,7 +5340,7 @@ def test_chapter_ipa_transfer_rejects_alien_inflections_non_hint_notes_irregular
                     b_worthy_0, b_unworthy_1, b_worthy_2,
                     b_nimble_0, b_nimble_ln,
                     b_sturdy_0, b_sturdy_fa,
-                    b_weep_0, b_wept_1b, b_weep_2,
+                    b_weep_0, b_weep_sp, b_wept_1b, b_weep_2,
                     b_potter_common, b_potter_proper,
                 )),
                 _section("s3", 1, "Chapter 2", (b_ch2_wept,)),
@@ -5888,11 +5900,9 @@ def test_mr4_approved_proper_name_pure_gloss_filter_preserves_explanations_homon
     # GLOSSARY_ONLY with another real hint drops approved-name pure glosses (`Hogwarts`, `Dumbledore's`) and keeps `cauldron`.
     assert [n.term for n in _notes(layout, b_gl_with_other.id)] == ["cauldron"]
 
-    # Sole GLOSSARY_ONLY hint is preserved as fallback reserve even when IPA is present (standalone IPA is NOT help!).
+    # MR P1: sole approved proper-name pure gloss is NOT rescued via `keep_idx` fallback.
     sole_notes = _notes(layout, b_gl_sole_ipa.id)
-    assert [(n.origin, n.term, n.body) for n in sole_notes] == [
-        ("glossary_hint", "Hogwarts", ("Хогвартс",)),
-    ]
+    assert sole_notes == ()
 
 
 def test_mr4_pure_gloss_two_chapter_window_sense_preservation_cross_channel_and_ipa_reserve() -> None:
@@ -6479,6 +6489,332 @@ def test_chapter_ipa_transfer_prefers_base_headword_over_earlier_inflected_form_
     ]
     assert _notes(layout, b1.id) == ()
     assert _notes(layout, b2.id) == ()
+
+
+def test_mr_p1_false_friend_dedup_across_adverbs_wrappers_pairs_and_channels() -> None:
+    """MR P1: `nervous`/`nervously`/`very nervously`/`that nervous`/`excited and nervous` explain `false_friend` once per book, preserving idioms and B1-B2 `-ly` words."""
+    from linguary.domain import LanguageNote
+    from linguary.domain.content_plan import ContentEvidence, HelpEvidence, artifact_key
+
+    def _note_ev(diff: Difficulty, note: LanguageNote) -> HelpEvidence:
+        key = artifact_key(
+            "language_note.note",
+            note.block_id,
+            {
+                "original_excerpt": note.original_excerpt,
+                "note": note.note,
+                "translated_excerpt": note.translated_excerpt,
+            },
+        )
+        return HelpEvidence(diff.id, diff.required_points[0].id, "language_note.note", note.block_id, key, note.note)
+
+    def _hint_ev(diff: Difficulty, block_id: str, hint: GlossaryHint) -> HelpEvidence:
+        key = artifact_key(
+            "glossary_hint.note",
+            block_id,
+            {"original": hint.original, "translation": hint.translation, "note": hint.note},
+        )
+        return HelpEvidence(diff.id, diff.required_points[0].id, "glossary_hint.note", block_id, key, hint.note or "")
+
+    # Direction A: Ch1 GlossaryHint(`nervously`, linked to false_friend) -> Ch5/Ch6 hints & LanguageNotes
+    c1_b0 = _block("c1", 0, "He laughed nervously at the door.")
+    c5_b0 = _block("c5", 0, "He spoke very nervously while waiting.")
+    c5_b1 = _block("c5", 1, "I feel excited and nervous today.")
+    c6_b0 = _block("c6", 0, "He had never been that nervous, and could hardly face elderly, deadly, repeatedly, admittedly strange men.")
+    c6_b1 = _block("c6", 1, "She looked nervous, though it doesn't matter so far.")
+
+    d1_ff = _difficulty(c1_b0, "nervously", "false_friend", "d1-ff", help_kind="lexical_hint")
+    d5_ff_h = _difficulty(c5_b0, "very nervously", "false_friend", "d5-ff-h", help_kind="lexical_hint")
+    d5_ff_n = _difficulty(c5_b1, "excited and nervous", "false_friend", "d5-ff-n")
+    d6_ff_h = _difficulty(c6_b0, "that nervous", "false_friend", "d6-ff-h", help_kind="lexical_hint")
+    d6_ff_n = _difficulty(c6_b1, "nervous", "false_friend", "d6-ff-n")
+
+    h1 = GlossaryHint("nervously", "взволнованно", "Ложный друг: «взволнованно», а не «нервно».")
+    h5 = GlossaryHint("very nervously", "очень взволнованно", "Ложный друг: не «нервно».")
+    n5 = LanguageNote("ln-c5", c5_b1.id, "excited and nervous", "Ложный друг: «nervous» — взволнованный, а не «нервный».")
+    h6 = GlossaryHint("that nervous", "такой взволнованный", "Не путайте с русским словом «нервный».")
+    n6 = LanguageNote("ln-c6", c6_b1.id, "nervous", "Ложный друг: «nervous» — взволнованный.")
+
+    plan_c1 = _plan(d1_ff)
+    plan_c5 = _plan(d5_ff_h, d5_ff_n)
+    plan_c6 = _plan(d6_ff_h, d6_ff_n)
+
+    sections = (
+        _section("c1", 0, "Chapter 1", (c1_b0,)),
+        _section("c2", 1, "Chapter 2", (_block("c2", 0, "Quiet."),)),
+        _section("c3", 2, "Chapter 3", (_block("c3", 0, "Quiet."),)),
+        _section("c4", 3, "Chapter 4", (_block("c4", 0, "Quiet."),)),
+        _section("c5", 4, "Chapter 5", (c5_b0, c5_b1)),
+        _section("c6", 5, "Chapter 6", (c6_b0, c6_b1)),
+    )
+    results = {
+        c1_b0.id: BlockProcessingResult(
+            c1_b0.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(h1,),
+            content_evidence=ContentEvidence(plan_c1.sha256, (_hint_ev(d1_ff, c1_b0.id, h1),)),
+        ),
+        c5_b0.id: BlockProcessingResult(
+            c5_b0.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(h5,),
+            content_evidence=ContentEvidence(plan_c5.sha256, (_hint_ev(d5_ff_h, c5_b0.id, h5),)),
+        ),
+        c5_b1.id: BlockProcessingResult(
+            c5_b1.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Сегодня я чувствую волнение и нетерпение.",
+            language_notes=(n5,),
+            content_evidence=ContentEvidence(plan_c5.sha256, (_note_ev(d5_ff_n, n5),)),
+        ),
+        c6_b0.id: BlockProcessingResult(
+            c6_b0.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Он никогда так не волновался.",
+            glossary_hints=(
+                h6,
+                GlossaryHint("hardly", "едва ли"),
+                GlossaryHint("elderly", "пожилой"),
+                GlossaryHint("deadly", "смертельный"),
+                GlossaryHint("repeatedly", "неоднократно"),
+                GlossaryHint("admittedly", "по общему признанию"),
+            ),
+            content_evidence=ContentEvidence(plan_c6.sha256, (_hint_ev(d6_ff_h, c6_b0.id, h6),)),
+        ),
+        c6_b1.id: BlockProcessingResult(
+            c6_b1.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Она выглядела взволнованной, но пока это не важно.",
+            glossary_hints=(GlossaryHint("so far", "пока что"),),
+            language_notes=(n6, LanguageNote("ln-dm", c6_b1.id, "doesn't matter", "Не имеет значения.")),
+            content_evidence=ContentEvidence(plan_c6.sha256, (_note_ev(d6_ff_n, n6),)),
+        ),
+    }
+    analyses = (
+        _analysis("a-c1", "c1", plan=plan_c1),
+        _analysis("a-c5", "c5", plan=plan_c5),
+        _analysis("a-c6", "c6", plan=plan_c6),
+    )
+    layout_a = build_book_layout(_inputs(_document(sections), results, analyses, reader_level="a2"))
+
+    # Exactly 1 false-friend explanation of nervous/nervously across the entire book!
+    ff_notes_a = [
+        n
+        for sec in sections
+        for blk in sec.ordered_blocks
+        for n in _notes(layout_a, blk.id)
+        if "nervous" in (n.term or "").casefold() or "нервн" in " ".join(n.body).casefold()
+    ]
+    assert len(ff_notes_a) == 1
+    assert ff_notes_a[0].term == "nervously"
+    # B1-B2 -ly adverbs in Chapter 6 MUST NOT be suppressed as core A2 words!
+    assert [n.term for n in _notes(layout_a, c6_b0.id)] == [
+        "hardly",
+        "elderly",
+        "deadly",
+        "repeatedly",
+        "admittedly",
+    ]
+    # General idioms (`so far`, `doesn't matter`) remain untouched.
+    assert [(n.origin, n.term, n.body) for n in _notes(layout_a, c6_b1.id)] == [
+        ("language_note", None, ("Не имеет значения.",)),
+        ("glossary_hint", "so far", ("пока что",)),
+    ]
+
+    # Direction B: Ch1 LanguageNote(`excited and nervous`) -> Ch5 GlossaryHint(`very nervously`) & Ch6 GlossaryHint(`that nervous`)
+    r_b = {
+        c1_b0.id: BlockProcessingResult(
+            c1_b0.id,
+            BlockTreatment.TRANSLATE,
+            translated_text="Он взволнованно рассмеялся.",
+            language_notes=(
+                LanguageNote("ln-b1", c1_b0.id, "excited and nervous", "Ложный друг: «nervous» — взволнованный, а не «нервный»."),
+            ),
+        ),
+        c5_b0.id: BlockProcessingResult(
+            c5_b0.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(h5,),
+        ),
+        c6_b0.id: BlockProcessingResult(
+            c6_b0.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(h6,),
+        ),
+    }
+    layout_b = build_book_layout(_inputs(_document(sections), r_b, reader_level="a2"))
+    assert len(_notes(layout_b, c1_b0.id)) == 1
+    assert _notes(layout_b, c5_b0.id) == ()
+    assert _notes(layout_b, c6_b0.id) == ()
+
+
+def test_mr_p1_glossary_only_rescue_adjacent_third_repeat_and_same_note_bypass() -> None:
+    """MR P1: `glossary_only_rescue` blocks adjacent blocks (`gap <= 1`) and 3rd+ short-window repeats; same-chapter identical `note` tightens different-sense bypass."""
+    # Part 1: `to grunt` x3 consecutive + 4th at distance 2 -> b0 shown, b1 blocked (gap=1), b2 rescued (2nd, gap=2), b4 blocked (3rd in short window)
+    g0 = _block("c1", 0, "He began to grunt softly.")
+    g1 = _block("c1", 1, "The man gave a loud grunt.")
+    g2 = _block("c1", 2, "He grunted again at the gate.")
+    g3 = _block("c1", 3, "Rain tapped the roof.")
+    g4 = _block("c1", 4, "He grunted once more.")
+
+    # Part 2: `loads of` x2 in same chapter with synonym glosses and identical non-empty note
+    l0 = _block("c1", 5, "There were loads of owls outside.")
+    l1 = _block("c1", 6, "She had loads of books to carry.")
+    l2 = _block("c1", 7, "A breeze swept the yard.")
+    l3 = _block("c1", 8, "They brought loads of sweets.")
+
+    # Part 3: `plump` followed by wrapped `very plump` (synonym pure gloss) in same chapter
+    p0 = _block("c1", 9, "A plump woman stood on the platform.")
+    p1 = _block("c1", 10, "She looked very plump in her coat.")
+
+    # Part 4: distinct senses without identical note (`trunk`: сундук vs ствол дерева) still stay distinct!
+    t0 = _block("c1", 11, "He lifted his trunk onto the cart.")
+    t1 = _block("c1", 12, "She leaned against a thick tree trunk.")
+
+    grunt_h = GlossaryHint("to grunt", "хрюкать, ворчать", "Издавать ворчливый звук.")
+    loads_note = "Разговорное выражение со значением «очень много»."
+    results = {
+        g0.id: BlockProcessingResult(g0.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(grunt_h,)),
+        g1.id: BlockProcessingResult(g1.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(grunt_h,)),
+        g2.id: BlockProcessingResult(g2.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(grunt_h,)),
+        g3.id: BlockProcessingResult(g3.id, BlockTreatment.READ_AS_IS),
+        g4.id: BlockProcessingResult(g4.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(grunt_h,)),
+        l0.id: BlockProcessingResult(
+            l0.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("loads of", "куча", loads_note),)
+        ),
+        l1.id: BlockProcessingResult(
+            l1.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("loads of", "полно", loads_note),)
+        ),
+        l2.id: BlockProcessingResult(l2.id, BlockTreatment.READ_AS_IS),
+        l3.id: BlockProcessingResult(
+            l3.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("loads of", "масса", loads_note),)
+        ),
+        p0.id: BlockProcessingResult(
+            p0.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("plump", "пухлый"),)
+        ),
+        p1.id: BlockProcessingResult(
+            p1.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("very plump", "очень полный"),)
+        ),
+        t0.id: BlockProcessingResult(
+            t0.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("trunk", "сундук"),)
+        ),
+        t1.id: BlockProcessingResult(
+            t1.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("trunk", "ствол дерева"),)
+        ),
+    }
+    sec = _section("c1", 0, "Chapter 1", (g0, g1, g2, g3, g4, l0, l1, l2, l3, p0, p1, t0, t1))
+    layout = build_book_layout(_inputs(_document((sec,)), results, reader_level="a2"))
+
+    # `to grunt`: g0 full, g1 blocked (gap=1), g2 rescued compact (2nd, gap=2), g4 blocked (3rd in short window).
+    assert [(n.term, n.body) for n in _notes(layout, g0.id)] == [("to grunt", ("хрюкать, ворчать", "Издавать ворчливый звук."))]
+    assert _notes(layout, g1.id) == ()
+    assert [(n.term, n.body) for n in _notes(layout, g2.id)] == [("to grunt", ("хрюкать, ворчать",))]
+    assert _notes(layout, g4.id) == ()
+
+    # `loads of`: l0 full, l1 blocked (same note + gap=1), l3 rescued compact WITHOUT repeating identical note!
+    assert [(n.term, n.body) for n in _notes(layout, l0.id)] == [("loads of", ("куча", loads_note))]
+    assert _notes(layout, l1.id) == ()
+    assert [(n.term, n.body) for n in _notes(layout, l3.id)] == [("loads of", ("масса",))]
+
+    # `plump` -> wrapped `very plump` (adjacent, synonym): suppressed!
+    assert [(n.term, n.body) for n in _notes(layout, p0.id)] == [("plump", ("пухлый",))]
+    assert _notes(layout, p1.id) == ()
+
+    # Genuine distinct senses without note (`trunk`) remain preserved.
+    assert [(n.term, n.body) for n in _notes(layout, t0.id)] == [("trunk", ("сундук",))]
+    assert [(n.term, n.body) for n in _notes(layout, t1.id)] == [("trunk", ("ствол дерева",))]
+
+
+def test_mr_p1_fillers_and_compound_approved_proper_names_skip_keep_idx_rescue() -> None:
+    """MR P1: pure fillers and approved compound proper-name pure glosses are not rescued via `keep_idx`; expressive interjections and ordinary A1 fallbacks stay."""
+    from linguary.domain import ConceptType, TermConcept, TermStatus, TermVariant
+
+    concepts = (
+        TermConcept(
+            "c-albus",
+            DOCUMENT_ID,
+            ConceptType.PERSON,
+            "Albus Percival Wulfric Brian Dumbledore",
+            TermStatus.APPROVED,
+            (TermVariant("c-albus", "ru", "Альбус Дамблдор", TermStatus.APPROVED),),
+        ),
+        TermConcept(
+            "c-minerva",
+            DOCUMENT_ID,
+            ConceptType.PERSON,
+            "Professor Minerva McGonagall",
+            TermStatus.APPROVED,
+            (TermVariant("c-minerva", "ru", "проф. Минерва Макгонагалл", TermStatus.APPROVED),),
+        ),
+        TermConcept(
+            "c-vernon",
+            DOCUMENT_ID,
+            ConceptType.PERSON,
+            "Mr. Vernon Dursley",
+            TermStatus.APPROVED,
+            (TermVariant("c-vernon", "ru", "дядя Вернон", TermStatus.APPROVED),),
+        ),
+    )
+
+    b_filler = _block("c1", 0, "‘Er, um, uh,’ he stammered.")
+    b_filler_note = _block("c1", 1, "‘Er, wait a second.’")
+    b_expressive = _block("c1", 2, "‘Shoo! Phew!’ she whispered.")
+    b_a1_sole = _block("c1", 3, "He smiled quietly.")
+    b_albus = _block("c1", 4, "Albus Dumbledore greeted them.")
+    b_minerva = _block("c1", 5, "Minerva nodded to McGonagall.")
+    b_vernon = _block("c1", 6, "Vernon frowned at Uncle Vernon's car.")
+
+    results = {
+        b_filler.id: BlockProcessingResult(
+            b_filler.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("er", "э-э"), GlossaryHint("um", "эм"), GlossaryHint("uh", "э")),
+        ),
+        b_filler_note.id: BlockProcessingResult(
+            b_filler_note.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("er", "э-э", "Передаёт заминку персонажа."),),
+        ),
+        b_expressive.id: BlockProcessingResult(
+            b_expressive.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("shoo", "кыш"), GlossaryHint("phew", "фух")),
+        ),
+        b_a1_sole.id: BlockProcessingResult(
+            b_a1_sole.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("smiled", "улыбнулся"),),
+        ),
+        b_albus.id: BlockProcessingResult(
+            b_albus.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("Albus Dumbledore", "Альбус Дамблдор"), GlossaryHint("Dumbledore", "Дамблдор")),
+        ),
+        b_minerva.id: BlockProcessingResult(
+            b_minerva.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("Minerva", "Минерва"), GlossaryHint("McGonagall", "Макгонагалл")),
+        ),
+        b_vernon.id: BlockProcessingResult(
+            b_vernon.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("Vernon", "Вернон"), GlossaryHint("Uncle Vernon", "дядя Вернон")),
+        ),
+    }
+    sec = _section("c1", 0, "Chapter 1", (b_filler, b_filler_note, b_expressive, b_a1_sole, b_albus, b_minerva, b_vernon))
+    layout = build_book_layout(_inputs(_document((sec,)), results=results, concepts=concepts, reader_level="a2"))
+
+    # Bare fillers dropped without keep_idx rescue; note-protected filler preserved.
+    assert _notes(layout, b_filler.id) == ()
+    assert [n.term for n in _notes(layout, b_filler_note.id)] == ["er"]
+    # Expressive interjections and ordinary A1 sole hint preserved!
+    assert [n.term for n in _notes(layout, b_expressive.id)] == ["shoo", "phew"]
+    assert [n.term for n in _notes(layout, b_a1_sole.id)] == ["to smile"]
+    # Compound approved proper names with differing token counts dropped without keep_idx rescue!
+    assert _notes(layout, b_albus.id) == ()
+    assert _notes(layout, b_minerva.id) == ()
+    assert _notes(layout, b_vernon.id) == ()
+
 
 
 

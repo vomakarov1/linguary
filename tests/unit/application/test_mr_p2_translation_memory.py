@@ -740,3 +740,62 @@ def test_prior_chapter_topics_includes_and_preserves_false_friends_and_speech_st
         prior_chapter_topics=("used to", *seed_topics),
     )
     assert sha_plain != sha_with_ff
+
+
+def test_book_false_friends_from_analyses_folds_safe_adverb_forms() -> None:
+    """MR P1: `book_false_friends_from_analyses` deduplicates `nervously`/`nervous` via `adverb_dedup_key`."""
+    ch1_blk = _block("ch-1", 0, "He laughed nervously.")
+    ch2_blk = _block("ch-2", 0, "She felt nervous and could hardly speak.")
+    ch1 = _section("ch-1", 0, "Chapter 1", (ch1_blk,))
+    ch2 = _section("ch-2", 1, "Chapter 2", (ch2_blk,))
+    doc = CanonicalDocument(
+        id="book-p2",
+        metadata=BookMetadata(title="Test Novel", authors=("Author",)),
+        source_language="en",
+        target_language="ru",
+        sections=(ch1, ch2),
+    )
+    an1 = _analysis(
+        "an-1",
+        ch1,
+        difficulties=(
+            Difficulty(
+                "d-nerv-1",
+                (_anchor(ch1_blk, "nervously"),),
+                ch1_blk.id,
+                "false_friend",
+                "useful",
+                "explanation",
+                (RequiredPoint("p1", "«nervously» — взволнованно, а не нервно."),),
+            ),
+        ),
+    )
+    an2 = _analysis(
+        "an-2",
+        ch2,
+        difficulties=(
+            Difficulty(
+                "d-nerv-2",
+                (_anchor(ch2_blk, "nervous"),),
+                ch2_blk.id,
+                "false_friend",
+                "useful",
+                "explanation",
+                (RequiredPoint("p1", "Повтор из главы 2."),),
+            ),
+            Difficulty(
+                "d-hardly",
+                (_anchor(ch2_blk, "hardly"),),
+                ch2_blk.id,
+                "false_friend",
+                "useful",
+                "explanation",
+                (RequiredPoint("p1", "«hardly» — едва ли, а не «тяжело»."),),
+            ),
+        ),
+    )
+    assert book_false_friends_from_analyses(doc, (an1, an2)) == (
+        ("nervous", "«nervously» — взволнованно, а не нервно."),
+        ("hardly", "«hardly» — едва ли, а не «тяжело»."),
+    )
+

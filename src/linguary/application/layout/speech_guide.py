@@ -39,7 +39,7 @@ from linguary.domain.dialogue_quotes import dialogue_quote_spans
 DEFAULT_SPEECH_GUIDE_TITLE = "Особенности разговорной речи в этой главе"
 SPEECH_GUIDE_MIN_LINES = 4
 SPEECH_GUIDE_MIN_NEW_MARKERS = 3
-SPEECH_GUIDE_MAX_ENTRIES = 10
+SPEECH_GUIDE_MAX_ENTRIES = 14
 
 _APOSTROPHES_TO_ASCII = str.maketrans({
     "\u2019": "'",
@@ -867,7 +867,6 @@ def build_chapter_speech_guide(
     ]
     candidates.sort(
         key=lambda item: (
-            1 if item.supplementary and len(candidates) > SPEECH_GUIDE_MAX_ENTRIES else 0,
             -item.count,
             item.first_pos,
             item.marker_key,
