@@ -163,7 +163,7 @@ def _append_english_help_legend_example(
     notes = _sub(
         unit,
         "ol",
-        {"class": "lg-notes", "lang": language, _XML_LANG: language},
+        {"class": "lg-notes", **_lang_attrs(language)},
     )
     item1 = _sub(notes, "li", {"id": "lg-legend-ex1"})
     num1 = _sub(item1, "span", {"class": "lg-num"})
@@ -171,8 +171,8 @@ def _append_english_help_legend_example(
     num1.tail = " "
     _sub(
         item1,
-        "p",
-        {"lang": source_language, _XML_LANG: source_language},
+        "span",
+        {"class": "lg-note-body", **_lang_attrs(source_language)},
     ).text = "weak, soft, hard to see"
 
     item2 = _sub(notes, "li", {"id": "lg-legend-ex2"})
@@ -181,12 +181,17 @@ def _append_english_help_legend_example(
     num2.tail = " "
     _sub(
         item2,
-        "p",
-        {"lang": source_language, _XML_LANG: source_language},
+        "span",
+        {"class": "lg-note-body", **_lang_attrs(source_language)},
     ).text = "She could not stop herself from laughing."
 
     if has_standalone_ipa:
-        group_item = _sub(notes, "li", {"class": "lg-note-plain lg-ipa-group"})
+        aux_notes = _sub(
+            unit,
+            "ul",
+            {"class": "lg-notes-aux", **_lang_attrs(language)},
+        )
+        group_item = _sub(aux_notes, "li", {"class": "lg-note-plain lg-ipa-group"})
         ipa_item = _sub(
             group_item, "span", {"class": "lg-ipa-item", "id": "lg-legend-ex-ipa"}
         )
@@ -244,7 +249,7 @@ def _append_english_legend_example(
     notes = _sub(
         unit,
         "ol",
-        {"class": "lg-notes", "lang": language, _XML_LANG: language},
+        {"class": "lg-notes", **_lang_attrs(language)},
     )
     item1 = _sub(notes, "li", {"id": "lg-legend-ex1"})
     num1 = _sub(item1, "span", {"class": "lg-num"})
@@ -253,18 +258,23 @@ def _append_english_legend_example(
     term1 = _sub(item1, "span", {"class": "lg-term", **_lang_attrs(source_language)})
     term1.text = "faint"
     term1.tail = " — "
-    _sub(item1, "p").text = "слабый, едва заметный"
+    _sub(item1, "span", {"class": "lg-note-body"}).text = "слабый, едва заметный"
 
     item2 = _sub(notes, "li", {"id": "lg-legend-ex2"})
     num2 = _sub(item2, "span", {"class": "lg-num"})
     num2.text = "2"
     num2.tail = " "
-    _sub(item2, "p").text = (
+    _sub(item2, "span", {"class": "lg-note-body"}).text = (
         "Конструкция «couldn’t help + -ing» означает «не могла удержаться от того, чтобы…»."
     )
 
     if has_standalone_ipa:
-        group_item = _sub(notes, "li", {"class": "lg-note-plain lg-ipa-group"})
+        aux_notes = _sub(
+            unit,
+            "ul",
+            {"class": "lg-notes-aux", **_lang_attrs(language)},
+        )
+        group_item = _sub(aux_notes, "li", {"class": "lg-note-plain lg-ipa-group"})
         ipa_item = _sub(
             group_item, "span", {"class": "lg-ipa-item", "id": "lg-legend-ex-ipa"}
         )
@@ -298,11 +308,11 @@ def _append_speaker_legend_example(
     ).text = "‘Are you ready?’"
     speaker_notes = _sub(
         speaker_unit,
-        "ol",
-        {"class": "lg-notes", **_lang_attrs(language)},
+        "ul",
+        {"class": "lg-notes-aux", **_lang_attrs(language)},
     )
     speaker_item = _sub(speaker_notes, "li", {"class": "lg-note-plain"})
-    _sub(speaker_item, "p").text = "Говорит Анна"
+    _sub(speaker_item, "span", {"class": "lg-note-body"}).text = "Говорит Анна"
 
 
 def ipa_key_document(

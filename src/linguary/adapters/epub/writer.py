@@ -238,7 +238,8 @@ blockquote {
   font-size: 0.92em;
 }
 
-.lg-notes {
+.lg-notes,
+.lg-notes-aux {
   list-style: none;
   margin: 0.25em 0 0 1em;
   padding-left: 1.7em;
@@ -251,20 +252,19 @@ blockquote {
   break-before: avoid;
 }
 
-.lg-notes p {
+.lg-note-part {
   display: inline;
-  margin: 0;
 }
 
 .lg-notes > li {
   text-indent: -1em;
 }
 
-.lg-notes > li.lg-note-plain {
+.lg-notes-aux > li {
   text-indent: 0;
 }
 
-.lg-notes > li.lg-ipa-group {
+.lg-notes-aux > li.lg-ipa-group {
   margin-top: 0.25em;
 }
 
@@ -275,6 +275,10 @@ blockquote {
 
 .center .lg-tr,
 .center .lg-notes {
+  text-align: left;
+}
+
+.center .lg-notes-aux {
   text-align: left;
 }
 

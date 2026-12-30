@@ -297,14 +297,23 @@ def pipeline(tmp_path, name, *, retry=False, regenerate=False):
                     containers = [n for n in nodes if n.tag.rsplit('}', 1)[-1] == 'dd'
                                   and n.getparent().getparent().get('class') == 'linguary-before-you-read']
                 else:
+                    assert [
+                        n for n in nodes
+                        if n.tag.rsplit('}', 1)[-1] == 'p'
+                        and n.getparent() is not None
+                        and n.getparent().tag.rsplit('}', 1)[-1] == 'li'
+                        and n.getparent().getparent() is not None
+                        and (set((n.getparent().getparent().get('class') or '').split())
+                             & {'lg-notes', 'lg-notes-aux'})
+                    ] == []
                     containers = [n for n in nodes if (
-                                  n.tag.rsplit('}', 1)[-1] == 'p'
-                                  or (n.tag.rsplit('}', 1)[-1] == 'span'
-                                      and 'lg-note-body' in (n.get('class') or '').split()))
+                                  n.tag.rsplit('}', 1)[-1] == 'span'
+                                  and bool(set((n.get('class') or '').split()) & {'lg-note-body', 'lg-note-part'}))
                                   and n.getparent() is not None
                                   and n.getparent().tag.rsplit('}', 1)[-1] == 'li'
                                   and n.getparent().getparent() is not None
-                                  and 'lg-notes' in (n.getparent().getparent().get('class') or '').split()]
+                                  and bool(set((n.getparent().getparent().get('class') or '').split())
+                                           & {'lg-notes', 'lg-notes-aux'})]
                 assert sum(''.join(n.itertext()) == body for n in containers) == 1
                 assert all(not any(a.get('hidden') is not None or a.get('aria-hidden') == 'true'
                                    or 'display:none' in a.get('style', '').replace(' ', '')

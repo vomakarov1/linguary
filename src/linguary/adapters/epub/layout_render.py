@@ -425,7 +425,7 @@ def render_verse_stanza(
                     or body
                 ):
                     continue
-                if numbered.note.is_standalone_ipa:
+                if numbered.note.is_standalone_ipa or numbered.note.origin == "speaker":
                     renumbered = replace(numbered, number=None, marker_label=None)
                 elif numbered.number is not None:
                     next_regular += 1
@@ -765,14 +765,14 @@ def _append_regular_note_item(
     show_ipa_variant: bool,
     is_noteref_target: bool = False,
 ) -> None:
-    marker = numbered.display_marker
+    note = numbered.note
+    marker = None if note.origin == "speaker" else numbered.display_marker
     attrs: dict[str, str] = {"id": note_id}
     if marker is None:
         attrs["class"] = "lg-note-plain"
     if is_noteref_target:
         attrs[f"{{{_EPUB_NAMESPACE}}}type"] = "footnote"
     item = _sub(listing, "li", attrs)
-    note = numbered.note
     if marker is not None:
         number = _sub(item, "span", {"class": "lg-num"})
         number.text = marker
@@ -835,22 +835,23 @@ def _append_regular_note_item(
         if note.body_language and note.body_language != target_language
         else None
     )
-    previous: etree._Element | None = None
     if len(body) == 1:
         body_attrs = {"class": "lg-note-body"}
         if body_lang is not None:
             body_attrs.update(_lang_attrs(body_lang))
         span = _sub(item, "span", body_attrs)
         _append_text(span, body[0])
-    else:
+    elif body:
+        part_attrs = {"class": "lg-note-part"}
+        if body_lang is not None:
+            part_attrs.update(_lang_attrs(body_lang))
+        previous: etree._Element | None = None
         for piece in body:
-            paragraph = _sub(
-                item, "p", _lang_attrs(body_lang) if body_lang is not None else None
-            )
-            _append_text(paragraph, piece)
+            part = _sub(item, "span", dict(part_attrs))
+            _append_text(part, piece)
             if previous is not None:
                 previous.tail = " — "
-            previous = paragraph
+            previous = part
 
 
 def _append_notes(
@@ -862,14 +863,20 @@ def _append_notes(
     show_ipa_variant: bool = True,
     emitted_noteref_ids: Collection[str] | None = None,
 ) -> None:
-    """One list: regular notes, grouped standalone IPA, then speaker notes."""
-    listing = _sub(
-        reading, "ol", {"class": "lg-notes", **_lang_attrs(target_language)}
-    )
-    regular = [
+    """Numbered footnotes in ``ol.lg-notes``; unnumbered notes, standalone IPA, and speakers in ``ul.lg-notes-aux``."""
+    numbered_regular = [
         entry
         for entry in prepared
-        if not entry[0].note.is_standalone_ipa and entry[0].note.origin != "speaker"
+        if not entry[0].note.is_standalone_ipa
+        and entry[0].note.origin != "speaker"
+        and entry[0].display_marker is not None
+    ]
+    unnumbered_regular = [
+        entry
+        for entry in prepared
+        if not entry[0].note.is_standalone_ipa
+        and entry[0].note.origin != "speaker"
+        and entry[0].display_marker is None
     ]
     standalone_ipa = [
         entry for entry in prepared if entry[0].note.is_standalone_ipa
@@ -881,53 +888,75 @@ def _append_notes(
     ]
 
     emitted = emitted_noteref_ids or ()
-    for numbered, body, note_id in regular:
-        _append_regular_note_item(
-            listing,
-            numbered,
-            body,
-            note_id,
-            source_language=source_language,
-            target_language=target_language,
-            show_ipa_variant=show_ipa_variant,
-            is_noteref_target=note_id in emitted,
+    if numbered_regular:
+        listing = _sub(
+            reading, "ol", {"class": "lg-notes", **_lang_attrs(target_language)}
         )
-
-    if standalone_ipa:
-        group_item = _sub(listing, "li", {"class": "lg-note-plain lg-ipa-group"})
-        last_idx = len(standalone_ipa) - 1
-        for index, (numbered, _body, note_id) in enumerate(standalone_ipa):
-            note = numbered.note
-            entry_el = _sub(
-                group_item, "span", {"class": "lg-ipa-item", "id": note_id}
+        for numbered, body, note_id in numbered_regular:
+            _append_regular_note_item(
+                listing,
+                numbered,
+                body,
+                note_id,
+                source_language=source_language,
+                target_language=target_language,
+                show_ipa_variant=show_ipa_variant,
+                is_noteref_target=note_id in emitted,
             )
-            if note.term:
-                term = _sub(
-                    entry_el,
-                    "span",
-                    {"class": "lg-term", **_lang_attrs(source_language)},
-                )
-                term.text = note.term
-                if note.ipa:
-                    term.tail = " "
-            if note.ipa:
-                pronunciation = _sub(entry_el, "span", {"class": "lg-ipa"})
-                pronunciation.text = _slashed(note.ipa)
-                if show_ipa_variant and note.variant:
-                    pronunciation.tail = f" ({note.variant.upper()})"
-            if index < last_idx:
-                entry_el.tail = "; "
 
-    for numbered, body, note_id in speakers:
-        _append_regular_note_item(
-            listing,
-            numbered,
-            body,
-            note_id,
-            source_language=source_language,
-            target_language=target_language,
-            show_ipa_variant=show_ipa_variant,
+    if unnumbered_regular or standalone_ipa or speakers:
+        aux_listing = _sub(
+            reading, "ul", {"class": "lg-notes-aux", **_lang_attrs(target_language)}
         )
+        for numbered, body, note_id in unnumbered_regular:
+            _append_regular_note_item(
+                aux_listing,
+                numbered,
+                body,
+                note_id,
+                source_language=source_language,
+                target_language=target_language,
+                show_ipa_variant=show_ipa_variant,
+                is_noteref_target=note_id in emitted,
+            )
+
+        if standalone_ipa:
+            group_item = _sub(
+                aux_listing, "li", {"class": "lg-note-plain lg-ipa-group"}
+            )
+            last_idx = len(standalone_ipa) - 1
+            for index, (numbered, _body, note_id) in enumerate(standalone_ipa):
+                note = numbered.note
+                entry_el = _sub(
+                    group_item, "span", {"class": "lg-ipa-item", "id": note_id}
+                )
+                if note.term:
+                    term = _sub(
+                        entry_el,
+                        "span",
+                        {"class": "lg-term", **_lang_attrs(source_language)},
+                    )
+                    term.text = note.term
+                    if note.ipa:
+                        term.tail = " "
+                if note.ipa:
+                    pronunciation = _sub(entry_el, "span", {"class": "lg-ipa"})
+                    pronunciation.text = _slashed(note.ipa)
+                    if show_ipa_variant and note.variant:
+                        pronunciation.tail = f" ({note.variant.upper()})"
+                if index < last_idx:
+                    entry_el.tail = "; "
+
+        for numbered, body, note_id in speakers:
+            _append_regular_note_item(
+                aux_listing,
+                numbered,
+                body,
+                note_id,
+                source_language=source_language,
+                target_language=target_language,
+                show_ipa_variant=show_ipa_variant,
+            )
 
 
 def _slashed(ipa: str) -> str:

@@ -149,30 +149,47 @@ def test_legend_document_english_help_example_has_no_translation_and_separate_sp
     ol = _elements(narrative_unit, "ol")[0]
     assert ol.get("lang") == "ru"
     assert ol.get(_XML_LANG) == "ru"
-    en_paragraphs = [
-        p for p in _elements(ol, "p") if p.get("lang") == "en" and p.get(_XML_LANG) == "en"
+    assert _elements(ol, "p") == []
+    en_spans = [
+        span
+        for span in _elements(ol, "span")
+        if "lg-note-body" in (span.get("class") or "").split()
+        and span.get("lang") == "en"
+        and span.get(_XML_LANG) == "en"
     ]
-    assert [_text(p) for p in en_paragraphs] == [
+    assert [_text(span) for span in en_spans] == [
         "weak, soft, hard to see",
         "She could not stop herself from laughing.",
     ]
+    aux_ul = _elements(narrative_unit, "ul")[0]
+    assert "lg-notes-aux" in (aux_ul.get("class") or "").split()
+    assert aux_ul.get("lang") == "ru"
+    assert aux_ul.get(_XML_LANG) == "ru"
+    assert ol.getnext() is aux_ul
     ipa_group = next(
-        li for li in _elements(ol, "li") if "lg-ipa-group" in (li.get("class") or "").split()
+        li for li in _elements(aux_ul, "li") if "lg-ipa-group" in (li.get("class") or "").split()
     )
     assert _text(ipa_group) == "mysterious /mɪˈstɪərɪəs/"
     assert "Говорит Анна" not in _text(narrative_unit)
 
-    # Speaker example lives in its own untranslated dialogue mini-unit.
+    # Speaker example lives in its own untranslated dialogue mini-unit with ul.lg-notes-aux (no ol.lg-notes).
     assert speaker_unit.get("class") == "lg-unit lg-end"
     assert [p for p in _elements(speaker_unit, "p") if p.get("class") == "lg-tr"] == []
+    assert _elements(speaker_unit, "ol") == []
     speaker_src = next(p for p in _elements(speaker_unit, "p") if p.get("class") == "lg-src")
     assert speaker_src.get("lang") == "en"
     assert speaker_src.get(_XML_LANG) == "en"
     assert speaker_src.text == "‘Are you ready?’"
-    speaker_ol = _elements(speaker_unit, "ol")[0]
-    assert speaker_ol.get("lang") == "ru"
-    assert speaker_ol.get(_XML_LANG) == "ru"
-    speaker_lis = _elements(speaker_ol, "li")
+    speaker_ul = _elements(speaker_unit, "ul")[0]
+    assert "lg-notes-aux" in (speaker_ul.get("class") or "").split()
+    assert speaker_ul.get("lang") == "ru"
+    assert speaker_ul.get(_XML_LANG) == "ru"
+    speaker_lis = _elements(speaker_ul, "li")
     assert len(speaker_lis) == 1
     assert speaker_lis[0].get("class") == "lg-note-plain"
-    assert [_text(p) for p in _elements(speaker_lis[0], "p")] == ["Говорит Анна"]
+    assert _elements(speaker_lis[0], "p") == []
+    assert [
+        _text(span)
+        for span in _elements(speaker_lis[0], "span")
+        if "lg-note-body" in (span.get("class") or "").split()
+    ] == ["Говорит Анна"]
