@@ -7165,5 +7165,619 @@ async def test_mri1_underfootwear_read_time_guard_and_extract_prompt_budget(
     assert "White socks and leather shoes" in m1_by_id["ent-sam"]
 
 
+def test_mri2_night_scene_detection_daylight_guard_reuse_and_prompt_rules() -> None:
+    """MR I2: night detector (with lookbehinds + pre-redaction summary/prior_env), daylight contradiction validator,
+    cache reuse guard on scene_composition_en, and book-neutral PROMPT refinements."""
+    from linguary.application.illustration_chapter import (
+        _build_prompt_scope_spec,
+        _can_reuse_render_scope_payload,
+        _is_confirmed_night_scene,
+        _summary_is_confirmed_night,
+    )
+    from linguary.application.illustration_validation import (
+        find_daylight_contradiction_in_night_scene,
+    )
+    from linguary.application.prompts.illustrations import _V2_STAGE_INSTRUCTIONS
+    from linguary.domain.illustrations import (
+        ILLUSTRATION_STYLE_INK_WATERCOLOR,
+        IllustrationScope,
+        IllustrationSettingsRevision,
+    )
+
+    # 1. find_daylight_contradiction_in_night_scene rejects daylight / overcast-daylight without a rigid night whitelist.
+    for bad_text in (
+        "Cold, overcast slate-blue light across the doorway",
+        "Dark sea and low overcast clouds outside the hut",
+        "Gray overcast sky above the cliff",
+        "Overcast, pale gray lighting",
+        "Daylight pouring through the cracks",
+        "Warm sunlight across the stone floor",
+        "Sunlit doorway and wooden bench",
+        "Sunny courtyard beyond the gate",
+        "Bright morning over the sea",
+        "Cool morning light through the shutter",
+        "Golden afternoon sun on the walls",
+        "Clear blue sky over the roof",
+        "Harsh midday light and noon sun",
+    ):
+        assert find_daylight_contradiction_in_night_scene(bad_text) is not None, bad_text
+
+    for ok_text in (
+        "",
+        "   ",
+        "Crisp lantern light casting clean ink shadows",
+        "Soft shadows",
+        "Warm hearth glow and flickering firelight",
+        "Dim stormlight through the open doorway",
+        "Pitch-black night sky lit by a flash of lightning",
+        "Overcast night sky above dark waves",
+        "Overcast mist, dim lantern light on wet stone",
+        "Deep midnight-blue sky over the cottage",
+        "A sunny smile lit by candle glow",
+    ):
+        assert find_daylight_contradiction_in_night_scene(ok_text) is None, ok_text
+
+    # 2. _is_confirmed_night_scene respects lookbehinds ("tomorrow morning" / "завтра утром") and rejects daytime markers.
+    assert _is_confirmed_night_scene(scene_summary="В полночь на скале бушует шторм.")
+    assert _is_confirmed_night_scene(scene_summary="At midnight a stranger knocks on the door.")
+    assert _is_confirmed_night_scene(
+        prior_environment_context="В полночь бушует морской шторм.",
+        scene_summary="Гость говорит, что завтра утром они уедут в город.",
+    )
+    assert _is_confirmed_night_scene(
+        prior_environment_context="Midnight storm batters the hut.",
+        scene_summary="The visitor promises to leave tomorrow morning.",
+    )
+    assert _is_confirmed_night_scene(scene_summary="Ночью мальчик читает старый дневник при свече.")
+    assert _is_confirmed_night_scene(scene_summary="Ночью они ждут до утра в тихой комнате.")
+
+    for non_night_kwargs in (
+        {"scene_summary": "Герои идут по улице."},
+        {"scene_summary": "В тёмной пещере мерцает факел."},
+        {"scene_summary": "Человек в ночной рубашке спорит у стола."},
+        {"scene_summary": "Герой вспоминает прошлой ночью услышанный шум."},
+        {"scene_summary": "They talked about last night while walking."},
+        {"prior_environment_context": "В полночь бушует шторм.", "scene_summary": "Утром мальчик просыпается."},
+        {"prior_environment_context": "В полночь бушует шторм.", "scene_summary": "Днём на улице светло."},
+        {"prior_environment_context": "В полночь бушует шторм.", "scene_summary": "В полдень гости собираются во дворе."},
+        {"prior_environment_context": "В полночь бушует шторм.", "scene_summary": "Солнечный день в саду."},
+        {"prior_environment_context": "At midnight the storm raged.", "scene_summary": "In the afternoon they walk outside."},
+        {"prior_environment_context": "At midnight the storm raged.", "scene_summary": "At noon the hall is crowded."},
+        {"prior_environment_context": "At midnight the storm raged.", "scene_summary": "Midday light fills the corridor."},
+        {"prior_environment_context": "В полночь бушует шторм.", "scene_summary": "На следующий день буря стихла."},
+    ):
+        assert not _is_confirmed_night_scene(**non_night_kwargs), non_night_kwargs
+
+    # 3. _build_prompt_scope_spec computes is_confirmed_night from pre-redaction context without leaking forbidden names.
+    now = datetime(2026, 12, 30, tzinfo=UTC)
+    policy = IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY)
+    rev_wc = IllustrationSettingsRevision(
+        id="rev-mri2",
+        book_id="book-mri2",
+        revision=1,
+        settings_sha256="a" * 64,
+        settings=IllustrationSettings(
+            enabled=True,
+            style=ILLUSTRATION_STYLE_INK_WATERCOLOR,
+            model_reference="m",
+            model_prompts="m",
+            policy=policy,
+        ),
+        created_at=now,
+    )
+    card = SelectedMomentCard(
+        "cand-door", "sec-1", "sec-1:scene:0", "T", "Великан выбивает дверь.", "S", "R", "action",
+        format_position_key(1, 0, 20), (), "b-0", ("giant of a man",), (), "b-0", "b-0",
+    )
+    char = IllustrationAppearance("ent-bram", "великан", "великан", "Huge tall frame.", name_en="giant of a man")
+    spec_night_forb = _build_prompt_scope_spec(
+        section_id="sec-1", section_order=1, section_title="Ch 2", scope_key="prompt:sec-1:cand-door",
+        moment_card=card, characters=[char], locations=(), allowed_fact_ids=(), allowed_design_keys=(),
+        scene_location_ru="Хижина на скале",
+        scene_summary="Брэм выбивает дверь и говорит про завтра утром.",
+        prior_environment_context="В полночь бушует шторм, а Брэм подходит к хижине.",
+        anchor_quotes=["A giant of a man knocked down the door"],
+        local_context_blocks=["A giant of a man knocked down the door"],
+        caption_names={"ent-bram": "giant of a man"},
+        forbidden_caption_names=("Bram",),
+        revision=rev_wc, route_id="r1",
+    )
+    assert spec_night_forb.summary["is_confirmed_night"] is True
+    assert _summary_is_confirmed_night(spec_night_forb.summary) is True
+    assert "scene_summary" not in spec_night_forb.summary["request_input"]
+    assert "prior_environment_context" not in spec_night_forb.summary["request_input"]
+
+    # 4. _validate_render_response rejects daylight/overcast in lighting_en and setting_en on confirmed night,
+    #    allows valid night lighting ("Crisp lantern light", "Soft shadows", "hearth glow"), and allows daylight in day scenes.
+    chapter = IllustrationChapter(
+        unit_of_work=None,  # type: ignore[arg-type]
+        source=None,  # type: ignore[arg-type]
+        runtime=None,  # type: ignore[arg-type]
+    )
+    night_scope = IllustrationScope(
+        id="sc-night", generation_id="g1", parent_scope_id=None,
+        stage=IllustrationScopeStage.PROMPT, scope_key=spec_night_forb.scope_key,
+        section_id="sec-1", section_order=1, section_title="Ch 2",
+        input_sha256="b" * 64, state=IllustrationScopeState.PENDING,
+        task_id=None, reason_code=None, attempt_id=None, output_sha256=None,
+        payload=None, summary=spec_night_forb.summary, created_at=now, updated_at=now,
+    )
+    day_scope = replace(night_scope, id="sc-day", summary={**spec_night_forb.summary, "is_confirmed_night": False})
+
+    def _make_v2(**overrides: str) -> IllustrationPromptV2Response:
+        base = {
+            "action_en": "Subject 1 steps across the broken doorway",
+            "staging_en": "Subject 1 fills the doorway in the midground",
+            "setting_en": "Splintered wooden hut doorway facing dark stormy waves",
+            "camera_en": "Horizontal 4:3 medium shot",
+            "lighting_en": "Crisp lantern light and warm hearth glow",
+            "caption_en": "A giant of a man enters the hut",
+        }
+        base.update(overrides)
+        return IllustrationPromptV2Response(**base)
+
+    for ok_light in ("Crisp lantern light", "Soft shadows", "Warm hearth glow"):
+        assert chapter._validate_render_response(night_scope, _make_v2(lighting_en=ok_light), rev_wc).ok
+
+    r_light = chapter._validate_render_response(
+        night_scope, _make_v2(lighting_en="Cold, overcast slate-blue light"), rev_wc
+    )
+    assert not r_light.ok and "lighting_en" in r_light.repair_reason and "overcast slate-blue light" in r_light.repair_reason
+    r_set = chapter._validate_render_response(
+        night_scope, _make_v2(setting_en="Hut doorway with low overcast clouds outside"), rev_wc
+    )
+    assert not r_set.ok and "setting_en" in r_set.repair_reason and "overcast clouds" in r_set.repair_reason
+
+    # Daytime scene allows overcast/daylight freely.
+    assert chapter._validate_render_response(
+        day_scope,
+        _make_v2(
+            setting_en="Hut doorway with low overcast clouds outside",
+            lighting_en="Cold, overcast slate-blue light",
+        ),
+        rev_wc,
+    ).ok
+
+    # 5. _can_reuse_render_scope_payload rejects poisoned cached scene_composition_en via target_summary or reusable.summary.
+    poisoned_scope = replace(
+        night_scope,
+        state=IllustrationScopeState.ACCEPTED,
+        output_sha256="c" * 64,
+        summary={},  # compacted DB summary
+        payload={
+            "schema_version": 2,
+            "scene_composition_en": (
+                "Subject 1 steps into the doorway. Low overcast clouds hang over the sea. "
+                "Cold, overcast slate-blue light fills the hut."
+            ),
+            "caption_en": "A giant of a man enters the hut",
+        },
+    )
+    assert not _can_reuse_render_scope_payload(
+        IllustrationScopeStage.PROMPT, policy, poisoned_scope, target_summary=spec_night_forb.summary
+    )
+    assert not _can_reuse_render_scope_payload(
+        IllustrationScopeStage.PROMPT,
+        policy,
+        replace(poisoned_scope, summary={"request_input": {"scene_summary": "В полночь бушует шторм."}}),
+    )
+    assert _can_reuse_render_scope_payload(
+        IllustrationScopeStage.PROMPT, policy, poisoned_scope, target_summary=day_scope.summary
+    )
+    clean_night_scope = replace(
+        poisoned_scope,
+        payload={
+            "schema_version": 2,
+            "scene_composition_en": (
+                "Subject 1 steps into the doorway. Dark stormy sea outside. Soft shadows and hearth glow."
+            ),
+            "caption_en": "A giant of a man enters the hut",
+        },
+    )
+    assert _can_reuse_render_scope_payload(
+        IllustrationScopeStage.PROMPT, policy, clean_night_scope, target_summary=spec_night_forb.summary
+    )
+
+    # 6. _V2_STAGE_INSTRUCTIONS[PROMPT] carries targeted night/crowd/chair refinements and stays book-neutral; EXTRACT <= 1850 B.
+    prompt_instr = _V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.PROMPT]
+    assert "overcast sky/clouds" in prompt_instr and "daylight" in prompt_instr
+    assert "людной сцене" in prompt_instr and "пустым" in prompt_instr
+    assert "стуле или табурете" in prompt_instr and "сиденье" in prompt_instr
+    assert len(_V2_STAGE_INSTRUCTIONS[IllustrationScopeStage.EXTRACT].encode("utf-8")) <= 1850
+    for forbidden in ("Dursley", "Petunia", "Potter", "Privet Drive", "McGonagall", "Dumbledore", "Hagrid", "Hogwarts", "Гарри", "Хагрид", "Хогвартс", "Дурсль"):
+        assert forbidden not in prompt_instr
+
+
+def test_mri2_local_context_blocks_three_prev_window_and_monotone_tiers() -> None:
+    """MR I2: _extract_local_context_blocks includes up to 3 preceding blocks in [scene_start_idx, action_idx)
+    and _PROMPT_CONTEXT_TIERS degrades strictly monotonically."""
+    from linguary.application.illustration_chapter import (
+        _PROMPT_CONTEXT_TIERS,
+        _extract_local_context_blocks,
+    )
+
+    assert _PROMPT_CONTEXT_TIERS == (
+        (700, 3),
+        (700, 2),
+        (700, 1),
+        (350, 1),
+        (350, 0),
+        (180, 0),
+    )
+
+    raw_blocks = [
+        ("b0", "Earlier scene outside the gate with a parked carriage."),
+        ("b1", "Leo pushed a heavy trolley piled with a brass trunk and an owl cage. " + ("crowd noise " * 45)),
+        ("b2", "Crowds of travellers hurried past the steam locomotive along the busy platform. " + ("luggage carts " * 40)),
+        ("b3", "A red-haired family stopped beside the brick pillar between platforms nine and ten. " + ("whistles blew " * 40)),
+        ("b4", "Leo took a deep breath and ran straight at the barrier. Afterward he stepped onto the hidden platform."),
+    ]
+    blocks = [
+        DocumentBlock(bid, "sec-0", BlockType.PARAGRAPH, idx, text, SourceReference("c.xhtml", f"p{idx}"), SupportStatus.SUPPORTED)
+        for idx, (bid, text) in enumerate(raw_blocks)
+    ]
+    order_by_id = {b.id: idx for idx, b in enumerate(blocks)}
+    action_text = "Leo took a deep breath and ran straight at the barrier."
+    anchor = SourceAnchor("b4", 0, len(action_text), action_text)
+
+    # Scene starts at b1 -> default extracts [b1, b2, b3, b4_prefix], NEVER b0 and NEVER post-action text!
+    card_from_b1 = SelectedMomentCard(
+        "c1", "sec-0", "sec-0:scene:1", "T", "E", "S", "R", "action",
+        format_position_key(0, 4, len(action_text)), (anchor,), "b4", ("Leo",), (), "b1", "b4",
+    )
+    ctx_full = _extract_local_context_blocks(blocks, order_by_id, card_from_b1)
+    assert len(ctx_full) == 4
+    assert all("carriage" not in item for item in ctx_full)
+    assert "owl cage" in ctx_full[0] or "crowd noise" in ctx_full[0]
+    assert "luggage carts" in ctx_full[1]
+    assert "whistles blew" in ctx_full[2]
+    assert ctx_full[3] == action_text
+    assert "hidden platform" not in ctx_full[3]
+
+    # Scene starts at b2 -> strictly bounded to [b2, b3, b4_prefix] (does not cross scene_start_idx into b1!).
+    card_from_b2 = replace(card_from_b1, scene_start_block_id="b2")
+    ctx_bounded = _extract_local_context_blocks(blocks, order_by_id, card_from_b2)
+    assert len(ctx_bounded) == 3
+    assert all("owl cage" not in item and "crowd noise" not in item for item in ctx_bounded)
+
+    # Strict monotonicity across all 6 tiers!
+    tier_sizes: list[int] = []
+    for max_chars, max_prev in _PROMPT_CONTEXT_TIERS:
+        tier_ctx = _extract_local_context_blocks(
+            blocks, order_by_id, card_from_b1, max_chars_per_block=max_chars, max_previous_blocks=max_prev
+        )
+        assert len(tier_ctx) == max_prev + 1
+        assert all(len(piece) <= max_chars for piece in tier_ctx)
+        tier_sizes.append(sum(len(piece) for piece in tier_ctx))
+    assert tier_sizes == sorted(tier_sizes, reverse=True)
+    assert tier_sizes[0] > tier_sizes[-1]
+
+
+async def test_mri2_e2e_night_guard_under_forbidden_captions_and_three_block_budget_priority(
+    tmp_path: Path,
+) -> None:
+    """MR I2 e2e: (A) pre-redaction night guard rejects daylight lighting/setting and poisoned cache even when
+    forbidden_caption_names strips scene_summary/prior_environment_context; (B) 3-block local_context_blocks
+    window compresses 3->2->1 before dropping prior_environment_context under tight wire budget."""
+    from sqlalchemy import update
+
+    from linguary.adapters.db.illustration_models import IllustrationScopeRow
+    from linguary.application.illustration_context import IllustrationContext
+    from linguary.domain.book_conditions import thaw
+
+    # --- Part A: Night guard with forbidden_caption_names + "завтра утром" + poisoned PROMPT cache ---
+    night_sections = [
+        ("sec-0", "Chapter 1", 0, [("b-0", "Leo listened to the midnight storm outside.")]),
+        ("sec-1", "Chapter 2", 1, [("b-1", "A giant of a man knocked down the wooden door while Leo watched.")]),
+    ]
+    leo_ent, leo_card = _anchored_character_items(_entity_item("ent-leo", "Leo"), night_sections)
+    bram_base = _entity_item("ent-bram", "Bram")
+    bram_ent_raw = {
+        **bram_base.raw_payload(),
+        "canonical_name": "Bram",
+        "aliases": ["giant of a man"],
+        "alias_first_positions": {
+            "giant of a man": format_position_key(1, 0, 14),
+            "Bram": format_position_key(2, 0, 4),
+        },
+    }
+    bram_ent = replace(bram_base, payload=bram_ent_raw, payload_sha256=canonical_sha(bram_ent_raw))
+    bram_ent, bram_card = _anchored_character_items(
+        bram_ent, night_sections, evidence_names=("giant of a man",)
+    )
+
+    night_wires: list[dict[str, Any]] = []
+    prompt_attempt_idx = 0
+
+    def _night_handler(req: LLMRequest[Any], _n: int) -> Any:
+        nonlocal prompt_attempt_idx
+        data = json.loads(req.input_text)
+        if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+            blk = data["blocks"][0]
+            parts = ("Leo", "giant of a man") if blk["block_id"] == "b-1" else ("Leo",)
+            return _chapter_candidates_v2(
+                req,
+                _chapter_event_v2(blk, event_id=f"ev-{blk['block_id']}", action=blk["text"], participants=parts),
+            )
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse(
+                selected_candidate_ids=(cid,),
+                selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Ключевой момент"),),
+            )
+        assert req.kind is LLMResponseKind.ILLUSTRATION_PROMPT
+        night_wires.append(data)
+        prompt_attempt_idx += 1
+        if prompt_attempt_idx == 1:
+            return IllustrationPromptV2Response(
+                action_en="Subject 2 steps through the broken doorway while Subject 1 steps back",
+                staging_en="Subject 1 in foreground, Subject 2 looming in the doorway",
+                setting_en="Wooden hut doorway with low overcast clouds over the sea",
+                camera_en="Horizontal 4:3 medium shot",
+                lighting_en="Cold, overcast slate-blue light",
+                caption_en="A giant of a man enters the hut",
+            )
+        return IllustrationPromptV2Response(
+            action_en="Subject 2 steps through the broken doorway while Subject 1 steps back",
+            staging_en="Subject 1 in foreground, Subject 2 looming in the doorway",
+            setting_en="Splintered wooden hut doorway opening into dark stormy night",
+            camera_en="Horizontal 4:3 medium shot",
+            lighting_en="Crisp lantern light and dark night shadows",
+            caption_en="A giant of a man enters the hut",
+        )
+
+    night_policy = IllustrationPolicy(max_repair_turns=2, max_calls_per_scope_activation=4)
+    harness_night = _seed_book_with_registry(
+        tmp_path,
+        sections_spec=night_sections,
+        registry_items_spec=[leo_ent, leo_card, bram_ent, bram_card],
+        handler=_night_handler,
+        policy=night_policy,
+        book_id="book-mri2-night-forb",
+    )
+    with harness_night.uow.transaction() as tx:
+        for sec_id, sc_summary in (
+            ("sec-0", "В полночь бушует шторм; Брэм подходит к хижине."),
+            ("sec-1", "Брэм выбивает дверь и говорит, что завтра утром они уедут."),
+        ):
+            p_old = next(
+                p for p in tx.analyses.list_passes_for_book(harness_night.book_id, pass_kind=AnalysisPassKind.NARRATIVE, scope_key="")
+                if p.section_id == sec_id
+            )
+            b_id = "b-0" if sec_id == "sec-0" else "b-1"
+            nar = NarrativeAnalysisResponse(
+                translation_instructions="Сохранять спокойный ритм повествования.",
+                chapter_summary=f"In {sec_id} the storm rages around the stone hut at midnight.",
+                glossary_candidates=(),
+                context_facts=(),
+                scenes=(QuotedSceneResponse(b_id, b_id, sc_summary, "Хижина на скале", ("Leo",), (), (), False),),
+            )
+            enc = encode_pass(nar)
+            enc["input_suggestions"] = []
+            enc["input_context"] = thaw(p_old.payload["input_context"])
+            tx.analyses.save_pass(replace(p_old, output_sha256=canonical_sha(enc), payload=enc))
+        snap_n = harness_night.source.snapshot(tx, harness_night.book_id)
+        head_n = tx.illustrations.get_head(harness_night.book_id)
+        assert snap_n.ready and snap_n.manifest is not None and snap_n.manifest_sha256 is not None and head_n.settings_id is not None
+        tx.illustrations.revoke_generation(harness_night.book_id, harness_night.generation_id, reason_code="replan")
+        gen_n, _ = tx.illustrations.create_or_get_generation(
+            harness_night.book_id, settings_id=head_n.settings_id, request_key="req-mri2-night-1",
+            source_sha256=harness_night.source_sha, source_authority=snap_n.source_authority or {},
+            requested_sections=("sec-1",),
+        )
+        gen_n = tx.illustrations.seal_manifest(harness_night.book_id, gen_n.id, manifest=snap_n.manifest, manifest_sha256=snap_n.manifest_sha256)
+        copied_n = [replace(i, generation_id=gen_n.id) for i in (leo_ent, leo_card, bram_ent, bram_card)]
+        tx.illustrations.upsert_registry_items(gen_n.id, copied_n)
+        gen_n = tx.illustrations.seal_registry(
+            harness_night.book_id, gen_n.id,
+            registry_sha256=canonical_sha([(i.kind.value, i.item_key, i.payload_sha256) for i in copied_n]),
+        )
+        harness_night.generation_id = gen_n.id
+        harness_night.chapter.plan_chapter_scopes(tx, gen_n, snap_n)
+
+    await _drain_chapter_tasks(harness_night)
+
+    # Attempt 1 rejected on night daylight contradiction, attempt 2 accepted; wire never leaked Bram/summaries!
+    assert len(night_wires) == 2
+    assert "Bram" in night_wires[0]["forbidden_caption_names"]
+    assert "scene_summary" not in night_wires[0]
+    assert "prior_environment_context" not in night_wires[0]
+    with harness_night.uow.read_transaction() as tx:
+        p_done = tx.illustrations.list_scopes(harness_night.generation_id, stage=IllustrationScopeStage.PROMPT, section_id="sec-1")[0]
+        ch_old = tx.illustrations.list_scopes(harness_night.generation_id, stage=IllustrationScopeStage.CHAPTER, section_id="sec-1")[0]
+        assert p_done.state is IllustrationScopeState.ACCEPTED and p_done.payload is not None
+        assert p_done.summary["is_confirmed_night"] is True
+        p_done_id = p_done.id
+        ch_old_id = ch_old.id
+        p_done_payload = thaw(p_done.payload)
+
+    # Poison cached PROMPT with overcast daylight + compacted summary_json={}, and miss CHAPTER cache:
+    # replan MUST reject reusing the poisoned PROMPT scope and regenerate cleanly!
+    with harness_night.uow._session_factory() as session:
+        session.execute(
+            update(IllustrationScopeRow)
+            .where(IllustrationScopeRow.id == p_done_id)
+            .values(
+                payload_json={
+                    **p_done_payload,
+                    "scene_composition_en": (
+                        "Subject 2 enters. Low overcast clouds fill the sky. Cold, overcast slate-blue light."
+                    ),
+                },
+                summary_json={},
+            )
+        )
+        session.execute(
+            update(IllustrationScopeRow)
+            .where(IllustrationScopeRow.id == ch_old_id)
+            .values(input_sha256="stale-ch-cache")
+        )
+        session.commit()
+    with harness_night.uow.transaction() as tx:
+        head_n2 = tx.illustrations.get_head(harness_night.book_id)
+        snap_n2 = harness_night.source.snapshot(tx, harness_night.book_id)
+        assert head_n2.settings_id is not None and snap_n2.manifest is not None and snap_n2.manifest_sha256 is not None
+        prev_gen = tx.illustrations.get_generation(harness_night.book_id, harness_night.generation_id)
+        assert prev_gen is not None and prev_gen.registry_sha256 is not None
+        tx.illustrations.revoke_generation(harness_night.book_id, prev_gen.id, reason_code="replan2")
+        gen_n2, _ = tx.illustrations.create_or_get_generation(
+            harness_night.book_id, settings_id=head_n2.settings_id, request_key="req-mri2-night-2",
+            source_sha256=harness_night.source_sha, source_authority=snap_n2.source_authority or {},
+            requested_sections=("sec-1",),
+        )
+        gen_n2 = tx.illustrations.seal_manifest(harness_night.book_id, gen_n2.id, manifest=snap_n2.manifest, manifest_sha256=snap_n2.manifest_sha256)
+        copied_n2 = [replace(i, generation_id=gen_n2.id) for i in (leo_ent, leo_card, bram_ent, bram_card)]
+        tx.illustrations.upsert_registry_items(gen_n2.id, copied_n2)
+        gen_n2 = tx.illustrations.seal_registry(harness_night.book_id, gen_n2.id, registry_sha256=prev_gen.registry_sha256)
+        harness_night.generation_id = gen_n2.id
+        harness_night.chapter.plan_chapter_scopes(tx, gen_n2, snap_n2)
+
+    await _drain_chapter_tasks(harness_night)
+    assert len(night_wires) == 3  # poisoned daylight PROMPT cache was NOT reused!
+    with harness_night.uow.read_transaction() as tx:
+        p_new = tx.illustrations.list_scopes(harness_night.generation_id, stage=IllustrationScopeStage.PROMPT, section_id="sec-1")[0]
+        assert p_new.summary.get("reused_from_scope_id") is None
+
+    # --- Part B: 3-preceding-block window compresses 3->2->1 BEFORE dropping prior_environment_context ---
+    b1_text = "Leo wheeled a heavy trolley carrying a wooden trunk and a brass cage across the stone platform."
+    b2_text = "Lanterns swung overhead as midnight mist curled around the dark arches and iron pillars."
+    b3_text = "A family of travellers stood near the tall brick column whispering nervously beside their trunks."
+    b4_text = "Leo gripped the trolley handle and ran toward the brick wall."
+    prop_sections = [
+        ("p-0", "Ch 1", 0, [("pb-0", "Leo waited at the station at midnight.")]),
+        ("p-1", "Ch 2", 1, [("pb-1", b1_text), ("pb-2", b2_text), ("pb-3", b3_text), ("pb-4", b4_text)]),
+    ]
+    p_leo, p_leo_card = _anchored_character_items(_entity_item("ent-pleo", "Leo"), prop_sections)
+    prior_midnight = "В полночь над платформой сгущается туман и завывает ледяной ветер."
+
+    def _run_prop_budget(book_suffix: str, policy: IllustrationPolicy) -> dict[str, Any]:
+        wires: list[dict[str, Any]] = []
+
+        def _h(req: LLMRequest[Any], _n: int) -> Any:
+            data = json.loads(req.input_text)
+            if req.kind is LLMResponseKind.ILLUSTRATION_CANDIDATES:
+                blk = data["blocks"][-1]
+                return _chapter_candidates_v2(
+                    req, _chapter_event_v2(blk, event_id=f"ev-{blk['block_id']}", action=b4_text if blk["block_id"] == "pb-4" else blk["text"], participants=("Leo",)),
+                )
+            if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+                cid = data["candidates"][0]["candidate_id"]
+                return IllustrationSelectionResponse(selected_candidate_ids=(cid,), selection_reasons_ru=(IllustrationSelectionReasonDTO(cid, "Ключ"),))
+            assert req.kind is LLMResponseKind.ILLUSTRATION_PROMPT
+            wires.append(data)
+            return _chapter_prompt_v2(req, "Subject 1 pushes a trolley toward the brick pillar.")
+
+        h = _seed_book_with_registry(
+            tmp_path,
+            sections_spec=prop_sections,
+            registry_items_spec=[p_leo, p_leo_card],
+            handler=_h,
+            policy=policy,
+            book_id=f"book-mri2-prop-{book_suffix}",
+        )
+        with h.uow.transaction() as tx:
+            p0_pass = next(
+                p for p in tx.analyses.list_passes_for_book(h.book_id, pass_kind=AnalysisPassKind.NARRATIVE, scope_key="")
+                if p.section_id == "p-0"
+            )
+            p0_nar = NarrativeAnalysisResponse(
+                translation_instructions="Сохранять спокойный ритм повествования.",
+                chapter_summary="At midnight mist covers the stone station platform.",
+                glossary_candidates=(),
+                context_facts=(),
+                scenes=(QuotedSceneResponse("pb-0", "pb-0", prior_midnight, "Зал", ("Leo",), (), (), False),),
+            )
+            p0_enc = encode_pass(p0_nar)
+            p0_enc["input_suggestions"] = []
+            p0_enc["input_context"] = thaw(p0_pass.payload["input_context"])
+            tx.analyses.save_pass(replace(p0_pass, output_sha256=canonical_sha(p0_enc), payload=p0_enc))
+            snap_p = h.source.snapshot(tx, h.book_id)
+            head_p = tx.illustrations.get_head(h.book_id)
+            assert snap_p.ready and snap_p.manifest is not None and snap_p.manifest_sha256 is not None and head_p.settings_id is not None
+            tx.illustrations.revoke_generation(h.book_id, h.generation_id, reason_code="replan")
+            gen_p, _ = tx.illustrations.create_or_get_generation(
+                h.book_id, settings_id=head_p.settings_id, request_key=f"req-prop-{book_suffix}",
+                source_sha256=h.source_sha, source_authority=snap_p.source_authority or {},
+                requested_sections=("p-1",),
+            )
+            gen_p = tx.illustrations.seal_manifest(h.book_id, gen_p.id, manifest=snap_p.manifest, manifest_sha256=snap_p.manifest_sha256)
+            copied_p = [replace(i, generation_id=gen_p.id) for i in (p_leo, p_leo_card)]
+            tx.illustrations.upsert_registry_items(gen_p.id, copied_p)
+            gen_p = tx.illustrations.seal_registry(
+                h.book_id, gen_p.id,
+                registry_sha256=canonical_sha([(i.kind.value, i.item_key, i.payload_sha256) for i in copied_p]),
+            )
+            h.generation_id = gen_p.id
+            h.chapter.plan_chapter_scopes(tx, gen_p, snap_p)
+        return {"harness": h, "wires": wires}
+
+    # 1. Generous budget -> all 3 preceding blocks + action block AND prior_environment_context delivered!
+    open_run = _run_prop_budget("open", IllustrationPolicy())
+    await _drain_chapter_tasks(open_run["harness"])
+    assert len(open_run["wires"]) == 1
+    assert open_run["wires"][0]["local_context_blocks"] == [b1_text, b2_text, b3_text, b4_text]
+    assert open_run["wires"][0]["prior_environment_context"] == prior_midnight
+
+    # 2. Tight budget between (700, 1)+prior and (700, 2)+prior -> compresses local_context_blocks to 1 prev block
+    #    while PRESERVING prior_environment_context!
+    with open_run["harness"].uow.read_transaction() as tx:
+        rev_p = tx.illustrations.get_head(open_run["harness"].book_id).settings_revision
+        assert rev_p is not None
+    sizer_p = open_run["harness"].runtime.sizer_for(rev_p, LLMCallStage.ILLUSTRATION_CHAPTER)
+
+    def _measure_prop(ctx: list[str], prior: str | None) -> int:
+        payload: dict[str, Any] = {
+            "anchor_quotes": [b4_text],
+            "characters": [{"name_en": "Leo", "caption_name": "Leo", "description_en": "Broad silhouette."}],
+            "style": "monochrome_ink",
+            "event_ru": "Событие в сцене.",
+            "scene_location_ru": "Зал",
+            "scene_summary": "Сцена в Ch 2.",
+            "local_context_blocks": ctx,
+        }
+        if prior is not None:
+            payload["prior_environment_context"] = prior
+        return sizer_p.measure(
+            IllustrationContext.build_for_kind(
+                kind=LLMResponseKind.ILLUSTRATION_PROMPT, stage=IllustrationScopeStage.PROMPT,
+                input_payload=payload, book_id="probe", conditions_id=None, policy=IllustrationPolicy(),
+            )
+        ).size_bytes
+
+    size_1_prior = _measure_prop([b3_text, b4_text], prior_midnight)
+    size_2_prior = _measure_prop([b2_text, b3_text, b4_text], prior_midnight)
+    assert size_2_prior > size_1_prior + 40
+    tight_prop_target = size_1_prior + 15
+    assert tight_prop_target < size_2_prior
+
+    tight_run = _run_prop_budget("tight", IllustrationPolicy(max_request_bytes=tight_prop_target + 1200))
+    await _drain_chapter_tasks(tight_run["harness"])
+    assert len(tight_run["wires"]) == 1
+    assert tight_run["wires"][0]["prior_environment_context"] == prior_midnight
+    assert tight_run["wires"][0]["local_context_blocks"] == [b3_text, b4_text]
+
+    # 3. Budget strictly below (700, 1)+prior drops prior_environment_context BEFORE compressing below (700, 1),
+    #    while preserving is_confirmed_night=True on the PROMPT scope summary!
+    size_1_no_prior = _measure_prop([b3_text, b4_text], None)
+    assert size_1_prior > size_1_no_prior + 40
+    drop_prior_target = size_1_no_prior + 15
+    assert drop_prior_target < size_1_prior
+
+    drop_prior_run = _run_prop_budget(
+        "drop-prior", IllustrationPolicy(max_request_bytes=drop_prior_target + 1200)
+    )
+    await _drain_chapter_tasks(drop_prior_run["harness"])
+    assert len(drop_prior_run["wires"]) == 1
+    assert "prior_environment_context" not in drop_prior_run["wires"][0]
+    assert b3_text in drop_prior_run["wires"][0]["local_context_blocks"]
+    assert drop_prior_run["wires"][0]["local_context_blocks"][-1] == b4_text
+    with drop_prior_run["harness"].uow.read_transaction() as tx:
+        p_drop = tx.illustrations.list_scopes(
+            drop_prior_run["harness"].generation_id, stage=IllustrationScopeStage.PROMPT, section_id="p-1"
+        )[0]
+        assert p_drop.summary["is_confirmed_night"] is True
+
+
+
 
 

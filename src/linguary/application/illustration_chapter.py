@@ -63,6 +63,7 @@ from linguary.application.illustration_validation import (
     compose_monochrome_prompt,
     dedupe_texts,
     filter_non_assumption_placeholders,
+    find_daylight_contradiction_in_night_scene,
     find_monochrome_color_word,
     find_speech_bubble_term,
     has_cyrillic,
@@ -285,12 +286,15 @@ _MAX_FAST_PATH_PERMANENT_FACTS = 4
 _MAX_FAST_PATH_DESC_EN = 400
 _MAX_FAST_PATH_DESC_RU = 600
 _DEFAULT_PROMPT_CONTEXT_BLOCK_CHARS = 700
+_DEFAULT_PROMPT_CONTEXT_PREV_BLOCKS = 3
 _MAX_PRIOR_ENVIRONMENT_CONTEXT_BYTES = 450
-_PROMPT_CONTEXT_TIERS: tuple[tuple[int, bool], ...] = (
-    (_DEFAULT_PROMPT_CONTEXT_BLOCK_CHARS, True),
-    (350, True),
-    (350, False),
-    (180, False),
+_PROMPT_CONTEXT_TIERS: tuple[tuple[int, int], ...] = (
+    (_DEFAULT_PROMPT_CONTEXT_BLOCK_CHARS, _DEFAULT_PROMPT_CONTEXT_PREV_BLOCKS),
+    (_DEFAULT_PROMPT_CONTEXT_BLOCK_CHARS, 2),
+    (_DEFAULT_PROMPT_CONTEXT_BLOCK_CHARS, 1),
+    (350, 1),
+    (350, 0),
+    (180, 0),
 )
 _LOCATION_WORD_RE = re.compile(r"[^\W\d_]{2,}", re.UNICODE)
 _RU_LOCATION_SUFFIX_RE = re.compile(
@@ -318,6 +322,28 @@ _TIME_SHIFT_OR_WAKING_RE = re.compile(
     r"утр(?:ом|а|о|енн\w*)|рассвет(?:е|а|ом|ает|ал\w*)?|дневн\w*\s+свет\w*|солнечн\w*\s+свет\w*|"
     r"на\s+следующ(?:ий|ее|ую)\s+(?:день|утро|вечер)|на\s+другой\s+день|"
     r"(?:спустя|через|прошл[оаи])\s+(?:\S+\s+){0,3}(?:дн(?:я|ей)|недел(?:ю|и|ь)|месяц(?:а|ев)?|год(?:а)?|лет)"
+    r")\b",
+    re.IGNORECASE,
+)
+_NIGHT_TIME_MARKERS_RE = re.compile(
+    r"(?<!last\s)(?<!yesterday\s)(?<!tomorrow\s)(?<!good\s)"
+    r"(?<!вчера\s)(?<!завтра\s)(?<!прошлой\s)(?<!прошлую\s)(?<!спокойной\s)\b(?:"
+    r"midnight|nighttime|night-time|nightfall|moonlight|moonlit|starlight|starlit|"
+    r"night(?!\s+(?:gown|shirt|cap|clothes|wear)\b)|"
+    r"полноч\w*|полуноч\w*|ноч(?:ь|ью|и)|"
+    r"ночн\w*(?!\s+(?:рубашк|сорочк|колпак|пижам|одежд)\w*)|"
+    r"лунн\w*\s+свет\w*|зв[её]здн\w*\s+неб\w*"
+    r")\b",
+    re.IGNORECASE,
+)
+_DAYTIME_OR_DAWN_MARKERS_RE = re.compile(
+    r"(?<!tomorrow\s)(?<!yesterday\s)(?<!until\s)"
+    r"(?<!завтра\s)(?<!вчера\s)(?<!до\s)\b(?:"
+    r"morning|daylight|sunlight|sunlit|sunny|sunshine|sunrise|daybreak|at\s+dawn|early\s+dawn|"
+    r"afternoon|noon|midday|noonday|daytime|"
+    r"утр(?:ом|а|о|енн\w*)|рассвет(?:е|а|ом|ает|ал\w*)?|"
+    r"дн[её]м|полдень|полуденн\w*|солнечн\w*|"
+    r"дневн(?:ой|ая|ое|ые|ого|ому|ым|ом|ую|ых|ыми)"
     r")\b",
     re.IGNORECASE,
 )
@@ -828,6 +854,24 @@ def _summary_forbidden_caption_names(summary: Mapping[str, Any] | None) -> tuple
     return _dedupe_english_names(raw_items)
 
 
+def _summary_is_confirmed_night(summary: Mapping[str, Any] | None) -> bool:
+    """Return True when a PROMPT scope summary confirms a night-time scene."""
+    if not isinstance(summary, Mapping):
+        return False
+    explicit = summary.get("is_confirmed_night")
+    if isinstance(explicit, bool):
+        return explicit
+    req_in = summary.get("request_input")
+    if not isinstance(req_in, Mapping):
+        return False
+    raw_prior = req_in.get("prior_environment_context")
+    raw_summary = req_in.get("scene_summary")
+    return _is_confirmed_night_scene(
+        prior_environment_context=raw_prior if isinstance(raw_prior, str) else None,
+        scene_summary=raw_summary if isinstance(raw_summary, str) else None,
+    )
+
+
 def _summary_caption_participant_names(summary: Mapping[str, Any] | None) -> tuple[str, ...]:
     """Extract non-Cyrillic participant / `caption_name` strings from a PROMPT scope summary."""
     if not isinstance(summary, Mapping):
@@ -914,9 +958,9 @@ def _extract_local_context_blocks(
     card: SelectedMomentCard,
     *,
     max_chars_per_block: int = _DEFAULT_PROMPT_CONTEXT_BLOCK_CHARS,
-    include_previous: bool = True,
+    max_previous_blocks: int = _DEFAULT_PROMPT_CONTEXT_PREV_BLOCKS,
 ) -> tuple[str, ...]:
-    """Build spoiler-free chronological `local_context_blocks` (preceding block + action block up to action end)."""
+    """Build spoiler-free chronological `local_context_blocks` (up to `max_previous_blocks` preceding blocks in scene + action block up to action end)."""
     indexed_anchors = [
         (block_order_by_id[a.block_id], a)
         for a in card.anchors
@@ -931,10 +975,12 @@ def _extract_local_context_blocks(
         else 0
     )
     out: list[str] = []
-    if include_previous and action_idx > scene_start_idx:
-        prev_raw = " ".join(source_text_for_model(section_blocks[action_idx - 1]).split()).strip()
-        if prev_raw:
-            out.append(_trim_tail(prev_raw, max_chars_per_block))
+    if max_previous_blocks > 0 and action_idx > scene_start_idx:
+        prev_start = max(scene_start_idx, action_idx - max_previous_blocks)
+        for prev_idx in range(prev_start, action_idx):
+            prev_raw = " ".join(source_text_for_model(section_blocks[prev_idx]).split()).strip()
+            if prev_raw:
+                out.append(_trim_tail(prev_raw, max_chars_per_block))
     visible, origins = _analysis_visible_origins(section_blocks[action_idx])
     visible_prefix = "".join(
         ch for ch, orig in zip(visible, origins, strict=True) if orig < action_anchor.end
@@ -1061,6 +1107,40 @@ def _has_time_shift_or_waking_marker(text: str | None) -> bool:
     if not text or not text.strip():
         return False
     return _TIME_SHIFT_OR_WAKING_RE.search(text) is not None
+
+
+def _has_night_marker(text: str | None) -> bool:
+    if not text or not text.strip():
+        return False
+    return _NIGHT_TIME_MARKERS_RE.search(text) is not None
+
+
+def _has_daytime_or_dawn_marker(text: str | None) -> bool:
+    if not text or not text.strip():
+        return False
+    return _DAYTIME_OR_DAWN_MARKERS_RE.search(text) is not None
+
+
+def _is_confirmed_night_scene(
+    *,
+    prior_environment_context: str | None = None,
+    scene_summary: str | None = None,
+) -> bool:
+    """Return True when pre-redaction `scene_summary` / `prior_environment_context` confirm night without dawn/day markers."""
+    if _has_daytime_or_dawn_marker(scene_summary):
+        return False
+    if _has_night_marker(scene_summary):
+        return True
+    if _has_time_shift_or_waking_marker(scene_summary):
+        return False
+    if not prior_environment_context or not prior_environment_context.strip():
+        return False
+    if (
+        _has_daytime_or_dawn_marker(prior_environment_context)
+        or _has_time_shift_or_waking_marker(prior_environment_context)
+    ):
+        return False
+    return _has_night_marker(prior_environment_context)
 
 
 def _environment_tags(text: str) -> frozenset[str]:
@@ -1546,6 +1626,12 @@ def _can_reuse_render_scope_payload(
         if not isinstance(comp, str) or not comp.strip():
             return False
         if find_disallowed_appearance_in_composition(comp) is not None:
+            return False
+        night_summary = target_summary or reusable.summary
+        if (
+            _summary_is_confirmed_night(night_summary)
+            and find_daylight_contradiction_in_night_scene(comp) is not None
+        ):
             return False
         if "caption_en" not in reusable.payload:
             return target_summary is None
@@ -2039,6 +2125,7 @@ def _build_prompt_scope_spec(
     scene_location_ru: str | None = None,
     scene_summary: str | None = None,
     prior_environment_context: str | None = None,
+    is_confirmed_night: bool | None = None,
     anchor_quotes: Sequence[str] | None = None,
     local_context_blocks: Sequence[str] | None = None,
     glossary_terms_ru: Mapping[str, str] | None = None,
@@ -2052,6 +2139,14 @@ def _build_prompt_scope_spec(
     policy = revision.settings.policy
     anchored = policy.policy_version == ILLUSTRATION_CHARACTER_ANCHORS_POLICY
     thawed_design_traits = [thaw(t) for t in available_design_traits]
+    confirmed_night = (
+        is_confirmed_night
+        if is_confirmed_night is not None
+        else _is_confirmed_night_scene(
+            prior_environment_context=prior_environment_context,
+            scene_summary=scene_summary,
+        )
+    )
     cleaned_forbidden_captions = list(
         _dedupe_forbidden_caption_names(
             forbidden_caption_names,
@@ -2172,6 +2267,7 @@ def _build_prompt_scope_spec(
             if cleaned_forbidden_captions
             else {}
         ),
+        "is_confirmed_night": confirmed_night,
         "ordered_block_ids": [a.block_id for a in moment_card.anchors],
         "request_input": request_input,
     }
@@ -3741,7 +3837,7 @@ class IllustrationChapter:
                 except IllustrationValidationError as err:
                     return None, err.reason_code
 
-                scene_loc_ru, scene_summary = _resolve_scene_context(entry, section_id, card.scene_id)
+                scene_loc_ru, raw_scene_summary = _resolve_scene_context(entry, section_id, card.scene_id)
                 anchor_quotes = [a.quote for a in card.anchors if a.quote and a.quote.strip()][:3]
                 caption_names: dict[str, str] = {}
                 raw_forbidden_captions: list[str] = []
@@ -3760,12 +3856,12 @@ class IllustrationChapter:
                     raw_forbidden_captions,
                     allowed_caption_names=tuple(caption_names.values()),
                 )
-                if forbidden_caption_names:
-                    scene_summary = None
+                scene_summary = None if forbidden_caption_names else raw_scene_summary
 
                 def _build_and_measure(
                     ctx_blocks: Sequence[str],
                     prior_env: str | None,
+                    confirmed_night: bool,
                 ) -> tuple[IllustrationScopeSpec, int]:
                     spec = _build_prompt_scope_spec(
                         section_id=section_id, section_order=entry.order, section_title=entry.title,
@@ -3775,6 +3871,7 @@ class IllustrationChapter:
                         scene_location_ru=scene_loc_ru,
                         scene_summary=scene_summary,
                         prior_environment_context=prior_env,
+                        is_confirmed_night=confirmed_night,
                         anchor_quotes=anchor_quotes,
                         local_context_blocks=ctx_blocks,
                         caption_names=caption_names,
@@ -3790,16 +3887,24 @@ class IllustrationChapter:
                     return spec, sizer.measure(probe).size_bytes
 
                 ctx_candidates: list[tuple[str, ...]] = []
-                for max_chars, include_prev in _PROMPT_CONTEXT_TIERS:
+                prior_env_ctx_candidates: list[tuple[str, ...]] = []
+                for max_chars, max_prev in _PROMPT_CONTEXT_TIERS:
                     candidate_ctx = _extract_local_context_blocks(
                         section_blocks,
                         block_order_by_id,
                         card,
                         max_chars_per_block=max_chars,
-                        include_previous=include_prev,
+                        max_previous_blocks=max_prev,
                     )
                     if candidate_ctx and candidate_ctx not in ctx_candidates:
                         ctx_candidates.append(candidate_ctx)
+                    if (
+                        candidate_ctx
+                        and max_chars >= _DEFAULT_PROMPT_CONTEXT_BLOCK_CHARS
+                        and max_prev >= 1
+                        and candidate_ctx not in prior_env_ctx_candidates
+                    ):
+                        prior_env_ctx_candidates.append(candidate_ctx)
                 ctx_candidates.append(())
 
                 indexed_action_blocks = [
@@ -3808,29 +3913,33 @@ class IllustrationChapter:
                     if a.block_id in block_order_by_id
                 ]
                 action_block_idx = max(indexed_action_blocks) if indexed_action_blocks else None
-                prior_env_ctx = (
-                    None
-                    if forbidden_caption_names
-                    else _resolve_prior_environment_context(
-                        snapshot,
-                        entry,
-                        section_id,
-                        card.scene_id,
-                        local_context_blocks=ctx_candidates[0],
-                        section_blocks=section_blocks,
-                        block_order_by_id=block_order_by_id,
-                        action_block_idx=action_block_idx,
-                    )
+                raw_prior_env_ctx = _resolve_prior_environment_context(
+                    snapshot,
+                    entry,
+                    section_id,
+                    card.scene_id,
+                    local_context_blocks=ctx_candidates[0],
+                    section_blocks=section_blocks,
+                    block_order_by_id=block_order_by_id,
+                    action_block_idx=action_block_idx,
                 )
+                is_confirmed_night = _is_confirmed_night_scene(
+                    prior_environment_context=raw_prior_env_ctx,
+                    scene_summary=raw_scene_summary,
+                )
+                prior_env_ctx = None if forbidden_caption_names else raw_prior_env_ctx
                 budget_candidates: list[tuple[tuple[str, ...], str | None]] = []
                 if prior_env_ctx is not None:
-                    budget_candidates.append((ctx_candidates[0], prior_env_ctx))
+                    for candidate_ctx in prior_env_ctx_candidates or [ctx_candidates[0]]:
+                        budget_candidates.append((candidate_ctx, prior_env_ctx))
                 budget_candidates.extend((candidate_ctx, None) for candidate_ctx in ctx_candidates)
 
                 draft: IllustrationScopeSpec | None = None
                 draft_size = 0
                 for candidate_ctx, candidate_prior_env in budget_candidates:
-                    draft, draft_size = _build_and_measure(candidate_ctx, candidate_prior_env)
+                    draft, draft_size = _build_and_measure(
+                        candidate_ctx, candidate_prior_env, is_confirmed_night
+                    )
                     if draft_size <= policy.initial_target_bytes:
                         break
                 assert draft is not None
@@ -4754,6 +4863,21 @@ class IllustrationChapter:
                                 "передай только действие, позу, эмоции, реквизит и окружение"
                             ),
                         )
+                if _summary_is_confirmed_night(scope.summary):
+                    for field_name, value in (
+                        ("setting_en", payload.setting_en),
+                        ("lighting_en", payload.lighting_en),
+                    ):
+                        daylight_term = find_daylight_contradiction_in_night_scene(value)
+                        if daylight_term is not None:
+                            return _ValidationOutcome(
+                                ok=False,
+                                repair_reason=(
+                                    f"в поле {field_name} для подтверждённой ночной сцены недопустима "
+                                    f"дневная или пасмурно-дневная формулировка ({daylight_term}); "
+                                    "передай ночное небо, темноту и реальные источники света сцены"
+                                ),
+                            )
                 caption_en = " ".join(payload.caption_en.split()).strip()
                 caption_err = _validate_caption_en(
                     caption_en,

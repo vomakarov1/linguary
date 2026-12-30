@@ -145,11 +145,31 @@ _BARE_KNEES_START_RE = re.compile(
     rf"\b{_BARE_KNEES_CORE}\b(?:\s*[,;]\s*|\s+and\s+)?",
     re.IGNORECASE,
 )
+_NIGHT_DAYLIGHT_CONTRADICTION_RE = re.compile(
+    r"\b(?:"
+    r"overcast(?:,\s+|\s+)(?:(?!night\b|midnight\b|moon\w*\b|star\w*\b|lantern\b|candle\w*\b|lamp\w*\b|torch\w*\b|hearth\b|fire\w*\b)[\w-]+\s+){0,3}(?:clouds?|sk(?:y|ies)|light(?:ing)?)"
+    r"|daylight|daytime\s+(?:light(?:ing)?|sk(?:y|ies)|sun(?:light|shine)?|glow|brightness|exterior)"
+    r"|sunlight|sunlit|sunshine|sunbeams?|sun\s+rays?"
+    r"|sunny(?!\s+(?:smile|grin|disposition|temperament|personality)\b)"
+    r"|bright\s+morning"
+    r"|(?:morning|afternoon|midday|noon(?:day)?)\s+(?:light(?:ing)?|sun(?:light|shine)?|sk(?:y|ies)|glow)"
+    r"|(?:clear|bright|pale|sunny)\s+blue\s+sk(?:y|ies)"
+    r")\b",
+    re.IGNORECASE,
+)
 
 
 def has_cyrillic(text: str) -> bool:
     """Return True if the string contains any Cyrillic character."""
     return bool(_CYRILLIC_RE.search(text))
+
+
+def find_daylight_contradiction_in_night_scene(text: str) -> str | None:
+    """Return the first explicit daylight/overcast-day phrase contradicting a night scene, or None."""
+    if not text or not text.strip():
+        return None
+    match = _NIGHT_DAYLIGHT_CONTRADICTION_RE.search(text)
+    return match.group(0) if match is not None else None
 
 
 def find_speech_bubble_term(text: str) -> str | None:
@@ -957,6 +977,7 @@ __all__ = [
     "compose_monochrome_prompt",
     "dedupe_texts",
     "filter_non_assumption_placeholders",
+    "find_daylight_contradiction_in_night_scene",
     "find_monochrome_color_word",
     "find_speech_bubble_term",
     "has_cyrillic",
