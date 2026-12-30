@@ -114,6 +114,7 @@ from linguary.domain.illustration_appearance import (
     FactOperation,
     FormEvidence,
     VisualPart,
+    is_underfootwear_only,
     resolve_character_appearance,
 )
 from linguary.domain.illustrations import (
@@ -1686,6 +1687,7 @@ def _resolve_anchored_appearance(
             continue
         temporal_scope = fact["temporal_scope"]
         slots = fact["slots"]
+        raw_desc_en = str(fact.get("description_en") or "")
         scene_only = temporal_scope == "episodic" or (
             temporal_scope == "state_change"
             and (
@@ -1693,6 +1695,10 @@ def _resolve_anchored_appearance(
                 or (
                     bool(_CLOTHING_STATE_CHANGE_SLOTS.intersection(slots))
                     and not _has_confirmed_clothing_duration(fact)
+                )
+                or (
+                    "footwear" in slots
+                    and is_underfootwear_only(raw_desc_en)
                 )
             )
         )
@@ -1707,7 +1713,6 @@ def _resolve_anchored_appearance(
         ):
             continue
         operation: FactOperation = "clear" if fact.get("operation") == "clear" else "set"
-        raw_desc_en = str(fact.get("description_en") or "")
         desc_en = (
             ""
             if operation == "clear"

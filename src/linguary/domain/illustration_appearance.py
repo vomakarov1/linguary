@@ -1,5 +1,7 @@
 """Resolve chronological visual facts and compatible character cards by slot."""
 
+from __future__ import annotations
+
 from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -17,7 +19,7 @@ type AgeBand = Literal["infant", "child", "adolescent", "adult"]
 type TemporalScope = Literal["permanent", "state_change", "episodic"]
 type FactOperation = Literal["set", "clear"]
 
-APPEARANCE_RULES_VERSION = 6
+APPEARANCE_RULES_VERSION = 7
 FORM_KEY_RULES_VERSION = 2
 VISUAL_SLOT_ORDER = (
     "silhouette", "hair", "face", "upper", "lower", "footwear",
@@ -121,12 +123,27 @@ _SIL_THIN_RE = re.compile(r"\b(?:thin|skinny|slender|slim|lean|gaunt|lanky|scraw
 _SIL_HEAVY_RE = re.compile(r"\b(?:fat|plump|chubby|stout|rotund|portly|beefy|burly|heavy|heavyset|hefty|bulky|overweight)\b", re.IGNORECASE)
 _GARMENT_SHORT_RE = re.compile(r"\bshort\b", re.IGNORECASE)
 _GARMENT_LONG_RE = re.compile(r"\blong\b", re.IGNORECASE)
+_UNDERFOOTWEAR_RE = re.compile(
+    r"\b(?:socks?|stockings?|tights|barefoot|bare\s+feet)\b",
+    re.IGNORECASE,
+)
+_OUTER_FOOTWEAR_RE = re.compile(
+    r"\b(?:shoes?|boots?|trainers?|sneakers?|slippers?|sandals?|clogs?|loafers?)\b",
+    re.IGNORECASE,
+)
 _FACT_STOPWORDS: frozenset[str] = frozenset({
     "a", "an", "the", "and", "or", "with", "of", "on", "in", "at", "to", "for", "from", "by",
     "his", "her", "their", "its", "has", "have", "had", "is", "are", "was", "were", "be",
     "wears", "wearing", "very", "quite", "rather", "some", "much", "more", "most", "too",
     "that", "which", "who", "as", "like", "almost", "about", "around", "over", "under",
 })
+
+
+def is_underfootwear_only(description_en: str) -> bool:
+    """Return True when footwear text names only socks/stockings/tights/bare feet without outer footwear."""
+    return bool(_UNDERFOOTWEAR_RE.search(description_en)) and not bool(
+        _OUTER_FOOTWEAR_RE.search(description_en)
+    )
 
 
 def build_form_key(family: FormFamily | None, form_class_en: str, age_band: AgeBand | None = None) -> str:

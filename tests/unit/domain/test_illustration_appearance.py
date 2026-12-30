@@ -580,7 +580,7 @@ def test_mr1_rules_versions_and_indelible_permanent_traits_cross_age_and_jump_ba
         build_form_key,
     )
 
-    assert APPEARANCE_RULES_VERSION == 6
+    assert APPEARANCE_RULES_VERSION == 7
     assert FORM_KEY_RULES_VERSION == 2
 
     fk_infant = build_form_key("human", "baby", "infant")
@@ -1286,4 +1286,47 @@ def test_mri2_safe_permanent_anti_degradation_and_refusal_guards() -> None:
     assert resolve_character_appearance(
         (boy,), (), [("01", fk_child, rich_clothes), ("02", fk_child, shirt)], event_position="02",
     ).parts == (shirt,)
+
+
+def test_mri1_underfootwear_only_predicate_and_future_annotations() -> None:
+    import ast
+    import inspect
+
+    from linguary.domain import illustration_appearance
+    from linguary.domain.illustration_appearance import is_underfootwear_only
+
+    for under in (
+        "Puts on a pair of socks.",
+        "Grey wool sock",
+        "Dark stockings",
+        "Thick knit stocking",
+        "Black wool tights",
+        "Barefoot",
+        "Bare feet on cold flagstones",
+    ):
+        assert is_underfootwear_only(under), under
+
+    for outer_or_none in (
+        "White socks and brown leather shoes",
+        "Heavy leather boots over thick socks",
+        "Old trainers with grey socks",
+        "Worn sneakers and socks",
+        "Warm slippers with wool socks",
+        "Leather sandals with socks",
+        "Wooden clogs and stockings",
+        "Brown loafers and socks",
+        "Heavy black boots",
+        "Plain leather shoe",
+        "",
+    ):
+        assert not is_underfootwear_only(outer_or_none), outer_or_none
+
+    tree = ast.parse(inspect.getsource(illustration_appearance))
+    assert any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "__future__"
+        and any(alias.name == "annotations" for alias in node.names)
+        for node in tree.body
+    )
+
 
