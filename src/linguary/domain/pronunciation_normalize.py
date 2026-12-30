@@ -33,10 +33,28 @@ _MEDIAL_PT_RE = re.compile(r"(?<=.)pt")
 _SILENT_AL_RE = re.compile(r"al[mfk]")
 _GU_EI_RE = re.compile(r"gu[ei]")
 _BUS_IY_RE = re.compile(r"bus[iy]")
+_WA_ROUNDED_IPA_RE = re.compile(r"w[ɒɑ](?!ː)")
 _RARE_IPA_RE = re.compile(r"(?<!d)ʒ|θ|ð|ɔɪ|eə|ɪə|ʊə")
 _TION_SUFFIX_RE = re.compile(r"(?:ti|si)ons?$")
 _NON_ASCII_LETTER_RE = re.compile(r"[^a-z]")
 _IPA_NON_PHONEME_RE = re.compile(r"[ˈˌː. ,/-]")
+_IPA_SPACE_DOT_RE = re.compile(r"[. ]")
+_IPA_STRESS_SPACE_RE = re.compile(r"[ˈˌ. ]")
+_DIPHTHONG_PAIRS: frozenset[str] = frozenset(
+    {"eɪ", "aɪ", "ɔɪ", "aʊ", "əʊ", "oʊ", "ɪə", "eə", "ʊə"}
+)
+_AFFRICATE_PAIRS: frozenset[str] = frozenset({"tʃ", "dʒ"})
+_COGNATE_DERIVATIONAL_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "y", "ey", "ter", "en", "ful", "less", "ness",
+        "ish", "able", "ible", "ment", "ship", "hood",
+        "ly", "ier", "iest",
+    }
+)
+_NON_COMPOUND_SUFFIX_ENDINGS: tuple[str, ...] = (
+    "tion", "sion", "ment", "ness", "able", "ible", "ship", "hood", "less", "ward", "wise",
+    "ity", "ism", "ist", "ive", "ous", "ic", "al",
+)
 _LOAN_SUFFIXES: tuple[str, ...] = (
     "ache",
     "ague",
@@ -620,11 +638,15 @@ def ipa_sanity_issues(display_ipa: str, *, variant: str) -> tuple[str, ...]:
     return tuple(issues)
 
 
+def _clean_letters_and_ipa(form: str, display_ipa: str) -> tuple[str, str]:
+    letters = _NON_ASCII_LETTER_RE.sub("", form.strip().casefold())
+    ipa_clean = display_ipa.strip().strip("/").split(",", 1)[0].strip()
+    return letters, ipa_clean
+
+
 def phonetic_difficulty_score(form: str, display_ipa: str) -> int:
     """Estimate spelling-to-sound opacity for ranking standalone IPA candidates."""
-    folded = form.strip().casefold()
-    letters = _NON_ASCII_LETTER_RE.sub("", folded)
-    ipa_clean = display_ipa.strip().strip("/").split(",", 1)[0].strip()
+    letters, ipa_clean = _clean_letters_and_ipa(form, display_ipa)
     phonemes = _IPA_NON_PHONEME_RE.sub("", ipa_clean)
     stem_no_tion = _TION_SUFFIX_RE.sub("", letters)
 
@@ -691,6 +713,10 @@ def _has_opaque_spelling(letters: str, stem_no_tion: str, ipa_clean: str) -> boo
         or ("au" in letters and "ɔː" in ipa_clean)
         or ("ew" in letters and ("juː" in ipa_clean or "uː" in ipa_clean))
         or (
+            ("wa" in letters or "qua" in letters)
+            and _WA_ROUNDED_IPA_RE.search(ipa_clean) is not None
+        )
+        or (
             "s" in stem_no_tion
             and "sh" not in letters
             and "ch" not in letters
@@ -699,6 +725,215 @@ def _has_opaque_spelling(letters: str, stem_no_tion: str, ipa_clean: str) -> boo
             and "tʃ" not in ipa_clean
         )
     )
+
+
+def has_opaque_spelling_or_rare_ipa(form: str, display_ipa: str) -> bool:
+    """Return True when `form`/`display_ipa` has opaque spelling, rare phonemes, or loan suffixes."""
+    letters, ipa_clean = _clean_letters_and_ipa(form, display_ipa)
+    if not letters or not ipa_clean:
+        return False
+    return (
+        _has_opaque_spelling(letters, _TION_SUFFIX_RE.sub("", letters), ipa_clean)
+        or _RARE_IPA_RE.search(ipa_clean) is not None
+        or letters.endswith(_LOAN_SUFFIXES)
+    )
+
+
+def syllable_nuclei_count(display_ipa: str) -> int:
+    """Count syllable nuclei in the primary alternative of `display_ipa`."""
+    _, ipa_clean = _clean_letters_and_ipa("", display_ipa)
+    return _count_syllable_nuclei(ipa_clean) if ipa_clean else 0
+
+
+def _proper_name_opaque_shapes(letters: str) -> tuple[bool, bool, bool, bool]:
+    has_s_shape = (
+        "s" in letters
+        and not any(tok in letters for tok in ("sh", "ch", "ss", "ti", "ci"))
+    )
+    has_final_e = letters.endswith("e") and not letters.endswith(("ee", "ie", "ye"))
+    has_ch_shape = "ch" in letters and "sh" not in letters
+    has_cluster = (
+        "cester" in letters
+        or letters.endswith(("wich", "burgh"))
+        or "ough" in letters
+        or "augh" in letters
+    )
+    return has_s_shape, has_final_e, has_ch_shape, has_cluster
+
+
+def may_be_opaque_proper_name_spelling(form: str) -> bool:
+    """Fast orthographic pre-filter matching the 4 rules of `is_opaque_proper_name`."""
+    letters = form.strip().casefold()
+    if len(letters) < 4 or not letters.isascii() or not letters.isalpha():
+        return False
+    return any(_proper_name_opaque_shapes(letters))
+
+
+def is_opaque_proper_name(form: str, display_ipa: str) -> bool:
+    """Book-neutral 4-rule predicate for orthographically opaque dictionary proper names."""
+    letters = form.strip().casefold()
+    if len(letters) < 4 or not letters.isascii() or not letters.isalpha():
+        return False
+    ipa = display_ipa.strip().strip("/").split(",", 1)[0].strip()
+    if not ipa:
+        return False
+    has_s_shape, has_final_e, has_ch_shape, _ = _proper_name_opaque_shapes(letters)
+    has_pure_sh = "ʃ" in ipa and "tʃ" not in ipa
+    if (has_s_shape or has_ch_shape) and has_pure_sh:
+        return True
+    if has_final_e and ipa.endswith(("i", "iː")):
+        return True
+    return (
+        ("cester" in letters and "sɛst" not in ipa)
+        or (letters.endswith("wich") and not ipa.endswith("wɪtʃ"))
+        or (letters.endswith("burgh") and not ipa.endswith("ɡ"))
+        or "ough" in letters
+        or "augh" in letters
+    )
+
+
+def strip_regular_inflection_ipa(
+    form: str,
+    display_ipa: str,
+    *,
+    keep_stress: bool = False,
+) -> str:
+    """Strip transparent regular inflectional IPA tail aligned with `pronunciation_lemma_key`.
+
+    Works both on inflected surface forms (`("sweating", "/ˈswɛtɪŋ/")`) and on pre-lemmatized
+    projection keys whose IPA still belongs to an inflected occurrence (`("sweat", "ˈswɛtɪŋ")`).
+    Set `keep_stress=True` when feeding the result back into `phonetic_difficulty_score`.
+    """
+    word = _POSSESSIVE_SUFFIX_RE.sub("", form.strip().casefold())
+    _, ipa_clean = _clean_letters_and_ipa("", display_ipa)
+    ipa = (_IPA_SPACE_DOT_RE if keep_stress else _IPA_STRESS_SPACE_RE).sub("", ipa_clean)
+    if not word or not ipa:
+        return ipa
+    lemma = pronunciation_lemma_key(form)
+    if ipa.endswith("ɪŋ") and not lemma.endswith("ng") and len(ipa) > 3:
+        return ipa[:-2]
+    if word.endswith("ly") and not lemma.endswith("ly") and ipa.endswith("li") and len(ipa) > 3:
+        return ipa[:-2]
+    if word.endswith("est") and not lemma.endswith("est") and ipa.endswith(("ɪst", "əst")) and len(ipa) > 4:
+        return ipa[:-3]
+    if (
+        ipa.endswith(("ɪd", "əd"))
+        and len(ipa) > 3
+        and ipa[:-2].endswith(("t", "d"))
+        and (word.endswith("ed") or (word == lemma and not lemma.endswith(("ed", "id", "ad", "od", "ud"))))
+    ):
+        return ipa[:-2]
+    if (
+        ipa.endswith(("t", "d"))
+        and len(ipa) > 2
+        and not lemma.endswith(("t", "d", "te", "de", "th"))
+        and (word.endswith("ed") or word == lemma)
+    ):
+        return ipa[:-1]
+    if (
+        ipa.endswith(("ɪz", "əz"))
+        and len(ipa) > 3
+        and ipa[:-2].endswith(("s", "z", "ʃ", "ʒ"))
+        and not lemma.endswith(("s", "z", "se", "ze", "ce", "x"))
+        and (word.endswith("s") or word == lemma)
+    ):
+        return ipa[:-2]
+    if (
+        ipa.endswith(("s", "z"))
+        and len(ipa) > 2
+        and not lemma.endswith(("s", "z", "se", "ze", "ce", "x"))
+        and (word.endswith("s") or word == lemma)
+    ):
+        return ipa[:-1]
+    return ipa
+
+
+def _clean_ipa_prefix_boundary(short_p: str, long_p: str) -> bool:
+    if not long_p.startswith(short_p):
+        return False
+    if len(long_p) == len(short_p):
+        return True
+    nxt = long_p[len(short_p)]
+    return nxt != "ː" and (short_p[-1] + nxt) not in _DIPHTHONG_PAIRS
+
+
+def _clean_ipa_suffix_boundary(short_p: str, long_p: str) -> bool:
+    if not long_p.endswith(short_p):
+        return False
+    if len(long_p) == len(short_p):
+        return True
+    prev = long_p[len(long_p) - len(short_p) - 1]
+    return (prev + short_p[0]) not in (_DIPHTHONG_PAIRS | _AFFRICATE_PAIRS)
+
+
+def are_pronunciation_cognates(form_a: str, ipa_a: str, form_b: str, ipa_b: str) -> bool:
+    """Return True when two forms are cognates sharing the same root pronunciation core.
+
+    Unifies pairs like `sweaty`/`sweating`, `laughed`/`laughter`, `weight`/`weighing`,
+    `guard`/`bodyguards`, while keeping pairs with distinct root pronunciations or unrelated
+    stems (`photograph`/`photography`, `nation`/`imagination`, `watch`/`wristwatch`,
+    `limb`/`limber`, `numb`/`number`, `head`/`headache`, `chaos`/`chaotic`) separate.
+    """
+    la = pronunciation_lemma_key(form_a)
+    lb = pronunciation_lemma_key(form_b)
+    if not la or not lb or not la.isascii() or not lb.isascii():
+        return False
+    pa = strip_regular_inflection_ipa(form_a, ipa_a)
+    pb = strip_regular_inflection_ipa(form_b, ipa_b)
+    if not pa or not pb:
+        return False
+    if la == lb:
+        return pa == pb or _clean_ipa_prefix_boundary(pa, pb) or _clean_ipa_prefix_boundary(pb, pa)
+    if len(la) <= len(lb):
+        short_l, short_p, long_l, long_p = la, pa, lb, pb
+    else:
+        short_l, short_p, long_l, long_p = lb, pb, la, pa
+    if len(short_l) < 4 or len(short_p) < 2:
+        return False
+    if long_l.startswith(short_l):
+        tail = long_l[len(short_l) :]
+        tail_dedup = tail[1:] if len(tail) >= 2 and tail[0] == short_l[-1] else tail
+        if (
+            tail in _COGNATE_DERIVATIONAL_SUFFIXES
+            or tail_dedup in _COGNATE_DERIVATIONAL_SUFFIXES
+            or (short_l.endswith("eigh") and tail == "t")
+        ):
+            if not _clean_ipa_prefix_boundary(short_p, long_p):
+                return False
+            # Reject silent-final-b awakening (`bomb`/`bombard`, `numb`/`number`, `limb`/`limber`).
+            if (
+                short_l.endswith("mb")
+                and short_p.endswith("m")
+                and long_p[len(short_p) :].startswith("b")
+            ):
+                return False
+            return True
+    if short_l.endswith("e") and len(short_l) >= 5 and long_l.startswith(short_l[:-1]):
+        tail = long_l[len(short_l) - 1 :]
+        if tail and tail[0] in _ASCII_VOWELS and tail in _COGNATE_DERIVATIONAL_SUFFIXES:
+            return _clean_ipa_prefix_boundary(short_p, long_p)
+    if (
+        len(short_l) >= 5
+        and short_l[0] not in _ASCII_VOWELS
+        and _count_syllable_nuclei(short_p) == 1
+        and not short_l.endswith(_NON_COMPOUND_SUFFIX_ENDINGS)
+        and long_l.endswith(short_l)
+        and _clean_ipa_suffix_boundary(short_p, long_p)
+    ):
+        head = long_l[: -len(short_l)]
+        head_ipa = long_p[: -len(short_p)]
+        if (
+            len(head) >= 3
+            and _has_ascii_vowel(head)
+            and _count_syllable_nuclei(head_ipa) >= 1
+            and not (head.endswith("k") and short_l.startswith("n"))
+            and not (head.endswith("w") and short_l.startswith("r"))
+            and not (len(head) >= 2 and head[-1] == head[-2] and head[-1] not in "ls")
+            and phonetic_difficulty_score(head, f"/{head_ipa}/") == 0
+            and not _has_opaque_spelling(head, _TION_SUFFIX_RE.sub("", head), head_ipa)
+        ):
+            return True
+    return False
 
 
 def _has_ascii_vowel(stem: str) -> bool:

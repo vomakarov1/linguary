@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 import re
 import unicodedata
 
+from linguary.application.a2_core_vocab import is_core_a2_word, is_trivial_a1_hint
 from linguary.application.llm_dto import PronunciationAnchorResponse, PronunciationCandidateResponse
 from linguary.application.ports.pronunciation import PronunciationSource, valid_lookup_form
 from linguary.domain.content_plan import SourceAnchor, canonical_sha
@@ -169,6 +170,25 @@ _TITLE_ABBREV_BEFORE_DOT_RE = re.compile(
     re.IGNORECASE,
 )
 _INITIAL_BEFORE_DOT_RE = re.compile(r"(?<!\w)[A-Za-z]$")
+_ISOLATED_LINE_STRIP_CHARS = " \t\r.,;:!?\"'‘’“”"
+
+
+def _is_isolated_line_non_core_proper_name(
+    anchor: SourceAnchor,
+    text: str,
+    canonical_form: str,
+) -> bool:
+    """Return True when a capitalized `P_HOMO` token occupies its whole line and is non-A1/A2."""
+    if not anchor.quote or not anchor.quote[:1].isupper() or anchor.quote.isupper():
+        return False
+    line_start = text.rfind("\n", 0, anchor.start) + 1
+    line_end = text.find("\n", anchor.end)
+    if line_end < 0:
+        line_end = len(text)
+    if text[line_start:line_end].strip(_ISOLATED_LINE_STRIP_CHARS) != anchor.quote:
+        return False
+    lower = canonical_form.casefold()
+    return not is_trivial_a1_hint(lower) and not is_core_a2_word(lower)
 
 
 def _is_word_char(char: str) -> bool:
@@ -580,7 +600,9 @@ async def verify_candidates(
                     if in_phrase:
                         skipped.append(PronunciationSkip(candidate, 'proper_name'))
                         continue
-                    if at_start:
+                    if at_start and not _is_isolated_line_non_core_proper_name(
+                        anchor, texts[anchor.block_id], canonical_form
+                    ):
                         # If sentence-initial P_HOMO shares an identical single IPA with its
                         # lowercase common word (e.g. Chaos, Knight, May), verify it through
                         # the standard common-word path instead of rejecting it as a proper name.

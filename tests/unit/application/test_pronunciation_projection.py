@@ -357,3 +357,94 @@ def test_pronunciation_projection_applies_falter_errata_and_uk_happy_i_while_ski
         ('b2', 'faltered', 'uk', '/ˈfɒltəd/'),
         ('b2', 'mysterious', 'us', '/mɪˈstɪrɪəs/'),
     ]
+
+
+def test_pronunciation_projection_deduplicates_same_core_cognates_but_keeps_root_shifts():
+    from linguary.application.pronunciation_projection import pronunciation_projection_key
+
+    b1 = block('b1', 0, 'He was sweating and laughed while weighing a guard photograph.')
+    b2 = block('b2', 1, 'The sweaty laughter carried the weight of bodyguards in photography.')
+
+    def _item(blk, word, ipa, hint_id):
+        start = blk.text.index(word)
+        return PronunciationAssistance(
+            SourceAnchor(blk.id, start, start + len(word), word),
+            word,
+            ipa,
+            'uk',
+            hint_id,
+            PronunciationEvidence('synthetic', 'v1', f'e-{hint_id}', 's-1', 'word', word, ipa, 'Synthetic'),
+        )
+
+    b1_items = (
+        _item(b1, 'sweating', 'ˈswɛtɪŋ', 'h-sweat'),
+        _item(b1, 'laughed', 'lɑːft', 'h-laugh'),
+        _item(b1, 'weighing', 'ˈweɪɪŋ', 'h-weigh'),
+        _item(b1, 'guard', 'ɡɑːd', 'h-guard'),
+        _item(b1, 'photograph', 'ˈfəʊtəˌɡrɑːf', 'h-photo'),
+    )
+    b2_items = (
+        _item(b2, 'sweaty', 'ˈswɛti', 'h-sweaty'),
+        _item(b2, 'laughter', 'ˈlɑːftə', 'h-laughter'),
+        _item(b2, 'weight', 'weɪt', 'h-weight'),
+        _item(b2, 'bodyguards', 'ˈbɒdɪɡɑːdz', 'h-bodyguards'),
+        _item(b2, 'photography', 'fəˈtɒɡrəfi', 'h-photography'),
+    )
+    projected = project_pronunciations(
+        [b1, b2],
+        {'b1': result('b1', *b1_items), 'b2': result('b2', *b2_items)},
+    )
+    by_quote = {p.quote: p for p in projected}
+    assert by_quote['sweaty'].is_primary is False and by_quote['sweaty'].hint_id == 'h-sweat'
+    assert by_quote['laughter'].is_primary is False and by_quote['laughter'].hint_id == 'h-laugh'
+    assert by_quote['weight'].is_primary is False and by_quote['weight'].hint_id == 'h-weigh'
+    assert by_quote['bodyguards'].is_primary is False and by_quote['bodyguards'].hint_id == 'h-guard'
+    # Distinct root pronunciation stays primary with its own hint_id.
+    assert by_quote['photograph'].is_primary is True
+    assert by_quote['photography'].is_primary is True
+    assert by_quote['photography'].hint_id == 'h-photography'
+
+    # Also matches pre-lemmatized `initial_seen` keys (used by single-block web endpoint).
+    initial_seen = {pronunciation_projection_key(item): item.hint_id for item in b1_items}
+    reprojected_b2 = project_pronunciations([b2], {'b2': result('b2', *b2_items)}, initial_seen=initial_seen)
+    b2_by_quote = {p.quote: p for p in reprojected_b2}
+    assert b2_by_quote['sweaty'].is_primary is False and b2_by_quote['sweaty'].hint_id == 'h-sweat'
+    assert b2_by_quote['laughter'].is_primary is False and b2_by_quote['laughter'].hint_id == 'h-laugh'
+    assert b2_by_quote['weight'].is_primary is False and b2_by_quote['weight'].hint_id == 'h-weigh'
+    assert b2_by_quote['bodyguards'].is_primary is False and b2_by_quote['bodyguards'].hint_id == 'h-guard'
+    assert b2_by_quote['photography'].is_primary is True and b2_by_quote['photography'].hint_id == 'h-photography'
+
+    # Manual `glossary_approved` pronunciation is NEVER overwritten by an earlier auto-picked cognate.
+    from linguary.domain.pronunciation import (
+        GLOSSARY_PRONUNCIATION_ATTRIBUTION,
+        GLOSSARY_PRONUNCIATION_SOURCE_ID,
+        GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+    )
+
+    manual_laughter = PronunciationAssistance(
+        SourceAnchor(b2.id, b2.text.index('laughter'), b2.text.index('laughter') + len('laughter'), 'laughter'),
+        'laughter',
+        'ˈlɑːftə',
+        'uk',
+        'h-manual-laughter',
+        PronunciationEvidence(
+            GLOSSARY_PRONUNCIATION_SOURCE_ID, GLOSSARY_PRONUNCIATION_SOURCE_VERSION,
+            'glossary:laughter:uk', None, None, 'laughter', 'ˈlɑːftə',
+            GLOSSARY_PRONUNCIATION_ATTRIBUTION, kind='glossary_approved',
+        ),
+    )
+    projected_manual = project_pronunciations(
+        [b1, b2],
+        {'b1': result('b1', b1_items[1]), 'b2': result('b2', manual_laughter)},
+    )
+    manual_occ = next(p for p in projected_manual if p.quote == 'laughter')
+    assert manual_occ.is_primary is True
+    assert manual_occ.hint_id == 'h-manual-laughter'
+
+    reprojected_manual = project_pronunciations(
+        [b2],
+        {'b2': result('b2', manual_laughter)},
+        initial_seen={pronunciation_projection_key(b1_items[1]): b1_items[1].hint_id},
+    )
+    assert reprojected_manual[0].is_primary is True
+    assert reprojected_manual[0].hint_id == 'h-manual-laughter'

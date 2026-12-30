@@ -8,8 +8,10 @@ from linguary.domain.errors import DomainError
 from linguary.domain.pronunciation_normalize import (
     LEARNER_IPA_REFERENCE_SYMBOLS,
     _longest_onset_suffix,
+    are_pronunciation_cognates,
     ipa_sanity_issues,
     is_missing_polysyllabic_stress,
+    is_opaque_proper_name,
     normalize_display_ipa,
     phonetic_difficulty_score,
     pronunciation_lemma_key,
@@ -733,3 +735,112 @@ def test_validate_learner_ipa_accepts_and_canonicalizes(
 def test_validate_learner_ipa_rejects_invalid_inputs(raw_ipa: str, variant: str) -> None:
     with pytest.raises(DomainError):
         validate_learner_ipa(raw_ipa, variant=variant)
+
+
+def test_is_opaque_proper_name_four_rules_and_real_uk_dict_rate() -> None:
+    from linguary.adapters.pronunciation.source import _load_index
+
+    uk_index, uk_flags = _load_index("uk")
+    positives = (
+        "Hermione", "Seamus", "Penelope", "Siobhan", "Chloe", "Sean",
+        "Edinburgh", "Gloucester", "Worcester", "Leicester", "Greenwich",
+    )
+    negatives = (
+        "London", "Vernon", "Minerva", "Neville", "England", "Britain",
+        "Scotland", "Michael", "Stephen", "Catherine", "Elizabeth", "Paddington",
+        "Russia", "Ipswich", "Chesham", "Shoreditch",
+    )
+    for name in positives:
+        ipa = normalize_display_ipa(uk_index[name][0][0], variant="uk", form=name)
+        assert is_opaque_proper_name(name, ipa) is True, (name, ipa)
+    for name in negatives:
+        ipa = normalize_display_ipa(uk_index[name][0][0], variant="uk", form=name)
+        assert is_opaque_proper_name(name, ipa) is False, (name, ipa)
+
+    # Guard edge cases: short (<4), non-silent -burgh, non-ASCII.
+    assert is_opaque_proper_name("Zoe", "/ˈzəʊi/") is False
+    assert is_opaque_proper_name("Pittsburgh", "/ˈpɪtsbɝɡ/") is False
+    assert is_opaque_proper_name("René", "/rəˈneɪ/") is False
+
+    p_entries = [
+        (form, normalize_display_ipa(ipas[0][0], variant="uk", form=form))
+        for form, ipas in uk_index.items()
+        if uk_flags.get(form) == "P" and ipas
+    ]
+    assert len(p_entries) == 9144
+    opaque_hits = [form for form, ipa in p_entries if is_opaque_proper_name(form, ipa)]
+    assert 200 <= len(opaque_hits) <= 350
+
+
+def test_phonetic_difficulty_score_wa_qua_rounded_vowel_uk_and_us_and_bodyguards_rule() -> None:
+    for word, ipa in (
+        ("wand", "/wɒnd/"),
+        ("wand", "/wɑnd/"),
+        ("wands", "/wɒndz/"),
+        ("quad", "/kwɒd/"),
+        ("quad", "/kwɑd/"),
+        ("squash", "/skwɒʃ/"),
+        ("squash", "/skwɑʃ/"),
+        ("swamp", "/swɒmp/"),
+        ("swamp", "/swɑmp/"),
+        ("wander", "/ˈwɒndə/"),
+    ):
+        assert phonetic_difficulty_score(word, ipa) >= 3, (word, ipa)
+
+    # Non-rounded wa/qua and unrelated ɒ/ɑ in other syllables stay unboosted.
+    assert phonetic_difficulty_score("wax", "/wæks/") == 0
+    assert phonetic_difficulty_score("way", "/weɪ/") == 0
+    assert phonetic_difficulty_score("square", "/skweə/") == 2
+    assert phonetic_difficulty_score("Hogwarts", "/ˈhɒɡwɔːts/") == 0
+    assert phonetic_difficulty_score("archway", "/ˈɑrtʃˌweɪ/") == 0
+
+    # `uk_nonfinal_tense_i` stays active for `bodyguards` (no ɪ -> i unification).
+    assert ipa_sanity_issues("/ˈbɒdiɡɑːdz/", variant="uk") == ("uk_nonfinal_tense_i",)
+    assert ipa_sanity_issues("/ˈbɒdɪɡɑːdz/", variant="uk") == ()
+
+
+def test_are_pronunciation_cognates_unifies_same_core_and_preserves_root_shifts() -> None:
+    for left, left_ipa, right, right_ipa in (
+        ("sweaty", "/ˈswɛti/", "sweating", "/ˈswɛtɪŋ/"),
+        ("sweat", "ˈswɛtɪŋ", "sweaty", "/ˈswɛti/"),
+        ("laughed", "/lɑːft/", "laughter", "/ˈlɑːftə/"),
+        ("laugh", "lɑːft", "laughter", "/ˈlɑːftə/"),
+        ("weight", "/weɪt/", "weighing", "/ˈweɪɪŋ/"),
+        ("weigh", "ˈweɪɪŋ", "weight", "/weɪt/"),
+        ("weighed", "/weɪd/", "weights", "/weɪts/"),
+        ("guard", "/ɡɑːd/", "bodyguards", "/ˈbɒdɪɡɑːdz/"),
+        ("bodyguard", "ˈbɒdɪɡɑːdz", "guard", "/ɡɑːd/"),
+    ):
+        assert are_pronunciation_cognates(left, left_ipa, right, right_ipa) is True
+        assert are_pronunciation_cognates(right, right_ipa, left, left_ipa) is True
+
+    for left, left_ipa, right, right_ipa in (
+        ("photograph", "/ˈfəʊtəˌɡrɑːf/", "photography", "/fəˈtɒɡrəfi/"),
+        ("nation", "/ˈneɪʃən/", "imagination", "/ɪˌmædʒɪˈneɪʃən/"),
+        ("rate", "/reɪt/", "exaggerate", "/ɪɡˈzædʒəreɪt/"),
+        ("late", "/leɪt/", "congratulate", "/kənˈɡrætʃʊleɪt/"),
+        ("form", "/fɔːm/", "chloroform", "/ˈklɔːrəfɔːm/"),
+        ("watch", "/wɒtʃ/", "wristwatch", "/ˈrɪstˌwɒtʃ/"),
+        ("head", "/hɛd/", "headache", "/ˈhɛdeɪk/"),
+        ("numb", "/nʌm/", "number", "/ˈnʌmbə/"),
+        ("bomb", "/bɒm/", "bombard", "/bɒmˈbɑːd/"),
+        ("limb", "/lɪm/", "limber", "/ˈlɪmbə/"),
+        ("chaos", "/ˈkeɪɒs/", "chaotic", "/keɪˈɒtɪk/"),
+        ("card", "/kɑːd/", "cardigan", "/ˈkɑːdɪɡən/"),
+        ("port", "/pɔːt/", "portrait", "/ˈpɔːtrət/"),
+        ("wand", "/wɒnd/", "wander", "/ˈwɒndə/"),
+        ("sign", "/saɪn/", "signature", "/ˈsɪɡnətʃə/"),
+        ("know", "/nəʊ/", "knowledge", "/ˈnɒlɪdʒ/"),
+        ("anxious", "/ˈæŋkʃəs/", "anxiety", "/æŋˈzaɪəti/"),
+        ("bath", "/bɑːθ/", "bathe", "/beɪð/"),
+        ("breath", "/brɛθ/", "breathe", "/briːð/"),
+        ("live", "/lɪv/", "lively", "/ˈlaɪvli/"),
+        ("cupboard", "/ˈkʌbəd/", "board", "/bɔːd/"),
+        ("read", "/riːd/", "ready", "/ˈrɛdi/"),
+        ("light", "/laɪt/", "slight", "/slaɪt/"),
+        ("sigh", "/saɪ/", "sight", "/saɪt/"),
+        ("star", "/stɑː/", "start", "/stɑːt/"),
+        ("zorp", "/zɔːp/", "zorp", "/zɛp/"),
+    ):
+        assert are_pronunciation_cognates(left, left_ipa, right, right_ipa) is False
+        assert are_pronunciation_cognates(right, right_ipa, left, left_ipa) is False

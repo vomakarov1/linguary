@@ -857,3 +857,334 @@ def test_legend_document_mysterious_ipa_matches_variant_and_empty_fallback(
     ]
     assert len(ipa_groups) == 1
     assert "".join(ipa_groups[0].itertext()) == expected_ipa
+
+
+# ---------------------------------------------------------------------------
+# 7. MR Q1: deterministic opaque P-name backfill, failure isolation, cognates,
+#    Surrey case preservation, wa/qua scoring, and standalone derivative cleanup
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_mode", ["unavailable_status", "exception"])
+async def test_mr_q1_backfill_opaque_p_names_and_isolate_transient_failures(
+    failure_mode: str,
+) -> None:
+    """Backfills strictly opaque dictionary `P`-names (`Hermione`, `Seamus`, `Edinburgh`),
+    skips transparent `P`-names, `P_HOMO`, and common words (`wand`/`knees`), and isolates
+    transient backfill failures without poisoning `selection.unavailable`."""
+    real_source = IpaDictPronunciationSource()
+    b1 = _block(
+        "ch1",
+        0,
+        "Hermione’s friend Seamus visited Edinburgh while Vernon walked to London with Minerva, Elizabeth, and Charlotte holding a wand on his knees.",
+    )
+    call = TranslationCall(
+        unit_of_work=_DummyUow(),  # type: ignore[arg-type]
+        llm_client=None,  # type: ignore[arg-type]
+        retry_policy=None,  # type: ignore[arg-type]
+        validator=None,  # type: ignore[arg-type]
+        sleep=None,  # type: ignore[arg-type]
+        pronunciation_source=real_source,
+        pronunciation_help_enabled=True,
+        pronunciation_variant="uk",
+    )
+    context = SimpleNamespace(request=SimpleNamespace(pronunciation_candidates_version=2))
+    unit = SimpleNamespace(items=(SimpleNamespace(block=b1),))
+    mapped = SimpleNamespace(pronunciation_candidates=())
+    raw = BlockProcessingResult(block_id=b1.id, treatment=BlockTreatment.READ_AS_IS)
+
+    results, _skips, reason = await call._with_pronunciations(
+        context, mapped, (raw,), unit=unit, run_id="run-mr-q1", glossary=None
+    )
+    assert reason is None
+    updated, = results
+    assert [
+        (item.form, item.anchor.quote, item.ipa, item.evidence.part_of_speech)
+        for item in updated.pronunciation_assistances
+    ] == [
+        ("Hermione", "Hermione", "həˈmaɪəni", "proper_noun"),
+        ("Seamus", "Seamus", "ˈʃeɪməs", "proper_noun"),
+        ("Edinburgh", "Edinburgh", "ˈɛdɪnbrə", "proper_noun"),
+    ]
+
+    # Now verify backfill outage isolation: Hermione lookup fails, colonel succeeds,
+    # previously stored Hermione is preserved via unavailable_anchors while stale wand clears.
+    b2 = _block("ch1", 1, "The colonel spoke to Hermione about a wand.")
+    herm_found = await real_source.lookup("Hermione", "uk")
+    wand_found = await real_source.lookup("wand", "uk")
+    assert herm_found.status == "found" and wand_found.status == "found"
+    herm_start = b2.text.index("Hermione")
+    wand_start = b2.text.index("wand")
+    prev_herm = PronunciationAssistance(
+        SourceAnchor(b2.id, herm_start, herm_start + len("Hermione"), "Hermione"),
+        "Hermione", herm_found.entries[0].ipa, "uk", "ph-prev-herm", herm_found.entries[0].evidence,
+    )
+    prev_wand = PronunciationAssistance(
+        SourceAnchor(b2.id, wand_start, wand_start + len("wand"), "wand"),
+        "wand", wand_found.entries[0].ipa, "uk", "ph-prev-wand", wand_found.entries[0].evidence,
+    )
+    stored_b2 = BlockProcessingResult(
+        block_id=b2.id,
+        treatment=BlockTreatment.READ_AS_IS,
+        pronunciation_assistances=(prev_herm, prev_wand),
+    )
+
+    class _FlakyProperSource:
+        configured = True
+
+        async def lookup(self, form: str, variant: str) -> SourceLookupResult:
+            if form == "Hermione":
+                if failure_mode == "exception":
+                    raise TimeoutError("transient proper backfill failure")
+                return SourceLookupResult.unavailable("transient proper backfill failure")
+            return await real_source.lookup(form, variant)
+
+    flaky_call = TranslationCall(
+        unit_of_work=_DummyUow({b2.id: stored_b2}),  # type: ignore[arg-type]
+        llm_client=None,  # type: ignore[arg-type]
+        retry_policy=None,  # type: ignore[arg-type]
+        validator=None,  # type: ignore[arg-type]
+        sleep=None,  # type: ignore[arg-type]
+        pronunciation_source=_FlakyProperSource(),  # type: ignore[arg-type]
+        pronunciation_help_enabled=True,
+        pronunciation_variant="uk",
+    )
+    regen_results, _skips, regen_reason = await flaky_call._with_pronunciations(
+        context,
+        SimpleNamespace(pronunciation_candidates=(_v2_cand(b2.id, "colonel"),)),
+        (BlockProcessingResult(block_id=b2.id, treatment=BlockTreatment.READ_AS_IS),),
+        unit=SimpleNamespace(items=(SimpleNamespace(block=b2),)),
+        run_id="run-mr-q1-regen",
+        glossary=None,
+    )
+    assert regen_reason is None
+    regen, = regen_results
+    # `colonel` accepted, `Hermione` preserved by anchor, unchecked `wand` NOT falsely preserved!
+    assert [item.form for item in regen.pronunciation_assistances] == ["colonel", "Hermione"]
+
+    # Coverage is tracked per block: Hermione accepted in Block 2 does NOT block backfilling Block 1.
+    u_b1 = _block("ch1", 2, "Hermione arrived first.")
+    u_b2 = _block("ch1", 3, "Hermione spoke later.")
+    unit_results, _, _ = await call._with_pronunciations(
+        context,
+        SimpleNamespace(pronunciation_candidates=(_v2_cand(u_b2.id, "Hermione"),)),
+        (
+            BlockProcessingResult(block_id=u_b1.id, treatment=BlockTreatment.READ_AS_IS),
+            BlockProcessingResult(block_id=u_b2.id, treatment=BlockTreatment.READ_AS_IS),
+        ),
+        unit=SimpleNamespace(items=(SimpleNamespace(block=u_b1), SimpleNamespace(block=u_b2))),
+        run_id="run-mr-q1-per-block",
+        glossary=None,
+    )
+    assert [
+        (res.block_id, [p.form for p in res.pronunciation_assistances])
+        for res in unit_results
+    ] == [
+        (u_b1.id, ["Hermione"]),
+        (u_b2.id, ["Hermione"]),
+    ]
+
+
+def test_mr_q1_transparent_derivative_preserves_opaque_stressed_and_voicing_shift_words() -> None:
+    """Regression for MR Q1 review: `_is_transparent_standalone_derivative` preserves stress,
+    skips `un-` stems, respects `is_a2`, avoids voicing-shift false cuts (`deserve`/`preserve`),
+    and `_select_chapter_standalone_ipa` rejects low-effective-score A2 words even when `len <= limit`."""
+    from linguary.adapters.pronunciation.source import _load_index
+    from linguary.application.layout.book import _is_transparent_standalone_derivative
+    from linguary.domain.pronunciation_normalize import normalize_display_ipa
+
+    uk_index, _ = _load_index("uk")
+    protected = (
+        "unheard", "fastening", "reviewing", "answering", "wrapped", "weighings",
+        "deserve", "preserve", "frightened", "heightened", "embarrassed", "exhausted",
+        "laughing", "coughing", "sighing", "roughness", "thoroughness", "righteousness",
+    )
+    for word in protected:
+        ipa = normalize_display_ipa(uk_index[word][0][0], variant="uk", form=word)
+        assert _is_transparent_standalone_derivative(word, ipa, is_a2=True) is False, (word, ipa)
+
+    # `goodness` & `depressed` are cut in A2; `depressed` is NOT cut when `is_a2=False` (B1/B2).
+    assert _is_transparent_standalone_derivative("goodness", "/ˈɡʊdnɪs/", is_a2=True) is True
+    assert _is_transparent_standalone_derivative("depressed", "/dɪˈprɛst/", is_a2=True) is True
+    assert _is_transparent_standalone_derivative("depressed", "/dɪˈprɛst/", is_a2=False) is False
+
+    # End-to-end A2 layout with budget = 8 (1,450 words -> 1450 // 180 == 8):
+    # - `fastening`, `reviewing`, `wrapped`, `deserve`, `preserve`, `frightened`, `coughing`,
+    #   `roughness` all survive standalone selection;
+    # - `fighting`, `goodness`, `depressed` are hard-cut, and `appear` (`eff=1`) yields to all 8!
+    filler = " ".join(["calm"] * 1_440)
+    b1 = _block(
+        "ch1", 0,
+        f"He saw fastening reviewing wrapped deserve preserve frightened coughing roughness appear fighting goodness depressed {filler}.",
+    )
+    kept_words = (
+        "fastening", "reviewing", "wrapped", "deserve", "preserve",
+        "frightened", "coughing", "roughness",
+    )
+    prons = tuple(
+        _pron(b1, w, uk_index[w][0][0], f"p-{w}")
+        for w in (*kept_words, "appear", "fighting", "goodness", "depressed")
+    )
+    doc = _document((_section("ch1", 0, "Chapter 1", (b1,)),))
+    layout = build_book_layout(
+        LayoutInputs(
+            doc,
+            {b1.id: BlockProcessingResult(b1.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=prons)},
+            (),
+            (),
+            reader_level="a2",
+        )
+    )
+    standalone_terms = {
+        item.note.term
+        for unit_obj in layout.chapters["ch1"].units[b1.id]
+        for item in unit_obj.notes
+        if item.note.is_standalone_ipa and item.note.term is not None
+    }
+    assert standalone_terms == set(kept_words)
+
+    # `_transfer_chapter_ipa_to_first_glossary_hints` resolves `to kneel (knelt)` without `"to "` prefix.
+    b_t1 = _block("ch2", 0, "He had to kneel before the altar.")
+    b_t2 = _block("ch2", 1, "She began to kneel near the door.")
+    b_t3 = _block("ch2", 2, "He was kneeling quietly.")
+    t_doc = _document((_section("ch2", 0, "Chapter 2", (b_t1, b_t2, b_t3)),))
+    t_results = {
+        b_t1.id: BlockProcessingResult(
+            b_t1.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("to kneel (knelt)", "становиться на колени"),),
+            pronunciation_assistances=(_pron(b_t1, "kneel", "niːl", "p-kneel1"),),
+        ),
+        b_t2.id: BlockProcessingResult(
+            b_t2.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("to kneel", "преклонять колени"),),
+        ),
+        b_t3.id: BlockProcessingResult(
+            b_t3.id,
+            BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(_pron(b_t3, "kneeling", "ˈniːlɪŋ", "p-kneeling"),),
+        ),
+    }
+    t_layout = build_book_layout(LayoutInputs(t_doc, t_results, (), (), reader_level="a2"))
+    t_b2_notes = [
+        item.note
+        for unit_obj in t_layout.chapters["ch2"].units[b_t2.id]
+        for item in unit_obj.notes
+    ]
+    assert all(n.ipa is None for n in t_b2_notes)
+
+
+def test_mr_q1_layout_cognate_dedup_standalone_derivative_cleanup_and_surrey_case() -> None:
+    """Layout deduplicates same-core cognates (`sweaty`/`sweating`, `laughed`/`laughter`,
+    `weight`/`weighing`, `guard`/`bodyguards`), keeps `photography` distinct from `photograph`,
+    cuts transparent standalone derivatives (`fighting`, `goodness`, `depressed`, `want`/`watch`/
+    `wash`/`was`/`what`), preserves `wand`, `Surrey` capitalization, and attached `bronze`."""
+    # Enough chapter words (~1,850 -> limit=10) so budget never hides the cognate/derivative rules.
+    filler = " ".join(["calm"] * 600)
+    b1 = _block("ch1", 0, f"He felt sweaty, laughed loudly, checked the weight and guard, and held bronze {filler}.")
+    b2 = _block("ch1", 1, f"Still sweating with laughter, weighing bodyguards near a wand {filler}.")
+    b3 = _block("ch1", 2, f"A photograph inspired photography while fighting goodness depressed want watch wash was what {filler}.")
+    b4 = _block("ch1", 3, "4 Privet Drive\nLittle Whinging\nSurrey")
+
+    def _proper(blk: DocumentBlock, word: str, ipa: str, pid: str) -> PronunciationAssistance:
+        start = blk.text.index(word)
+        return PronunciationAssistance(
+            SourceAnchor(blk.id, start, start + len(word), word),
+            word,
+            ipa,
+            "uk",
+            pid,
+            PronunciationEvidence(
+                "wiktionary-kaikki", "wiktionary-kaikki@2026-10-30:parser-1", f"uk:1:{word}",
+                None, "proper_noun", word, ipa, "Wiktionary", kind="lexicon_form",
+                license_id="CC-BY-SA-4.0",
+                source_uri="https://kaikki.org/dictionary/English/kaikki.org-dictionary-English.jsonl.gz",
+            ),
+        )
+
+    results = {
+        b1.id: BlockProcessingResult(
+            b1.id,
+            BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(
+                GlossaryHint("sweaty", "потный"),
+                GlossaryHint("bronze", "бронзовый"),
+            ),
+            pronunciation_assistances=(
+                _pron(b1, "sweaty", "ˈswɛti", "p-sweaty"),
+                _pron(b1, "laughed", "lɑːft", "p-laughed"),
+                _pron(b1, "weight", "weɪt", "p-weight"),
+                _pron(b1, "guard", "ɡɑːd", "p-guard"),
+                _pron(b1, "bronze", "brɒnz", "p-bronze"),
+            ),
+        ),
+        b2.id: BlockProcessingResult(
+            b2.id,
+            BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(
+                _pron(b2, "sweating", "ˈswɛtɪŋ", "p-sweating"),
+                _pron(b2, "laughter", "ˈlɑːftə", "p-laughter"),
+                _pron(b2, "weighing", "ˈweɪɪŋ", "p-weighing"),
+                _pron(b2, "bodyguards", "ˈbɒdɪɡɑːdz", "p-bodyguards"),
+                _pron(b2, "wand", "wɒnd", "p-wand"),
+            ),
+        ),
+        b3.id: BlockProcessingResult(
+            b3.id,
+            BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(
+                _pron(b3, "photograph", "ˈfəʊtəˌɡrɑːf", "p-photo"),
+                _pron(b3, "photography", "fəˈtɒɡrəfi", "p-photography"),
+                _pron(b3, "fighting", "ˈfaɪtɪŋ", "p-fighting"),
+                _pron(b3, "goodness", "ˈɡʊdnɪs", "p-goodness"),
+                _pron(b3, "depressed", "dɪˈprɛst", "p-depressed"),
+                _pron(b3, "want", "wɒnt", "p-want"),
+                _pron(b3, "watch", "wɒtʃ", "p-watch"),
+                _pron(b3, "wash", "wɒʃ", "p-wash"),
+                _pron(b3, "was", "wɒz", "p-was"),
+                _pron(b3, "what", "wɒt", "p-what"),
+            ),
+        ),
+        b4.id: BlockProcessingResult(
+            b4.id,
+            BlockTreatment.READ_AS_IS,
+            pronunciation_assistances=(_proper(b4, "Surrey", "ˈsʌri", "p-surrey"),),
+        ),
+    }
+
+    doc = _document((_section("ch1", 0, "Chapter 1", (b1, b2, b3, b4)),))
+    layout = build_book_layout(LayoutInputs(doc, results, (), (), reader_level="a2"))
+
+    attached = {
+        item.note.term: item.note.ipa
+        for unit_obj in layout.chapters["ch1"].units[b1.id]
+        for item in unit_obj.notes
+        if not item.note.is_standalone_ipa and item.note.term is not None
+    }
+    assert attached["sweaty"] == "/ˈswɛti/"
+    assert attached["bronze"] == "/brɒnz/"
+
+    standalone = {
+        item.note.term: item.note.ipa
+        for grouped in layout.chapters["ch1"].units.values()
+        for unit_obj in grouped
+        for item in unit_obj.notes
+        if item.note.is_standalone_ipa and item.note.term is not None
+    }
+    # Kept: first of each cognate pair (`laughed`, `weight`, `guard`), `wand`, `photography`, and capitalized `Surrey`.
+    assert standalone["laughed"] == "/lɑːft/"
+    assert standalone["weight"] == "/weɪt/"
+    assert standalone["guard"] == "/ɡɑːd/"
+    assert standalone["wand"] == "/wɒnd/"
+    assert standalone["photography"] == "/fəˈtɒɡrəfi/"
+    assert standalone["Surrey"] == "/ˈsʌri/"
+    assert "surrey" not in standalone
+    # Deduplicated cognates & cut transparent standalone derivatives / A1 words.
+    for omitted in (
+        "sweating", "laughter", "weighing", "bodyguards",
+        "fighting", "goodness", "depressed",
+        "want", "watch", "wash", "was", "what",
+    ):
+        assert omitted not in standalone, omitted
