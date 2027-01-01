@@ -5625,7 +5625,7 @@ def _build_book_speech_guides(
     concepts: Sequence[TermConcept],
     speaker_index: _SpeakerIndex | None,
 ) -> tuple[dict[str, tuple[SpeechGuide, ...]], dict[str, frozenset[str]]]:
-    """Build per-chapter speech guides and cumulative explained marker sets per section."""
+    """Build speech guides and return the markers shown in each section’s own guide."""
     if document.source_language.strip().lower() != "en":
         return {}, {}
     positions, blocks_by_id, prev_block_by_id, anchors_by_speaker, block_speakers = (

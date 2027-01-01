@@ -356,6 +356,27 @@ def test_speech_reductions_and_nested_single_quotes() -> None:
         assert markers(quoted) == frozenset(), quoted
 
 
+def test_speech_quote_guards_in_difficulty_and_chapter_scans() -> None:
+    cases = (
+        ("“He said 'cause and effect (really)' and left.”", "'cause", False),
+        ("“He said 'course of study (advanced)' and left.”", "'course", False),
+        ("“He said ‘Wait (please)’ and firs’ we listened.”", "firs'", True),
+        ("“’Cause the dogs’ bowls were empty.”", "'cause", True),
+        ("“They called it 'course for dogs' and left.”", "'course", False),
+        ("“The phrase 'cause for dogs’ owners', which I had misheard, was odd.”", "'cause", False),
+        ("“’Cause he left. They read 'cause and effect'.”", "'cause", True),
+        ("“’Course she left. They read 'course of study'.”", "'course", True),
+    )
+    background = tuple(_block("ch", index, "“Yeh waitin’ fer me?”") for index in range(4))
+    for text, key, expected in cases:
+        block = _block("ch", 4, text)
+        difficulty = _speech_diff(block, text, "d-quotes")
+        assert (key in difficulty_speech_markers(difficulty)) is expected, text
+        guide = build_chapter_speech_guide(_section("ch", 0, "Chapter 1", (*background, block)))
+        assert guide is not None
+        assert sum(entry.count for entry in guide.entries if entry.marker_key == key) == int(expected), text
+
+
 def test_supplementary_reductions_cannot_trigger_a_guide() -> None:
     section = _section(
         "ch", 1, "Chapter 2",

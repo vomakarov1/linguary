@@ -34,7 +34,12 @@ from linguary.domain.content_plan import (
     HelpEvidence,
     artifact_key,
 )
-from linguary.domain.dialogue_quotes import dialogue_quote_spans
+from linguary.domain.dialogue_quotes import (
+    _NEXT_WORD_RE,
+    _NON_POSSESSIVE_S_WORDS,
+    _REMARK_FOLLOW_WORDS,
+    dialogue_quote_spans,
+)
 
 DEFAULT_SPEECH_GUIDE_TITLE = "Особенности разговорной речи в этой главе"
 SPEECH_GUIDE_MIN_LINES = 4
@@ -166,7 +171,8 @@ _SUPPLEMENTARY_SPEC_BY_KEY: Mapping[str, tuple[str, str]] = {
 _SINGLE_QUOTE_RE = re.compile(
     r"(?<!\w)(?P<opening>[‘'])(?=[A-Za-z])"
     r"|\b(?P<word>[A-Za-z]+)['’](?!\w)"
-    r"|(?<=[.!?,;:'’])['’](?!\w)"
+    r"|(?<=[.!?,;:)\]}'’])['’](?!\w)"
+    r"|(?P<sentence_end>[.!?](?=\s|$))"
 )
 _LEADING_ELISION_RE = re.compile(r"'(?:cause|course|cept|pposed|em)\b", re.IGNORECASE)
 _TRAILING_ELISIONS = frozenset({"abou", "an", "don", "firs", "jus", "las", "o"})
@@ -519,13 +525,27 @@ def _is_single_quote_close(hit: re.Match[str], text: str) -> bool:
     if word is None:
         return True
     lower = word.casefold()
-    return not is_valid_in_reduction(lower) and not (
-        lower in _TRAILING_ELISIONS and text[hit.end():].lstrip()[:1].isalpha()
+    if is_valid_in_reduction(lower):
+        return False
+    next_word = _NEXT_WORD_RE.match(text, hit.end())
+    if next_word is None:
+        return True
+    if lower in _TRAILING_ELISIONS:
+        return False
+    # Match the outer dialogue parser's distinction between a plural possessive
+    # and a closing quote followed by a reporting verb or conjunction.
+    return not (
+        len(lower) >= 2
+        and lower.endswith("s")
+        and lower not in _NON_POSSESSIVE_S_WORDS
+        and next_word[1].casefold() not in _REMARK_FOLLOW_WORDS
     )
 
 
 def _has_single_quote_close(text: str, start: int) -> bool:
     for hit in _SINGLE_QUOTE_RE.finditer(text, start):
+        if hit["sentence_end"]:
+            break
         if hit["opening"]:
             if _LEADING_ELISION_RE.match(text, hit.start()) is None:
                 break
@@ -540,7 +560,7 @@ def _has_unclosed_single_quote(text: str, end: int) -> bool:
         if hit["opening"]:
             if _LEADING_ELISION_RE.match(text, hit.start()) is None or _has_single_quote_close(text, hit.end()):
                 inside_quote = True
-        elif _is_single_quote_close(hit, text):
+        elif not hit["sentence_end"] and _is_single_quote_close(hit, text):
             inside_quote = False
     return inside_quote
 
