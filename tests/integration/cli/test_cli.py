@@ -286,6 +286,23 @@ def test_worker_closes_owned_http_client_in_work_loop(tmp_path, monkeypatch, cap
     assert 'private-test-key' not in captured.out + captured.err
 
 
+def test_worker_once_consumes_bridge_key_before_running_tasks(tmp_path, monkeypatch):
+    from linguary.cli import app as cli
+
+    config = _config(tmp_path, llm_model="subagent-pro", api_key="fixture-toml-key")
+    with config.open("a", encoding="utf-8") as handle:
+        handle.write('\nbase_url = "http://127.0.0.1:18787/v1"\n')
+    monkeypatch.setenv("LINGUARY_BRIDGE_API_KEY", "fixture-run-key")
+
+    async def work(application):
+        assert application.settings.llm.api_key == "fixture-run-key"
+        assert "LINGUARY_BRIDGE_API_KEY" not in os.environ
+        return []
+
+    monkeypatch.setattr(cli, "drain_tasks", work)
+    assert main(["--config", str(config), "worker", "--once"]) == 0
+
+
 def test_cli_supports_pause_resume_restart_translation_and_warns_on_pending_corrections_at_export(
     tmp_path: Path, capsys
 ) -> None:
