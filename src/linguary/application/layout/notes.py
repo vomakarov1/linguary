@@ -31,6 +31,7 @@ from linguary.domain.content_plan import (
     artifact_key,
 )
 from linguary.domain.learning import FragmentAssistance
+from linguary.domain.pronunciation import GLOSSARY_PRONUNCIATION_ENTRY_PREFIX
 from linguary.domain.pronunciation_normalize import pronunciation_lemma_key
 
 KIND_LABELS: Mapping[str, str | None] = {
@@ -2685,8 +2686,9 @@ def _pronunciation_draft(
     resolved_gloss: str | None = None
     if not english_help:
         resolved_gloss = sanitize_pronunciation_gloss(item.gloss, item.quote)
-        if resolved_gloss is None and gloss_lookup is not None:
-            resolved_gloss = sanitize_pronunciation_gloss(gloss_lookup(item), item.quote)
+        prefer_glossary = item.preserve_case or (item.source_ref or "").startswith(GLOSSARY_PRONUNCIATION_ENTRY_PREFIX)
+        if gloss_lookup is not None and (prefer_glossary or resolved_gloss is None):
+            resolved_gloss = sanitize_pronunciation_gloss(gloss_lookup(item), item.quote) or resolved_gloss
     return _Draft(
         label_ids=(),
         kind_ids=(),

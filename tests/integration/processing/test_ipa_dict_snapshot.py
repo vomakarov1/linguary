@@ -26,6 +26,7 @@ from linguary.adapters.pronunciation.source import (
 from linguary.application.layout.ipa_reference import IPA_REFERENCE
 from linguary.domain.pronunciation_normalize import (
     _STRESSED_SCHWA_RE,
+    syllable_nuclei_count,
     ipa_sanity_issues,
     normalize_display_ipa,
 )
@@ -150,13 +151,19 @@ def test_uk_snapshot_phonological_invariants_zero_sanity_issues_and_non_rhotic()
     uk_ing_hard_g_raw_count = 0
     for form, (ipas, _flag) in rows.items():
         for ipa in ipas:
+            assert not re.search(r"(?<=[bcdfɡkpstvzðθʃʒ])l[dz]?$", ipa), (form, ipa)
+            if (len(ipas) == 1 and syllable_nuclei_count(ipa) == 2
+                    and re.search(r"(?<![aeɔ])ɪ[dz]$", ipa)
+                    and form.casefold().endswith("ed" if ipa.endswith("d") else "s")
+                    and not re.match(r"^[^aeiouɪɛæɑɒɔʊʌɜə]*ə(?!ʊ)", ipa)):
+                assert "ˈ" in ipa or "ˌ" in ipa, (form, ipa)
             all_raw_issues = ipa_sanity_issues(f'/{ipa}/', variant='uk')
             if 'uk_ing_hard_g' in all_raw_issues:
                 uk_ing_hard_g_raw_count += 1
             raw_issues = tuple(
                 issue
                 for issue in all_raw_issues
-                if issue not in {'secondary_without_primary_stress', 'uk_ing_hard_g'}
+                if issue != 'secondary_without_primary_stress'
             )
             assert raw_issues == (), f'Raw sanity issues for {form} /{ipa}/: {raw_issues}'
             normalized = normalize_display_ipa(ipa, variant='uk', form=form)
@@ -173,7 +180,7 @@ def test_uk_snapshot_phonological_invariants_zero_sanity_issues_and_non_rhotic()
                 else:
                     assert ipa[idx] in _ASCII_CONSONANTS, f'Uncovered symbol {ipa[idx]!r} in {form} /{ipa}/'
                     idx += 1
-    assert uk_ing_hard_g_raw_count == 40
+    assert uk_ing_hard_g_raw_count == 0
 
 
 def test_all_uk_and_us_rows_normalized_zero_secondary_without_primary_and_zero_new_stressed_schwa():
@@ -346,3 +353,18 @@ def test_uk_snapshot_guards_against_truncated_compounds_unstressed_nurse_and_arc
         normalized = normalize_display_ipa(rows[word][0][0], variant='uk', form=word)
         assert normalized == expected_display, (word, rows[word][0][0], normalized)
         assert ipa_sanity_issues(normalized, variant='uk') == (), (word, normalized)
+
+
+def test_generator_stresses_only_syllabic_inflections_of_strong_monosyllables():
+    from pathlib import Path
+    from runpy import run_path
+
+    generator = run_path(str(Path(__file__).resolve().parents[3] / "scripts/build_pronunciation_snapshot.py"))
+    derive_ed = generator["_derive_ed_ipa"]
+    derive_s = generator["_derive_s_ipa"]
+    assert derive_ed("sɛnt") == "ˈsɛntɪd"
+    assert derive_ed("bləʊt") == "ˈbləʊtɪd"
+    assert derive_ed("sənt") == "səntɪd"
+    assert derive_s("wɪtʃ") == "ˈwɪtʃɪz"
+    assert derive_s("kæt") == "kæts"
+    assert not generator["_is_valid_rp_ipa"]("sɛntɪd")

@@ -1,4 +1,5 @@
 """Verified book-wide pronunciation occurrences shared by web and EPUB."""
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -7,6 +8,7 @@ from linguary.application.validators.pronunciation import (
     group_pronunciations,
     is_complete_pronunciation_form,
     pronunciation_identity,
+    sanitize_pronunciation_gloss,
 )
 from linguary.domain import BlockProcessingResult, DocumentBlock
 from linguary.domain.errors import DomainError
@@ -145,22 +147,17 @@ def project_pronunciations(
         hint_id = prior_hint_id if prior_hint_id is not None else group.hint_id
         if prior_hint_id is None:
             seen_cognates.append((group.primary.form, primary_display_ipa, variant, hint_id))
-        group_gloss = next(
-            (
-                cleaned
-                for candidate in (group.primary, *group.occurrences)
-                if isinstance(candidate.gloss, str) and (cleaned := candidate.gloss.strip())
-            ),
-            None,
+        gloss_counts = Counter(
+            cleaned for item in group.occurrences
+            if (cleaned := sanitize_pronunciation_gloss(item.gloss, item.form, item.anchor.quote))
         )
+        group_gloss = min(gloss_counts, key=lambda gloss: (-gloss_counts[gloss], len(gloss)), default=None)
         for item in group.occurrences:
             anchor = item.anchor
             display_ipa = _display_ipa(item)
-            item_gloss = (
-                cleaned
-                if isinstance(item.gloss, str) and (cleaned := item.gloss.strip())
-                else group_gloss
-            )
+            item_gloss = group_gloss
+            if _is_manual_pronunciation(item) and isinstance(item.gloss, str):
+                item_gloss = item.gloss.strip() or group_gloss
             projected.append(PronunciationOccurrence(
                 hint_id, anchor.block_id, anchor.start, anchor.end, anchor.quote,
                 display_ipa, item.variant, item.evidence.attribution, item.evidence.entry_id,

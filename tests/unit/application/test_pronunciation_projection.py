@@ -1,5 +1,5 @@
 """One accepted book snapshot projects identically for every presentation."""
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 import pytest
 
@@ -481,3 +481,16 @@ def test_pronunciation_projection_carries_gloss_from_primary_or_first_nonempty_i
         ('first', True, 'таинственный'),
         ('second', False, 'таинственный'),
     ]
+
+
+@pytest.mark.parametrize(("glosses", "expected"), [
+    (("отбил", "постучал", "постучал"), "постучал"),
+    (("пропал", "ушёл", "утёк"), "ушёл"),
+    (("ценный", "очень", "очень"), "ценный"),
+    (("очень", "прямо"), None),
+    (("редкий", "«ценный».", "ценный"), "ценный"),
+])
+def test_modal_gloss_overrides_primary(glosses, expected):
+    blocks = [block(str(i), i) for i in range(len(glosses))]
+    results = {b.id: result(b.id, replace(assistance(b.id), gloss=g)) for b, g in zip(blocks, glosses, strict=True)}
+    assert [item.gloss for item in project_pronunciations(blocks, results)] == [expected] * len(glosses)

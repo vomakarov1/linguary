@@ -34,7 +34,9 @@ if str(_REPO_ROOT / "src") not in sys.path:
 from linguary.application.layout.ipa_reference import IPA_REFERENCE  # noqa: E402
 from linguary.application.ports.pronunciation import _valid_ipa, valid_lookup_form  # noqa: E402
 from linguary.domain.pronunciation_normalize import (  # noqa: E402
+    _POSTVOCALIC_R_RE,
     _count_syllable_nuclei,
+    is_missing_polysyllabic_stress,
     ipa_sanity_issues,
     normalize_display_ipa,
 )
@@ -335,7 +337,6 @@ _KEEP_WEAK_AND_STRONG: frozenset[str] = frozenset({"the"})
 
 _IPA_SLASH_RE = re.compile(r"/([^/]+)/")
 _IPA_BRACKET_RE = re.compile(r"\[([^\[\]]+)\]")
-_POSTVOCALIC_R_RE = re.compile(r"r(?![ˈˌ]?[ɪieɛæʌɒɑɔʊuəɜao])")
 _BARE_RP_VOWEL_RE = re.compile(r"ɑ(?!ː)|ɔ(?![ːɪ])|ɜ(?!ː)|u(?!ː)|o|a(?![ɪʊ])")
 _EPENTHETIC_PAREN_RE = re.compile(
     r"(?<=n)\(t\)(?=[sʃ])|(?<=m)\(p\)(?=[ft])|(?<=n)\(d\)(?=z)|(?<=ŋ)\(k\)(?=θ)"
@@ -420,7 +421,7 @@ def _is_covered_by_ipa_reference(ipa: str) -> bool:
 
 
 def _is_valid_rp_ipa(ipa: str) -> bool:
-    if not ipa or not _valid_ipa(ipa):
+    if not ipa or not _valid_ipa(ipa) or is_missing_polysyllabic_stress(ipa):
         return False
     if any(ch.isspace() or ch in "()|/[]~-" for ch in ipa):
         return False
@@ -757,9 +758,16 @@ def _select_primary_variant(
     return [variants[0]]
 
 
+def _stress_monosyllabic_base(base: str) -> str:
+    if ("ˈ" not in base and "ˌ" not in base and _count_syllable_nuclei(base) == 1
+            and not re.match(r"^[^aeiouɪɛæɑɒɔʊʌɜə]*ə(?!ʊ)", base)):
+        return "ˈ" + base
+    return base
+
+
 def _derive_s_ipa(base_ipa: str) -> str:
     if base_ipa.endswith(_VOWEL_BEFORE_SIBILANT):
-        return base_ipa + "ɪz"
+        return _stress_monosyllabic_base(base_ipa) + "ɪz"
     if base_ipa.endswith(_VOICELESS_S):
         return base_ipa + "s"
     return base_ipa + "z"
@@ -767,7 +775,7 @@ def _derive_s_ipa(base_ipa: str) -> str:
 
 def _derive_ed_ipa(base_ipa: str) -> str:
     if base_ipa.endswith(("t", "d")):
-        return base_ipa + "ɪd"
+        return _stress_monosyllabic_base(base_ipa) + "ɪd"
     if base_ipa.endswith(_VOICELESS_ED):
         return base_ipa + "t"
     return base_ipa + "d"

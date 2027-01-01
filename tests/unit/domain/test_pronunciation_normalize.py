@@ -844,3 +844,17 @@ def test_are_pronunciation_cognates_unifies_same_core_and_preserves_root_shifts(
     ):
         assert are_pronunciation_cognates(left, left_ipa, right, right_ipa) is False
         assert are_pronunciation_cognates(right, right_ipa, left, left_ipa) is False
+
+
+@pytest.mark.parametrize(("variant", "ipa"), [
+    ("uk", "kɑːr"), ("uk", "boʊt"), ("uk", "bɑt"), ("uk", "bed"), ("uk", "sɛntɪd"),
+    ("uk", "wɪŋɡ"), ("us", "kɒt"), ("us", "nəʊ"),
+])
+def test_strict_learner_ipa_rejects_dialect_and_stress_errors(variant, ipa):
+    with pytest.raises(DomainError):
+        validate_learner_ipa(ipa, variant=variant, strict=True)
+
+
+def test_strict_learner_ipa_preserves_uk_diphthongs():
+    for ipa in ("/keə/", "/ɡeɪt/", "/bɔɪ/"):
+        assert validate_learner_ipa(ipa, strict=True) == ipa

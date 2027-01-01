@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from linguary.application.context_builder import (
     ContextBuilder,
     _a2_progression_guidance,
@@ -62,7 +64,8 @@ _HP1_FORBIDDEN_TOKENS = (
 )
 
 
-def test_all_14_prompt_budgets_and_book_neutrality() -> None:
+@pytest.mark.parametrize("candidate_version", [1, 2])
+def test_all_14_prompt_budgets_and_book_neutrality(candidate_version) -> None:
     sound = NameTranslationPolicy(version=1, strategy=NameTranslationStrategy.SOUND)
 
     # 1..10: Analysis prompts
@@ -126,6 +129,7 @@ def test_all_14_prompt_budgets_and_book_neutrality() -> None:
             profile="content-plan-v3",
             name_translation_policy=sound,
             pronunciation_help_enabled=True,
+            pronunciation_candidates_version=candidate_version,
         )
         cb = ContextBuilder(
             content_plan_profile="content-plan-v3",
@@ -141,6 +145,8 @@ def test_all_14_prompt_budgets_and_book_neutrality() -> None:
             glossary=GlossarySnapshot(),
             policy_version=CURRENT_TRANSLATION_POLICY,
         )
+        if candidate_version == 2 and lvl != "a2":
+            assert len(ctx.request.instructions) <= 13_221 + 200
         assert len(ctx.request.instructions) <= budget, (
             f"tr_unit_{lvl} exceeded budget: {len(ctx.request.instructions)} > {budget}"
         )

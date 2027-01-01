@@ -171,7 +171,14 @@ _TITLE_ABBREV_BEFORE_DOT_RE = re.compile(
 )
 _INITIAL_BEFORE_DOT_RE = re.compile(r"(?<!\w)[A-Za-z]$")
 _ISOLATED_LINE_STRIP_CHARS = " \t\r.,;:!?\"'‘’“”"
-_MAX_PRONUNCIATION_GLOSS_CHARS = 60
+_MAX_PRONUNCIATION_GLOSS_CHARS = 45
+_INTENSIFIER_GLOSSES = {
+    "очень": (), "весьма": (), "слишком": (), "вообще": (),
+    "прямо": ("straight", "direct", "right"),
+    "просто": ("just", "simply", "plain", "simple", "mere"),
+    "совсем": ("quite", "utter", "sheer", "altogether"),
+}
+_BASE_ADVERBS = frozenset("very quite rather just enough too so really".split())
 _IPA_SLASH_GLOSS_RE = re.compile(r"/[^/]*/")
 
 
@@ -183,7 +190,13 @@ def sanitize_pronunciation_gloss(
     """Clean optional brief translation gloss; drop malformed/IPA/echo values to None."""
     if not isinstance(raw, str):
         return None
-    cleaned = " ".join(raw.split())
+    cleaned = " ".join(raw.split()).lstrip(" —-«»\"'").rstrip(" .,;:«»\"'")
+    word = canonical_pronunciation_form(form)
+    allowed = _INTENSIFIER_GLOSSES.get(cleaned.casefold())
+    if allowed is not None and word not in allowed and word not in _BASE_ADVERBS and not word.endswith("ly"):
+        return None
+    if len(cleaned.split()) > 4:
+        return None
     if not cleaned or len(cleaned) > _MAX_PRONUNCIATION_GLOSS_CHARS:
         return None
     if _IPA_SLASH_GLOSS_RE.search(cleaned) is not None:

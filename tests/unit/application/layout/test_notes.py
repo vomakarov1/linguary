@@ -2847,7 +2847,7 @@ def test_standalone_ipa_draft_two_tier_gloss_and_english_help_suppression() -> N
     block = _block(text)
     myst = replace(_pron(block, "mysterious", "/mɪˈstɪəriəs/", "uk"), gloss="таинственный")
     colonel = _pron(block, "colonel", "/ˈkɜːnəl/", "uk")
-    hermione = replace(_pron(block, "Hermione", "/həˈmaɪəni/", "uk"), preserve_case=True)
+    hermione = replace(_pron(block, "Hermione", "/həˈmaɪəni/", "uk"), preserve_case=True, gloss="ученица")
 
     def lookup(occ):
         return {"mysterious": "загадочный", "Hermione": "Гермиона"}.get(occ.quote)
