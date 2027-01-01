@@ -15,7 +15,7 @@ from ebooklib import epub
 from fastapi.testclient import TestClient
 import pytest
 from test_content_plan_pipeline import processing_payload
-from test_learner_quality_pipeline import BOOK, STORY, SceneFake, make_app, successful
+from test_learner_quality_pipeline import BOOK, STORY, SceneFake, analysis_for, make_app, successful
 
 from linguary.adapters.llm import FakeLLMClient, FakeReply
 from linguary.adapters.validation import EpubCheckSettings, EpubCheckValidator
@@ -37,6 +37,7 @@ from linguary.web.app import create_app
 
 
 _FOREIGN_BOOK = f'{BOOK}-foreign'
+_READ_AS_IS_TEXT = 'She went home.'
 _REVISED = (
     'Мара сказала: «Я готова!»',
     'Она подняла лампу. Она была не тяжелее коробки.',
@@ -72,10 +73,17 @@ class ReviewFixture(SceneFake):
             payload = dict(candidates=[dict(candidate_id=cid, proposal_sha256=sha, verdict='needs_human',
                 error_supported=True, evidence_valid=True, minimal=False, no_semantic_loss=True,
                 reason='Нужно решение редактора.') for cid, sha in request.correction_candidate_refs])
+        elif request.stage is LLMCallStage.CHAPTER_ANALYSIS and _READ_AS_IS_TEXT in request.input_text:
+            payload = analysis_for(self.profile)
+            payload['treatment_plan'].append(dict(source_block_id='b5', treatment='READ_AS_IS'))
         elif request.stage in {LLMCallStage.TRANSLATION_UNIT, LLMCallStage.BLOCK_REGENERATION}:
             blocks, plan = self.sections[request.ordered_block_ids[0]]
             indices = [i for i, block in enumerate(blocks) if block.id in request.ordered_block_ids]
-            payload = processing_payload(STORY, blocks, plan, indices=indices)
+            story = STORY
+            if blocks[-1].text == _READ_AS_IS_TEXT:
+                story = dict(STORY, treatments=[*STORY['treatments'], 'READ_AS_IS'],
+                    translations=[*STORY['translations'], None])
+            payload = processing_payload(story, blocks, plan, indices=indices)
             if request.stage is LLMCallStage.BLOCK_REGENERATION:
                 payload['blocks'][0]['translated_text'] = _REVISED[indices[0]]
         else:
@@ -100,7 +108,8 @@ def reviewed_book(tmp_path_factory):
             chapters = []
             for i in range(chapter_count):
                 chapter = epub.EpubHtml(title=f'Chapter {i + 1}', file_name=f'chapter-{i}.xhtml')
-                chapter.content = '<body>' + ''.join(f'<p>{escape(text)}</p>' for text in STORY['blocks']) + '</body>'
+                texts = (*STORY['blocks'], _READ_AS_IS_TEXT) if i == 8 else STORY['blocks']
+                chapter.content = '<body>' + ''.join(f'<p>{escape(text)}</p>' for text in texts) + '</body>'
                 book.add_item(chapter)
                 chapters.append(chapter)
             book.spine = book.toc = chapters
@@ -384,6 +393,29 @@ def test_single_cli_and_web_reconcile_local_then_close_unnecessary_remote_task(s
     assert calls == [first['section_id'], None]
     with app.unit_of_work.read_transaction() as tx:
         assert tx.tasks.get(obsolete.id).status is TaskStatus.SUPERSEDED
+        assert tx.books.get(BOOK).status is BookStatus.READY_TO_EXPORT
+
+
+
+def test_single_cli_restores_missing_generation_in_covered_chapter(scenario, capsys):
+    app, run = scenario
+    item = _pending(run, capsys)[0]
+    with app.unit_of_work.read_transaction() as tx:
+        run_id = tx.runs.active_for_book(BOOK).id
+        section = tx.documents.get(BOOK).ordered_sections[-1]
+        block = next(block for block in section.blocks if block.text == _READ_AS_IS_TEXT)
+        assert section.id != item['section_id']
+        assert tx.work.correction_input_generations(run_id)[block.id] > 0
+    with closing(sqlite3.connect(app.paths.database_path)) as connection, connection:
+        deleted = connection.execute('DELETE FROM correction_inputs WHERE run_id = ? AND block_id = ?',
+            (run_id, block.id))
+        assert deleted.rowcount == 1
+    with app.unit_of_work.read_transaction() as tx:
+        assert correction.correction_coverage_complete(tx, BOOK)
+
+    assert _resolve_cli(run, item) == 0
+    with app.unit_of_work.read_transaction() as tx:
+        assert tx.work.correction_input_generations(run_id).get(block.id) == 1
         assert tx.books.get(BOOK).status is BookStatus.READY_TO_EXPORT
 
 

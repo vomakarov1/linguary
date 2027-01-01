@@ -1313,7 +1313,9 @@ def can_reconcile_correction_section(tx, book_id: str, section_id: str) -> bool:
         if section.id == section_id:
             continue
         inputs = _section_correction_inputs(tx, document=document, section=section, **shared)
-        if not inputs.translated or not inputs.checksums.keys() <= inputs.input_generations.keys():
+        if not inputs.translated or any(
+            inputs.input_generations.get(block.id, 0) <= 0 for block in inputs.blocks
+        ):
             return False
         unfinished = tuple(task for task in tasks if task.scope_id == section.id)
         needs_task = bool(model_correction_blocks(tx, inputs))
