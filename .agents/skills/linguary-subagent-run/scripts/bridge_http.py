@@ -159,6 +159,10 @@ class SubagentTimeoutError(Exception):
     error_code: str = "subagent_timeout"
 
 
+class NativeSchemaRejectedError(Exception):
+    """The Codex provider explicitly rejected the native schema."""
+
+
 class _EmptyConnectionError(Exception):
     """Raised when a client disconnects before sending any HTTP bytes."""
 
@@ -469,6 +473,7 @@ class SubagentBridgeServer:
         native_schema: bool = True,
         smart_processing_tier: bool = False,
         route_ipa_only_to_flash: bool = True,
+        codex_model_for_tier: Callable[[str], str | None] | None = None,
     ) -> None:
         self.timeout_seconds = float(timeout_seconds)
         self.agent_fn = agent_fn
@@ -513,7 +518,8 @@ class SubagentBridgeServer:
         self.native_schema: bool = parse_bool(native_schema, True)
         self.smart_processing_tier: bool = parse_bool(smart_processing_tier, False)
         self.route_ipa_only_to_flash: bool = parse_bool(route_ipa_only_to_flash, True)
-        self._disabled_native_schemas: set[str] = set()
+        self.codex_model_for_tier = codex_model_for_tier
+        self._disabled_native_schemas: set[str | tuple[str, str | None]] = set()
         self.metrics: list[dict[str, Any]] = list(initial_metrics or [])
         self.call_counter: int = max(
             (int(m.get("call_id", 0)) for m in self.metrics if isinstance(m, dict)),
@@ -706,22 +712,25 @@ class SubagentBridgeServer:
                 ):
                     tier = "flash"
 
+            schema_key: str | tuple[str, str | None] = schema_name
+            if self.codex_model_for_tier is not None:
+                schema_key = (schema_name, self.codex_model_for_tier(tier))
             inlined_schema: dict[str, Any] | None = None
             if (
                 self.native_schema
                 and expect_json
                 and isinstance(schema_obj, dict)
-                and schema_name not in self._disabled_native_schemas
+                and schema_key not in self._disabled_native_schemas
             ):
                 try:
                     inlined_schema = inline_schema_for_native_finish(schema_obj)
                 except ValueError as exc:
                     self.log_fn(
-                        f"[bridge #{cid}] disabling native_schema for {schema_name} "
+                        f"[bridge #{cid}] using text schema for {schema_name} "
                         f"(inline failed: {exc})"
                     )
-                    self._disabled_native_schemas.add(schema_name)
-                    inlined_schema = None
+                    if self.codex_model_for_tier is None:
+                        self._disabled_native_schemas.add(schema_key)
             use_native = inlined_schema is not None
             schema_bytes = (
                 _serialized_schema_bytes(inlined_schema)
@@ -789,12 +798,16 @@ class SubagentBridgeServer:
                     ):
                         raise
                     except Exception as native_exc:
+                        if self.codex_model_for_tier is not None and not isinstance(
+                            native_exc, NativeSchemaRejectedError
+                        ):
+                            raise
                         self.log_fn(
                             f"[bridge #{cid}] native_schema rejected for {schema_name} "
                             f"({type(native_exc).__name__}: {native_exc}); "
                             "falling back to string schema"
                         )
-                        self._disabled_native_schemas.add(schema_name)
+                        self._disabled_native_schemas.add(schema_key)
                         use_native = False
                         inlined_schema = None
                         del worker
@@ -1057,10 +1070,16 @@ class SubagentBridgeServer:
                             if (use_native and inlined_schema is not None)
                             else {"type": "string"}
                         )
-                        raw = await self._await_deadline(
-                            worker(repair_prompt, schema=repair_schema),
-                            deadline, wall_deadline,
-                        )
+                        try:
+                            raw = await self._await_deadline(
+                                worker(repair_prompt, schema=repair_schema),
+                                deadline, wall_deadline,
+                            )
+                        except NativeSchemaRejectedError as exc:
+                            self._disabled_native_schemas.add(schema_key)
+                            self.log_fn(f"[bridge #{cid}] native schema repair rejected: {exc}")
+                            repair_errors.append(str(exc))
+                            break
 
                 if last_err is not None:
                     passthrough_str: str | None = None

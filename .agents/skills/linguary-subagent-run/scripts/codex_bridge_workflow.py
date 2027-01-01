@@ -13,7 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from bridge_core import run_workflow_main
+from bridge_core import NativeSchemaRejectedError, run_workflow_main
 
 COMPLETION_INSTRUCTIONS = (
     "Act as the stateless completion backend for Linguary. Use only the supplied prompt, "
@@ -21,6 +21,32 @@ COMPLETION_INSTRUCTIONS = (
     "Return the exact requested output. For JSON, return one JSON object with the required "
     "fields, exact block IDs, and enum values, without Markdown fences or commentary."
 )
+
+
+def _native_schema_rejected(events: bytes) -> bool:
+    """Read the final CLI failure, including a provider error embedded in its message."""
+    for line in reversed(events.splitlines()):
+        try:
+            event = json.loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if not isinstance(event, dict) or event.get("type") not in {"turn.failed", "error"}:
+            continue
+        error = event.get("error", event)
+        if not isinstance(error, dict):
+            return False
+        if error.get("code") == "invalid_json_schema":
+            return True
+        message = error.get("message")
+        if not isinstance(message, str) or "{" not in message:
+            return False
+        try:
+            payload, _ = json.JSONDecoder().raw_decode(message[message.index("{"):])
+        except json.JSONDecodeError:
+            return False
+        provider_error = payload.get("error") if isinstance(payload, dict) else None
+        return isinstance(provider_error, dict) and provider_error.get("code") == "invalid_json_schema"
+    return False
 
 
 async def _complete(
@@ -57,12 +83,14 @@ async def _complete(
             "plugins",
             "--disable",
             "image_generation",
+            "--json",
             "--output-last-message",
             str(result_path),
         ]
         if model:
             command.extend(("--model", model))
-        if schema.get("type") == "object":
+        native_schema = schema.get("type") == "object"
+        if native_schema:
             schema_path = scratch / "schema.json"
             schema_path.write_text(
                 json.dumps(schema, ensure_ascii=False), encoding="utf-8"
@@ -74,11 +102,11 @@ async def _complete(
             *command,
             cwd=scratch,
             stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
         try:
-            await process.communicate(prompt.encode("utf-8"))
+            events, _ = await process.communicate(prompt.encode("utf-8"))
         finally:
             if process.returncode is None:
                 with suppress(ProcessLookupError):
@@ -86,6 +114,10 @@ async def _complete(
                 await process.wait()
 
         if process.returncode:
+            if native_schema and _native_schema_rejected(events):
+                raise NativeSchemaRejectedError(
+                    f"codex exec exited with status {process.returncode}: invalid_json_schema"
+                )
             raise RuntimeError(
                 f"codex exec exited with status {process.returncode}. "
                 "Check `codex login status` and model access."
@@ -120,11 +152,10 @@ def main() -> None:
     if not executable:
         parser.error("Codex CLI is required on PATH")
     executable = str(Path(executable).absolute())
-    models = {
-        "flash": options.flash_model,
-        "flash_lite": options.flash_model,
-        "pro": options.pro_model,
-    }
+    def model_for_tier(tier: str) -> str | None:
+        if tier in {"flash", "flash_lite"}:
+            return options.flash_model
+        return options.pro_model if tier == "pro" else None
 
     def agent(*, role: str, type_name: str, model: str):
         if type_name != "linguary-llm":
@@ -147,7 +178,7 @@ def main() -> None:
                 request,
                 schema=schema,
                 executable=executable,
-                model=models.get(model),
+                model=model_for_tier(model),
             )
             return previous_result
 
@@ -163,6 +194,7 @@ def main() -> None:
                 phase_fn=partial(print, "[phase]", file=sys.stderr, flush=True),
                 workspaces=(repo_root,),
                 supports_image_generation=False,
+                codex_model_for_tier=model_for_tier,
             )
         )
     print(json.dumps(result, ensure_ascii=False, indent=2))

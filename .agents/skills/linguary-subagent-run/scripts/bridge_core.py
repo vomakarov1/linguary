@@ -111,6 +111,7 @@ PROMPT_WARN_BYTES = _bridge_http.PROMPT_WARN_BYTES
 PROMPT_TRUNCATION_RISK_BYTES = _bridge_http.PROMPT_TRUNCATION_RISK_BYTES
 PROMPT_HARD_LIMIT_BYTES = _bridge_http.PROMPT_HARD_LIMIT_BYTES
 BadRequestError = _bridge_http.BadRequestError
+NativeSchemaRejectedError = _bridge_http.NativeSchemaRejectedError
 ContextLengthExceededError = _bridge_http.ContextLengthExceededError
 SubagentTimeoutError = _bridge_http.SubagentTimeoutError
 _EmptyConnectionError = _bridge_http._EmptyConnectionError
@@ -1371,6 +1372,7 @@ async def run_workflow_main(
     which_fn: Callable[[str], str | None] = shutil.which,
     allowed_image_roots: Sequence[str | Path] | None = None,
     supports_image_generation: bool = True,
+    codex_model_for_tier: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
     """Execute the end-to-end Linguary subagent bridge workflow."""
     repo_root = Path(workspaces[0]) if workspaces else Path.cwd()
@@ -1571,6 +1573,7 @@ async def run_workflow_main(
         native_schema=native_schema,
         smart_processing_tier=smart_processing_tier,
         route_ipa_only_to_flash=route_ipa_only_to_flash,
+        codex_model_for_tier=codex_model_for_tier,
     )
 
     current_book_id: str | None = None
