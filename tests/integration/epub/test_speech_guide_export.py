@@ -160,6 +160,7 @@ def test_speech_guide_renders_in_chapter_front_and_legend_and_passes_verifier(
     assert guide_sec.get(_XML_LANG) == "ru"
     assert "".join(elements(guide_sec, "h3")[0].itertext()) == DEFAULT_SPEECH_GUIDE_TITLE
     guide_text = "".join(guide_sec.itertext())
+    assert "в своей речи используйте стандартные формы справа" in guide_text
     assert "comin’ → coming" in guide_text
     assert "fer = for" in guide_text
     assert "yeh = you" in guide_text
