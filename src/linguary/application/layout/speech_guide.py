@@ -40,6 +40,11 @@ DEFAULT_SPEECH_GUIDE_TITLE = "Особенности разговорной ре
 SPEECH_GUIDE_MIN_LINES = 4
 SPEECH_GUIDE_MIN_NEW_MARKERS = 3
 SPEECH_GUIDE_MAX_ENTRIES = 14
+_CONTINUATION_MAX_ENTRIES = 8
+_CONTINUATION_MAX_REMINDERS = 6
+_SPEECH_GUIDE_INTRO = (
+    "В памятке приведены формы из разговорной речи персонажей — в своей речи используйте стандартные формы справа."
+)
 
 _APOSTROPHES_TO_ASCII = str.maketrans({
     "\u2019": "'",
@@ -103,7 +108,7 @@ _ING_VERB_ROOTS: frozenset[str] = (
 
 #: Unambiguous phonetic/orthographic marker specs: `(marker_key, regex, form, standard)`.
 _UNAMBIGUOUS_SPECS: tuple[tuple[str, re.Pattern[str], str, str], ...] = (
-    ("yeh", re.compile(r"\byeh(?:['’](?:re|ve|ll|d)(?:['’]ve)?)?\b", re.IGNORECASE), "yeh", "you"),
+    ("yeh", re.compile(r"(?<!\bd['’])\byeh(?:['’](?:re|ve|ll|d)(?:['’]ve)?)?\b", re.IGNORECASE), "yeh", "you"),
     ("yer", re.compile(r"\byer(?:['’](?:re|ve|ll|d)(?:['’]ve)?)?\b", re.IGNORECASE), "yer", "your / you’re"),
     ("yerself", re.compile(r"\byerself\b", re.IGNORECASE), "yerself", "yourself"),
     ("ter", re.compile(r"\bter\b", re.IGNORECASE), "ter", "to"),
@@ -123,6 +128,13 @@ _UNAMBIGUOUS_SPECS: tuple[tuple[str, re.Pattern[str], str, str], ...] = (
     ("'em", re.compile(r"(?<!\w)['’]em\b", re.IGNORECASE), "’em", "them"),
     ("las'", re.compile(r"(?<![\w'‘’])las['’](?=\s+[A-Za-z])", re.IGNORECASE), "las’", "last"),
     ("don'", re.compile(r"(?<![\w'‘’])don['’](?=\s+[A-Za-z])", re.IGNORECASE), "don’", "don’t"),
+    ("d'yeh", re.compile(r"\bd['’]yeh\b", re.IGNORECASE), "d’yeh", "do you"),
+    ("'cept", re.compile(r"(?<!\w)['’]cept\b", re.IGNORECASE), "’cept", "except"),
+    ("more'n", re.compile(r"\bmore['’]n\b", re.IGNORECASE), "more’n", "more than"),
+    ("abou'", re.compile(r"\babou['’](?=\s+[A-Za-z])", re.IGNORECASE), "abou’", "about"),
+    ("jus'", re.compile(r"\bjus['’](?=\s+[A-Za-z])", re.IGNORECASE), "jus’", "just"),
+    ("teh", re.compile(r"\bteh\b", re.IGNORECASE), "teh", "to"),
+    ("'pposed", re.compile(r"(?<!\w)['’]pposed\b", re.IGNORECASE), "’pposed", "supposed"),
 )
 _UNAMBIGUOUS_SPEC_BY_KEY: Mapping[str, tuple[str, str]] = {
     key: (form, standard) for key, _, form, standard in _UNAMBIGUOUS_SPECS
@@ -138,11 +150,26 @@ _SUPPLEMENTARY_SPECS: tuple[tuple[str, re.Pattern[str], str, str], ...] = (
     ("lemme", re.compile(r"\blemme\b", re.IGNORECASE), "lemme", "let me"),
     ("gimme", re.compile(r"\bgimme\b", re.IGNORECASE), "gimme", "give me"),
     ("ain't", re.compile(r"\bain['’]t\b", re.IGNORECASE), "ain’t", "am not / isn’t / aren’t"),
+    ("d'you", re.compile(r"\bd['’]you\b", re.IGNORECASE), "d’you", "do you"),
+    ("sorta", re.compile(r"\bsorta\b", re.IGNORECASE), "sorta", "sort of"),
+    ("lotta", re.compile(r"\blotta\b", re.IGNORECASE), "lotta", "lot of"),
+    ("kinda", re.compile(r"\bkinda\b", re.IGNORECASE), "kinda", "kind of"),
+    ("'course", re.compile(r"(?<![\w‘])['’]course\b", re.IGNORECASE), "’course", "of course"),
+    ("'cause", re.compile(r"(?<![\w‘])['’]cause\b", re.IGNORECASE), "’cause", "because"),
+    ("c'mon", re.compile(r"\bc['’]mon\b", re.IGNORECASE), "c’mon", "come on"),
+    ("firs'", re.compile(r"\bfirs['’](?=\s+[A-Za-z])", re.IGNORECASE), "firs’", "first"),
 )
 _SUPPLEMENTARY_SPEC_BY_KEY: Mapping[str, tuple[str, str]] = {
     key: (form, standard) for key, _, form, standard in _SUPPLEMENTARY_SPECS
 }
 
+_SINGLE_QUOTE_RE = re.compile(
+    r"(?<!\w)(?P<opening>[‘'])(?=[A-Za-z])"
+    r"|\b(?P<word>[A-Za-z]+)['’](?!\w)"
+    r"|(?<=[.!?,;:'’])['’](?!\w)"
+)
+_LEADING_ELISION_RE = re.compile(r"'(?:cause|course|cept|pposed|em)\b", re.IGNORECASE)
+_TRAILING_ELISIONS = frozenset({"abou", "an", "don", "firs", "jus", "las", "o"})
 _IN_REDUCTION_RE = re.compile(r"\b([A-Za-z]{2,}in)['’](?!\w)")
 _WE_THEY_WAS_RE = re.compile(r"\b(we|they)\s+was\b", re.IGNORECASE)
 _YOU_WAS_RE = re.compile(
@@ -278,6 +305,7 @@ class SpeechGuide:
     entries: tuple[SpeechGuideEntry, ...]
     explained_markers: frozenset[str] = frozenset()
     intro: str = ""
+    is_continuation: bool = False
 
 
 @dataclass(slots=True)
@@ -486,6 +514,46 @@ def extract_speech_style_pairs(text: str) -> tuple[tuple[str, str, str, bool], .
     return tuple(found)
 
 
+def _is_single_quote_close(hit: re.Match[str], text: str) -> bool:
+    word = hit["word"]
+    if word is None:
+        return True
+    lower = word.casefold()
+    return not is_valid_in_reduction(lower) and not (
+        lower in _TRAILING_ELISIONS and text[hit.end():].lstrip()[:1].isalpha()
+    )
+
+
+def _has_single_quote_close(text: str, start: int) -> bool:
+    for hit in _SINGLE_QUOTE_RE.finditer(text, start):
+        if hit["opening"]:
+            if _LEADING_ELISION_RE.match(text, hit.start()) is None:
+                break
+        elif _is_single_quote_close(hit, text):
+            return True
+    return False
+
+
+def _has_unclosed_single_quote(text: str, end: int) -> bool:
+    inside_quote = False
+    for hit in _SINGLE_QUOTE_RE.finditer(text, 0, end):
+        if hit["opening"]:
+            if _LEADING_ELISION_RE.match(text, hit.start()) is None or _has_single_quote_close(text, hit.end()):
+                inside_quote = True
+        elif _is_single_quote_close(hit, text):
+            inside_quote = False
+    return inside_quote
+
+
+def _supplementary_count(key: str, pattern: re.Pattern[str], text: str) -> int:
+    if key in {"'cause", "'course"}:
+        # Start after the leading apostrophe, so a closing quote on the same word counts.
+        return sum(not _has_single_quote_close(text, hit.start() + 1) for hit in pattern.finditer(text))
+    if key == "firs'":
+        return sum(not _has_unclosed_single_quote(text, hit.start()) for hit in pattern.finditer(text))
+    return len(pattern.findall(text))
+
+
 def _scan_text_markers(text: str) -> tuple[set[str], set[str]]:
     """Return `(unambiguous_keys, supplementary_keys)` detected in dialogue text."""
     unambiguous: set[str] = set()
@@ -500,7 +568,7 @@ def _scan_text_markers(text: str) -> tuple[set[str], set[str]]:
     if _WE_THEY_WAS_RE.search(text) is not None or _YOU_WAS_RE.search(text) is not None:
         unambiguous.add("you/we was")
     for key, pattern, _, _ in _SUPPLEMENTARY_SPECS:
-        if pattern.search(text) is not None:
+        if _supplementary_count(key, pattern, text):
             supplementary.add(key)
     return unambiguous, supplementary
 
@@ -743,7 +811,7 @@ def build_chapter_speech_guide(
     source_language: str = "en",
     resolve_title: Callable[[DocumentSection, ContentPlan | None, tuple[int, int], frozenset[str]], str] | None = None,
 ) -> SpeechGuide | None:
-    """Build one chapter's speech guide when `>= 4` dialect lines and `>= 3` new markers appear."""
+    """Build a full guide with enough new markers, or a continuation after an earlier guide."""
     if source_language.strip().lower() != "en":
         return None
     buckets: dict[str, _MarkerBucket] = {}
@@ -809,9 +877,9 @@ def build_chapter_speech_guide(
                 _record("you/we was", "you / we was", "you / we were", pos, delta=len(was_hits))
                 span_has_unambiguous = True
             for key, pattern, form, standard in _SUPPLEMENTARY_SPECS:
-                matches = pattern.findall(inner)
-                if matches:
-                    _record(key, form, standard, pos, supplementary=True, delta=len(matches))
+                count = _supplementary_count(key, pattern, inner)
+                if count:
+                    _record(key, form, standard, pos, supplementary=True, delta=count)
             if span_has_unambiguous:
                 block_has_unambiguous = True
                 if first_dialect_pos is None:
@@ -848,7 +916,8 @@ def build_chapter_speech_guide(
         for key, bucket in buckets.items()
         if not bucket.supplementary and key not in previously_shown_markers
     }
-    if len(new_qualifying_keys) < SPEECH_GUIDE_MIN_NEW_MARKERS:
+    is_continuation = len(new_qualifying_keys) < SPEECH_GUIDE_MIN_NEW_MARKERS
+    if is_continuation and not previously_shown_markers:
         return None
 
     if "-in'" in buckets and in_word_counts:
@@ -859,20 +928,18 @@ def build_chapter_speech_guide(
         buckets["you/we was"].form = form
         buckets["you/we was"].standard = standard
 
-    # Emit only markers not previously explained in earlier chapter guides.
-    candidates = [
-        bucket
-        for key, bucket in buckets.items()
-        if key not in previously_shown_markers
-    ]
-    candidates.sort(
-        key=lambda item: (
-            -item.count,
-            item.first_pos,
-            item.marker_key,
-        )
+    ranked = sorted(
+        buckets.values(),
+        key=lambda item: (-item.count, item.first_pos, item.marker_key),
     )
-    selected = candidates[:SPEECH_GUIDE_MAX_ENTRIES]
+    candidates = [item for item in ranked if item.marker_key not in previously_shown_markers]
+    if is_continuation:
+        selected = candidates[:_CONTINUATION_MAX_ENTRIES]
+        remaining = min(_CONTINUATION_MAX_REMINDERS, _CONTINUATION_MAX_ENTRIES - len(selected))
+        reminders = [item for item in ranked if item.marker_key in previously_shown_markers]
+        selected.extend(reminders[:remaining])
+    else:
+        selected = candidates[:SPEECH_GUIDE_MAX_ENTRIES]
     entries = tuple(
         SpeechGuideEntry(
             form=item.form,
@@ -893,4 +960,6 @@ def build_chapter_speech_guide(
         title=title or DEFAULT_SPEECH_GUIDE_TITLE,
         entries=entries,
         explained_markers=explained,
+        intro=_SPEECH_GUIDE_INTRO,
+        is_continuation=is_continuation,
     )

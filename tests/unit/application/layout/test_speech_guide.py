@@ -330,8 +330,47 @@ def test_speech_guide_anti_fp_controls() -> None:
     assert not (keys & {"shan't", "blimey", "codswallop", "me", "o'"})
 
 
+def test_speech_reductions_and_nested_single_quotes() -> None:
+    def markers(text: str) -> frozenset[str]:
+        block = _block("ch", 0, text)
+        return difficulty_speech_markers(_speech_diff(block, text, "d"))
+
+    assert markers("D’yeh know ’cept this, more’n that, abou’ tea? Jus’ go teh bed, ’pposed to.") == {
+        "d'yeh", "'cept", "more'n", "abou'", "jus'", "teh", "'pposed",
+    }
+    assert markers("D’you sorta have a lotta time? Kinda. ’Course. C’mon, firs’ we wait.") == {
+        "d'you", "sorta", "lotta", "kinda", "'course", "c'mon", "firs'",
+    }
+    assert markers("\"'Cause he's runnin' away!\"") == {"'cause", "-in'"}
+    assert markers("“’Cause he’s runnin’ away!”") == {"'cause", "-in'"}
+    assert markers("“I heard ‘Wait!’ and firs’ we stopped.”") == {"firs'"}
+    for quoted in (
+        "\"'cause and effect'\"",
+        "\"'course of study'\"",
+        "\"the 'cause' of it\"",
+        "“‘cause and effect’”",
+        "“’cause and effect!’”",
+        "\"'Wait for the firs' and left.\"",
+        "“‘Wait for the firs’ and left.”",
+    ):
+        assert markers(quoted) == frozenset(), quoted
+
+
+def test_supplementary_reductions_cannot_trigger_a_guide() -> None:
+    section = _section(
+        "ch", 1, "Chapter 2",
+        tuple(
+            _block("ch", index, line)
+            for index, line in enumerate(
+                ("“I sorta see.”", "“It’s kinda late.”", "“’Cause I said so.”", "“Firs’ we wait.”")
+            )
+        ),
+    )
+    assert build_chapter_speech_guide(section, previously_shown_markers=frozenset({"yeh"})) is None
+
+
 def test_speech_guide_merges_llm_pairs_sorts_caps_and_tracks_novelty() -> None:
-    """LLM `me = my` merges cleanly, entries sort by frequency with 10-row cap, and later chapters require >= 3 new markers."""
+    """LLM `me = my` merges cleanly, entries sort by frequency, and later chapters choose a full guide or a continuation."""
     assert extract_speech_style_pairs(
         "Просторечные формы: «me» используется вместо «my», «shan't» = «shall not», «don't» = «do not»."
     ) == (("me", "me", "my", False),)
@@ -416,7 +455,7 @@ def test_speech_guide_merges_llm_pairs_sorts_caps_and_tracks_novelty() -> None:
     assert "me" in llm_by_key
     assert (llm_by_key["me"].form, llm_by_key["me"].standard) == ("me", "my")
 
-    # Cross-chapter novelty: repeating already-shown markers + only 1 new marker -> suppressed.
+    # One new marker plus reminders from this chapter makes a continuation.
     ch2_repeat = _section(
         "ch2",
         1,
@@ -428,12 +467,20 @@ def test_speech_guide_merges_llm_pairs_sorts_caps_and_tracks_novelty() -> None:
             _block("ch2", 3, "‘Yeh know fer sure.’"),
         ),
     )
-    assert (
-        build_chapter_speech_guide(
-            ch2_repeat, previously_shown_markers=guide_llm.explained_markers
-        )
-        is None
+    continuation = build_chapter_speech_guide(
+        ch2_repeat, previously_shown_markers=guide_llm.explained_markers
     )
+    assert continuation is not None
+    assert continuation.is_continuation
+    assert [entry.marker_key for entry in continuation.entries] == ["summat", "fer", "yeh", "-in'"]
+    assert continuation.explained_markers == {
+        "summat", "-in'", "fer", "yeh", "yeh're", "yeh've", "yeh'll", "yeh'd", "yeh'd've",
+    }
+    assert "справа" in continuation.intro
+    assert build_chapter_speech_guide(
+        _section("ch2", 1, "Chapter 2", ch2_repeat.blocks[:3]),
+        previously_shown_markers=guide_llm.explained_markers,
+    ) is None
 
     # Introducing >= 3 genuinely new markers in Chapter 2 emits ONLY the new markers.
     ch2_new = _section(
@@ -451,9 +498,34 @@ def test_speech_guide_merges_llm_pairs_sorts_caps_and_tracks_novelty() -> None:
         ch2_new, previously_shown_markers=guide_llm.explained_markers
     )
     assert guide2 is not None
+    assert not guide2.is_continuation
     ch2_keys = {e.marker_key for e in guide2.entries}
     assert {"summat", "ter", "meself", "o'", "'em"} <= ch2_keys
     assert not (ch2_keys & {"yeh", "fer", "-in'", "me", "shouldn'ta"})
+
+
+def test_speech_guide_continuation_caps_reminders_and_prioritizes_new_entries() -> None:
+    dialogue = "“Yeh waitin’ fer yer tea? Tell ’em ter bring summat meself.”"
+    seen = frozenset({"yeh", "-in'", "fer", "yer", "'em", "ter", "summat", "meself", "musta"})
+
+    def continuation(last_line: str) -> list[str]:
+        blocks = tuple(_block("ch", index, line) for index, line in enumerate((dialogue,) * 4 + (last_line,)))
+        guide = build_chapter_speech_guide(
+            _section("ch", 1, "Chapter 2", blocks),
+            previously_shown_markers=seen,
+        )
+        assert guide is not None
+        assert guide.is_continuation
+        return [entry.marker_key for entry in guide.entries]
+
+    reminders = continuation("“I’m waitin’ fer yeh.”")
+    assert len(reminders) == 6
+    assert reminders[:3] == ["-in'", "fer", "yeh"]
+    assert set(reminders) <= seen - {"musta"}
+    with_new = continuation("“I’m waitin’ fer yeh. I kinda dunno. Sorta gotta go, ’cause I wanna.”")
+    assert len(with_new) == 8
+    assert set(with_new[:6]) == {"kinda", "dunno", "sorta", "gotta", "'cause", "wanna"}
+    assert with_new[6:] == reminders[:2]
 
 
 def test_anti_spoiler_title_requires_prior_chapter_and_pre_dialect_naming() -> None:
@@ -613,6 +685,46 @@ def test_speech_guide_syncs_with_repeated_speech_style_and_merges_nameless_first
     )
     assert "d-early" not in dropped.get(sec_nom.id, frozenset())
     assert "d-later" in dropped.get(sec_nom.id, frozenset())
+
+
+def test_only_current_chapter_guide_can_replace_inline_speech_style() -> None:
+    first = _section(
+        "ch-first", 0, "Chapter 1",
+        tuple(_block("ch-first", index, "“Yeh was waitin’ fer me, ter be sure.”") for index in range(4)),
+    )
+    sparse_block = _block("ch-sparse", 0, "“Yeh should wait.”")
+    sparse = _section("ch-sparse", 1, "Chapter 2", (sparse_block,))
+    difficulty = _speech_diff(sparse_block, "Yeh", "d-yeh", "yeh = you.")
+    result = BlockProcessingResult(
+        sparse_block.id,
+        BlockTreatment.READ_AS_IS,
+        fragment_assistances=(
+            FragmentAssistance(
+                difficulty.id,
+                (difficulty.required_points[0].id,),
+                "russian_explanation",
+                "Разговорное yeh соответствует you.",
+                difficulty.anchors,
+            ),
+        ),
+    )
+    layout = build_book_layout(
+        LayoutInputs(
+            _document((first, sparse)),
+            {sparse_block.id: result},
+            (_analysis("a-sparse", sparse.id, plan=_plan(difficulty)),),
+            (),
+            reader_level="a2",
+        )
+    )
+    assert "yeh" in layout.chapters[first.id].speech_guides[0].explained_markers
+    assert layout.chapters[sparse.id].speech_guides == ()
+    notes = [
+        item.note.body
+        for unit in layout.chapters[sparse.id].units[sparse_block.id]
+        for item in unit.notes
+    ]
+    assert ("Разговорное yeh соответствует you.",) in notes
 
 
 def test_legend_speech_guide_section_order_and_chapter_layout_default() -> None:

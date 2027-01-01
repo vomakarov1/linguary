@@ -5719,7 +5719,6 @@ def _build_book_speech_guides(
     previously_shown: set[str] = set()
     for section in document.ordered_sections:
         if section.id not in numbers:
-            explained_by_section[section.id] = frozenset(previously_shown)
             continue
         guide = build_chapter_speech_guide(
             section,
@@ -5732,7 +5731,7 @@ def _build_book_speech_guides(
         if guide is not None:
             guides_by_section[section.id] = (guide,)
             previously_shown.update(guide.explained_markers)
-        explained_by_section[section.id] = frozenset(previously_shown)
+            explained_by_section[section.id] = guide.explained_markers
     return guides_by_section, explained_by_section
 
 
