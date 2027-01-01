@@ -4438,6 +4438,8 @@ def test_dynamic_wear_distinguishes_clothing_from_expressions_and_phrasal_verbs(
         ("Both subjects wear thin scarves.", "wear"),
         ("Subject 2 wears on her head a broad-brimmed hat.", "wears"),
         ("Subject 2 wears on her wrists a pair of silk gloves.", "wears"),
+        ("Subject 2 wears on her head a crown.", "wears"),
+        ("Subject 2 wears on her neck a silver necklace.", "wears"),
         ("The lining wears thin where boots rub.", None),
         ("The patches wear thin because uniforms rub.", None),
         ("The fabric wears thin from boots.", None),
