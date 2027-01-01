@@ -664,7 +664,7 @@ _GRAMMAR_PATTERN_RULES: tuple[tuple[str, re.Pattern[str], int, int], ...] = (
         re.compile(
             r"\blet\s+(?:(?:me|you|him|her|it|us|them|someone|somebody)|(?:the|a|an|my|our|their)\s+[a-z]+)\s+"
             r"(?:(?:go|do|see|come|leave|stay|speak|talk|try|know|have|take|be|make|play|read|run|pass)\b"
-            r"|(?!(?:past|alone|out|down|up|in|off|through|to)\b)[a-z]+\b[^.!?]{0,80}(?:без\s+[«\"']?to|bare\s+infinitive))"
+            r"|(?!(?:past|alone|out|down|up|in|off|through|to)\b)[a-z]+\b[^.!?]{0,80}(?:без\s+(?:частицы\s+)?[«„“\"‘']?to\b|bare\s+infinitive))"
             r"|\blet\s*\+\s*(?:объект|дополнение|object|sb)\b",
             re.IGNORECASE,
         ),
