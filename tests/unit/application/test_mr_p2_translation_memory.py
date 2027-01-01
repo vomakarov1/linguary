@@ -647,7 +647,7 @@ async def test_process_chapter_and_regenerate_block_pass_book_false_friends_and_
 
 def test_prior_chapter_topics_includes_and_preserves_false_friends_and_speech_style() -> None:
     """`_prior_chapter_topics` emits `false_friend:` and `speech_style:` lines, preserves them under topic cap, and updates pedagogical prompt/SHA."""
-    ch1_b0 = _block("ch-1", 0, "‘Yeh’re looking nervous, fer sure,’ he said.")
+    ch1_b0 = _block("ch-1", 0, "‘Yeh’re looking nervous, fer sure,’ he said nervously. I realised what realizing and realise meant.")
     ch1 = _section("ch-1", 0, "Chapter 1", (ch1_b0,))
     mid_chapters = tuple(
         _section(f"ch-{idx}", idx - 1, f"Chapter {idx}", (_block(f"ch-{idx}", 0, f"Story text {idx}."),))
@@ -668,12 +668,18 @@ def test_prior_chapter_topics_includes_and_preserves_false_friends_and_speech_st
         difficulties=(
             Difficulty(
                 "d-ff",
-                (_anchor(ch1_b0, "nervous"),),
+                (_anchor(ch1_b0, "nervous"), _anchor(ch1_b0, "nervously")),
                 ch1_b0.id,
                 "false_friend",
                 "useful",
                 "explanation",
                 (RequiredPoint("p1", "«nervous» — «взволнованный», а не «нервный»."),),
+            ),
+            Difficulty(
+                "d-realise",
+                tuple(_anchor(ch1_b0, word) for word in ("realised", "realizing", "realise")),
+                ch1_b0.id, "false_friend", "useful", "explanation",
+                (RequiredPoint("p1", "Здесь глагол означает «осознать»."),),
             ),
             Difficulty(
                 "d-sp",
@@ -704,6 +710,7 @@ def test_prior_chapter_topics_includes_and_preserves_false_friends_and_speech_st
         doc, target, all_analyses, parallel_batch=False, seed_active=False
     )
     assert len(seq_topics) == DEFAULT_MAX_PRIOR_CHAPTER_TOPICS
+    assert any(t.startswith("false_friend: realize — ") for t in seq_topics)
     assert any(t.startswith("false_friend: nervous — ") for t in seq_topics)
     assert any(t.startswith("speech_style: Yeh’re, fer — ") for t in seq_topics)
 

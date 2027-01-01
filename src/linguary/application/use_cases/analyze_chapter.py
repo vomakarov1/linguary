@@ -88,7 +88,7 @@ from linguary.application.context_builder import (
     source_text_for_model,
 )
 from linguary.application.errors import ApplicationError
-from linguary.application.layout.notes import vocabulary_dedup_key
+from linguary.application.layout.notes import fold_uk_us_vocab_key, vocabulary_dedup_key
 from linguary.application.reader_text import (
     prepare_analysis_payload,
     record_reader_warnings,
@@ -3584,8 +3584,15 @@ def _known_names_from_glossary(
     return tuple(dict.fromkeys(names))
 
 
+def _explained_topic_key(topic: str, *, normalize_false_friends: bool) -> str:
+    key = topic.casefold()
+    if normalize_false_friends and key.startswith("false_friend:"):
+        return key.partition(" — ")[0]
+    return key
+
+
 def _collect_explained_topics(
-    items: Sequence[FragmentAnalysis | ChapterAnalysis],
+    items: Sequence[FragmentAnalysis | ChapterAnalysis], *, normalize_false_friends: bool = False,
 ) -> tuple[str, ...]:
     """Collect deduplicated lemmas and grammar topics from fragment or chapter analyses."""
     topics: list[str] = []
@@ -3595,7 +3602,7 @@ def _collect_explained_topics(
         compact = " ".join(topic.split()).strip()
         if not compact:
             return
-        key = compact.casefold()
+        key = _explained_topic_key(compact, normalize_false_friends=normalize_false_friends)
         if key in seen:
             return
         seen.add(key)
@@ -3627,6 +3634,8 @@ def _collect_explained_topics(
                 if len(descriptions) > max_desc_len:
                     descriptions = descriptions[: max_desc_len - 3].rstrip() + "..."
                 quote_limit = 5 if difficulty.kind == "speech_style" else 3
+                if normalize_false_friends and difficulty.kind == "false_friend":
+                    quotes = tuple(dict.fromkeys(fold_uk_us_vocab_key(quote) for quote in quotes))
                 quote_label = ", ".join(quotes[:quote_limit])
                 prefix = difficulty.kind
                 if quote_label and descriptions:
@@ -3777,7 +3786,7 @@ def _prior_chapter_topics(
         return ()
     if max_chapters > 0 and len(ordered_prior) > max_chapters:
         ordered_prior = ordered_prior[-max_chapters:]
-    all_topics = _collect_explained_topics(ordered_prior)
+    all_topics = _collect_explained_topics(ordered_prior, normalize_false_friends=True)
     if max_topics <= 0 or len(all_topics) <= max_topics:
         return all_topics
     priority_prefixes = ("false_friend:", "speech_style:")
@@ -3789,7 +3798,7 @@ def _prior_chapter_topics(
             break
         if not topic.casefold().startswith(priority_prefixes):
             continue
-        key = topic.casefold()
+        key = _explained_topic_key(topic, normalize_false_friends=True)
         if key in seen:
             continue
         seen.add(key)
@@ -3800,10 +3809,10 @@ def _prior_chapter_topics(
         if remaining <= 0:
             break
         chosen: list[str] = []
-        for topic in _collect_explained_topics((analysis,)):
+        for topic in _collect_explained_topics((analysis,), normalize_false_friends=True):
             if remaining <= 0:
                 break
-            key = topic.casefold()
+            key = _explained_topic_key(topic, normalize_false_friends=True)
             if key in seen:
                 continue
             seen.add(key)

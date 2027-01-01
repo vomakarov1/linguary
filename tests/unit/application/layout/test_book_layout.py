@@ -1884,7 +1884,7 @@ def test_book_layout_three_stage_vocabulary_deduplication_and_11_grammar_caps() 
     ch8_blocks = [_block("c8", 0, "The cloak appeared again after a long break.")]
 
     # Attach grammar language notes across chapters 1, 2, 3, 5, 7 to test closed regex keys
-    # (cap-2 keys: used_to, had_better, cant_help_ing, would_rather; cap-3 keys: unified modal_perfect and others).
+    # had_better and would_rather each appear once.
     grammar_cases = (
         ("used_to", "used to live", "Конструкция used to обозначает привычку в прошлом."),
         ("had_better", "had better leave", "Конструкция had better: лучше бы уйти."),
@@ -2062,12 +2062,12 @@ def test_book_layout_three_stage_vocabulary_deduplication_and_11_grammar_caps() 
     # --- Grammar keys assertions ---
     # Same-chapter duplicate of used_to is suppressed.
     assert _notes(layout, same_ch_used_to.id) == ()
-    # Cap-2 keys (used_to, had_better, cant_help_ing, would_rather): min gap 2 ->
+    # Cap-2 keys (used_to, cant_help_ing): min gap 2 ->
     # shown in ch1 (1), suppressed ch2, shown ch3 (2), suppressed ch5 & ch7.
     for g_key, _, _ in grammar_cases[:4]:
         assert len(_notes(layout, grammar_blocks[(1, g_key)].id)) == 1, g_key
         assert len(_notes(layout, grammar_blocks[(2, g_key)].id)) == 0, g_key
-        assert len(_notes(layout, grammar_blocks[(3, g_key)].id)) == 1, g_key
+        assert len(_notes(layout, grammar_blocks[(3, g_key)].id)) == int(g_key in {"used_to", "cant_help_ing"}), g_key
         assert len(_notes(layout, grammar_blocks[(5, g_key)].id)) == 0, g_key
         assert len(_notes(layout, grammar_blocks[(7, g_key)].id)) == 0, g_key
     # Cap-3 keys (unified modal_perfect and remaining 5 keys): min gap 2 ->
@@ -7160,3 +7160,76 @@ def test_mr_q4_standalone_ipa_two_tier_gloss_fallback_no_cross_chapter_hint_reus
 
 
 
+
+
+def test_false_friend_and_grammar_glosses_suppress_later_explanations() -> None:
+    from linguary.domain import LanguageNote
+
+    canonical = "«realise» — «осознать», а не «реализовать»."
+    hints = (
+        GlossaryHint("realise", "осознать", canonical),
+        GlossaryHint("made him jump", "заставил подпрыгнуть", "После make ставится инфинитив без to."),
+    )
+    phrases = ("realise", "without realising", "realising this for the first time", "realized", "realise")
+    sections = []
+    results = {}
+    blocks = []
+    for index, phrase in enumerate(phrases):
+        section_id = f"ch-{index}"
+        block = _block(section_id, 0, f"They {phrase}. That made him jump.")
+        blocks.append(block)
+        sections.append(_section(section_id, index, f"Chapter {index + 1}", (block,)))
+        if index in (0, 4):
+            results[block.id] = BlockProcessingResult(
+                block.id, BlockTreatment.GLOSSARY_ONLY,
+                glossary_hints=hints if index == 0 else (GlossaryHint(phrase, "осознать"),),
+            )
+        else:
+            results[block.id] = BlockProcessingResult(
+                block.id, BlockTreatment.TRANSLATE, translated_text="Он осознал это.",
+                language_notes=(
+                    LanguageNote("lex", block.id, phrase, canonical),
+                    LanguageNote("gr", block.id, "made him jump", "После make ставится инфинитив без to."),
+                ),
+            )
+    layout = build_book_layout(_inputs(_document(tuple(sections)), results))
+    assert len(_notes(layout, blocks[0].id)) == 2
+    assert all(not _notes(layout, block.id) for block in blocks[1:])
+
+
+def test_reflexive_stems_cognates_and_verbal_noun_limits() -> None:
+    from linguary.application.layout.book import _is_false_friend_note_text, _verbal_noun_pair
+    from linguary.application.layout.notes import ru_inflection_stem
+
+    assert {ru_inflection_stem(form) for form in ("оказаться", "оказался", "оказалась", "оказалось", "оказались")} == {"оказ"}
+    assert ru_inflection_stem("взялся") == ru_inflection_stem("взялась") == "взя"
+    assert ru_inflection_stem("домовой") != ru_inflection_stem("дом")
+    assert _is_false_friend_note_text('"accurate" – "точный", а не "аккуратный".')
+    for source, wrong in (("rest", "рост"), ("bark", "брак"), ("trunk", "багажник")):
+        assert not _is_false_friend_note_text(f"«{source}» — «значение», а не «{wrong}».")
+    assert _verbal_noun_pair("проворчать", "ворчание")
+    for left, right in (("часть", "счастье"), ("след", "наследство"), ("порт", "спорт")):
+        assert not _verbal_noun_pair(left, right)
+
+
+def test_known_grunt_is_not_rescued_again_in_whole_glossary_only_blocks() -> None:
+    from linguary.application.layout.book import _deduplicate_glossary_hints
+
+    history = {}
+    for chapter, seq, translation, hidden in (
+        (4, 1, "проворчать", False),
+        (5, 23, "проворчать", False),
+        (6, 48, "проворчать", False),
+        (6, 50, "ворчание", True),
+        (6, 52, "проворчать", True),
+    ):
+        block = _block(f"c{chapter}", seq, "They heard a grunt.")
+        result = BlockProcessingResult(
+            block.id, BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("to grunt", translation, "Звук недовольства."),),
+        )
+        suppressed, _ = _deduplicate_glossary_hints(
+            block, result, dropped_difficulty_ids=frozenset(), history=history,
+            block_seq=seq, chapter_num=chapter,
+        )
+        assert (0 in suppressed) == hidden

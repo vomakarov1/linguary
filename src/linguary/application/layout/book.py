@@ -44,6 +44,7 @@ from linguary.application.layout.notes import (
     _strip_leading_headword,
     _trim_terminal_punctuation,
     adverb_dedup_key,
+    fold_uk_us_vocab_key as _fold_uk_us_vocab_key,
     collect_block_notes_and_standalone_candidates,
     extract_translation_gloss_text,
     finalize_block_notes_with_standalone,
@@ -557,7 +558,7 @@ _GRAMMAR_PATTERN_RULES: tuple[tuple[str, re.Pattern[str], int, int], ...] = (
     (
         "had_better",
         re.compile(r"\b(?:had|'d)\s+better\b", re.IGNORECASE),
-        2,
+        1,
         _GRAMMAR_MIN_CHAPTER_GAP,
     ),
     (
@@ -573,7 +574,7 @@ _GRAMMAR_PATTERN_RULES: tuple[tuple[str, re.Pattern[str], int, int], ...] = (
     (
         "would_rather",
         re.compile(r"\b(?:would|'d)\s+rather\b", re.IGNORECASE),
-        2,
+        1,
         _GRAMMAR_MIN_CHAPTER_GAP,
     ),
     (
@@ -656,6 +657,17 @@ _GRAMMAR_PATTERN_RULES: tuple[tuple[str, re.Pattern[str], int, int], ...] = (
             re.IGNORECASE,
         ),
         2,
+        _GRAMMAR_MIN_CHAPTER_GAP,
+    ),
+    (
+        "causative_let",
+        re.compile(
+            r"\blet\s+(?:me|you|him|her|it|us|them|someone|somebody)\s+"
+            r"(?!(?:out|down|up|in|off|through|to)\b)[a-z]+\b"
+            r"|\blet\s*\+\s*(?:объект|дополнение|object|sb)\b",
+            re.IGNORECASE,
+        ),
+        1,
         _GRAMMAR_MIN_CHAPTER_GAP,
     ),
     (
@@ -1327,7 +1339,7 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
     dialect lexemes are kept; repeated ones are removed from the plan copy and
     passed to `collect_block_notes_and_standalone_candidates` as `dropped_difficulty_ids`.
     Glossary hints undergo book-wide 3-stage deduplication and grammar `language_notes`
-    are capped by 11 closed regex patterns via suppression/stripping index sets without
+    are capped by 13 closed regex patterns via suppression/stripping index sets without
     mutating stored results. Standalone IPA candidates are selected in a chapter-wide
     second pass across 5 quintiles ranked by `phonetic_difficulty_score`. `previously`
     is included in `features.sections` when there are >= 2 content chapters and a
@@ -3921,6 +3933,15 @@ def _ru_note_verb_words(text: str | None) -> frozenset[str]:
     )
 
 
+def _verbal_noun_pair(left: str, right: str) -> bool:
+    for verb, noun in ((left, right), (right, left)):
+        v = re.fullmatch(r"([а-яё]{3,})(?:ать|ять|ить|еть)", verb)
+        n = re.fullmatch(r"([а-яё]{3,}?)(?:ание|ение|ние|ие|ка)", noun)
+        if v and n and any(v[1] == prefix + n[1] for prefix in ("", "по", "про", "за", "пере", "вы")):
+            return True
+    return False
+
+
 def _sense_clauses_match(left: str, right: str, *, allow_aspect_pair: bool = False) -> bool:
     nl = left.casefold().replace("ё", "е")
     nr = right.casefold().replace("ё", "е")
@@ -4339,10 +4360,31 @@ _FALSE_FRIEND_PREFIXES = (
 )
 
 
+_QUOTED_EN_TERM = re.compile(r"""^\s*[«"“‘']([a-z]+)[»"”’']\s*[-–—:]""", re.I)
+_CONTRAST_GLOSSES = re.compile(
+    r"""\s*[«"“‘'][а-яё][^»"”’']*[»"”’']\s*,\s*а\s+не\s+[«"“‘']([а-яё]+)[»"”’']""", re.I
+)
+_RU_TO_LATIN = str.maketrans(dict(zip(
+    "абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+    "a b v g d e yo zh z i y k l m n o p r s t u f kh ts ch sh shch _ y _ e yu ya".split(),
+    strict=True,
+)))
+
+
+def _canonical_false_friend(text: str) -> bool:
+    term = _QUOTED_EN_TERM.match(text)
+    if term is None or (gloss := _CONTRAST_GLOSSES.match(text, term.end())) is None:
+        return False
+    source = re.sub(r"c(?=[aoucrl])", "k", term[1].casefold())
+    cognate = gloss[1].casefold().translate(_RU_TO_LATIN).replace("_", "")
+    return len(source) >= 4 and cognate.startswith(source[:4])
+
+
 def _is_false_friend_note_text(text: str | None) -> bool:
     return bool(text and text.strip()) and (
         text.lstrip().casefold().startswith(_FALSE_FRIEND_PREFIXES)
         or _FALSE_FRIEND_WARNING_RE.search(text) is not None
+        or _canonical_false_friend(text)
     )
 
 
@@ -4416,10 +4458,15 @@ def _record_false_friend_in_grammar_history(
 
 def _can_rescue_glossary_only_hint(
     state: _HintSeen | None, term_state: _GrammarSeen | None, block_seq: int, chapter_num: int,
+    *, segment_bucket: int | None = None,
 ) -> bool:
+    if (state and state.has_false_friend) or (term_state and term_state.is_false_friend):
+        return False
     if state is not None and state.last_shown_chapter == chapter_num:
         gap = block_seq - state.last_shown_block
-        if gap <= 1 or (gap <= _HINT_LOCAL_WINDOW_BLOCKS and state.short_window_shows >= 2):
+        # A mixed untranslated segment can retain its one compact fallback.
+        exhausted = state.short_window_shows >= 2 or (segment_bucket is None and state.count >= 2)
+        if gap <= 1 or (gap <= _HINT_LOCAL_WINDOW_BLOCKS and exhausted):
             return False
     return not (
         term_state is not None
@@ -4593,7 +4640,7 @@ def _deduplicate_glossary_hints(
                 for s in tr_senses
             )
             if term_state.is_false_friend and (
-                is_false_friend_hint or (not hint_glossary_only and same_note_sense)
+                is_false_friend_hint or ((is_pure or not hint_glossary_only) and same_note_sense)
             ):
                 suppressed.add(index)
                 continue
@@ -4601,7 +4648,7 @@ def _deduplicate_glossary_hints(
                 is_pure and 0 < ch_gap <= _PURE_GLOSS_REPEAT_CHAPTER_WINDOW and bool(tr_senses) and bool(term_state.note_sense_stems) and same_note_sense
             ):
                 suppressed.add(index)
-                if hint_glossary_only and _can_rescue_glossary_only_hint(state, term_state, block_seq, chapter_num):
+                if hint_glossary_only and _can_rescue_glossary_only_hint(state, term_state, block_seq, chapter_num, segment_bucket=bucket):
                     count = state.count if state is not None else term_state.count
                     glossary_only_rescue_by_bucket.setdefault(bucket, []).append(
                         (1 if only_dropped else 0, count, index, key)
@@ -4623,6 +4670,7 @@ def _deduplicate_glossary_hints(
             for seen_s, ch in state.seen_translations.items()
             if any(
                 _sense_clauses_match(s, seen_s, allow_aspect_pair=(is_pure and ch == chapter_num))
+                or (ch == chapter_num and block_seq - state.last_shown_block <= 20 and _verbal_noun_pair(s, seen_s))
                 for s in tr_senses
             )
         ]
@@ -4678,14 +4726,14 @@ def _deduplicate_glossary_hints(
                 state.last_counted_block = block_seq
                 state.last_counted_chapter = chapter_num
             suppressed.add(index)
-            if hint_glossary_only and _can_rescue_glossary_only_hint(state, term_state, block_seq, chapter_num):
+            if hint_glossary_only and _can_rescue_glossary_only_hint(state, term_state, block_seq, chapter_num, segment_bucket=bucket):
                 glossary_only_rescue_by_bucket.setdefault(bucket, []).append(
                     (1 if only_dropped else 0, state.count, index, key)
                 )
             continue
         if state.count >= 3:
             suppressed.add(index)
-            if hint_glossary_only and _can_rescue_glossary_only_hint(state, term_state, block_seq, chapter_num):
+            if hint_glossary_only and _can_rescue_glossary_only_hint(state, term_state, block_seq, chapter_num, segment_bucket=bucket):
                 glossary_only_rescue_by_bucket.setdefault(bucket, []).append(
                     (1 if only_dropped else 0, state.count, index, key)
                 )
@@ -4696,7 +4744,7 @@ def _deduplicate_glossary_hints(
         state.last_counted_chapter = chapter_num
         if same_pos_pure_synonym:
             suppressed.add(index)
-            if hint_glossary_only and _can_rescue_glossary_only_hint(state, term_state, block_seq, chapter_num):
+            if hint_glossary_only and _can_rescue_glossary_only_hint(state, term_state, block_seq, chapter_num, segment_bucket=bucket):
                 glossary_only_rescue_by_bucket.setdefault(bucket, []).append(
                     (1 if only_dropped else 0, state.count, index, key)
                 )
@@ -4748,12 +4796,27 @@ def _deduplicate_glossary_hints(
             state = _HintSeen(1, block_seq, chapter_num, block_seq, chapter_num, short_window_shows=0)
             history[rescue_key] = state
         _record_shown(state, rescue_key, rescue_norm_expr, rescue_norm_note, rescue_senses, rescue_pos, rescue_single_ru)
+    if grammar_history is not None:
+        for index, hint in enumerate(result.glossary_hints):
+            if index in suppressed or index in stripped or not hint.note or (only_dropped_by_index[index] and not requires_hints):
+                continue
+            rule = _grammar_text_rule(hint.note)
+            if rule is not None:
+                key = rule[0]
+                seen = grammar_history.setdefault(key, _GrammarSeen(0, chapter_num))
+                seen.count += 1
+                seen.last_chapter = chapter_num
+                seen.last_block_seq = block_seq
     return frozenset(suppressed), frozenset(stripped)
 
 
 def _grammar_note_rule(note: LanguageNote) -> tuple[str, int, int] | None:
-    """Classify a `LanguageNote` into one of the 12 closed grammar keys, if matched."""
-    haystack = f"{note.original_excerpt or ''} {note.note}".translate(_SPEECH_STYLE_APOSTROPHES)
+    """Classify a `LanguageNote` into one of the 13 closed grammar keys, if matched."""
+    return _grammar_text_rule(f"{note.original_excerpt or ''} {note.note}")
+
+
+def _grammar_text_rule(text: str) -> tuple[str, int, int] | None:
+    haystack = text.translate(_SPEECH_STYLE_APOSTROPHES)
     dialect_decoding = _is_dialect_decoding_note(haystack)
     for key, pattern, cap, min_gap in _GRAMMAR_PATTERN_RULES:
         if key == "modal_perfect" and dialect_decoding:
@@ -4891,51 +4954,13 @@ _NOTE_TERM_TRAILING_WRAPPERS = frozenset(
         "have", "has", "had", "haven't", "hasn't", "hadn't",
     }
 )
+_NOTE_TERM_FF_EXTRA_LEADING_WRAPPERS = frozenset("without before after while for of in on by from".split())
 _NOTE_TERM_FF_EXTRA_TRAILING_WRAPPERS = frozenset(
     {"you", "it", "that", "this", "him", "her", "them", "me", "us"}
 )
 
 
-def _normalize_uk_us_term_word(word: str) -> str:
-    """Fold UK `-ise`/`-yse`/`-isation` spellings (and inflections) onto `-ize`/`-yze`/`-ization`."""
-    if len(word) < 5 or word.startswith("pris"):
-        return word
-    if word.endswith("iz") and not word.endswith(("quiz", "whiz", "biz")):
-        return f"{word}e"
-    if word.endswith("yz"):
-        return f"{word}e"
-    if len(word) < 6:
-        return word
-    for uk_suffix, us_suffix in (
-        ("isations", "izations"),
-        ("isation", "ization"),
-        ("ising", "izing"),
-        ("ised", "ized"),
-        ("ises", "izes"),
-        ("ise", "ize"),
-        ("ysing", "yzing"),
-        ("ysed", "yzed"),
-        ("yses", "yzes"),
-        ("yse", "yze"),
-    ):
-        if word.endswith(uk_suffix):
-            return f"{word[:-len(uk_suffix)]}{us_suffix}"
-    return word
-
-
 _COORDINATING_CONJUNCTIONS = frozenset({"and", "or"})
-
-
-def _fold_uk_us_vocab_key(text: str) -> str:
-    """Compute `adverb_dedup_key` with UK/US `-ise`/`-ize` spelling normalization."""
-    words = expression_words(text)
-    if not words:
-        return ""
-    pre_folded = " ".join(_normalize_uk_us_term_word(word) for word in words)
-    base_key = adverb_dedup_key(pre_folded)
-    if not base_key:
-        return ""
-    return " ".join(_normalize_uk_us_term_word(token) for token in base_key.split())
 
 
 def _strip_term_wrappers(
@@ -4944,7 +4969,10 @@ def _strip_term_wrappers(
     is_false_friend: bool,
 ) -> tuple[str, ...]:
     start = 0
-    while start < len(words) - 1 and words[start] in _NOTE_TERM_LEADING_WRAPPERS:
+    leading = _NOTE_TERM_LEADING_WRAPPERS
+    if is_false_friend:
+        leading |= _NOTE_TERM_FF_EXTRA_LEADING_WRAPPERS
+    while start < len(words) - 1 and words[start] in leading:
         start += 1
     trailing_set = (
         _NOTE_TERM_TRAILING_WRAPPERS | _NOTE_TERM_FF_EXTRA_TRAILING_WRAPPERS
@@ -5024,6 +5052,10 @@ def _grammar_note_term_key(
                 allow_false_friend_wrappers=allow_false_friend_wrappers,
                 note_text=note_text,
             )
+            if is_false_friend and (term := _QUOTED_EN_TERM.match(note_text)):
+                quoted = _fold_uk_us_vocab_key(term[1])
+                if quoted in {_fold_uk_us_vocab_key(word) for word in core}:
+                    coord_core = quoted
             if coord_core is not None:
                 dedup_key = coord_core
     return dedup_key, exact_key, raw_key
@@ -5154,6 +5186,13 @@ def _deduplicate_grammar_notes(
                 is_false_friend=is_false_friend,
                 note_text=note.note,
             )
+            if is_false_friend and " " in term_key:
+                for word in words:
+                    candidate = _fold_uk_us_vocab_key(word)
+                    prior = history.get(f"term:{candidate}")
+                    if prior and prior.is_false_friend:
+                        term_key = candidate
+                        break
             if not term_key:
                 continue
             note_sense_stems = (
