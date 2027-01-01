@@ -1160,7 +1160,8 @@ def _process(args: argparse.Namespace) -> int:
 
 def _worker(args: argparse.Namespace) -> int:
     """Run local worker."""
-    application = _application(args)
+    bridge_api_key = os.environ.pop("LINGUARY_BRIDGE_API_KEY", None) if args.once else None
+    application = _application(args, bridge_api_key=bridge_api_key)
     async def execute() -> int:
         try:
             if args.once:
@@ -2420,7 +2421,7 @@ def _maintenance_compact(args: argparse.Namespace) -> int:
         asyncio.run(application.aclose())
 
 
-def _application(args: argparse.Namespace):
+def _application(args: argparse.Namespace, *, bridge_api_key: str | None = None):
     """Assemble application based on CLI settings."""
     settings = load_settings(config_path=args.config)
     reader_level = getattr(args, "reader_level", None)
@@ -2429,6 +2430,8 @@ def _application(args: argparse.Namespace):
             settings,
             reading=replace(settings.reading, reader_level=reader_level),
         )
+    if bridge_api_key is not None:
+        return build_application(settings=settings, bridge_api_key=bridge_api_key)
     return build_application(settings=settings)
 
 
