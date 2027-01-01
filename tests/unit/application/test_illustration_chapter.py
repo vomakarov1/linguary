@@ -4420,7 +4420,12 @@ def test_speech_bubble_predicates_after_negative_lists_remain_disallowed() -> No
     ):
         assert find_speech_bubble_term(composition) == "speech bubbles", composition
 
-    assert find_speech_bubble_term("No logos, captions, or speech bubbles appear.") is None
+    for composition in (
+        "No logos, captions, or speech bubbles appear.",
+        "No lettering, hanging banners, or speech bubbles.",
+        "Without brightly painted signs, hovering drones, speech bubbles.",
+    ):
+        assert find_speech_bubble_term(composition) is None, composition
 
 
 def test_dynamic_wear_distinguishes_clothing_from_expressions_and_phrasal_verbs() -> None:
@@ -4435,6 +4440,14 @@ def test_dynamic_wear_distinguishes_clothing_from_expressions_and_phrasal_verbs(
         ("The fabric wears thin from boots.", None),
         ("Subject 2 wears a calm expression and nods.", None),
         ("The marks are wearing off slowly.", None),
+        ("The excitement wears off almost immediately.", None),
+        ("The fabric wears away unevenly.", None),
+        ("The evening wears on well past midnight.", None),
+        ("Subject 2 wears a calm expression and pulls off boots.", None),
+        ("Subject 2 wears off-white boots.", "wears"),
+        ("Subject 2 wears off white boots.", "wears"),
+        ("Subject 2 wears lovely boots.", "wears"),
+        ("Subject 2 wears thin lovely boots.", "wears"),
     ):
         assert find_disallowed_appearance_in_composition(composition) == expected, composition
 

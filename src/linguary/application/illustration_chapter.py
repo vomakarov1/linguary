@@ -167,23 +167,31 @@ _DYNAMIC_EYE_EXPRESSION_RE = re.compile(
     re.IGNORECASE,
 )
 _WEAR_DETERMINERS_PATTERN = r"(?:a|an|the|his|her|their)"
+_WEAR_CLOTHING_OBJECT_PATTERN = (
+    rf"(?:{_WEAR_DETERMINERS_PATTERN}\s+)?"
+    rf"(?:(?!(?:{_WEAR_DETERMINERS_PATTERN}|and|or|but|then|as|after|before|when|while|where|because|"
+    rf"until|from|under|through|with|over|at|in|into|past|towards?|by)\b)[\w-]+\s+){{0,4}}"
+    rf"{_CLOTHING_NOUNS_PATTERN}\b"
+)
 _DYNAMIC_WEAR_EXPRESSION_RE = re.compile(
-    r"\b(?:wears?|wearing)\s+(?:"
-    r"(?:on|off|away|thin)\b(?=\s*(?:$|[,.!?;:])|"
-    r"\s+(?:and|or|but|as|after|before|when|while|where|because|until|from|under|through|"
-    r"with|over|at|in|into|towards?|by|slowly|quickly|gradually|eventually|completely)\b)|"
+    r"\b(?:wears?|wearing)\s+"
     rf"(?:{_WEAR_DETERMINERS_PATTERN}\s+)?"
     rf"(?:(?!(?:{_WEAR_DETERMINERS_PATTERN}|{_CLOTHING_NOUNS_PATTERN}|with|in|over|under|and)\b)"
     r"[\w-]+(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s+)){0,4}"
     r"(?:expressions?|smiles?|grins?|frowns?|scowls?|smirks?|looks?|grimaces?|"
-    r"sneers?|glares?|stares?|gazes?|air|demeanou?r)\b)",
+    r"sneers?|glares?|stares?|gazes?|air|demeanou?r)\b",
+    re.IGNORECASE,
+)
+_PHRASAL_WEAR_RE = re.compile(
+    r"\b(?:wears?|wearing)\s+(?:off|away|thin|"
+    rf"on(?!\s+(?:{_WEAR_DETERMINERS_PATTERN}\s+)?(?:head|face|body|feet|hands|shoulders|neck)\b))\b"
+    rf"(?!-|\s+{_WEAR_CLOTHING_OBJECT_PATTERN})",
     re.IGNORECASE,
 )
 _WEAR_CLOTHING_CONTINUATION_RE = re.compile(
     r"(?:\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+)"
-    rf"(?:{_WEAR_DETERMINERS_PATTERN}\s+)?"
-    rf"(?:(?!(?:{_WEAR_DETERMINERS_PATTERN}|then|while|when|where|with|in|over|under|and|or)\b)[\w-]+\s+){{0,4}}"
-    rf"{_CLOTHING_NOUNS_PATTERN}\b",
+    r"(?!(?:pulls?|takes?|kicks?|slips?|peels?|shrugs?)\s+off\b)"
+    rf"{_WEAR_CLOTHING_OBJECT_PATTERN}",
     re.IGNORECASE,
 )
 _DIRECT_SPEECH_START_RE = re.compile(r'^(?:["\u201c\u2018\'\u00ab]|[\u2014\u2013]\s*\w)')
@@ -303,7 +311,9 @@ def find_disallowed_appearance_in_composition(text: str) -> str | None:
         matched = match.group(0)
         if _DYNAMIC_EYE_EXPRESSION_RE.fullmatch(matched):
             continue
-        expression = _DYNAMIC_WEAR_EXPRESSION_RE.match(text, match.start())
+        expression = _DYNAMIC_WEAR_EXPRESSION_RE.match(text, match.start()) or _PHRASAL_WEAR_RE.match(
+            text, match.start(),
+        )
         if expression is not None and not _WEAR_CLOTHING_CONTINUATION_RE.match(text, expression.end()):
             continue
         return matched

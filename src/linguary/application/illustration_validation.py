@@ -69,7 +69,14 @@ _SPEECH_BUBBLE_PREDICATE_PATTERN = (
     r"depict(?:s|ing|ed)?)"
 )
 _SPEECH_BUBBLE_AMBIGUOUS_PREDICATE_PATTERN = r"(?:fram(?:es?|ed|ing)|show(?:s|ing|ed)?|display(?:s|ing|ed)?)"
-_SPEECH_BUBBLE_PREDICATE_RE = re.compile(rf"\b{_SPEECH_BUBBLE_PREDICATE_PATTERN}\b", re.IGNORECASE)
+_SPEECH_BUBBLE_PREDICATE_RE = re.compile(
+    r"\b(?:surrounds?|floats?|hovers?|sits?|appears?|contains?|features?|rises?|hangs?|holds?|"
+    r"carr(?:y|ies)|emits?|depicts?)\b",
+    re.IGNORECASE,
+)
+_SPEECH_BUBBLE_TRANSITIVE_PARTICIPLE_RE = re.compile(
+    r"\b(?:featuring|containing|depicting|displaying|emitting|showing)\s*$", re.IGNORECASE
+)
 _SPEECH_BUBBLE_AMBIGUOUS_PREDICATE_RE = re.compile(
     rf"\b{_SPEECH_BUBBLE_AMBIGUOUS_PREDICATE_PATTERN}\b", re.IGNORECASE
 )
@@ -224,6 +231,9 @@ def _is_negated_speech_bubble(clause_left: str, text: str, term_end: int) -> boo
     for index, item in enumerate(items):
         words = list(_WORD_TOKEN_RE.finditer(item))
         if len(words) > 5 or _SPEECH_BUBBLE_PREDICATE_RE.search(item):
+            return False
+        # In the open item, "arch featuring" takes the bubble term as an object.
+        if index == len(items) - 1 and len(words) > 1 and _SPEECH_BUBBLE_TRANSITIVE_PARTICIPLE_RE.search(item):
             return False
         # A final word like "frames" can be a noun before a list separator.
         if words and index < len(items) - 1:
