@@ -506,7 +506,8 @@ def test_mr5_a2_deprioritizes_simple_standalone_ipa_while_preserving_attached_ma
     # - `mirror` (A2 core, attached to GlossaryHint) -> preserved as attached IPA!
     # - `direction` (A2 core, explicit glossary_approved) -> preserved as explicit user decision!
     # - `daydress` (UK /ˈdeɪdres/ -> /ˈdeɪdrɛs/) attached -> verifies /ɛ/ + /eɪ/ without standalone /e/ in ipa_key!
-    b0_read = _block("ch1", 0, f"A scented ghost will appear and disappear beside direction {filler}.")
+    controls = " ".join(["appear disappear might news school wasn't few"] * 15)
+    b0_read = _block("ch1", 0, f"A scented ghost will appear and disappear beside direction {controls}.")
     b1_tr = _block("ch1", 1, f"A strange creature roasted a marshmallow {filler}.")
     b2_att = _block("ch1", 2, f"She checked her mirror in a silk daydress {filler}.")
 
@@ -538,6 +539,9 @@ def test_mr5_a2_deprioritizes_simple_standalone_ipa_while_preserving_attached_ma
                 _pronunciation(b0_read, "scented", "sɛntɪd", "p-scented"),
                 _pronunciation(b0_read, "appear", "əˈpɪə", "p-appear"),
                 _pronunciation(b0_read, "disappear", "ˌdɪsəˈpɪə", "p-disappear"),
+                *(_pronunciation(b0_read, word, ipa, f"p-{word}") for word, ipa in (
+                    ("might", "maɪt"), ("news", "njuːz"), ("school", "skuːl"), ("wasn't", "ˈwɒzənt"), ("few", "fjuː"),
+                )),
                 gl_direction,
             ),
         ),

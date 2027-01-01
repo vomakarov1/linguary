@@ -83,6 +83,8 @@ from linguary.domain.pronunciation import (
     canonicalize_pronunciation_apostrophes,
 )
 from linguary.domain.pronunciation_normalize import (
+    _GLOSSARY_PROPER_NAME_STOPWORDS,
+    _PROPER_NAME_TITLE_STOPLIST,
     is_missing_polysyllabic_stress,
     is_opaque_proper_name,
     may_be_opaque_proper_name_spelling,
@@ -130,36 +132,6 @@ _ALLOWED_TERM_CONCEPT_TYPES: frozenset[ConceptType] = frozenset(
 _MIN_HINT_ENRICH_IPA_SCORE = 4
 _HINT_ENRICH_TRIM_PUNCT = ".,;:!?\"()[]{}«»“”"
 
-_PROPER_NAME_TITLE_STOPLIST: frozenset[str] = frozenset(
-    {
-        "mr",
-        "mrs",
-        "ms",
-        "miss",
-        "dr",
-        "professor",
-        "uncle",
-        "aunt",
-        "sir",
-        "lord",
-        "lady",
-        "king",
-        "queen",
-        "prince",
-        "captain",
-        "colonel",
-        "lieutenant",
-        "sergeant",
-        "general",
-        "madam",
-        "father",
-        "mother",
-        "brother",
-        "sister",
-        "saint",
-        "st",
-    }
-)
 
 _PROPER_NAME_PUNCTUATION = ".,;:!?\"'()[]{}«»“”‘’—–-"
 
@@ -219,8 +191,8 @@ def _glossary_proper_name_filters(
     return frozenset(proper_name_keys), frozenset(proper_name_phrases)
 
 
-def _glossary_allowed_term_keys(glossary: GlossarySnapshot | None) -> frozenset[str]:
-    """Collect normalized single-word keys for user-approved `TERM`/`FICTIONAL_CONCEPT` entries."""
+def _glossary_allowed_term_keys(glossary: GlossarySnapshot | None, *, compound: bool = False) -> frozenset[str]:
+    """Collect approved terms, or their distinctive components when compound is set."""
     if glossary is None or not glossary.entries:
         return frozenset()
     allowed: set[str] = set()
@@ -234,9 +206,11 @@ def _glossary_allowed_term_keys(glossary: GlossarySnapshot | None) -> frozenset[
             if not normalized:
                 continue
             tokens = normalized.split()
-            if len(tokens) == 1:
-                token = _clean_proper_name_token(tokens[0])
-                if len(token) >= 2:
+            if compound != (len(tokens) > 1):
+                continue
+            for raw_token in tokens:
+                token = _clean_proper_name_token(raw_token)
+                if len(token) >= 2 and (not compound or token not in _GLOSSARY_PROPER_NAME_STOPWORDS):
                     allowed.add(token)
     return frozenset(allowed)
 
@@ -341,17 +315,19 @@ def _merge_enriched_hint_pronunciations(
     )
 
 
-def _is_verified_opaque_proper_entry(entries: Sequence[Any], token: str, variant: PronunciationVariant) -> Any | None:
-    """Return the canonical `P` (non-`P_HOMO`) entry when unambiguous and orthographically opaque."""
+def _verified_backfill_entry(
+    entries: Sequence[Any], token: str, variant: PronunciationVariant, *, approved: bool, ordinary: bool,
+) -> Any | None:
+    """Verify an unambiguous dictionary entry for a glossary term or an opaque proper name."""
     canonical_token = canonicalize_pronunciation_apostrophes(token)
     if not entries or len({item.ipa for item in entries}) != 1:
         return None
     if not all(
         item.evidence.kind == "lexicon_form"
-        and item.proper_name_confirmed
+        and item.proper_name_confirmed == (not ordinary)
         and not item.proper_name_requires_mid_sentence
         and item.variant == variant
-        and item.evidence.part_of_speech == "proper_noun"
+        and item.evidence.part_of_speech == (None if ordinary else "proper_noun")
         and item.sense is None and item.grammatical_form is None and item.evidence.sense_id is None
         and item.evidence.rule_id is None and item.evidence.rule_version is None and item.inflection_rule is None
         and canonicalize_pronunciation_apostrophes(item.form) == canonical_token
@@ -363,7 +339,7 @@ def _is_verified_opaque_proper_entry(entries: Sequence[Any], token: str, variant
     display_ipa = normalize_display_ipa(entry.ipa, variant=entry.variant, form=entry.form, apply_errata=True)
     if not display_ipa or (entry.variant == "uk" and is_missing_polysyllabic_stress(display_ipa)):
         return None
-    return entry if is_opaque_proper_name(entry.form, display_ipa) else None
+    return entry if approved or is_opaque_proper_name(entry.form, display_ipa) else None
 
 
 async def _backfill_opaque_proper_name_pronunciations(
@@ -373,12 +349,24 @@ async def _backfill_opaque_proper_name_pronunciations(
     texts: Mapping[str, str],
     variant: PronunciationVariant,
     scope_id: str,
+    glossary: GlossarySnapshot | None = None,
 ) -> PronunciationSelection:
-    """Deterministically backfill uncovered dictionary `P`-names passing `is_opaque_proper_name`.
+    """Fill uncovered glossary terms, confirmed names, and other opaque dictionary names.
 
     Isolates transient lookup errors / `unavailable` statuses to `unavailable_anchors` so a
     backfill failure never poisons `selection.unavailable`.
     """
+    proper_tokens: set[str] = set()
+    term_forms: dict[str, str] = {}
+    for concept in glossary.mandatory_entries if glossary else ():
+        parts = concept.source_text.split()
+        if concept.type in _PROPER_NAME_CONCEPT_TYPES:
+            proper_tokens.update(
+                part.casefold() for part in parts if valid_lookup_form(part)
+                and part.casefold() not in _PROPER_NAME_TITLE_STOPLIST | _GLOSSARY_PROPER_NAME_STOPWORDS
+            )
+        elif concept.type in _ALLOWED_TERM_CONCEPT_TYPES and len(parts) == 1:
+            term_forms[parts[0].casefold()] = parts[0]
     covered_by_block: dict[str, set[str]] = {}
     for item in selection.accepted:
         covered_by_block.setdefault(item.anchor.block_id, set()).add(
@@ -398,12 +386,16 @@ async def _backfill_opaque_proper_name_pronunciations(
             base_end = _possessive_base_end(text, word_start, word_end)
             end = base_end if base_end is not None else word_end
             token = text[word_start:end]
-            if (
-                not token or not token[0].isupper() or token.isupper()
-                or not may_be_opaque_proper_name_spelling(token) or not valid_lookup_form(token)
-            ):
-                continue
             folded = canonical_pronunciation_form(token)
+            term = term_forms.get(folded) if folded not in proper_tokens else None
+            if term and term[:1].isupper() and term != token:
+                continue
+            if not valid_lookup_form(token) or token.isupper():
+                continue
+            if not term and (not token[0].isupper() or (
+                folded not in proper_tokens and not may_be_opaque_proper_name_spelling(token)
+            )):
+                continue
             if folded in block_covered or folded in seen_in_block:
                 continue
             anchor = SourceAnchor(block_id, word_start, end, token)
@@ -414,15 +406,17 @@ async def _backfill_opaque_proper_name_pronunciations(
             cached = lookup_cache.get(token)
             if cached is None:
                 try:
-                    found = await source.lookup(token, variant)
+                    lookup_form = folded if term else token
+                    found = await source.lookup(lookup_form, variant)
                 except Exception:
                     cached = ("unavailable", None)
                 else:
                     if found.status == "unavailable":
                         cached = ("unavailable", None)
-                    elif found.status == "found" and (
-                        entry := _is_verified_opaque_proper_entry(found.entries, token, variant)
-                    ) is not None:
+                    elif found.status == "found" and (entry := _verified_backfill_entry(
+                        found.entries, lookup_form, variant, approved=bool(term) or folded in proper_tokens,
+                        ordinary=bool(term),
+                    )) is not None:
                         cached = ("ok", entry)
                     else:
                         cached = ("skip", None)
@@ -440,7 +434,7 @@ async def _backfill_opaque_proper_name_pronunciations(
             try:
                 anchor.validate(texts)
                 assistance = PronunciationAssistance(
-                    anchor, entry.form, entry.ipa, entry.variant,
+                    anchor, term or entry.form, entry.ipa, entry.variant,
                     "ph-" + canonical_sha((scope_id, pronunciation_identity(entry))), entry.evidence,
                 )
             except DomainError:
@@ -1228,6 +1222,7 @@ class TranslationCall:
             selection = PronunciationSelection(unavailable=True)
         else:
             proper_name_keys, proper_name_phrases = _glossary_proper_name_filters(glossary)
+            compound_term_keys = _glossary_allowed_term_keys(glossary, compound=True)
             allowed_term_keys = _glossary_allowed_term_keys(glossary)
             selection = await verify_candidates(
                 mapped.pronunciation_candidates,
@@ -1238,6 +1233,7 @@ class TranslationCall:
                 proper_name_keys=proper_name_keys,
                 proper_name_phrases=proper_name_phrases,
                 allowed_term_keys=allowed_term_keys,
+                allowed_compound_term_keys=compound_term_keys,
             )
             if not selection.unavailable:
                 hint_candidates = _glossary_hint_pronunciation_candidates(
@@ -1254,6 +1250,7 @@ class TranslationCall:
                         proper_name_keys=proper_name_keys,
                         proper_name_phrases=proper_name_phrases,
                         allowed_term_keys=allowed_term_keys,
+                        allowed_compound_term_keys=compound_term_keys,
                     )
                     selection = _merge_enriched_hint_pronunciations(
                         selection,
@@ -1266,6 +1263,7 @@ class TranslationCall:
                     texts=texts,
                     variant=self._pronunciation_variant,
                     scope_id=run_id,
+                    glossary=glossary,
                 )
         if (
             context.request.pronunciation_candidates_version is not None

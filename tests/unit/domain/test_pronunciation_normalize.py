@@ -858,3 +858,14 @@ def test_strict_learner_ipa_rejects_dialect_and_stress_errors(variant, ipa):
 def test_strict_learner_ipa_preserves_uk_diphthongs():
     for ipa in ("/keə/", "/ɡeɪt/", "/bɔɪ/"):
         assert validate_learner_ipa(ipa, strict=True) == ipa
+
+
+@pytest.mark.parametrize(("word", "ipa", "opaque"), [
+    ("ceiling", "/ˈsiːlɪŋ/", True), ("receive", "/rɪˈsiːv/", True), ("deceive", "/dɪˈsiːv/", True),
+    ("perceive", "/pəˈsiːv/", True), ("honour", "/ˈɒnə/", True), ("heir", "/eə/", True),
+    ("hour", "/aʊə/", True), ("hat", "/hæt/", False), ("thin", "/θɪn/", False),
+])
+def test_opaque_spelling_is_independent_of_rare_phonemes(word, ipa, opaque):
+    from linguary.domain.pronunciation_normalize import has_opaque_spelling
+
+    assert has_opaque_spelling(word, ipa) is opaque

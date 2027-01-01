@@ -135,6 +135,11 @@ class PronunciationAssistance:
             raise DomainError('вариант произношения не соответствует источнику лексикона')
         if self.evidence.kind == 'glossary_approved':
             validate_learner_ipa(self.ipa, variant=self.variant)
+        ordinary_term_case = (
+            self.evidence.kind == "lexicon_form" and self.evidence.part_of_speech is None
+            and self.evidence.dictionary_form == self.form.casefold() and self.form == self.anchor.quote
+        )
         if self.evidence.rule_id is None and (
-                self.form != self.evidence.dictionary_form or self.ipa != self.evidence.dictionary_ipa):
+                (self.form != self.evidence.dictionary_form and not ordinary_term_case)
+                or self.ipa != self.evidence.dictionary_ipa):
             raise DomainError('производное произношение требует проверяемого правила')

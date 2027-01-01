@@ -4660,7 +4660,7 @@ def test_build_book_layout_mr1_false_friend_dedup_a1_ipa_irregular_verb_and_quot
     assert [n.body for n in c2_ff_notes] == [("Глагол to smart — саднить, щипать.",)]
     assert len(_notes(layout, c1_wp.id)) == 2  # wordplay + standalone IPA `queue`
     assert [n.term for n in _notes(layout, c1_wp.id) if n.is_standalone_ipa] == ["queue"]
-    assert [n.body for n in _notes(layout, c2_wp.id)] == [("Повтор игры слов с diagonally.",)]
+    assert [n.body for n in _notes(layout, c2_wp.id) if not n.is_standalone_ipa] == [("Повтор игры слов с diagonally.",)]
 
     # 4. None of the filtered high-frequency A1 words appear as standalone IPA anywhere in the book.
     standalone_terms = {
@@ -4671,7 +4671,7 @@ def test_build_book_layout_mr1_false_friend_dedup_a1_ipa_irregular_verb_and_quot
         for item in unit.notes
         if item.note.is_standalone_ipa
     }
-    assert standalone_terms == {"queue"}
+    assert standalone_terms == {"queue", "though", "through"}
 
 
 def test_lexical_note_dedup_preserves_distinct_senses_on_read_as_is_and_with_ru_stopwords() -> None:

@@ -21,7 +21,7 @@ from linguary.domain.pronunciation import (
     canonical_pronunciation_form,
     canonicalize_pronunciation_apostrophes,
 )
-from linguary.domain.pronunciation_normalize import validate_learner_ipa
+from linguary.domain.pronunciation_normalize import has_opaque_spelling, validate_learner_ipa
 
 
 @dataclass(frozen=True, slots=True)
@@ -539,6 +539,7 @@ async def verify_candidates(
     proper_name_keys: Collection[str] = (),
     proper_name_phrases: Collection[str] = (),
     allowed_term_keys: Collection[str] = (),
+    allowed_compound_term_keys: Collection[str] = (),
 ):
     if not source.configured:
         return PronunciationSelection(unavailable=True)
@@ -549,6 +550,7 @@ async def verify_candidates(
     normalized_allowed_terms = frozenset(
         _normalized(key) for key in allowed_term_keys if isinstance(key, str) and key.strip()
     )
+    compound_keys = frozenset(_normalized(key) for key in allowed_compound_term_keys if isinstance(key, str))
     accepted, skipped, unavailable = [], [], []
     used_spans: set[tuple[str, int, int]] = set()
     candidate_cache: dict[tuple, tuple[PronunciationCandidateResponse, SourceAnchor]] = {}
@@ -699,12 +701,19 @@ async def verify_candidates(
                             continue
                         found = lower_fallback
                         confirmed_proper = False
+            allowed_keys = normalized_allowed_terms
+            folded = canonical_form.casefold()
+            if folded in compound_keys and all(
+                item.evidence.kind == "lexicon_form" and not item.proper_name_confirmed
+                and has_opaque_spelling(item.form, item.ipa) for item in found.entries
+            ):
+                allowed_keys = allowed_keys | {folded}
             if not confirmed_proper and _is_lexicon_proper_name(
                 anchor,
                 texts[anchor.block_id],
                 proper_name_keys=normalized_proper_keys,
                 proper_name_patterns=proper_name_patterns,
-                allowed_term_keys=normalized_allowed_terms,
+                allowed_term_keys=allowed_keys,
             ):
                 skipped.append(PronunciationSkip(candidate, 'proper_name'))
                 continue
