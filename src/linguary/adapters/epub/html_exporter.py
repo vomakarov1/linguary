@@ -121,10 +121,15 @@ _WRAPPER_CSS = (
     "line-height: 1.4; border: 1px solid color-mix(in srgb, CanvasText 46%, Canvas); "
     "border-radius: 4px; background: transparent; color: var(--lg-muted); }\n"
     ".lg-tr-toggle.lg-tr-toggle-heading { margin-left: 0; }\n"
+    ".lg-unit.lg-poem.lg-poem-stanza { margin-bottom: 1.1em; }\n"
+    ".lg-stanza-group > .lg-poem-stanza:last-child { margin-bottom: 0.45em; }\n"
+    ".lg-poem-stanza > .lg-src { text-indent: 0; }\n"
+    ".lg-poem-stanza > .lg-tr-toggle { margin-top: 0.4em; margin-bottom: 0.5em; }\n"
     ".lg-poem-group > .lg-poem-tr-toggle { margin-top: 0.5em; margin-bottom: 0.7em; }\n"
     '.lg-tr-toggle[aria-expanded="true"] { color: inherit; '
     "border-color: color-mix(in srgb, currentColor 65%, transparent); }\n"
     'html[data-hide-tr="1"] .lg-tr { display: none; }\n'
+    'html[data-hide-tr="1"] .lg-html-ref-section .lg-tr { display: block; }\n'
     'html[data-hide-tr="1"] .lg-tr-toggle { display: block; }\n'
     'html[data-hide-tr="1"] .lg-unit.lg-tr-revealed > .lg-tr, '
     'html[data-hide-tr="1"] .lg-poem-group.lg-tr-revealed .lg-tr, '
@@ -153,6 +158,13 @@ _WRAPPER_CSS = (
     ".lg-html-section, .lg-html-section [id], .lg-tr-toggle { scroll-margin-top: 7rem; } }\n"
 )
 _NAV_JS = (
+    "  const activateButton = (selector) => {\n"
+    '    const template = document.querySelector(selector + "-template");\n'
+    "    if (!template) return document.querySelector(selector);\n"
+    "    const button = template.content.firstElementChild.cloneNode(true);\n"
+    "    template.replaceWith(button);\n"
+    "    return button;\n"
+    "  };\n"
     "  const findClosest = (node, selector) => {\n"
     "    if (!node) return null;\n"
     '    if (typeof node.closest === "function") return node.closest(selector);\n'
@@ -163,7 +175,7 @@ _NAV_JS = (
     '  const findTocLink = (node) => findClosest(node, "a[href]") || (node && node.tagName === "A" ? node : null);\n'
     '  const tocMenu = document.querySelector(".lg-html-toc-menu");\n'
     '  const navEl = document.querySelector(".lg-html-nav");\n'
-    '  const returnBtn = document.querySelector(".lg-html-return-btn");\n'
+    '  const returnBtn = activateButton(".lg-html-return-btn");\n'
     "  let savedScrollY = null;\n"
     '  const getScrollY = () => (typeof window !== "undefined" && typeof window.scrollY === "number" ? window.scrollY : 0);\n'
     '  const hideReturn = () => { savedScrollY = null; if (returnBtn) returnBtn.hidden = true; };\n'
@@ -213,7 +225,7 @@ _NAV_JS = (
 )
 _TR_TOGGLE_JS = (
     "  const STORAGE_KEY = __STORAGE_KEY__;\n"
-    '  const globalBtn = document.querySelector(".lg-html-tr-toggle");\n'
+    '  const globalBtn = activateButton(".lg-html-tr-toggle");\n'
     "  if (!globalBtn) return;\n"
     "  let buttonsReady = false;\n"
     "  let seq = 0;\n"
@@ -224,35 +236,48 @@ _TR_TOGGLE_JS = (
     "    }\n"
     "    return tr.id;\n"
     "  };\n"
-    "  const makeToggleBtn = (cls, controls, label) => {\n"
+    "  const toggleLabel = (btn, open) => {\n"
+    '    const action = open ? "Скрыть перевод" : "Показать перевод";\n'
+    '    if (btn.classList.contains("lg-stanza-tr-toggle")) return action + " куплета";\n'
+    '    if (btn.classList.contains("lg-single-poem-tr-toggle") || btn.classList.contains("lg-poem-tr-toggle")) return action + " стиха";\n'
+    "    return action;\n"
+    "  };\n"
+    "  const makeToggleBtn = (cls, controls) => {\n"
     '    const btn = document.createElement("button");\n'
     '    btn.type = "button";\n'
     "    btn.className = cls;\n"
     '    btn.lang = "ru";\n'
     '    btn.setAttribute("aria-expanded", "false");\n'
     '    btn.setAttribute("aria-controls", controls);\n'
-    "    btn.textContent = label;\n"
+    "    btn.textContent = toggleLabel(btn, false);\n"
     "    return btn;\n"
     "  };\n"
     "  const ensureToggleButtons = () => {\n"
     "    if (buttonsReady) return;\n"
     "    buttonsReady = true;\n"
     '    for (const group of Array.from(document.querySelectorAll(".lg-poem-group"))) {\n'
+    '      if (findClosest(group, ".lg-html-ref-section")) continue;\n'
     '      const groupTrs = Array.from(group.querySelectorAll(".lg-tr"));\n'
     "      if (!groupTrs.length) continue;\n"
-    '      group.appendChild(makeToggleBtn("lg-tr-toggle lg-poem-tr-toggle", groupTrs.map(ensureTrId).join(" "), "Показать перевод стиха"));\n'
+    '      group.appendChild(makeToggleBtn("lg-tr-toggle lg-poem-tr-toggle", groupTrs.map(ensureTrId).join(" ")));\n'
     "    }\n"
     '    for (const tr of Array.from(document.querySelectorAll(".lg-tr"))) {\n'
-    '      if (typeof tr.closest === "function" && tr.closest(".lg-poem-group")) continue;\n'
-    '      const cls = tr.classList.contains("lg-heading-tr") ? "lg-tr-toggle lg-tr-toggle-heading" : "lg-tr-toggle";\n'
-    '      tr.before(makeToggleBtn(cls, ensureTrId(tr), "Показать перевод"));\n'
+    '      if (findClosest(tr, ".lg-html-ref-section") || findClosest(tr, ".lg-poem-group")) continue;\n'
+    '      const stanza = findClosest(tr, ".lg-poem-stanza");\n'
+    '      let cls = "lg-tr-toggle";\n'
+    "      if (stanza) {\n"
+    '        cls += findClosest(stanza, ".lg-stanza-group") ? " lg-stanza-tr-toggle" : " lg-single-poem-tr-toggle";\n'
+    '      } else if (tr.classList.contains("lg-heading-tr")) {\n'
+    '        cls += " lg-tr-toggle-heading";\n'
+    "      }\n"
+    '      tr.before(makeToggleBtn(cls, ensureTrId(tr)));\n'
     "    }\n"
     "  };\n"
     "  const resetRevealed = () => {\n"
     '    Array.from(document.querySelectorAll(".lg-tr-revealed")).forEach((el) => el.classList.remove("lg-tr-revealed"));\n'
     '    Array.from(document.querySelectorAll(\'button.lg-tr-toggle[aria-expanded="true"]\')).forEach((btn) => {\n'
     '      btn.setAttribute("aria-expanded", "false");\n'
-    '      btn.textContent = btn.classList.contains("lg-poem-tr-toggle") ? "Показать перевод стиха" : "Показать перевод";\n'
+    "      btn.textContent = toggleLabel(btn, false);\n"
     "    });\n"
     "  };\n"
     '  const mainEl = document.querySelector("main");\n'
@@ -265,7 +290,7 @@ _TR_TOGGLE_JS = (
     "      if (!target) return;\n"
     '      const open = target.classList.toggle("lg-tr-revealed");\n'
     '      btn.setAttribute("aria-expanded", String(open));\n'
-    '      btn.textContent = isPoem ? (open ? "Скрыть перевод стиха" : "Показать перевод стиха") : (open ? "Скрыть перевод" : "Показать перевод");\n'
+    "      btn.textContent = toggleLabel(btn, open);\n"
     "    });\n"
     "  }\n"
     "  const rootEl = document.documentElement;\n"
@@ -855,12 +880,15 @@ def _normalize_chapter_kickers(section_el: ET.Element) -> None:
             el.attrib["class"] = " ".join(["lg-chapter-kicker", *existing])
 
 
-def _is_poem_unit(elem: ET.Element) -> bool:
-    return elem.tag == "div" and {"lg-unit", "lg-poem"} <= set((elem.attrib.get("class") or "").split())
+def _poem_group_class(elem: ET.Element) -> str | None:
+    classes = set(elem.attrib.get("class", "").split())
+    if elem.tag != "div" or not {"lg-unit", "lg-poem"} <= classes:
+        return None
+    return "lg-stanza-group" if "lg-poem-stanza" in classes else "lg-poem-group"
 
 
 def _group_poem_units(parent: ET.Element) -> None:
-    """Recursively wrap contiguous runs of >= 2 `div.lg-unit.lg-poem` siblings in `div.lg-poem-group`."""
+    """Wrap contiguous runs of stanzas or legacy lines in their own poem groups."""
     children = list(parent)
     for child in children:
         _group_poem_units(child)
@@ -868,10 +896,11 @@ def _group_poem_units(parent: ET.Element) -> None:
         return
     new_children: list[ET.Element] = []
     run: list[ET.Element] = []
+    run_class: str | None = None
 
     def _flush() -> None:
-        if len(run) >= 2:
-            group = ET.Element("div", {"class": "lg-poem-group"})
+        if len(run) >= 2 and run_class is not None:
+            group = ET.Element("div", {"class": run_class})
             group.tail = run[-1].tail
             run[-1].tail = None
             group.extend(run)
@@ -881,12 +910,15 @@ def _group_poem_units(parent: ET.Element) -> None:
         run.clear()
 
     for child in children:
-        if _is_poem_unit(child):
+        group_class = _poem_group_class(child)
+        if group_class != run_class:
+            _flush()
+            run_class = group_class
+        if group_class is not None:
             run.append(child)
             if (child.tail or "").strip():
                 _flush()
         else:
-            _flush()
             new_children.append(child)
     _flush()
     if len(new_children) != len(children):
@@ -897,7 +929,7 @@ def _is_reference_section(zpath: str, section_el: ET.Element) -> bool:
     if "linguary" in zpath.lower().split("/")[:-1]:
         return True
     return any(
-        el.tag == "section" and "lg-sec" in (el.attrib.get("class") or "").split()
+        _local(el.tag).lower() == "section" and "lg-sec" in el.attrib.get("class", "").split()
         for el in section_el.iter()
     )
 
@@ -911,7 +943,7 @@ def _rewrite_section(
     sec_anchors: dict[str, str],
     id_maps: dict[str, dict[str, str]],
     inline_asset: Callable[[str, bool], str | None],
-) -> tuple[ET.Element, bool]:
+) -> tuple[ET.Element, bool, bool]:
     sec_dir = posixpath.dirname(zpath)
     own_ids = id_maps[zpath]
     has_translations = False
@@ -950,7 +982,10 @@ def _rewrite_section(
 
         if is_root:
             attrs["id"] = f"sec-{idx}"
-            classes = [c for c in attrs.get("class", "").split() if c != "lg-html-section"]
+            classes = [
+                c for c in attrs.get("class", "").split()
+                if c not in {"lg-html-section", "lg-html-ref-section"}
+            ]
             attrs["class"] = " ".join(["lg-html-section", *classes])
             if doc_lang and not attrs.get("lang"):
                 attrs["lang"] = doc_lang
@@ -1081,9 +1116,13 @@ def _rewrite_section(
             prev = child
 
     _walk(body, is_root=True)
+    is_ref = _is_reference_section(zpath, body)
+    if is_ref:
+        body.attrib["class"] += " lg-html-ref-section"
+        has_translations = False
     _normalize_chapter_kickers(body)
     _group_poem_units(body)
-    return body, has_translations
+    return body, has_translations, is_ref
 
 
 def _toc_item_html(idx: int, title: str, link_lang: str, is_ref: bool) -> str:
@@ -1276,7 +1315,7 @@ def export_epub_to_html(epub_path: str | Path, output_dir: str | Path) -> dict[s
         rendered: list[tuple[int, str, str, bool, str]] = []
         has_translations = False
         for idx, zp, title, doc_lang, body in parsed:
-            sec_el, sec_has_tr = _rewrite_section(
+            sec_el, sec_has_tr, is_ref = _rewrite_section(
                 body,
                 idx=idx,
                 zpath=zp,
@@ -1286,7 +1325,6 @@ def export_epub_to_html(epub_path: str | Path, output_dir: str | Path) -> dict[s
                 inline_asset=_inline_asset,
             )
             has_translations = has_translations or sec_has_tr
-            is_ref = _is_reference_section(zp, sec_el)
             rendered.append(
                 (
                     idx,
@@ -1308,8 +1346,9 @@ def export_epub_to_html(epub_path: str | Path, output_dir: str | Path) -> dict[s
     escaped_title = html.escape(book_title)
     escaped_lang = html.escape(book_lang, quote=True)
     tr_toggle_html = (
-        '    <button type="button" class="lg-html-tr-toggle" lang="ru" aria-pressed="false" hidden>'
-        "Скрыть переводы</button>\n"
+        '    <template class="lg-html-tr-toggle-template">'
+        '<button type="button" class="lg-html-tr-toggle" lang="ru" aria-pressed="false" hidden>'
+        "Скрыть переводы</button></template>\n"
         if has_translations
         else ""
     )
@@ -1331,7 +1370,8 @@ def export_epub_to_html(epub_path: str | Path, output_dir: str | Path) -> dict[s
         f"      <ol>\n{topbar_nav_tags}\n      </ol>\n"
         "    </details>\n"
         f'    <span class="lg-html-topbar-title" lang="{escaped_lang}">{escaped_title}</span>\n'
-        '    <button type="button" class="lg-html-return-btn" lang="ru" hidden>← Вернуться</button>\n'
+        '    <template class="lg-html-return-btn-template">'
+        '<button type="button" class="lg-html-return-btn" lang="ru" hidden>← Вернуться</button></template>\n'
         f"{tr_toggle_html}"
         '    <a class="lg-html-top-link" href="#top" lang="ru" aria-label="Наверх">↑</a>\n'
         "  </header>\n"

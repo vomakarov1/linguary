@@ -1707,7 +1707,7 @@ class _ChapterRenderer:
                 and not nested
                 and _renders_units(block, nested=False)
                 and block.type not in {BlockType.LIST_ITEM, BlockType.FOOTNOTE}
-                and wrapper is None
+                and wrapper in (None, "blockquote")
             )
             if not eligible or (segment and wrapper != segment_wrapper):
                 flush_segment()
@@ -1750,26 +1750,6 @@ class _ChapterRenderer:
         index = 0
         while index < len(blocks):
             block = blocks[index]
-            stanza_run = stanza_starts.get(block.id)
-            if stanza_run is not None:
-                group, grouped = None, None
-                pairs = tuple(
-                    (
-                        item,
-                        self._units_for(item, state=state, source_only=source_only)[0],
-                    )
-                    for item in stanza_run
-                )
-                render_verse_stanza(
-                    parent,
-                    pairs,
-                    state=state,
-                    source_language=self._document.source_language,
-                    target_language=self._document.target_language,
-                    show_ipa_variant=self._show_ipa_variant,
-                )
-                index += len(stanza_run)
-                continue
             wrapper = (
                 None
                 if block.type is BlockType.QUOTE and parent_type is BlockType.QUOTE
@@ -1780,6 +1760,25 @@ class _ChapterRenderer:
             if wrapper is not None and group is None:
                 group, grouped = _sub(parent, wrapper), block.type
             host = group if group is not None else parent
+            stanza_run = stanza_starts.get(block.id)
+            if stanza_run is not None:
+                pairs = tuple(
+                    (
+                        item,
+                        self._units_for(item, state=state, source_only=source_only)[0],
+                    )
+                    for item in stanza_run
+                )
+                render_verse_stanza(
+                    host,
+                    pairs,
+                    state=state,
+                    source_language=self._document.source_language,
+                    target_language=self._document.target_language,
+                    show_ipa_variant=self._show_ipa_variant,
+                )
+                index += len(stanza_run)
+                continue
             self._append_block(
                 host,
                 block,

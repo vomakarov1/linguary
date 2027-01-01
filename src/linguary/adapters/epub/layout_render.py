@@ -388,7 +388,9 @@ def render_verse_stanza(
     chunks = _chunk_verse_stanza(stanza)
     last_chunk_index = len(chunks) - 1
     for chunk_index, chunk in enumerate(chunks):
-        classes = ["lg-unit", "lg-poem"]
+        classes = ["lg-unit", "lg-poem", "lg-poem-stanza"]
+        if all(block.type is BlockType.QUOTE for block, _unit in chunk):
+            classes.append("lg-quote")
         if chunk_index > 0:
             classes.append("lg-cont")
         if chunk_index == last_chunk_index:

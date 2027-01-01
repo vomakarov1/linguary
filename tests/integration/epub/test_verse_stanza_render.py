@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+from uuid import NAMESPACE_URL, uuid5
 from zipfile import ZipFile
 
 from epub_builder import build_epub, xhtml_document
 from lxml import etree  # ty: ignore[missing-module-member]
+import pytest
 
 from linguary.adapters.epub import EbookLibEpubReader, EpubExportWriter, verify_exported_epub
 from linguary.application.layout.book import BookLayout, ChapterLayout
@@ -277,11 +279,18 @@ def _export_poem_lines(
     *,
     translations: list[str] | None = None,
     notes_by_index: dict[int, tuple[NumberedNote, ...]] | None = None,
+    quoted: bool = False,
 ) -> tuple[Path, list[etree._Element]]:
     source_epub = tmp_path / f"{name}.epub"
     body_html = "\n".join(
         f'<p id="line-{idx + 1}">{line}</p>' for idx, line in enumerate(lines)
     )
+    if quoted:
+        body_html = (
+            '<ul><li id="supply">Pack a lantern.</li></ul>'
+            f'<div class="block">{body_html}'
+            '<p id="quote-prose">The keeper locked the boathouse for the winter.</p></div>'
+        )
     chapter_xhtml = xhtml_document(
         f"<h1>Chapter 1</h1>\n<p id='intro'>Intro line.</p>\n{body_html}\n<p id='outro'>Outro line.</p>",
         title="Chapter 1",
@@ -289,6 +298,7 @@ def _export_poem_lines(
     build_epub(
         source_epub,
         title=f"Verse {name}",
+        identifier=uuid5(NAMESPACE_URL, name).urn,
         documents={"ch1.xhtml": chapter_xhtml},
         toc=(("ch1.xhtml", "Chapter 1"),),
     )
@@ -302,7 +312,9 @@ def _export_poem_lines(
     poem_blocks: list[DocumentBlock] = []
     for block in section.ordered_blocks:
         if block.source_reference.element_id in line_ids:
-            pb = replace(block, type=BlockType.POEM)
+            if quoted:
+                assert block.type is BlockType.QUOTE
+            pb = block if quoted else replace(block, type=BlockType.POEM)
             updated_blocks.append(pb)
             poem_blocks.append(pb)
         else:
@@ -604,3 +616,56 @@ def test_chunk_verse_stanza_with_british_possessive_apostrophe_in_outer_quotes(
     assert counts in ([4, 4, 4], [8, 4], [4, 8])
 
 
+
+
+@pytest.mark.parametrize("line_count", [8, 12, 32])
+def test_export_quoted_verse_as_stanzas(tmp_path: Path, line_count: int) -> None:
+    lines = [
+        line
+        for verse in range(line_count // 4)
+        for line in (
+            f"At bell {verse + 1} the ferryman rows,",
+            "A lamp in the harbor gleams,",
+            "The wind through the reeds softly blows,",
+            "And the river carries our dreams.",
+        )
+    ]
+    notes = {
+        index: (NumberedNote(1, _note(line.split()[0], "Подсказка", len(line.split()[0]))),)
+        for index, line in enumerate(lines)
+        if index % 4 in (0, 1)
+    }
+    epub, stanzas = _export_poem_lines(
+        tmp_path, f"quoted_{line_count}", lines, notes_by_index=notes, quoted=True
+    )
+
+    counts = _chunk_line_counts(stanzas)
+    assert sum(counts) == line_count
+    assert all(count in (4, 8) for count in counts)
+    assert (len(stanzas) == 1) is (line_count == 8)
+
+    quote = stanzas[0].getparent()
+    assert _local(quote) == "blockquote"
+    assert all(stanza.getparent() is quote for stanza in stanzas)
+    assert _local(quote.getprevious()) == "ul"
+
+    root = _read_chapter_xml(epub)
+    assert _local(root.xpath('//*[@id="supply"]')[0].getparent()) == "li"
+    prose = root.xpath('//*[@id="quote-prose"]')[0]
+    assert not prose.xpath('ancestor::div[contains(@class, "lg-poem")]')
+    assert prose.xpath('ancestor::*[local-name()="blockquote"]')
+    all_ids = {el.get("id") for stanza in stanzas for el in stanza.iter()}
+    assert {f"line-{i}" for i in range(1, line_count + 1)} <= all_ids
+
+    for stanza, count in zip(stanzas, counts, strict=True):
+        assert {"lg-unit", "lg-poem", "lg-poem-stanza", "lg-quote"} <= set(
+            stanza.get("class", "").split()
+        )
+        translation = stanza.xpath('./*[contains(@class, "lg-tr")]')[0]
+        assert len(translation.xpath('./*[local-name()="br"]')) == count - 1
+        refs = stanza.xpath('.//*[contains(@class, "lg-ref")]')
+        assert ["".join(ref.itertext()) for ref in refs] == [
+            str(i) for i in range(1, count // 2 + 1)
+        ]
+        note_ids = {li.get("id") for li in stanza.xpath('.//*[local-name()="li"]')}
+        assert {ref.get("href").removeprefix("#") for ref in refs} == note_ids
