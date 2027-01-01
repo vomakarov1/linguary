@@ -662,8 +662,9 @@ _GRAMMAR_PATTERN_RULES: tuple[tuple[str, re.Pattern[str], int, int], ...] = (
     (
         "causative_let",
         re.compile(
-            r"\blet\s+(?:me|you|him|her|it|us|them|someone|somebody)\s+"
-            r"(?!(?:out|down|up|in|off|through|to)\b)[a-z]+\b"
+            r"\blet\s+(?:(?:me|you|him|her|it|us|them|someone|somebody)|(?:the|a|an|my|our|their)\s+[a-z]+)\s+"
+            r"(?:(?:go|do|see|come|leave|stay|speak|talk|try|know|have|take|be|make|play|read|run|pass)\b"
+            r"|(?!(?:past|alone|out|down|up|in|off|through|to)\b)[a-z]+\b[^.!?]{0,80}(?:без\s+[«\"']?to|bare\s+infinitive))"
             r"|\blet\s*\+\s*(?:объект|дополнение|object|sb)\b",
             re.IGNORECASE,
         ),
@@ -3942,6 +3943,14 @@ def _verbal_noun_pair(left: str, right: str) -> bool:
     return False
 
 
+def _hint_senses_match(
+    left: str, right: str, *, same_chapter: bool, gap: int, allow_aspect_pair: bool,
+) -> bool:
+    return _sense_clauses_match(left, right, allow_aspect_pair=same_chapter and allow_aspect_pair) or (
+        same_chapter and gap <= _HINT_LOCAL_WINDOW_BLOCKS and _verbal_noun_pair(left, right)
+    )
+
+
 def _sense_clauses_match(left: str, right: str, *, allow_aspect_pair: bool = False) -> bool:
     nl = left.casefold().replace("ё", "е")
     nr = right.casefold().replace("ё", "е")
@@ -4361,6 +4370,9 @@ _FALSE_FRIEND_PREFIXES = (
 
 
 _QUOTED_EN_TERM = re.compile(r"""^\s*[«"“‘']([a-z]+)[»"”’']\s*[-–—:]""", re.I)
+_LABELED_EN_TERM = re.compile(
+    r"""^\s*ложный друг(?: переводчика)?[.:]\s*[«"“‘']?([a-z]+)\b""", re.I
+)
 _CONTRAST_GLOSSES = re.compile(
     r"""\s*[«"“‘'][а-яё][^»"”’']*[»"”’']\s*,\s*а\s+не\s+[«"“‘']([а-яё]+)[»"”’']""", re.I
 )
@@ -4669,8 +4681,8 @@ def _deduplicate_glossary_hints(
             ch
             for seen_s, ch in state.seen_translations.items()
             if any(
-                _sense_clauses_match(s, seen_s, allow_aspect_pair=(is_pure and ch == chapter_num))
-                or (ch == chapter_num and block_seq - state.last_shown_block <= 20 and _verbal_noun_pair(s, seen_s))
+                _hint_senses_match(s, seen_s, same_chapter=ch == chapter_num,
+                                   gap=block_seq - state.last_shown_block, allow_aspect_pair=is_pure)
                 for s in tr_senses
             )
         ]
@@ -4779,7 +4791,8 @@ def _deduplicate_glossary_hints(
             state is None
             or not rescue_senses
             or any(
-                _sense_clauses_match(a, b, allow_aspect_pair=(seen_ch == chapter_num))
+                _hint_senses_match(a, b, same_chapter=seen_ch == chapter_num,
+                                   gap=block_seq - state.last_shown_block, allow_aspect_pair=True)
                 for a in rescue_senses
                 for b, seen_ch in state.seen_translations.items()
             )
@@ -5052,7 +5065,7 @@ def _grammar_note_term_key(
                 allow_false_friend_wrappers=allow_false_friend_wrappers,
                 note_text=note_text,
             )
-            if is_false_friend and (term := _QUOTED_EN_TERM.match(note_text)):
+            if is_false_friend and (term := _QUOTED_EN_TERM.match(note_text) or _LABELED_EN_TERM.match(note_text)):
                 quoted = _fold_uk_us_vocab_key(term[1])
                 if quoted in {_fold_uk_us_vocab_key(word) for word in core}:
                     coord_core = quoted

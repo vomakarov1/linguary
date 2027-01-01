@@ -371,11 +371,12 @@ def test_grammar_rules_thirteen_keys_tag_question_and_causative_make_caps_and_no
         LanguageNote("cm-3", "b", "make someone do", "Конструкция make + объект + V1: заставить сделать.")
     ) == ("causative_make", 1, 2)
     assert _grammar_note_rule(LanguageNote("let", "b", "let him go", "Инфинитив без to.")) == ("causative_let", 1, 2)
+    assert _grammar_note_rule(LanguageNote("let", "b", "let the children go", "Разрешение.")) == ("causative_let", 1, 2)
     for non_causative in (
         LanguageNote("nc-1", "b", "make out", "Фразовый глагол make out здесь значит «разобрать»."),
         LanguageNote("nc-2", "b", "make up", "Фразовый глагол make up — помириться."),
         LanguageNote("nc-3", "b", "make sure", "Оборот make sure — убедиться."),
-        *(LanguageNote("let", "b", phrase, "Фразовый глагол.") for phrase in ("let out", "let down", "let up")),
+        *(LanguageNote("let", "b", phrase, "Фразовый глагол.") for phrase in ("let out", "let down", "let up", "let him alone", "let him past")),
     ):
         assert _grammar_note_rule(non_causative) is None, non_causative
 

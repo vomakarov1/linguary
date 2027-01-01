@@ -7233,3 +7233,48 @@ def test_known_grunt_is_not_rescued_again_in_whole_glossary_only_blocks() -> Non
             block_seq=seq, chapter_num=chapter,
         )
         assert (0 in suppressed) == hidden
+
+
+def test_mixed_segment_rescues_only_translation_of_known_verbal_noun() -> None:
+    from linguary.application.layout.book import _deduplicate_glossary_hints
+
+    history = {}
+    for chapter, seq in ((4, 1), (5, 23), (6, 48)):
+        block = _block(f"c{chapter}", seq, "He began to grunt.")
+        result = BlockProcessingResult(
+            block.id, BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("to grunt", "проворчать", "Низкий звук."),),
+        )
+        _deduplicate_glossary_hints(
+            block, result, dropped_difficulty_ids=frozenset(), history=history, block_seq=seq, chapter_num=chapter,
+        )
+    text = "He slept. A grunt."
+    block = _block("c6", 50, text, segments=(BlockSegment(0, 9, 0), BlockSegment(9, len(text), 1)))
+    result = BlockProcessingResult(
+        block.id, BlockTreatment.TRANSLATE, translated_text="Он спал.",
+        glossary_hints=(GlossaryHint("grunt", "ворчание", "Другое пояснение."),),
+        segment_treatments=(BlockTreatment.TRANSLATE, BlockTreatment.GLOSSARY_ONLY),
+        segment_translations=("Он спал.", None),
+    )
+    assert _deduplicate_glossary_hints(
+        block, result, dropped_difficulty_ids=frozenset(), history=history, block_seq=50, chapter_num=6,
+    ) == (frozenset(), frozenset({0}))
+
+
+def test_false_friend_note_prefers_its_named_term_over_familiar_excerpt_word() -> None:
+    from linguary.application.layout.book import _deduplicate_grammar_notes
+    from linguary.domain import LanguageNote
+
+    history = {}
+    for chapter, excerpt, note in (
+        (1, "actually", "Ложный друг: actually означает «на самом деле»."),
+        (2, "actually read the magazine", "Ложный друг: magazine здесь означает «журнал», а не «магазин»."),
+    ):
+        result = BlockProcessingResult(
+            "b", BlockTreatment.TRANSLATE, translated_text="Перевод.",
+            language_notes=(LanguageNote("n", "b", excerpt, note),),
+        )
+        assert not _deduplicate_grammar_notes(
+            result, dropped_difficulty_ids=frozenset(), history=history, chapter_num=chapter, block_seq=chapter,
+        )
+    assert "term:magazine" in history
