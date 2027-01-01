@@ -433,6 +433,11 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="show only candidates in awaiting_human state",
     )
+    corrections_list.add_argument(
+        "--full",
+        action="store_true",
+        help="show full original, current, and proposed texts without truncation",
+    )
     corrections_list.add_argument("--json", dest="json_output", action="store_true")
     corrections_list.set_defaults(handler=_corrections_list)
 
@@ -1773,6 +1778,15 @@ def _candidate_context_texts(candidate: Any) -> tuple[str | None, str | None]:
     return orig_text, curr_text
 
 
+def _format_correction_preview(text: str | None, *, max_chars: int | None = 200) -> str:
+    compact = " ".join(text.split()) if text is not None else ""
+    if not compact:
+        return "<none>"
+    if max_chars is not None and len(compact) > max_chars:
+        return f"{compact[: max_chars - 1].rstrip()}…"
+    return compact
+
+
 def _corrections_list(args: argparse.Namespace) -> int:
     """List chapter correction candidates for the active processing run."""
     application = _application(args)
@@ -1848,12 +1862,26 @@ def _corrections_list(args: argparse.Namespace) -> int:
             return 0
         print(f"Book: {args.book_id}")
         print(f"Candidates: {len(serialized)}")
+        max_chars = None if getattr(args, "full", False) else 200
         for item in serialized:
             reason_suffix = f" — {item['review_reason']}" if item["review_reason"] else ""
             print(
                 f"- {item['candidate_id']} [{item['state']}] "
                 f"{item['section_id']}/{item['block_id']}{reason_suffix}"
             )
+            current_text = item["current_text"]
+            proposed_text = item["proposed_text"]
+            original_preview = _format_correction_preview(item["original_text"], max_chars=max_chars)
+            current_preview = _format_correction_preview(current_text, max_chars=max_chars)
+            if current_text is None and proposed_text is None:
+                proposed_preview = "(no text change — notes/glossary only)"
+            elif current_text is not None and current_text == proposed_text:
+                proposed_preview = "(unchanged — notes/glossary only)"
+            else:
+                proposed_preview = _format_correction_preview(proposed_text, max_chars=max_chars)
+            print(f"  Original: {original_preview}")
+            print(f"  Current:  {current_preview}")
+            print(f"  Proposed: {proposed_preview}")
         return 0
     finally:
         asyncio.run(application.aclose())
