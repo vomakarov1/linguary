@@ -1160,7 +1160,7 @@ def _process(args: argparse.Namespace) -> int:
 
 def _worker(args: argparse.Namespace) -> int:
     """Run local worker."""
-    bridge_api_key = os.environ.get("LINGUARY_BRIDGE_API_KEY") if args.once else None
+    bridge_api_key = os.environ.pop("LINGUARY_BRIDGE_API_KEY", None) if args.once else None
     application = _application(args, bridge_api_key=bridge_api_key)
     async def execute() -> int:
         try:
