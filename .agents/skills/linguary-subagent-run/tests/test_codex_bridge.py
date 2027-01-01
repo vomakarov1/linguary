@@ -19,7 +19,7 @@ def _executable(path: Path, source: str) -> None:
     path.chmod(0o700)
 
 
-@pytest.mark.parametrize("pro_model", ["shared", "other"])
+@pytest.mark.parametrize("pro_model", ["shared", "other", ""])
 def test_codex_schema_rejection_is_scoped_and_other_failures_preserve_native(
     tmp_path: Path, pro_model: str,
 ) -> None:
@@ -48,16 +48,30 @@ def test_codex_schema_rejection_is_scoped_and_other_failures_preserve_native(
             time.sleep(20)
         code = None
         result = '{"ok": true}'
-        if "generic-error" in prompt or ("Fix ONLY" in prompt and "nope" in prompt):
+        if ("generic-error" in prompt
+            or ("generic-repair" in prompt and "Validation feedback" in prompt)
+            or ("Fix ONLY" in prompt and "nope" in prompt)):
             code = "rate_limit_exceeded"
         elif native and ("reject-schema" in prompt or (
             "reject-repair" in prompt and "Validation feedback" in prompt
         )):
             code = "invalid_json_schema"
-        elif "reject-repair" in prompt:
+        elif "reject-repair" in prompt or "generic-repair" in prompt:
             result = '{"ok": "wrong"}'
         elif "flash-repair" in prompt and "Validation feedback" not in prompt:
             result = '{"broken": nope, "padding": "' + "ordinary narrative " * 12 + '"}'
+        if "no-final-message" in prompt:
+            sys.exit(0)
+        if "empty-final-message" in prompt:
+            result = " "
+        if "local-schema-file" in prompt:
+            print("invalid_json_schema: local schema.json could not be read", file=sys.stderr)
+            sys.exit(1)
+        if "stale-event" in prompt:
+            print(json.dumps({"type": "error", "code": "invalid_json_schema"}))
+            print(json.dumps({"type": "turn.completed"}))
+            print(json.dumps({"type": []}))
+            sys.exit(1)
         if code:
             provider = json.dumps({"error": {"code": code, "param": "text.format.schema"}})
             message = f"unexpected status 400 Bad Request: {provider}, url: http://example.test/v1/responses"
@@ -90,6 +104,15 @@ def test_codex_schema_rejection_is_scoped_and_other_failures_preserve_native(
             ("pro", "repair", "reject-repair"),
             ("pro", "repair", "ordinary"),
             ("pro", "flash", "flash-repair"),
+            ("pro", "diagnostics", "no-final-message"),
+            ("pro", "diagnostics", "empty-final-message"),
+            ("pro", "diagnostics", "local-schema-file"),
+            ("pro", "diagnostics", "stale-event"),
+            ("pro", "diagnostics", "ordinary"),
+            ("pro", "default-model", "reject-schema"),
+            ("inherit", "default-model", "ordinary"),
+            ("pro", "repair-failure", "generic-repair"),
+            ("pro", "repair-failure", "ordinary"),
         ]:
             body = {
                 "model": "subagent-" + tier,
@@ -122,16 +145,23 @@ def test_codex_schema_rejection_is_scoped_and_other_failures_preserve_native(
     )
     assert result.returncode == 0, result.stderr
     responses = json.loads((tmp_path / "responses.json").read_text())
-    assert [code for code, _ in responses] == [500, 503, 200, 200, 200, 200, 200, 200, 200]
+    assert [code for code, _ in responses] == [
+        500, 503, 200, 200, 200, 200, 200, 200, 200,
+        500, 500, 500, 500, 200, 200, 200, 500, 200,
+    ]
+    assert "exited with status 1" in responses[12][1]["error"]["message"]
     assert responses[1][1]["error"]["code"] == "subagent_timeout"
     assert responses[6][1]["choices"][0]["message"]["content"] == '{"ok": "wrong"}'
     calls = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()]
+    assignment = pro_model or None
     assert calls == [
         ["shared", True], ["shared", True],
         ["shared", True], ["shared", False], ["shared", False],
-        [pro_model, pro_model != "shared"], [None, True],
-        [pro_model, True], [pro_model, True], [pro_model, False],
-        [pro_model, True], ["shared", False], [pro_model, True],
+        [assignment, assignment != "shared"], [None, True],
+        [assignment, True], [assignment, True], [assignment, False],
+        [assignment, True], ["shared", False], [assignment, True],
+        *([[assignment, True]] * 6), [assignment, False], [None, assignment is not None],
+        *([[assignment, True]] * 3),
     ]
     metrics = json.loads((work / "bridge_metrics.json").read_text())
     assert len(metrics) == len(responses)

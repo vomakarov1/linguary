@@ -30,7 +30,10 @@ def _native_schema_rejected(events: bytes) -> bool:
             event = json.loads(line)
         except (json.JSONDecodeError, UnicodeDecodeError):
             continue
-        if not isinstance(event, dict) or event.get("type") not in {"turn.failed", "error"}:
+        kind = event.get("type") if isinstance(event, dict) else None
+        if kind in ("turn.completed", "turn.started"):
+            return False
+        if kind not in ("turn.failed", "error"):
             continue
         error = event.get("error", event)
         if not isinstance(error, dict):
@@ -154,8 +157,8 @@ def main() -> None:
     executable = str(Path(executable).absolute())
     def model_for_tier(tier: str) -> str | None:
         if tier in {"flash", "flash_lite"}:
-            return options.flash_model
-        return options.pro_model if tier == "pro" else None
+            return options.flash_model or None
+        return (options.pro_model or None) if tier == "pro" else None
 
     def agent(*, role: str, type_name: str, model: str):
         if type_name != "linguary-llm":
