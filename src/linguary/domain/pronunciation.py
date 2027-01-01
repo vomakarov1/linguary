@@ -12,6 +12,8 @@ GLOSSARY_PRONUNCIATION_SOURCE_ID = 'book-glossary'
 GLOSSARY_PRONUNCIATION_SOURCE_VERSION = 'book-glossary:v1'
 GLOSSARY_PRONUNCIATION_ATTRIBUTION = 'Утверждённый глоссарий книги'
 GLOSSARY_PRONUNCIATION_ENTRY_PREFIX = 'glossary:'
+APPROVED_TERM_HINT_PREFIX = 'ph-approved-term-'
+_APPROVED_TERM_HINT_ID_RE = re.compile(re.escape(APPROVED_TERM_HINT_PREFIX) + r'[0-9a-f]{64}')
 _GLOSSARY_SOURCE_VERSION_RE = re.compile(r'book-glossary:v[1-9][0-9]*')
 
 
@@ -138,6 +140,7 @@ class PronunciationAssistance:
         ordinary_term_case = (
             self.evidence.kind == "lexicon_form" and self.evidence.part_of_speech is None
             and self.evidence.dictionary_form == self.form.casefold() and self.form == self.anchor.quote
+            and _APPROVED_TERM_HINT_ID_RE.fullmatch(self.hint_id) is not None
         )
         if self.evidence.rule_id is None and (
                 (self.form != self.evidence.dictionary_form and not ordinary_term_case)
