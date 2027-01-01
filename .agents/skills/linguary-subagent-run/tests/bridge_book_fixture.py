@@ -51,12 +51,25 @@ def synthetic_book_reply(prompt: str, properties: dict[str, Any]) -> dict[str, A
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    schema = json.loads(Path(args[args.index("--output-schema") + 1]).read_text())
+    prompt = sys.stdin.read()
+    native = "--output-schema" in args
+    if native:
+        schema = json.loads(Path(args[args.index("--output-schema") + 1]).read_text())
+    else:
+        schema = json.JSONDecoder().raw_decode(prompt.split("=== REQUIRED JSON SCHEMA ===\n", 1)[1])[0]
     props = schema["properties"]
     model = args[args.index("--model") + 1] if "--model" in args else None
     with Path(os.environ["BRIDGE_FIXTURE_CALLS"]).open("a", encoding="utf-8") as log:
-        log.write(json.dumps({"model": model, "properties": sorted(props)}) + "\n")
-    prompt = sys.stdin.read()
+        log.write(json.dumps({"model": model, "properties": sorted(props), "native": native}) + "\n")
+    if "blocks" in props:
+        if native:
+            provider = json.dumps({"error": {"code": "invalid_json_schema", "param": "text.format.schema"}})
+            error = {"message": f"unexpected status 400 Bad Request: {provider}"}
+            print(json.dumps({"type": "turn.failed", "error": error}))
+            sys.exit(1)
+        item = props["blocks"]["items"]
+        if "$ref" in item:
+            props["blocks"]["items"] = schema["$defs"][item["$ref"].rsplit("/", 1)[-1]]
     reply = {"result": {"greeting": "Привет"}} if "result" in props else synthetic_book_reply(prompt, props)
     Path(args[args.index("--output-last-message") + 1]).write_text(
         json.dumps(reply, ensure_ascii=False), encoding="utf-8",

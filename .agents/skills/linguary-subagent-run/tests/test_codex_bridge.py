@@ -188,6 +188,7 @@ def launch_codex_book(tmp_path: Path):
         "port": port,
         "auto_accept_glossary": False,
         "correction_mode": "off",
+        "concurrency": 1,
     }
     env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
            "BRIDGE_FIXTURE_CALLS": str(tmp_path / "calls.jsonl")}
@@ -237,7 +238,10 @@ def test_codex_book_keeps_model_assignments_across_review_and_export(
     assert {metric["codex_model"] for metric in after[len(before):]} == {"quality"}
     calls_after = [json.loads(line) for line in calls_path.read_text().splitlines()]
     assert calls_after[:len(analysis_calls)] == analysis_calls
-    assert {call["model"] for call in calls_after[len(analysis_calls):]} == {"quality"}
+    processing_calls = calls_after[len(analysis_calls):]
+    assert {call["model"] for call in processing_calls} == {"quality"}
+    assert len(processing_calls) >= 3
+    assert [call["native"] for call in processing_calls] == [True, *([False] * (len(processing_calls) - 1))]
 
     invalid = launch_codex_book("--flash-model", "")
     assert invalid.returncode != 0 and "flash" in invalid.stderr
@@ -264,7 +268,8 @@ def test_codex_book_keeps_model_assignments_across_review_and_export(
 
     previous_config = (work / "linguary_bridge.toml").read_bytes()
     for damage in ("invalid JSON", json.dumps({**initial, "version": 2}),
-                   json.dumps({**initial, "book_id": "some-other-book"})):
+                   json.dumps({**initial, "book_id": "some-other-book"}),
+                   json.dumps({**initial, "pro_model": "\ud800"})):
         sidecar.write_text(damage)
         error = launch_codex_book(resume_from="process")
         assert error.returncode != 0 and str(sidecar) in error.stderr
@@ -273,10 +278,10 @@ def test_codex_book_keeps_model_assignments_across_review_and_export(
         assert len(calls_path.read_text().splitlines()) == len(calls_after)
 
     assert completed(launch_codex_book(resume_from="export"))["status"] == "completed"
-    assert json.loads(sidecar.read_text())["book_id"] == "some-other-book"
+    assert json.loads(sidecar.read_text())["pro_model"] == "\ud800"
     assert len(calls_path.read_text().splitlines()) == len(calls_after)
     assert completed(launch_codex_book(smoke_test=True, port=0))["status"] == "smoke_ok"
-    assert json.loads(sidecar.read_text())["book_id"] == "some-other-book"
+    assert json.loads(sidecar.read_text())["pro_model"] == "\ud800"
     assert json.loads(calls_path.read_text().splitlines()[-1])["model"] is None
 
     sidecar.unlink()
@@ -301,4 +306,45 @@ def test_codex_reserves_model_state_path_before_creating_it(
     result = launch_codex_book(output_epub=str(output))
     assert result.returncode != 0 and "Conflicting export paths" in result.stderr
     assert not sidecar.exists()
+    assert not (tmp_path / "calls.jsonl").exists()
+
+
+@pytest.mark.parametrize("file_type", ["symlink", "fifo"])
+def test_model_resume_rejects_nonregular_saved_state(
+    tmp_path: Path, launch_codex_book, file_type: str,
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    sidecar = work / "codex_models.json"
+    if file_type == "symlink":
+        sidecar.symlink_to(work / "missing.json")
+    else:
+        os.mkfifo(sidecar)
+    result = launch_codex_book(resume_from="process")
+    assert result.returncode != 0 and str(sidecar) in result.stderr
+    assert not (tmp_path / "calls.jsonl").exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="Owner write permission must be enforced")
+def test_failed_fresh_cleanup_preserves_old_assignments_and_metrics(
+    tmp_path: Path, launch_codex_book,
+) -> None:
+    work = tmp_path / "work"
+    data = work / "linguary_data"
+    data.mkdir(parents=True)
+    previous = {
+        work / "codex_models.json": b'{"version":1,"book_id":"models-regression","flash_model":null,"pro_model":"old"}',
+        work / "bridge_metrics.json": b'[{"call_id":1}]',
+        data / "linguary.db": b"previous book",
+    }
+    for path, content in previous.items():
+        path.write_bytes(content)
+    data.chmod(0o500)
+    try:
+        result = launch_codex_book("--pro-model", "new")
+    finally:
+        if data.exists():
+            data.chmod(0o700)
+    assert result.returncode != 0
+    assert {path: path.read_bytes() for path in previous} == previous
     assert not (tmp_path / "calls.jsonl").exists()

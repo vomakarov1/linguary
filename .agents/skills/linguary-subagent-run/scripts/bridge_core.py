@@ -1446,10 +1446,14 @@ class CodexModels:
 
     def __post_init__(self) -> None:
         for tier, model in (("flash", self.flash_model), ("pro", self.pro_model)):
-            if model is not None and (
-                not isinstance(model, str) or not model.strip() or "\x00" in model or model.startswith("-")
-            ):
+            if model is None:
+                continue
+            if not isinstance(model, str) or not model.strip() or "\x00" in model or model.startswith("-"):
                 raise ValueError(f"Invalid Codex {tier} model assignment")
+            try:
+                model.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError(f"Invalid Codex {tier} model assignment") from None
 
     def for_tier(self, tier: str) -> str | None:
         if tier in {"flash", "flash_lite"}:
@@ -1458,12 +1462,19 @@ class CodexModels:
 
     def restore(self, path: Path, book_id: str, log_fn: Callable[[str], None]) -> None:
         try:
-            stored = json.loads(path.read_text(encoding="utf-8"))
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
             log_fn(f"Previous Codex model assignments are unavailable: {path}")
             return
-        except (OSError, ValueError) as exc:
-            raise RuntimeError(f"Cannot read Codex model assignments in {path}: {exc}") from exc
+        except OSError as exc:
+            raise RuntimeError(f"Cannot open Codex model assignments in {path}: {exc.strerror}") from exc
+        with os.fdopen(fd, encoding="utf-8") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise ValueError(f"Codex model assignments must be a regular file: {path}")
+            try:
+                stored = json.load(handle)
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(f"Cannot read Codex model assignments in {path}: {exc}") from exc
         if not isinstance(stored, dict) or type(stored.get("version")) is not int or stored["version"] != 1:
             raise ValueError(f"Unsupported Codex model assignments version in {path}")
         if stored.get("book_id") != book_id:
@@ -1892,12 +1903,6 @@ async def _run_locked_workflow(
         if models_for_book is not None and resume_from:
             models_for_book.restore(models_path, book_id, log_fn)
         actual_port = await start_bridge()
-        if models_for_book is not None:
-            models_for_book.save(models_path, book_id)
-        elif not resume_from:
-            models_path.unlink(missing_ok=True)
-        persist_metrics = True
-
         if not resume_from:
             if data_root.exists():
                 shutil.rmtree(data_root)
@@ -1907,8 +1912,15 @@ async def _run_locked_workflow(
             html_dir = work_dir / "html"
             if html_dir.exists():
                 shutil.rmtree(html_dir)
-            bridge.reset_metrics()
             options_path.unlink(missing_ok=True)
+
+        if models_for_book is not None:
+            models_for_book.save(models_path, book_id)
+        elif not resume_from:
+            models_path.unlink(missing_ok=True)
+        if not resume_from:
+            bridge.reset_metrics()
+        persist_metrics = True
 
         def _persist_config() -> None:
             write_config(
