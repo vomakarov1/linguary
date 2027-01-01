@@ -1392,3 +1392,12 @@ def test_address_qualifier_before_comma_and_independent_sentences():
     for ending in ("Сохраняй просторечие.", "Передай реплику «И. И. Иванов. Верно?» точно."):
         text = f"- Ада со стариком на «ты». {ending}"
         assert instructions_respecting_glossary(text, decisions=(speaker,)) == f"- {ending}"
+
+
+def test_preserve_valid_clause_and_following_sentence_in_same_bullet():
+    speaker = GlossarySnapshotEntry(source_text="Ada", translation="Ада", type=ConceptType.PERSON,
+                                    status=TermStatus.APPROVED, note="Со стариком на «вы».")
+    text = "- Ада: просторечная речь; со стариком на «ты». Сохраняй темп."
+    assert instructions_respecting_glossary(text, decisions=(speaker,)) == (
+        "- Ада: просторечная речь. Сохраняй темп."
+    )

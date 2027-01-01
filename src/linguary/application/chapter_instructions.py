@@ -316,6 +316,30 @@ def _instruction_sentences(item: str) -> list[str]:
     return pieces
 
 
+def _prune_glossary_sentence(sentence: str, prepared: Sequence[_Decision]) -> str:
+    kept_parts = []
+    for part in sentence.split(";"):
+        prefix = ";".join((*kept_parts, part))
+        if not _contradicts(prefix, prepared) and not _names_rejected(part, prepared):
+            kept_parts.append(part)
+            continue
+        fragments = _split_address_subclauses(part)
+        if len(fragments) > 1:
+            surviving: list[str] = []
+            for fragment in fragments:
+                candidate = ", ".join((*surviving, fragment))
+                if not _names_rejected(fragment, prepared) and not _contradicts(
+                    ";".join((*kept_parts, candidate)), prepared
+                ):
+                    surviving.append(fragment)
+            if surviving:
+                kept_parts.append(", ".join(surviving))
+    result = ";".join(kept_parts).strip()
+    if result and result[-1] not in ".!?":
+        result += "."
+    return result
+
+
 def instructions_respecting_glossary(
     instructions: str,
     *,
@@ -351,40 +375,16 @@ def instructions_respecting_glossary(
             if _LEGACY_ADDRESS.get() or _contradicts(item, prepared, gender_only=True):
                 continue
             cleaned = re.sub(r"\s*\([^()]*(?:прописн|заглавн)[^()]*\)", "", item, flags=re.I)
+            marker = _ITEM_MARKER.match(cleaned)
             sentences = _instruction_sentences(cleaned)
-            if len(sentences) > 1:
-                marker = _ITEM_MARKER.match(cleaned)
-                remaining = [
-                    sentence for sentence in sentences
-                    if not _contradicts(sentence, prepared) and not _names_rejected(sentence, prepared)
-                ]
-                if not remaining:
-                    continue
-                cleaned = " ".join(remaining)
-                if marker and remaining[0] != sentences[0]:
-                    cleaned = marker[0] + cleaned
-            kept_parts = []
-            for part in cleaned.split(";"):
-                prefix = ";".join((*kept_parts, part))
-                if not _contradicts(prefix, prepared) and not _names_rejected(part, prepared):
-                    kept_parts.append(part)
-                    continue
-                fragments = _split_address_subclauses(part)
-                if len(fragments) > 1:
-                    surviving: list[str] = []
-                    for fragment in fragments:
-                        candidate = ", ".join((*surviving, fragment))
-                        if not _names_rejected(fragment, prepared) and not _contradicts(
-                            ";".join((*kept_parts, candidate)), prepared
-                        ):
-                            surviving.append(fragment)
-                    if surviving:
-                        kept_parts.append(", ".join(surviving))
-            if not kept_parts:
+            item = " ".join(
+                surviving_sentence for sentence in sentences
+                if (surviving_sentence := _prune_glossary_sentence(sentence, prepared))
+            )
+            if not item:
                 continue
-            item = ";".join(kept_parts).strip()
-            if item and item[-1] not in ".!?":
-                item += "."
+            if marker and not _ITEM_MARKER.match(item):
+                item = marker[0] + item
         if prior_pairs:
             item = _prune_item_for_prior_address_rules(item, prior_pairs, prepared)
             if not item:
