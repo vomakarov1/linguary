@@ -6735,7 +6735,22 @@ async def test_smoke_rejects_empty_greeting_without_leaking_response(tmp_path: P
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("collision", ["same-file", "parent", "index-symlink", "case-alias"])
+async def test_smoke_failure_keeps_model_body_out_of_logs(tmp_path: Path, capsys) -> None:
+    raw = "private invalid model reply"
+    agent, _, _ = _make_fake_agent([raw] * 3)
+    logs: list[str] = []
+    with pytest.raises(RuntimeError, match="Smoke test response"):
+        await bridge_core.run_workflow_main(
+            args={"work_dir": str(tmp_path), "port": 0, "smoke_test": True},
+            agent_fn=agent, log_fn=logs.append, phase_fn=lambda _: None,
+        )
+    assert all(raw not in line for line in logs)
+    assert raw not in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collision", ["same-file", "parent", "index-symlink", "case-alias", "index-escape",
+                                        "epub-directory", "epub-parent-file", "index-directory"])
 async def test_workflow_rejects_export_collisions_before_mutation(tmp_path: Path, collision: str) -> None:
     import socket
 
@@ -6759,6 +6774,20 @@ async def test_workflow_rejects_export_collisions_before_mutation(tmp_path: Path
         if not (work / "mixed").exists():
             pytest.skip("This file system distinguishes case")
         output = html / "INDEX.HTML"
+    elif collision == "index-escape":
+        html.mkdir()
+        output.symlink_to(tmp_path / "outside.html")
+        output = work / "book.epub"
+    elif collision == "epub-directory":
+        output = work / "book.epub"
+        output.mkdir()
+    elif collision == "epub-parent-file":
+        parent = work / "existing-file"
+        parent.touch()
+        output = parent / "book.epub"
+    elif collision == "index-directory":
+        output.mkdir(parents=True)
+        output = work / "book.epub"
     with socket.socket() as busy:
         busy.bind(("127.0.0.1", 0))
         busy.listen()
