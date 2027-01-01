@@ -2000,14 +2000,14 @@ def test_wp5_cli_analyze_pronunciation_variant_auto_detects_uk_and_falls_back_to
         asyncio.run(app.aclose())
 
 
-def test_cli_corrections_list_json_includes_original_and_current_text_with_db_fallbacks(
+def test_cli_corrections_list_previews_and_json_with_db_fallbacks(
     tmp_path: Path, capsys
 ) -> None:
-    """WS-2.5: `corrections list --json` resolves `original_text` and `current_text` from payload or DB fallback."""
+    """Render compact text previews and preserve the original values in JSON."""
     import asyncio
     import json
     from linguary.adapters.config import load_settings
-    from linguary.adapters.db.models import CorrectionCandidateRow
+    from linguary.adapters.db.models import CorrectionCandidateRow, DocumentBlockRow
     from linguary.composition import build_application
     from linguary.domain import (
         BlockProcessingResult,
@@ -2024,6 +2024,10 @@ def test_cli_corrections_list_json_includes_original_and_current_text_with_db_fa
     assert main(["--config", str(config), "worker", "--once"]) == 0
     capsys.readouterr()
 
+    long_original = "  " + "Long\t source\n" * 25
+    compact_original = " ".join(["Long source"] * 25)
+    blank_original = " \t\n "
+    current_text = "Текущий перевод из БД."
     app = build_application(settings=load_settings(config_path=config))
     try:
         cond_id = app.book_conditions.freeze_before_analysis("book-corr-ctx", expected_settings_revision=0)
@@ -2032,6 +2036,11 @@ def test_cli_corrections_list_json_includes_original_and_current_text_with_db_fa
             assert doc is not None
             section = doc.ordered_sections[0]
             b1, b2 = section.blocks[0], section.blocks[1]
+            blank_block = tx.work._session.get(DocumentBlockRow, b1.id)
+            assert blank_block is not None
+            blank_block.text = blank_original
+            blank_block.inline_annotations_json = []
+            blank_block.segments_json = []
             run = ProcessingRun(
                 id="run-ctx-1",
                 book_id="book-corr-ctx",
@@ -2046,7 +2055,7 @@ def test_cli_corrections_list_json_includes_original_and_current_text_with_db_fa
                     BlockProcessingResult(
                         block_id=b2.id,
                         treatment=BlockTreatment.TRANSLATE,
-                        translated_text="Текущий перевод из БД.",
+                        translated_text=current_text,
                     ),
                 ),
             )
@@ -2057,14 +2066,11 @@ def test_cli_corrections_list_json_includes_original_and_current_text_with_db_fa
                 "conditions_id": cond_id,
                 "section_id": section.id,
                 "input_sha256": "in-sha",
-                "input_generation": 1,
                 "group_id": "grp-1",
                 "proposal_attempt_id": "att-1",
             }
             payload_from_snapshot = {
-                **base_meta,
-                "block_id": b1.id,
-                "original": {"text": "Explicit snapshot original."},
+                "original": {"text": long_original},
                 "current_result": {
                     "block_id": b1.id,
                     "treatment": "translate",
@@ -2074,14 +2080,19 @@ def test_cli_corrections_list_json_includes_original_and_current_text_with_db_fa
                 "result": {"block_id": b1.id, "translated_text": "Предложенный перевод 1."},
             }
             payload_fallback = {
-                **base_meta,
-                "block_id": b2.id,
                 "result": {"block_id": b2.id, "translated_text": "Предложенный перевод 2."},
             }
-            for cid, blk, pay in (
+            candidates = (
                 ("cand-snap", b1, payload_from_snapshot),
                 ("cand-fb", b2, payload_fallback),
-            ):
+                ("cand-notes", b1, {"result": {"translated_text": None}}),
+                ("cand-proposed-only", b1, {"result": {"translated_text": "Новый текст."}}),
+                ("cand-current-only", b2, {"result": {"translated_text": None}}),
+                ("cand-unchanged", b2, {"result": {"translated_text": current_text}}),
+                ("cand-spacing", b2, {"result": {"translated_text": "Текущий\nперевод из БД."}}),
+            )
+            for generation, (cid, blk, payload) in enumerate(candidates, start=1):
+                pay = {**base_meta, "block_id": blk.id, "input_generation": generation, **payload}
                 tx.work._session.add(
                     CorrectionCandidateRow(
                         candidate_id=cid,
@@ -2091,7 +2102,7 @@ def test_cli_corrections_list_json_includes_original_and_current_text_with_db_fa
                         section_id=section.id,
                         block_id=blk.id,
                         input_sha256="in-sha",
-                        input_generation=1,
+                        input_generation=generation,
                         proposal_sha256=canonical_sha(pay),
                         payload_json=pay,
                         group_id="grp-1",
@@ -2103,17 +2114,62 @@ def test_cli_corrections_list_json_includes_original_and_current_text_with_db_fa
     finally:
         asyncio.run(app.aclose())
 
-    assert main(["--config", str(config), "corrections", "list", "book-corr-ctx", "--json"]) == 0
-    items = {
-        item["candidate_id"]: item
-        for item in json.loads(capsys.readouterr().out)["items"]
-    }
-    assert items["cand-snap"]["original_text"] == "Explicit snapshot original."
+    list_command = ["--config", str(config), "corrections", "list", "book-corr-ctx"]
+    assert main([*list_command, "--json"]) == 0
+    json_output = capsys.readouterr().out
+    items = {item["candidate_id"]: item for item in json.loads(json_output)["items"]}
+    assert items["cand-snap"]["original_text"] == long_original
     assert items["cand-snap"]["current_text"] == "Часть один. Часть два."
     assert items["cand-snap"]["proposed_text"] == "Предложенный перевод 1."
     assert items["cand-fb"]["original_text"] == b2.text
-    assert items["cand-fb"]["current_text"] == "Текущий перевод из БД."
+    assert items["cand-fb"]["current_text"] == current_text
     assert items["cand-fb"]["proposed_text"] == "Предложенный перевод 2."
+    assert items["cand-notes"]["original_text"] == blank_original
+    assert items["cand-notes"]["current_text"] is None
+    assert items["cand-notes"]["proposed_text"] is None
+    assert items["cand-spacing"]["proposed_text"] == "Текущий\nперевод из БД."
+
+    assert main(list_command) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[:2] == ["Book: book-corr-ctx", f"Candidates: {len(items)}"]
+    assert len(lines) == 2 + 4 * len(items)
+    previews = {}
+    for header, original, current, proposed in zip(
+        lines[2::4], lines[3::4], lines[4::4], lines[5::4], strict=True
+    ):
+        candidate_id = header.split()[1]
+        assert header == (
+            f"- {candidate_id} [awaiting_human] "
+            f"{section.id}/{items[candidate_id]['block_id']} — Проверка"
+        )
+        previews[candidate_id] = (original, current, proposed)
+
+    abbreviated = compact_original[:199].rstrip() + "…"
+    assert len(abbreviated) <= 200 < len(compact_original)
+    assert previews["cand-snap"] == (
+        f"  Original: {abbreviated}",
+        "  Current:  Часть один. Часть два.",
+        "  Proposed: Предложенный перевод 1.",
+    )
+    assert previews["cand-notes"] == (
+        "  Original: <none>",
+        "  Current:  <none>",
+        "  Proposed: (no text change — notes/glossary only)",
+    )
+    assert previews["cand-proposed-only"][1:] == ("  Current:  <none>", "  Proposed: Новый текст.")
+    assert previews["cand-current-only"][1:] == (f"  Current:  {current_text}", "  Proposed: <none>")
+    assert previews["cand-unchanged"][2] == "  Proposed: (unchanged — notes/glossary only)"
+    assert previews["cand-spacing"][1:] == (
+        f"  Current:  {current_text}",
+        f"  Proposed: {current_text}",
+    )
+
+    assert main([*list_command, "--full"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        line.replace(abbreviated, compact_original) for line in lines
+    ]
+    assert main([*list_command, "--json", "--full"]) == 0
+    assert capsys.readouterr().out == json_output
 
 
 def test_cli_export_html_standalone_text_json_and_errors(
