@@ -1382,6 +1382,12 @@ def _review_item(
         ),
         "",
     )
+    clauses = dict.fromkeys(
+        clause.strip() for candidate in group
+        for clause in re.split(r"(?<=[.!?;])\s+", sanitize_glossary_note(candidate.note) or "")
+        if re.search(r"\bна\s+[«\"]?(?:ты|вы)\b", clause, re.I) and clause.strip() not in suggested_note
+    )
+    suggested_note = " ".join(filter(None, (suggested_note, *clauses)))
     return GlossaryReviewItem(
         concept_id=decision.id if decision is not None else leading.id,
         source_text=spellings[0],

@@ -56,6 +56,8 @@ from linguary.application.chapter_instructions import (
     instructions_respecting_glossary,
     note_respecting_glossary,
     prior_book_address_rules,
+    prior_book_lexical_rules,
+    explicit_short_form,
     prior_story_analyses,
     replace_rejected_glossary_variants,
 )
@@ -304,6 +306,7 @@ class _LazyTranslationInput:
     book_false_friends: tuple[tuple[str, str], ...] = ()
     prior_speech_markers: tuple[str, ...] = ()
     prior_address_rules: tuple[str, ...] = ()
+    prior_lexical_rules: tuple[str, ...] = ()
 
     def __call__(self) -> str:
         return self.builder._translation_input(
@@ -325,6 +328,7 @@ class _LazyTranslationInput:
             book_false_friends=self.book_false_friends,
             prior_speech_markers=self.prior_speech_markers,
             prior_address_rules=self.prior_address_rules,
+            prior_lexical_rules=self.prior_lexical_rules,
         )
 
     def _fields_tuple(self) -> tuple[object, ...]:
@@ -347,6 +351,7 @@ class _LazyTranslationInput:
             self.book_false_friends,
             self.prior_speech_markers,
             self.prior_address_rules,
+            self.prior_lexical_rules,
         )
 
     def __eq__(self, other: object) -> bool:
@@ -1391,6 +1396,9 @@ class ContextBuilder:
                 decisions=glossary.mandatory_entries,
             )
         )
+        prior_lexical_rules = () if self._english_help else prior_book_lexical_rules(
+            prior_story_analyses(document, section, prior_analyses), decisions=glossary.mandatory_entries
+        )
         input_text = self._translation_input(
             document=document,
             section=section,
@@ -1410,6 +1418,7 @@ class ContextBuilder:
             book_false_friends=normalized_false_friends,
             prior_speech_markers=normalized_speech_markers,
             prior_address_rules=prior_address_rules,
+            prior_lexical_rules=prior_lexical_rules,
         )
         mandatory_input = (
             _LazyTranslationInput(
@@ -1431,6 +1440,7 @@ class ContextBuilder:
                 book_false_friends=normalized_false_friends,
                 prior_speech_markers=normalized_speech_markers,
                 prior_address_rules=prior_address_rules,
+                prior_lexical_rules=prior_lexical_rules,
             )
             if neighbours and policy_version != LEGACY_TRANSLATION_POLICY
             else None
@@ -1496,6 +1506,7 @@ class ContextBuilder:
         book_false_friends: Sequence[tuple[str, str]] = (),
         prior_speech_markers: Sequence[str] = (),
         prior_address_rules: Sequence[str] = (),
+        prior_lexical_rules: Sequence[str] = (),
     ) -> str:
         """Processing request prompt text: header, chapter digest, glossary, and blocks.
 
@@ -1593,6 +1604,7 @@ class ContextBuilder:
                 glossary,
                 candidates,
                 prior_address_rules=prior_address_rules,
+                prior_lexical_rules=prior_lexical_rules,
             ),
             _scene_context(analysis, section, unit),
             _explained_expressions(analysis, section) if explained_block is None else explained_block,
@@ -1720,6 +1732,9 @@ class ContextBuilder:
                     word_stems,
                     normalized_blocks_text=normalized_blocks_text,
                     aliases=entry.aliases,
+                ) or (
+                    (short := explicit_short_form(entry)) is not None
+                    and re.search(rf"(?<!\w){re.escape(short[0])}(?!\w)", blocks_text, re.I)
                 )
             )
         return suggested[: self._max_accumulated_candidates]
@@ -2347,6 +2362,7 @@ def _chapter_digest(
     candidates: Sequence[GlossaryCandidate],
     *,
     prior_address_rules: Sequence[str] = (),
+    prior_lexical_rules: Sequence[str] = (),
 ) -> str:
     """Chapter analysis digest: summary and translation instructions (PRD § 13).
 
@@ -2367,11 +2383,15 @@ def _chapter_digest(
             "(приоритет выше локальных указаний главы; соблюдай без переключений):\n"
             f"{rules_text}"
         )
+    if prior_lexical_rules:
+        lines.append("Установленные в предыдущих главах переводы терминов:\n" + "\n".join(prior_lexical_rules))
     instructions = instructions_respecting_glossary(
         analysis.translation_instructions,
         decisions=glossary.mandatory_entries,
+        suggested_terms=tuple(e for e in glossary.entries if e not in glossary.mandatory_entries),
         chapter_candidates=candidates,
         prior_address_rules=prior_address_rules,
+        prior_lexical_rules=prior_lexical_rules,
     )
     if instructions:
         lines.append(

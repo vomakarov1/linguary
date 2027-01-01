@@ -14,6 +14,8 @@ from linguary.application.a2_core_vocab import non_core_a2_words
 from linguary.application.block_processing import note_numbering_from_binding
 from linguary.application.chapter_instructions import (
     prior_book_address_rules,
+    legacy_book_address_rules,
+    prior_book_lexical_rules,
     prior_story_analyses,
     prior_story_section_ids,
 )
@@ -232,7 +234,7 @@ def book_translation_rules_for_section(
     run: ProcessingRun,
     analyses: Sequence[ChapterAnalysis] | Mapping[str, ChapterAnalysis] | None,
 ) -> tuple[str, ...]:
-    """Canonical prior-chapter (`1..K-1`) «ты/вы» rules for correction context."""
+    """Original schema v1 «ты/вы» rules used to verify persisted correction state."""
     if not analyses:
         return ()
     prior = prior_story_analyses(document, section, analyses)
@@ -244,7 +246,14 @@ def book_translation_rules_for_section(
         if glossary is not None
         else ()
     )
-    return prior_book_address_rules(prior, decisions=decisions)
+    return legacy_book_address_rules(prior, decisions=decisions)
+
+
+def book_lexical_rules_for_section(document, section, run, analyses):
+    return prior_book_lexical_rules(
+        prior_story_analyses(document, section, analyses),
+        decisions=run.glossary_snapshot.mandatory_entries,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,6 +272,8 @@ class CorrectionInputs:
     correction_mode: str = "full"
     retried_block_ids: frozenset[str] = field(default_factory=frozenset)
     book_translation_rules: tuple[str, ...] = ()
+    book_lexical_rules: tuple[str, ...] = ()
+    prompt_address_rules: tuple[str, ...] | None = None
     _precomputed: dict | None = field(default=None, kw_only=True, repr=False, compare=False)
     _context: dict = field(init=False, repr=False, compare=False)
     _context_sha256: str = field(init=False, repr=False, compare=False)
@@ -390,6 +401,8 @@ class CorrectionInputs:
             correction_mode=self.correction_mode,
             retried_block_ids=self.retried_block_ids,
             book_translation_rules=self.book_translation_rules,
+            book_lexical_rules=self.book_lexical_rules,
+            prompt_address_rules=self.prompt_address_rules,
             _precomputed=dict(
                 context=self._context,
                 context_sha256=self._context_sha256,
@@ -541,25 +554,18 @@ def _section_correction_inputs(
                 for ch in list_analyses(document.id)
                 if ch is not None
             }
-    if loaded_analyses is not None:
-        analysis = loaded_analyses.get(section.id)
-        book_rules = book_translation_rules_for_section(
-            document, section, run, loaded_analyses
-        )
-    else:
+    if loaded_analyses is None:
         analysis = tx.analyses.get_for_section(document.id, section.id)
-        prior_ids = prior_story_section_ids(document, section)
-        if prior_ids:
-            prior_map: dict[str, ChapterAnalysis] = {}
-            for prior_sid in prior_ids:
-                prior_ch = tx.analyses.get_for_section(document.id, prior_sid)
-                if prior_ch is not None and prior_ch.section_id == prior_sid:
-                    prior_map[prior_sid] = prior_ch
-            book_rules = book_translation_rules_for_section(
-                document, section, run, prior_map
-            )
-        else:
-            book_rules = ()
+        loaded_analyses = {}
+        for prior_sid in prior_story_section_ids(document, section):
+            prior_ch = tx.analyses.get_for_section(document.id, prior_sid)
+            if prior_ch is not None and prior_ch.section_id == prior_sid:
+                loaded_analyses[prior_sid] = prior_ch
+    else:
+        analysis = loaded_analyses.get(section.id)
+    prior = prior_story_analyses(document, section, loaded_analyses)
+    book_rules = book_translation_rules_for_section(document, section, run, loaded_analyses)
+    english_help = conditions.payload.get("english_help", False)
     return CorrectionInputs(
         document,
         section,
@@ -575,6 +581,8 @@ def _section_correction_inputs(
         correction_mode=correction_mode,
         retried_block_ids=frozenset(retried_block_ids),
         book_translation_rules=book_rules,
+        book_lexical_rules=() if english_help else book_lexical_rules_for_section(document, section, run, loaded_analyses),
+        prompt_address_rules=() if english_help else prior_book_address_rules(prior, decisions=run.glossary_snapshot.mandatory_entries),
     )
 
 

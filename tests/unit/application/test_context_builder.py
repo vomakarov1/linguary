@@ -4285,3 +4285,18 @@ def test_mr_q2_context_builder_preserves_scoped_notes_and_chapter_ty_vy_instruct
 
 
 
+
+
+def test_suggested_term_short_form_requires_explicit_note_and_word_boundaries():
+    from dataclasses import replace
+    from linguary.domain import ConceptType, GlossarySnapshotEntry, TermStatus
+
+    entry = GlossarySnapshotEntry(
+        source_text="house points", translation="очки", status=TermStatus.SUGGESTED,
+        type=ConceptType.TERM, note="краткое «marks» переводить как «очки»",
+    )
+    builder = ContextBuilder()
+    assert builder._suggested_entries(GlossarySnapshot((entry,)), blocks_text="Two marks") == (entry,)
+    assert not builder._suggested_entries(GlossarySnapshot((entry,)), blocks_text="Two bookmarks")
+    informal = replace(entry, note="Встретятся слова marks и очки.")
+    assert not builder._suggested_entries(GlossarySnapshot((informal,)), blocks_text="Two marks")

@@ -5421,3 +5421,62 @@ def test_mr_q2_correction_inputs_and_propose_review_prior_address_rules() -> Non
 
 
 
+
+
+def test_old_pending_candidate_survives_corrected_address_and_lexical_context():
+    from linguary.application.chapter_instructions import prior_book_address_rules
+    from linguary.application.correction import (
+        book_lexical_rules_for_section,
+        book_translation_rules_for_section,
+        candidate_is_current,
+    )
+    from linguary.application.use_cases.correct_chapter import _filtered_chapter_context
+
+    first = make_analysis_section(section_id="s1", texts=("First",))
+    second = make_analysis_section(section_id="s2", order=1, texts=("Second",))
+    document = make_analysis_document((first, second))
+    run = SimpleNamespace(id="run", glossary_snapshot=GlossarySnapshot(entries=()))
+    prior = SimpleNamespace(
+        section_id=first.id,
+        translation_instructions="Новые пары «ты/вы»: к Анне на «вы». «vault» — «сейф».",
+    )
+    analyses = {first.id: prior}
+    block, = second.blocks
+    rules = book_translation_rules_for_section(document, second, run, analyses)
+    assert rules == ("Новые → Анне: на «вы»",)
+    inputs = CorrectionInputs(
+        document, second, None, run, SimpleNamespace(id="conditions"), SimpleNamespace(),
+        second.blocks, {block.id: BlockProcessingResult(
+            block_id=block.id, treatment=BlockTreatment.TRANSLATE, translated_text="Второй",
+        )}, {block.id: None}, book_translation_rules=rules,
+        prompt_address_rules=prior_book_address_rules((prior,)),
+        book_lexical_rules=book_lexical_rules_for_section(document, second, run, analyses),
+    )
+    # Persisted by schema v1 before address extraction changed.
+    candidate = SimpleNamespace(
+        state="awaiting_human", book_id=document.id, section_id=second.id, block_id=block.id,
+        run_id="run", conditions_id="conditions", input_generation=None,
+        input_sha256="0469541d4108808e760afd77ead2aca3ffb1b9bfb592355fdbe30e2a99516d17",
+        payload={"context_sha256": "3259ff110326ba0c8adf340d0903ec9a2659d6fa786ba48777fc07e77f97d9d5",
+                 "source_binding": None},
+    )
+    assert candidate_is_current(None, inputs, candidate)
+    request = _filtered_chapter_context(inputs, (block.id,))
+    assert "book_translation_rules" not in request
+    assert request["book_lexical_rules"] == ["«vault» — «сейф»"]
+
+
+def test_suggested_short_term_in_correction_instructions():
+    from linguary.application.use_cases.correct_chapter import _llm_chapter_analysis
+    from linguary.domain import ConceptType, GlossarySnapshotEntry, TermStatus
+
+    entry = GlossarySnapshotEntry(
+        source_text="house points", translation="очки", type=ConceptType.TERM,
+        status=TermStatus.SUGGESTED, note="краткое «points» переводить как «очки»",
+    )
+    analysis = {"translation_instructions": "«points» — «баллы»; сохраняй темп."}
+    result = _llm_chapter_analysis(analysis, {}, suggested_terms=(entry,))
+    assert result["translation_instructions"] == "сохраняй темп."
+    approved = replace(entry, source_text="points", translation="баллы", status=TermStatus.APPROVED, note="")
+    result = _llm_chapter_analysis(analysis, {}, suggested_terms=(entry,), mandatory_glossary=(approved,))
+    assert result["translation_instructions"].split() == analysis["translation_instructions"].split()

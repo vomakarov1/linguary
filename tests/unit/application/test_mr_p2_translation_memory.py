@@ -837,7 +837,7 @@ async def test_mr_q2_prior_address_rules_in_context_builder_process_chapter_and_
     an4 = _an_with_instr(
         "an-4",
         sec4,
-        "- Хагрид обращается к Гарри на «ты», Гарри к Хагриду — на «вы».",
+        "- Хагрид обращается к Гарри на «ты», Гарри к Хагриду — на «вы».\n- «vault» — «сейф».",
     )
     an5 = _an_with_instr(
         "an-5",
@@ -885,11 +885,18 @@ async def test_mr_q2_prior_address_rules_in_context_builder_process_chapter_and_
         policy_version=CURRENT_TRANSLATION_POLICY,
         prior_analyses=(unknown_an, an6, an5, an4),  # Unordered + unknown + self & future -> must still drop an5/an6!
     )
+    english = ContextBuilder(content_plan_profile="content-plan-v3", reader_level="a2", prompt_templates={"english_help": True})
+    english_ctx = english.for_translation_unit(
+        document=doc, section=sec5, unit=unit5, analysis=an5, glossary=glossary,
+        policy_version=CURRENT_TRANSLATION_POLICY, prior_analyses=(an4,),
+    )
+    assert "Установленные в предыдущих главах переводы терминов" not in english_ctx.request.input_text
     assert ctx5._input_without_optional_neighbours is not None
     assert ctx5.has_optional_neighbours is True
     for prompt in (ctx5.request.input_text, ctx5.without_optional_neighbours().request.input_text):
         header_pos = prompt.index("Установленные в предыдущих главах обращения «ты/вы»")
         local_pos = prompt.index("Указания переводчику этой главы:")
+        assert "Установленные в предыдущих главах переводы терминов:\n«vault» — «сейф»" in prompt
         assert header_pos < local_pos
         assert "- Гарри → Хагрид: на «вы»" in prompt
         assert "- Хагрид → Гарри: на «ты»" in prompt

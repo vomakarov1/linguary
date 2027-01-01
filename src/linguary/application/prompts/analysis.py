@@ -230,6 +230,7 @@ def narrative_prompt(
             include_scenes_ref=True,
         ),
         _translation_instructions_section(target_language=target_language),
+        "Для повторяющихся терминов и реалий фиксируй один перевод без развилок «X или Y».",
         "\n".join(
             [
                 "4. context_facts (speaker, gender, pronoun_referent):",

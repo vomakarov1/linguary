@@ -866,7 +866,7 @@ def test_gender_clause_inheritance_to_owner_scoping_and_case_parentheses_regress
             hagrid_vy,
             harry,
         )
-        == "1. Тон."
+        == "1. Тон.\n- Хагрид: просторечная речь."
     )
 
     # Arrow RHS dative pronouns (`ему`/`ей`/`им`) parse as scoped `to_owner` rules.
@@ -1358,3 +1358,25 @@ def test_mr_q2_mixed_bullet_pruning_family_disambiguation_no_false_mutuals_and_d
         "A → B: на «вы»",
         "B → A: на «ты»",
     )
+
+
+def test_prior_lexical_rules_require_unambiguous_translations_and_earliest_chapter():
+    from types import SimpleNamespace
+    from linguary.application.chapter_instructions import prior_book_lexical_rules
+
+    def chapter(text):
+        return SimpleNamespace(translation_instructions=text)
+
+    rules = prior_book_lexical_rules((
+        chapter("«vault» — «сейф»; «term» — «триместр» либо «семестр»; «points» — «очки» / «баллы»."),
+        chapter("«vault» — «хранилище»; «mark» — «знак или метка»; «ты» — «вы»; «goin» — «going»."),
+    ))
+    assert rules == ("«vault» — «сейф»",)
+
+
+def test_unknown_interlocutor_and_plural_groups_do_not_override_singular_addresses():
+    speaker = GlossarySnapshotEntry(source_text="Ada", translation="Ада", type=ConceptType.PERSON,
+                                    status=TermStatus.APPROVED, note="Со стариком на «вы».")
+    for item in ("Ада к ученику на «ты».", "Ада к обоим на «ты»."):
+        assert instructions_respecting_glossary(item, decisions=(speaker,)) == item
+    assert not instructions_respecting_glossary("Ада со стариком на «ты».", decisions=(speaker,))

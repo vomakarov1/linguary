@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import pairwise
 
@@ -237,22 +238,122 @@ class _AddressEntity:
     nominative_hint: bool
 
 
+# Schema v1 correction hashes include the original address parser's output.
+_LEGACY_ADDRESS = ContextVar("legacy_address", default=False)
+_LEXICAL_PAIR = re.compile(
+    r"«([A-Za-z]+(?:[ ’'-][A-Za-z]+)*)»\s*[—–-]\s*«([А-Яа-яЁё]+(?:[ -][А-Яа-яЁё]+)*)»"
+    r"(?!\s*(?:/|(?:или|либо)\b))", re.IGNORECASE,
+)
+_SHORT_FORM = re.compile(r"\bкраткое\s+«([^»]+)»\s+переводить как\s+«([^»]+)»", re.I)
+_PLURAL = re.compile(r"(?i:во множественном числе|к (?:обоим|обеим|семье|группе)\b)|(?i:ко всем )(?=[А-ЯЁ])")
+
+
+def explicit_short_form(entry: GlossarySnapshotEntry) -> tuple[str, str] | None:
+    if entry.type is ConceptType.TERM and (match := _SHORT_FORM.search(entry.note or "")):
+        return match[1], match[2]
+    return None
+
+
+def _lexical_pairs(text: str) -> Iterable[tuple[str, str]]:
+    for match in _LEXICAL_PAIR.finditer(text):
+        if not re.search(r"\b(?:или|либо)\b", match[2], re.I):
+            yield match[1], match[2]
+
+
+def _conflicts_with_lexical_defaults(clause: str, defaults: Mapping[str, str]) -> bool:
+    for source, translation in _lexical_pairs(clause):
+        preferred = defaults.get(glossary_key(source))
+        if preferred is not None and preferred != glossary_key(translation):
+            return True
+    # Open alternatives are ineligible as book rules but still conflict with a fixed choice.
+    for match in re.finditer(r"«([^»]+)»\s*[—–-]\s*«([^»]+)»", clause):
+        if glossary_key(match[1]) in defaults and (
+            re.search(r"/|\b(?:или|либо)\b", match[2], re.I)
+            or re.match(r"\s*(?:/|(?:или|либо)\b)", clause[match.end():], re.I)
+        ):
+            return True
+    return False
+
+
+def prior_book_lexical_rules(
+    prior_analyses: Sequence[ChapterAnalysis], *, decisions: Sequence[GlossarySnapshotEntry] = (),
+) -> tuple[str, ...]:
+    """Collect the earliest explicit translation for each non-mandatory term."""
+    blocked = {glossary_key(name) for entry in decisions for name in (entry.source_text, *entry.aliases)}
+    rules = {}
+    for analysis in prior_analyses:
+        for source, translation in _lexical_pairs(analysis.translation_instructions or ""):
+            key = glossary_key(source)
+            if key not in blocked:
+                rules.setdefault(key, f"«{source}» — «{translation}»")
+    return tuple(rules.values())
+
+
+def legacy_book_address_rules(
+    prior: Sequence[ChapterAnalysis], *, decisions: Sequence[GlossarySnapshotEntry],
+) -> tuple[str, ...]:
+    """Reproduce schema v1 address rules for persisted correction checksums."""
+    with _LEGACY_ADDRESS.set(True):
+        return prior_book_address_rules(prior, decisions=decisions)
+
+
 def instructions_respecting_glossary(
     instructions: str,
     *,
     decisions: Sequence[GlossarySnapshotEntry],
     chapter_candidates: Iterable[GlossaryCandidate] = (),
     prior_address_rules: Sequence[str] = (),
+    prior_lexical_rules: Sequence[str] = (),
+    suggested_terms: Sequence[GlossarySnapshotEntry] = (),
 ) -> str:
     """Chapter instructions with items contradicting user decisions or prior address rules removed."""
-    if (not decisions and not prior_address_rules) or not instructions.strip():
+    defaults = {glossary_key(k): glossary_key(v) for line in prior_lexical_rules for k, v in _lexical_pairs(line)}
+    mandatory = {glossary_key(k) for e in decisions for k in (e.source_text, *getattr(e, "aliases", ()))}
+    for entry in suggested_terms:
+        if entry.type is not ConceptType.TERM or not entry.translation.strip():
+            continue
+        if any(glossary_key(k) in mandatory for k in (entry.source_text, *entry.aliases)):
+            continue
+        for pair in ((entry.source_text, entry.translation), explicit_short_form(entry)):
+            if pair and glossary_key(pair[0]) not in mandatory:
+                defaults.setdefault(glossary_key(pair[0]), glossary_key(pair[1]))
+    if (not decisions and not prior_address_rules and not defaults) or not instructions.strip():
         return instructions.strip()
     prepared = _prepare(decisions, chapter_candidates)
     prior_pairs = _parse_prior_address_rule_lines(prior_address_rules, prepared)
     kept: list[str] = []
     for item in _items(instructions):
+        if defaults:
+            parts = [part for part in item.split(";") if not _conflicts_with_lexical_defaults(part, defaults)]
+            item = ";".join(parts).strip()
+            if not item:
+                continue
         if _contradicts(item, prepared) or _names_rejected(item, prepared):
-            continue
+            if _LEGACY_ADDRESS.get() or _contradicts(item, prepared, gender_only=True):
+                continue
+            cleaned = re.sub(r"\s*\([^()]*(?:прописн|заглавн)[^()]*\)", "", item, flags=re.I)
+            kept_parts = []
+            for part in cleaned.split(";"):
+                prefix = ";".join((*kept_parts, part))
+                if not _contradicts(prefix, prepared) and not _names_rejected(part, prepared):
+                    kept_parts.append(part)
+                    continue
+                fragments = _split_address_subclauses(part)
+                if len(fragments) > 1:
+                    surviving: list[str] = []
+                    for fragment in fragments:
+                        candidate = ", ".join((*surviving, fragment))
+                        if not _names_rejected(fragment, prepared) and not _contradicts(
+                            ";".join((*kept_parts, candidate)), prepared
+                        ):
+                            surviving.append(fragment)
+                    if surviving:
+                        kept_parts.append(", ".join(surviving))
+            if not kept_parts:
+                continue
+            item = ";".join(kept_parts).strip()
+            if item and item[-1] not in ".!?":
+                item += "."
         if prior_pairs:
             item = _prune_item_for_prior_address_rules(item, prior_pairs, prepared)
             if not item:
@@ -338,6 +439,9 @@ def prior_book_address_rules(
         raw_instructions = getattr(analysis, "translation_instructions", "") or ""
         if not raw_instructions.strip():
             continue
+        if not _LEGACY_ADDRESS.get():
+            raw_instructions = re.sub(r"\b(?:новые|дополнительные)\s+(?=(?:пары|обращения)\b)", "", raw_instructions, flags=re.I)
+            raw_instructions = re.sub(r"\b(в семье)\s+[А-ЯЁ][а-яё]+", r"\1", raw_instructions)
         cleaned = instructions_respecting_glossary(
             raw_instructions,
             decisions=decisions,
@@ -511,9 +615,10 @@ def _contradicts(
     *,
     own_entry: _OwnEntry | None = None,
     skip_scoped_address: bool = False,
+    gender_only: bool = False,
 ) -> bool:
     clauses = _split_sentence_clauses(item)
-    if _contradicts_address(clauses, decisions, own_entry=own_entry, skip_scoped_address=skip_scoped_address):
+    if not gender_only and _contradicts_address(clauses, decisions, own_entry=own_entry, skip_scoped_address=skip_scoped_address):
         return True
     topic: list[_Decision] = []
     for clause in clauses:
@@ -538,7 +643,7 @@ def _contradicts(
                 and not _gender_targets_common_noun(clause, decision)
             ):
                 return True
-        if not mentioned:
+        if gender_only or not mentioned:
             continue
         quoted = tuple(next(g for g in m.groups() if g is not None) for m in _QUOTED.finditer(clause))
         for decision in mentioned:
@@ -841,7 +946,7 @@ def _extract_prepositional_targets(
                 if is_interloc:
                     stems.add(_normalize_target_stem(folded))
                 end, prev_end, expecting, prev_mod, prev_cap = tok.end(), tok.end(), False, True, None
-            elif is_cap or is_interloc or is_known:
+            elif is_cap or is_interloc or is_known or (not _LEGACY_ADDRESS.get() and expecting and not stems and not clause[:prep.start()].rstrip().endswith(",")):
                 stems.add(_normalize_target_stem(folded))
                 end, prev_end, expecting, prev_mod, prev_cap = tok.end(), tok.end(), False, False, (folded if is_cap else None)
             else:
@@ -875,6 +980,8 @@ def _parse_address_rules(
     prev_targets: frozenset[str] = frozenset()
     for sentence in _split_sentence_clauses(note):
         for subclause in _split_address_subclauses(sentence):
+            if not _LEGACY_ADDRESS.get() and _PLURAL.search(subclause):
+                continue
             forms = [form for _, _, form in _address_form_matches(subclause)]
             if not forms:
                 continue
@@ -943,6 +1050,8 @@ def _contradicts_address(
     prev_addressees: tuple[_Decision, ...] = ()
     for sentence in sentence_clauses:
         for sub in _split_address_subclauses(sentence):
+            if not _LEGACY_ADDRESS.get() and _PLURAL.search(sub):
+                continue
             forms = frozenset(form for _, _, form in _address_form_matches(sub))
             ctx = frozenset(lbl for lbl, pat in _CONTEXT_SCOPE_PATTERNS if pat.search(sub))
             has_anaphor_subject = False
@@ -1112,6 +1221,8 @@ def _extract_address_entities(
         )
 
     stop = _NON_TARGET_WORDS | _UNIVERSAL_WORDS | _PERSONAL_PRONOUNS | _PERSON_ROLE_WORDS | _ANAPHOR_SUBJECTS | _TO_PRONOUNS | _NON_NAME_CLAUSE_STARTS
+    if not _LEGACY_ADDRESS.get():
+        stop = stop | {"новые", "дополнительные", "семья"}
 
     def _is_name_token(idx: int) -> bool:
         if idx in blocked:
@@ -1233,6 +1344,8 @@ def _step_address_subclause(
 ]:
     directed: list[tuple[_AddressEntity, _AddressEntity, str]] = []
     universals: list[tuple[_AddressEntity, str, str]] = []
+    if not _LEGACY_ADDRESS.get() and _PLURAL.search(sub):
+        return [], [], (), False
     forms = tuple(dict.fromkeys(form for _, _, form in _address_form_matches(sub)))
     effective_sub = sub
     outside_text = sub
