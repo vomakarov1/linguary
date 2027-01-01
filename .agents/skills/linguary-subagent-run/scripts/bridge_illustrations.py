@@ -83,6 +83,13 @@ _ILLUSTRATION_STAGE_MODEL_SPEC: tuple[tuple[str, str, str], ...] = (
 _ILLUSTRATION_REFERENCE_STAGE_FIELDS: frozenset[str] = frozenset(
     {"model_extract", "model_alias", "model_design"}
 )
+ILLUSTRATION_PLAN_OPTIONS = {
+    "illustrations_per_chapter": "max_per_chapter",
+    "illustration_style": "style",
+    "illustration_reference_tier": "model_reference",
+    "illustration_prompts_tier": "model_prompts",
+    **{option: field for option, field, _ in _ILLUSTRATION_STAGE_MODEL_SPEC},
+}
 _ILLUSTRATION_CACHE_META_FILENAME = ".cache_meta.json"
 _ILLUSTRATION_IMAGE_SUFFIXES: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 MAX_ILLUSTRATION_BYTES: int = 25 * 1024 * 1024  # 25 MiB
@@ -502,10 +509,18 @@ def _parse_cli_json_stdout(stdout: str, label: str) -> dict[str, Any]:
     return parsed
 
 
+def _check_current_generation(view: Mapping[str, Any], generation_id: str) -> None:
+    if view.get("is_current") is not True or generation_id != view.get("active_generation_id") or generation_id != view.get("viewed_generation_id"):
+        raise RuntimeError(f"Illustration generation {generation_id!r} is no longer current (active={view.get('active_generation_id')!r})")
+
+
 async def _fetch_illustrations_status(
     exec_cmd: Callable[..., Awaitable[tuple[int, str, str]]],
     base_cmd: Sequence[str],
     book_id: str,
+    generation_id: str | None = None,
+    *,
+    first_page_only: bool = False,
 ) -> dict[str, Any]:
     """Fetch complete book illustration status using paginated `--limit 50 --offset ...` CLI calls."""
     offset = 0
@@ -526,11 +541,18 @@ async def _fetch_illustrations_status(
                 "50",
                 "--offset",
                 str(offset),
+                *(["--generation-id", generation_id] if generation_id else []),
                 "--json",
             ],
             f"illustrations-status-{offset}",
         )
         page = _parse_cli_json_stdout(out, f"illustrations-status-{offset}")
+        if generation_id:
+            _check_current_generation(page, generation_id)
+        if first_page_only:
+            if generation_id and page.get("state") not in {"ready", "skipped"}:
+                raise RuntimeError(f"Illustration generation {generation_id!r} is {page.get('state')}, expected ready or skipped")
+            return page
         if first_page is None:
             first_page = dict(page)
         for header in page.get("chapter_headers") or ():
@@ -542,11 +564,19 @@ async def _fetch_illustrations_status(
                 aggregated_headers.append(dict(header))
         pagination = page.get("pagination") if isinstance(page.get("pagination"), Mapping) else {}
         next_offset = pagination.get("next_offset")
+        if generation_id and (
+            pagination.get("offset") != offset or type(pagination.get("total")) is not int
+            or pagination["total"] != first_page["pagination"]["total"]
+            or (next_offset is not None and (type(next_offset) is not int or next_offset <= offset))
+        ):
+            raise RuntimeError(f"Inconsistent illustration status page at offset {offset} for generation {generation_id}")
         if next_offset is None:
             break
         offset = int(next_offset)
 
     result = first_page if first_page is not None else {}
+    if generation_id and len(aggregated_headers) != result["pagination"]["total"]:
+        raise RuntimeError(f"Incomplete illustration status pages for generation {generation_id}")
     result["chapter_headers"] = aggregated_headers
     return result
 
@@ -659,6 +689,8 @@ def _read_accepted_chapter_moments_from_db(
 
 def _read_illustration_cache_identity(
     illustrations_dir: Path,
+    *,
+    require_style: bool = False,
 ) -> tuple[str | None, str] | None:
     """Return `(generation_id, style)` for cached images in `illustrations_dir`, if recorded."""
     for name in (_ILLUSTRATION_CACHE_META_FILENAME, "illustrations_manifest.json"):
@@ -672,6 +704,8 @@ def _read_illustration_cache_identity(
         if isinstance(data, Mapping):
             gen_val = data.get("generation_id")
             style_val = data.get("style")
+            if require_style and (not isinstance(style_val, str) or style_val not in VALID_ILLUSTRATION_STYLES):
+                continue
             return (
                 str(gen_val) if gen_val else None,
                 str(style_val).strip().lower() if style_val else DEFAULT_ILLUSTRATION_STYLE,
@@ -699,9 +733,10 @@ def _prepare_illustration_cache(
     style: str,
     settings_changed: bool,
     log_fn: Callable[[str], None],
+    require_identity: bool = False,
 ) -> bool:
     """Validate local image cache against `(generation_id, style)` and wipe stale files on mismatch."""
-    prev_identity = _read_illustration_cache_identity(illustrations_dir)
+    prev_identity = _read_illustration_cache_identity(illustrations_dir, require_style=require_identity)
     if prev_identity is not None:
         prev_gen_id, prev_style = prev_identity
         cache_valid = prev_style == style and (
@@ -709,7 +744,7 @@ def _prepare_illustration_cache(
             or (generation_id is None and prev_gen_id is None and not settings_changed)
         )
     else:
-        cache_valid = (not settings_changed) and (style == DEFAULT_ILLUSTRATION_STYLE)
+        cache_valid = not (require_identity or settings_changed) and style == DEFAULT_ILLUSTRATION_STYLE
 
     if not cache_valid:
         removed = _invalidate_illustration_cache(illustrations_dir)
@@ -866,17 +901,33 @@ def _cleanup_stale_moment_images(
 async def _fetch_planned_moments(
     exec_cmd: Callable[..., Awaitable[tuple[int, str, str]]],
     base_cmd: Sequence[str], book_id: str, headers: Sequence[Mapping[str, Any]],
+    generation_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch planned moments from `illustrations show` for all ready chapters."""
     planned: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for header in headers:
         section_id = str(header.get("section_id") or "")
-        if str(header.get("state") or "").strip().lower() != "ready" or int(header.get("moment_count") or 0) <= 0 or not section_id:
+        state = str(header.get("state") or "").strip().lower()
+        count = header.get("moment_count")
+        chapter = f"{header.get('title') or section_id} ({section_id})"
+        if generation_id and state != "skipped" and (
+            state != "ready" or type(count) is not int or count < 0
+        ):
+            raise RuntimeError(f"Illustration chapter {chapter} is incomplete (state={state}, moment_count={count})")
+        if state != "ready" or int(count or 0) <= 0 or not section_id:
             continue
-        _, show_out, _ = await exec_cmd([*base_cmd, "illustrations", "show", book_id, section_id, "--json"], f"illustrations-show-{section_id}")
-        selected = _parse_cli_json_stdout(show_out, f"illustrations-show-{section_id}").get("selected_chapter")
+        selection = ["--generation-id", generation_id] if generation_id else []
+        _, show_out, _ = await exec_cmd(
+            [*base_cmd, "illustrations", "show", book_id, section_id, *selection, "--json"],
+            f"illustrations-show-{section_id}",
+        )
+        view = _parse_cli_json_stdout(show_out, f"illustrations-show-{section_id}")
+        if generation_id:
+            _check_current_generation(view, generation_id)
+        selected = view.get("selected_chapter")
         moments_list = selected.get("moments") if isinstance(selected, Mapping) and isinstance(selected.get("moments"), list) else []
+        before = len(planned)
         for raw_m in moments_list:
             if not isinstance(raw_m, Mapping):
                 continue
@@ -886,11 +937,75 @@ async def _fetch_planned_moments(
             seen.add((section_id, mid))
             planned.append({
                 "moment_id": mid, "section_id": section_id,
+                "chapter_title": str(header.get("title") or section_id),
                 "title_ru": str(raw_m.get("title_ru") or ""), "event_ru": str(raw_m.get("event_ru") or ""),
                 "caption_en": str(raw_m.get("caption_en") or ""), "prompt_en": str(raw_m.get("prompt_en") or ""),
                 "insert_after_block_id": str(raw_m.get("insert_after_block_id") or ""),
             })
+        if generation_id and (len(planned) - before != count or selected.get("section_id") != section_id):
+            raise RuntimeError(f"Illustration chapter {chapter} did not return its {count} planned moments")
     return planned
+
+
+def _check_requested_illustration_settings(settings: Mapping[str, Any], requested: Mapping[str, Any]) -> None:
+    for option, value in requested.items():
+        field = ILLUSTRATION_PLAN_OPTIONS[option]
+        fallback_model = "model_reference" if field in _ILLUSTRATION_REFERENCE_STAGE_FIELDS else "model_prompts"
+        actual = settings.get(field)
+        if option.endswith("_tier"):
+            actual = actual or settings.get(fallback_model)
+            value = tier_to_model_name(value)
+        if actual != value:
+            raise ValueError(f"Illustration settings changed: {option} conflicts with the active generation ({actual!r}); use its accepted setting")
+
+
+def _illustration_pair(item: Mapping[str, Any]) -> tuple[str, str]:
+    return str(item.get("section_id") or ""), str(item.get("moment_id") or "")
+
+
+def _check_illustration_pairs(expected: set[tuple[str, str]], items: Sequence[Mapping[str, Any]] | Path, label: str) -> None:
+    if isinstance(items, Path):
+        manifest = json.loads(items.read_text(encoding="utf-8"))
+        items = manifest.get("moments") if isinstance(manifest, Mapping) else None
+    if not isinstance(items, (tuple, list)):
+        raise RuntimeError(f"{label} has no illustration entries")
+    remaining = expected.copy()
+    for item in items:
+        key = _illustration_pair(item) if isinstance(item, Mapping) else ("", "")
+        if key not in remaining:
+            reason = "duplicate" if key in expected else "unexpected"
+            raise RuntimeError(f"{label}: {reason} illustration pair {key[0]}/{key[1]}")
+        remaining.remove(key)
+    if remaining:
+        missing = ", ".join(f"{section}/{moment}" for section, moment in sorted(remaining))
+        raise RuntimeError(f"{label}: missing illustrations {missing}")
+
+
+def _external_illustration_files(
+    payload: Any, planned: Sequence[Mapping[str, Any]], work_dir: Path,
+    allowed_roots: Sequence[str | Path] | None,
+) -> dict[tuple[str, str], tuple[Path, str, str]]:
+    entries = payload.get("files")
+    if not isinstance(entries, list):
+        raise ValueError("illustration_files.files must be a list")
+    chapters = {_illustration_pair(moment): moment["chapter_title"] for moment in planned}
+    files = {}
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            raise ValueError("Entries in illustration_files.files must be objects")
+        key = _illustration_pair(entry)
+        try:
+            if key not in chapters or key in files:
+                raise ValueError("unknown or duplicate pair")
+            path = entry.get("path")
+            if not isinstance(path, str) or Path(path).suffix.lower() not in _ILLUSTRATION_IMAGE_SUFFIXES:
+                raise ValueError("expected a PNG, JPEG or WebP path")
+            files[key] = _extract_and_validate_image_path(
+                {"path": str(work_dir / path)}, work_dir=work_dir, allowed_image_roots=allowed_roots,
+            )
+        except (ValueError, OSError) as exc:
+            raise ValueError(f"Illustration file for {chapters.get(key, key[0])}, {key[0]}/{key[1]}: {exc}") from exc
+    return files
 
 
 def _evaluate_illustrations_status(status_view: Mapping[str, Any]) -> dict[str, Any]:
@@ -1013,6 +1128,10 @@ async def _run_illustrations_phase(
     allow_missing_illustrations: bool = False,
     regenerate_moments: Sequence[str] | None = None,
     moment_prompt_hints: Mapping[str, str] | None = None,
+    illustration_source: str = "antigravity",
+    require_complete: bool = False,
+    accepted_settings: Mapping[str, Any] | None = None,
+    illustration_files: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run Linguary illustration prompt preparation and pipelined `image-generator` synthesis."""
     regen_tuple, regen_hints = _parse_regenerate_moments_args(
@@ -1028,7 +1147,17 @@ async def _run_illustrations_phase(
         else max(0.01, float(illustration_poll_interval_seconds))
     )
 
-    status_view = await _fetch_illustrations_status(exec_cmd, base_cmd, book_id)
+    local_files = illustration_source == "local_files"
+    pin_generation = local_files or require_complete
+    status_view = await _fetch_illustrations_status(exec_cmd, base_cmd, book_id, first_page_only=pin_generation)
+    active_id = status_view.get("active_generation_id")
+    if pin_generation and active_id and status_view.get("is_current"):
+        status_view = await _fetch_illustrations_status(exec_cmd, base_cmd, book_id, active_id)
+    if illustration_files is not None and (
+        not active_id or illustration_files.get("generation_id") != active_id
+        or status_view.get("state") != "ready" or status_view.get("is_current") is not True
+    ):
+        raise ValueError(f"illustration_files.generation_id must match the active, ready generation ({active_id!r})")
     rev = int(status_view.get("settings_revision", 0) or 0)
     raw_settings = status_view.get("settings")
     current_settings: Mapping[str, Any] = (
@@ -1076,6 +1205,9 @@ async def _run_illustrations_phase(
         or current_style != style
         or stage_models_changed
     )
+    if accepted_settings is not None and active_id and status_view.get("is_current") is not False:
+        _check_requested_illustration_settings(current_settings, accepted_settings)
+        settings_changed, style = False, current_style
     if regen_set and settings_changed:
         raise ValueError(
             "Cannot use regenerate_moments when illustration settings changed; "
@@ -1122,6 +1254,8 @@ async def _run_illustrations_phase(
         str(h.get("state") or "").strip().lower() in {"ready", "skipped"}
         for h in initial_headers
     )
+    if illustration_files is not None and (not all_chapters_terminal_ok or initial_eval["blocking_reason"]):
+        raise ValueError(f"Illustration files require ready or skipped chapters: {initial_eval['blocking_reason'] or initial_headers}")
     any_chapter_failed = initial_eval["chapters_failed"] > 0
 
     prefetched_planned_moments: list[dict[str, Any]] | None = None
@@ -1139,7 +1273,7 @@ async def _run_illustrations_phase(
                 f"blocking_reason={initial_eval['blocking_reason']!r})."
             )
         prefetched_planned_moments = await _fetch_planned_moments(
-            exec_cmd, base_cmd, book_id, initial_headers
+            exec_cmd, base_cmd, book_id, initial_headers, active_id if pin_generation else None,
         )
         available_ids = [str(m["moment_id"]) for m in prefetched_planned_moments]
         missing_ids = [mid for mid in regen_tuple if mid not in set(available_ids)]
@@ -1158,6 +1292,7 @@ async def _run_illustrations_phase(
     cache_meta_ready = False
     image_generation_calls: list[dict[str, Any]] = []
     cached_reused_keys: set[tuple[str, str]] = set()
+    supplied: dict[tuple[str, str], tuple[Path, str, str]] = {}
 
     async def _generate_one(
         moment: Mapping[str, Any],
@@ -1218,6 +1353,9 @@ async def _run_illustrations_phase(
         img_prompt = _build_illustration_image_prompt(
             prompt_en, style, prompt_hint=prompt_hint
         )
+        incoming = supplied.get((section_id, moment_id))
+        if local_files and incoming is None:
+            return None, None
         active_sem = sem if semaphore is None else semaphore
 
         async with active_sem:
@@ -1236,8 +1374,8 @@ async def _run_illustrations_phase(
                     _started_at=(t0, t0_wall),
                     wake_grace=min(60.0, timeout_seconds * .25) if wake_grace_seconds is None else wake_grace_seconds,
                     mono_clock=mono_clock, wall_clock=wall_clock, poll_interval=poll_interval,
-                )
-                src_path, ext, media_type = _extract_and_validate_image_path(
+                ) if incoming is None else None
+                src_path, ext, media_type = incoming or _extract_and_validate_image_path(
                     raw_reply,
                     work_dir=work_dir,
                     allowed_image_roots=allowed_image_roots,
@@ -1398,7 +1536,9 @@ async def _run_illustrations_phase(
                 f"[illustrations] Generation {active_generation_id} is already {gen_state}; "
                 "skipping prepare/worker."
             )
-            if (
+            if pin_generation:
+                running_gen_id = active_generation_id
+            elif (
                 regen_set
                 and (illustrations_dir / _ILLUSTRATION_CACHE_META_FILENAME).is_file()
                 and _read_illustration_cache_identity(illustrations_dir) == (str(active_generation_id), style)
@@ -1412,7 +1552,7 @@ async def _run_illustrations_phase(
                     settings_changed=False,
                     log_fn=log_fn,
                 )
-            cache_meta_ready = True
+            cache_meta_ready = not pin_generation
             final_status_view = status_view
         else:
             if (
@@ -1439,9 +1579,7 @@ async def _run_illustrations_phase(
                     ],
                     "illustrations-retry",
                 )
-                running_gen_id = (
-                    _extract_generation_id_from_stdout(retry_out) or str(active_generation_id)
-                )
+                running_gen_id = _extract_generation_id_from_stdout(retry_out)
             else:
                 _, prepare_out, _ = await exec_cmd(
                     [
@@ -1455,19 +1593,22 @@ async def _run_illustrations_phase(
                     ],
                     "illustrations-prepare",
                 )
-                running_gen_id = _extract_generation_id_from_stdout(prepare_out) or (
-                    str(active_generation_id) if active_generation_id else None
-                )
+                running_gen_id = _extract_generation_id_from_stdout(prepare_out)
 
-            reuse_local_cache = _prepare_illustration_cache(
+            if pin_generation and not running_gen_id:
+                raise RuntimeError("Illustration prepare/retry did not return a generation ID")
+            running_gen_id = running_gen_id or active_generation_id
+            reuse_local_cache = not local_files and _prepare_illustration_cache(
                 illustrations_dir,
                 generation_id=running_gen_id,
                 style=style,
                 settings_changed=settings_changed,
                 log_fn=log_fn,
+                require_identity=pin_generation,
             )
 
-            poller_task = asyncio.create_task(_poll_accepted_chapters(running_gen_id))
+            cache_meta_ready = pin_generation and not local_files
+            poller_task = None if local_files else asyncio.create_task(_poll_accepted_chapters(running_gen_id))
             try:
                 await exec_cmd(
                     [*base_cmd, "worker", "--once"],
@@ -1476,14 +1617,19 @@ async def _run_illustrations_phase(
                 )
             finally:
                 stop_poll_event.set()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await poller_task
+                if poller_task is not None:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await poller_task
                 poller_task = None
 
-            final_status_view = await _fetch_illustrations_status(exec_cmd, base_cmd, book_id)
+            final_status_view = await _fetch_illustrations_status(
+                exec_cmd, base_cmd, book_id, running_gen_id if pin_generation else None,
+            )
 
         final_eval = _evaluate_illustrations_status(final_status_view)
         if final_eval["blocking_reason"] is not None:
+            if require_complete:
+                raise RuntimeError(final_eval["blocking_reason"])
             for task in generation_tasks.values():
                 task.cancel()
             if generation_tasks:
@@ -1494,7 +1640,7 @@ async def _run_illustrations_phase(
             )
 
         final_generation_id = final_eval["generation_id"]
-        if final_generation_id and not cache_meta_ready:
+        if final_generation_id and not cache_meta_ready and not pin_generation:
             if not generation_tasks:
                 reuse_local_cache = _prepare_illustration_cache(
                     illustrations_dir,
@@ -1515,8 +1661,19 @@ async def _run_illustrations_phase(
         planned_moments = (
             prefetched_planned_moments
             if prefetched_planned_moments is not None
-            else await _fetch_planned_moments(exec_cmd, base_cmd, book_id, final_headers)
+            else await _fetch_planned_moments(exec_cmd, base_cmd, book_id, final_headers, running_gen_id if pin_generation else None)
         )
+        if pin_generation:
+            if final_eval["generation_state"] not in {"ready", "skipped"}:
+                raise RuntimeError(f"Illustration generation {running_gen_id} is {final_eval['generation_state']}")
+            if illustration_files is not None:
+                supplied = _external_illustration_files(illustration_files, planned_moments, work_dir, allowed_image_roots)
+            await _fetch_illustrations_status(exec_cmd, base_cmd, book_id, running_gen_id, first_page_only=True)
+            if not cache_meta_ready:
+                reuse_local_cache = _prepare_illustration_cache(
+                    illustrations_dir, generation_id=running_gen_id, style=style,
+                    settings_changed=settings_changed, log_fn=log_fn, require_identity=True,
+                )
 
         legacy_stem_counts: dict[str, int] = {}
         for planned in planned_moments:
@@ -1531,7 +1688,7 @@ async def _run_illustrations_phase(
             _schedule_moment(
                 planned,
                 allow_legacy_stem=(legacy_stem_counts.get(ls, 0) == 1),
-                force_regenerate=(mid in regen_set),
+                force_regenerate=(mid in regen_set or _illustration_pair(planned) in supplied),
                 prompt_hint=regen_hints.get(mid),
             )
             key = (str(planned["section_id"]), mid)
@@ -1628,6 +1785,8 @@ async def _run_illustrations_phase(
             await asyncio.gather(*cleanup, return_exceptions=True)
         raise
 
+    if pin_generation:
+        await _fetch_illustrations_status(exec_cmd, base_cmd, book_id, running_gen_id, first_page_only=True)
     write_json_atomic(
         manifest_path,
         {
@@ -1642,22 +1801,44 @@ async def _run_illustrations_phase(
         },
     )
 
-    return _summary_from_eval(
+    summary = _summary_from_eval(
         final_eval, style=style, moments_planned=len(planned_moments),
         images_generated=len(generated_moments), failed_moments=failed_moments,
         manifest_path=str(manifest_path),
         image_generation_calls=planned_calls,
         image_generation_summary=image_generation_summary,
     )
+    if local_files:
+        summary["awaiting_files"] = [
+            {"section_id": section, "moment_id": moment, "chapter_title": planned_by_key[section, moment]["chapter_title"],
+             "prompt": _build_illustration_image_prompt(planned_by_key[section, moment]["prompt_en"], style)}
+            for section, moment in planned_keys if (section, moment) not in ok_by_key
+        ]
+        if summary["awaiting_files"] and allow_missing_illustrations:
+            summary.update(incomplete=True, allow_missing_illustrations=True)
+    if require_complete:
+        summary["_expected_pairs"] = planned_key_set
+    return summary
 
 
 async def _resolve_export_illustrations(
     *, exec_cmd: Callable[..., Awaitable[tuple[int, str, str]]], base_cmd: Sequence[str],
     book_id: str, work_dir: Path, log_fn: Callable[[str], None],
     requested_style: str | None = None, allow_missing_illustrations: bool = False,
+    accepted_settings: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate fresh illustration status and cached manifest identity before `resume_from='export'`."""
-    status_eval = _evaluate_illustrations_status(await _fetch_illustrations_status(exec_cmd, base_cmd, book_id))
+    view = await _fetch_illustrations_status(exec_cmd, base_cmd, book_id, first_page_only=accepted_settings is not None)
+    if accepted_settings is not None:
+        generation_id = view.get("active_generation_id")
+        if not generation_id:
+            raise RuntimeError("No active illustration generation to export")
+        view = await _fetch_illustrations_status(exec_cmd, base_cmd, book_id, generation_id)
+        _check_requested_illustration_settings(view["settings"], accepted_settings)
+        planned = await _fetch_planned_moments(exec_cmd, base_cmd, book_id, view["chapter_headers"], generation_id)
+        if view.get("state") not in {"ready", "skipped"}:
+            raise RuntimeError(f"Illustration generation {generation_id} is {view.get('state')} ({view.get('reason_code')})")
+    status_eval = _evaluate_illustrations_status(view)
     active_gen_id, status_style = status_eval["generation_id"], status_eval["style"]
     expected_style = requested_style or status_style
 
@@ -1675,16 +1856,20 @@ async def _resolve_export_illustrations(
             reason = f"Cached manifest generation_id={cached.get('generation_id')!r} != active {active_gen_id!r}"
         elif str(cached.get("style") or DEFAULT_ILLUSTRATION_STYLE).strip().lower() != expected_style:
             reason = f"Cached manifest style={cached.get('style')!r} != active style={expected_style!r}"
-        elif status_eval["total_ready_moments"] > 0 and int(cached.get("moments_planned") or 0) == 0:
+        elif accepted_settings is not None and _read_illustration_cache_identity(manifest_path.parent, require_style=True) != (active_gen_id, expected_style):
+            reason = f"Cached illustrations have no confirmed generation/style identity for {active_gen_id!r}"
+        elif accepted_settings is None and status_eval["total_ready_moments"] > 0 and int(cached.get("moments_planned") or 0) == 0:
             reason = f"Cached manifest has 0 planned moments while status reports {status_eval['total_ready_moments']}"
-    elif reason is None and status_eval["total_ready_moments"] > 0:
+    elif reason is None and accepted_settings is None and status_eval["total_ready_moments"] > 0:
         reason = f"Cached illustrations manifest not found at {manifest_path} for generation {active_gen_id!r}"
 
     if reason is not None:
+        if accepted_settings is not None:
+            raise RuntimeError(reason)
         return _handle_illustration_blocker(
             reason, status_eval, style=expected_style, allow_missing=allow_missing_illustrations, log_fn=log_fn
         )
-    return _summary_from_eval(
+    summary = _summary_from_eval(
         status_eval, style=expected_style,
         moments_planned=int(cached.get("moments_planned") or 0) if cached else 0,
         images_generated=int(cached.get("images_generated") or 0) if cached else 0,
@@ -1693,6 +1878,10 @@ async def _resolve_export_illustrations(
         image_generation_calls=cached.get("image_generation_calls") if cached else None,
         image_generation_summary=cached.get("image_generation_summary") if cached else None,
     )
+    if accepted_settings is not None:
+        summary["_expected_pairs"] = {_illustration_pair(moment) for moment in planned}
+        summary["moments_planned"] = len(planned)
+    return summary
 
 
 def _load_cached_illustrations_summary(work_dir: Path) -> dict[str, Any] | None:
@@ -1823,6 +2012,7 @@ def _embed_illustrations_if_ready(
     book_id: str | None = None,
     config_path: Path | None = None,
     cwd: Path | None = None,
+    expected_pairs: set[tuple[str, str]] | None = None,
 ) -> bool:
     """Embed generated illustrations into `output_epub` via `linguary illustrations embed` (or shim fallback) and invalidate stale EPUBCheck report."""
     if illustrations_summary is None:
@@ -1874,6 +2064,10 @@ def _embed_illustrations_if_ready(
                 f"{fail_emb.get('moment_id')}: {fail_emb.get('error')}"
             )
             illustrations_summary["failed_moments"].append(dict(fail_emb))
+    if expected_pairs is not None:
+        if embed_result.get("failed_embeds"):
+            raise RuntimeError(f"Illustration embedding failed: {embed_result['failed_embeds']}")
+        _check_illustration_pairs(expected_pairs, embed_result.get("embedded") or (), "Embedding report")
     if images_embedded > 0:
         report_path.unlink(missing_ok=True)
         return True

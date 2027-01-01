@@ -214,6 +214,7 @@ VALID_RESUME_MODES: frozenset[str] = frozenset(
 )
 MAX_ILLUSTRATIONS_PER_CHAPTER = 5
 BRIDGE_OPTIONS_FILENAME = "bridge_options.json"
+_COMPLETE_RELEASE_OPTIONS = ("export_html", "run_epubcheck", "fail_on_epubcheck_warnings")
 BRIDGE_OPTION_KEYS: frozenset[str] = frozenset(
     {
         "preset",
@@ -224,6 +225,9 @@ BRIDGE_OPTION_KEYS: frozenset[str] = frozenset(
         "seed_first_chapter",
         "route_ipa_only_to_flash",
         "generate_illustrations",
+        "illustration_source",
+        "require_complete_illustrations",
+        *_COMPLETE_RELEASE_OPTIONS,
         "illustrations_per_chapter",
         "illustration_style",
         "illustration_reference_tier",
@@ -235,7 +239,6 @@ BRIDGE_OPTION_KEYS: frozenset[str] = frozenset(
         "illustration_selection_tier",
         "illustration_prompt_tier",
         "illustration_concurrency",
-        "export_html",
         "pause_on_awaiting_human",
         "output_epub",
         "html_output_dir",
@@ -249,7 +252,7 @@ RUNTIME_ARG_KEYS: tuple[str, ...] = (
     "book_id",
     "english_help",
     "epub_path",
-    "fail_on_epubcheck_warnings",
+    "illustration_files",
     "hard_prompt_limit_bytes",
     "moment_prompt_hints",
     "port",
@@ -259,7 +262,6 @@ RUNTIME_ARG_KEYS: tuple[str, ...] = (
     "reader_level",
     "regenerate_moments",
     "resume_from",
-    "run_epubcheck",
     "smoke_test",
     "strict_corrections",
     "work_dir",
@@ -970,11 +972,14 @@ def read_bridge_options(options_path: Path) -> dict[str, Any]:
         "smart_processing_tier",
         "route_ipa_only_to_flash",
         "generate_illustrations",
-        "export_html",
+        "require_complete_illustrations",
+        *_COMPLETE_RELEASE_OPTIONS,
         "pause_on_awaiting_human",
     ):
         if bool_key in loaded and isinstance(loaded[bool_key], bool):
             validated[bool_key] = loaded[bool_key]
+    if loaded.get("illustration_source") in ("antigravity", "local_files"):
+        validated["illustration_source"] = loaded["illustration_source"]
 
     if "seed_first_chapter" in loaded:
         seed_val = loaded["seed_first_chapter"]
@@ -1674,11 +1679,33 @@ async def _run_locked_workflow(
             "Use a fixed non-zero `port` (e.g. 18787) for Linguary runs so resumes match pinned BookConditions."
         )
 
+    saved_complete = existing_cfg.get("require_complete_illustrations", False)
+    require_complete = parse_bool(args.get("require_complete_illustrations"), saved_complete)
+    illustration_source = args.get("illustration_source") or existing_cfg.get("illustration_source")
+    illustration_files = args.get("illustration_files")
+    if illustration_source not in (None, "antigravity", "local_files"):
+        raise ValueError("illustration_source must be antigravity or local_files")
+    if illustration_files is not None and (
+        not isinstance(illustration_files, Mapping) or resume_from != "illustrations" or illustration_source != "local_files"
+    ):
+        raise ValueError('illustration_files requires resume_from="illustrations" and illustration_source="local_files"')
+    if illustration_source == "local_files" and regenerate_moments:
+        raise ValueError("Use illustration_files to replace images when illustration_source=local_files")
+    allow_missing_illustrations = parse_bool(args.get("allow_missing_illustrations"), False)
+    if require_complete and (allow_missing_illustrations or parse_optional_bool(args.get("generate_illustrations")) is False):
+        raise ValueError("Set require_complete_illustrations=false before requesting an export with missing or disabled illustrations")
+
     has_explicit_preset = args.get("preset") is not None and str(args.get("preset")).strip() != ""
+    plan_options = _bridge_illustrations.ILLUSTRATION_PLAN_OPTIONS
+    sticky_keys = (*plan_options, "generate_illustrations") if require_complete or illustration_source or saved_complete or regenerate_moments else ()
+    if require_complete:
+        sticky_keys += _COMPLETE_RELEASE_OPTIONS
     preset_name, preset_opts = resolve_preset_options(
         args,
-        base_overrides=None if has_explicit_preset else existing_cfg,
+        base_overrides={k: existing_cfg[k] for k in sticky_keys if k in existing_cfg} if has_explicit_preset else existing_cfg,
     )
+    requested_plan = {key: preset_opts[key] for key in plan_options if args.get(key) is not None}
+    pinned_illustrations = require_complete or illustration_source == "local_files"
 
     if resume_from == "illustrations":
         if (
@@ -1691,11 +1718,12 @@ async def _run_locked_workflow(
             )
         generate_illustrations = True
     else:
-        generate_illustrations = bool(preset_opts["generate_illustrations"])
+        generate_illustrations = require_complete or bool(preset_opts["generate_illustrations"])
 
     if (
         generate_illustrations
         and not supports_image_generation
+        and illustration_source != "local_files"
         and not smoke_test
         and resume_from != "export"
     ):
@@ -1735,11 +1763,11 @@ async def _run_locked_workflow(
         auto_accept_glossary = bool(existing_cfg["auto_accept_glossary"])
     else:
         auto_accept_glossary = True
-    run_epubcheck = parse_bool(args.get("run_epubcheck"), True)
-    fail_on_epubcheck_warnings = parse_bool(args.get("fail_on_epubcheck_warnings"), False)
+    saved_release = existing_cfg if require_complete else {}
+    run_epubcheck = parse_bool(args.get("run_epubcheck"), saved_release.get("run_epubcheck", True))
+    fail_on_epubcheck_warnings = parse_bool(args.get("fail_on_epubcheck_warnings"), saved_release.get("fail_on_epubcheck_warnings", False))
     strict_corrections = parse_bool(args.get("strict_corrections"), False)
     acknowledge_unknown_outcome = parse_bool(args.get("acknowledge_unknown_outcome"), False)
-    allow_missing_illustrations = parse_bool(args.get("allow_missing_illustrations"), False)
     english_help = parse_optional_bool(args.get("english_help"))
     pronunciation_help = parse_optional_bool(args.get("pronunciation_help"))
     seed_first_chapter = preset_opts["seed_first_chapter"]
@@ -1800,12 +1828,10 @@ async def _run_locked_workflow(
         initial_metrics=initial_metrics,
         hard_prompt_limit_bytes=hard_prompt_limit_bytes,
         correction_review_tier=correction_review_tier,
-        illustration_extract_tier=illustration_extract_tier,
-        illustration_alias_tier=illustration_alias_tier,
-        illustration_design_tier=illustration_design_tier,
-        illustration_candidates_tier=illustration_candidates_tier,
-        illustration_selection_tier=illustration_selection_tier,
-        illustration_prompt_tier=illustration_prompt_tier,
+        **{
+            option: preset_opts[option]
+            for option, _, _ in _ILLUSTRATION_STAGE_MODEL_SPEC if not pinned_illustrations
+        },
         repair_tier=repair_tier,
         native_schema=native_schema,
         smart_processing_tier=smart_processing_tier,
@@ -1841,6 +1867,8 @@ async def _run_locked_workflow(
         return await bridge.start(bind_port)
 
     persist_metrics = False
+    illustration_release = False
+    intermediate_epub = None
     try:
         if smoke_test:
             actual_port = await start_bridge()
@@ -1974,6 +2002,9 @@ async def _run_locked_workflow(
             "seed_first_chapter": seed_first_chapter,
             "route_ipa_only_to_flash": route_ipa_only_to_flash,
             "generate_illustrations": generate_illustrations,
+            "require_complete_illustrations": require_complete,
+            "run_epubcheck": run_epubcheck,
+            "fail_on_epubcheck_warnings": fail_on_epubcheck_warnings,
             "illustrations_per_chapter": illustrations_per_chapter,
             "illustration_style": illustration_style,
             "illustration_reference_tier": illustration_reference_tier,
@@ -1991,7 +2022,10 @@ async def _run_locked_workflow(
         }
         if html_output_dir is not None:
             bridge_options_payload["html_output_dir"] = str(html_output_dir.resolve())
-        if not (generate_illustrations and (resume_from == "export" or regenerate_moments)):
+        if illustration_source:
+            bridge_options_payload["illustration_source"] = illustration_source
+        defer_options = generate_illustrations and (resume_from == "export" or regenerate_moments or (resume_from == "illustrations" and pinned_illustrations))
+        if not defer_options:
             write_bridge_options(options_path, bridge_options_payload)
 
         base_cmd = [
@@ -2383,6 +2417,7 @@ async def _run_locked_workflow(
                 return pause_payload
 
         illustrations_summary: dict[str, Any] | None = None
+        illustration_release = generate_illustrations and pinned_illustrations
         if generate_illustrations and resume_from != "export":
             illustrations_summary = await _run_illustrations_phase(
                 exec_cmd=exec_cmd,
@@ -2409,8 +2444,12 @@ async def _run_locked_workflow(
                 allow_missing_illustrations=allow_missing_illustrations,
                 regenerate_moments=regenerate_moments or None,
                 moment_prompt_hints=moment_prompt_hints or None,
+                illustration_source=illustration_source or "antigravity",
+                require_complete=require_complete,
+                accepted_settings=requested_plan if regenerate_moments or (resume_from == "illustrations" and illustration_release) else None,
+                illustration_files=illustration_files,
             )
-            if regenerate_moments and not illustrations_summary.get("incomplete"):
+            if defer_options and (not illustrations_summary.get("incomplete") or illustrations_summary.get("awaiting_files")):
                 if defer_config_write:
                     _persist_config()
                 write_bridge_options(options_path, bridge_options_payload)
@@ -2419,9 +2458,32 @@ async def _run_locked_workflow(
             illustrations_summary = await _resolve_export_illustrations(
                 exec_cmd=exec_cmd, base_cmd=base_cmd, book_id=book_id, work_dir=work_dir,
                 log_fn=log_fn, requested_style=requested_style, allow_missing_illustrations=allow_missing_illustrations,
+                accepted_settings=requested_plan if require_complete else None,
             )
             if not illustrations_summary.get("incomplete"):
                 write_bridge_options(options_path, bridge_options_payload)
+
+        expected_pairs = None
+        if illustrations_summary is not None:
+            illustrations_summary["illustration_source"] = illustration_source or "antigravity"
+            expected_pairs = illustrations_summary.pop("_expected_pairs", None)
+            if illustrations_summary.get("awaiting_files") and not allow_missing_illustrations:
+                result = {"status": "awaiting_illustration_files", "book_id": book_id, "illustrations_summary": illustrations_summary}
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+                return result
+
+        async def confirm_generation() -> None:
+            if expected_pairs is not None:
+                await _fetch_illustrations_status(
+                    exec_cmd, base_cmd, book_id, illustrations_summary["generation_id"], first_page_only=True,
+                )
+
+        if expected_pairs is not None:
+            manifest = illustrations_summary.get("manifest_path")
+            _bridge_illustrations._check_illustration_pairs(
+                expected_pairs, Path(manifest) if manifest else [], "Illustration manifest",
+            )
+            await confirm_generation()
 
         # --- Stage 6: Export & Validate ---
         phase_fn("Export & Validate")
@@ -2433,6 +2495,7 @@ async def _run_locked_workflow(
         if strict_corrections:
             export_cmd.append("--strict-corrections")
         await exec_cmd(export_cmd, "export")
+        intermediate_epub = str(output_epub)
 
         embedded_illustrations = (
             _embed_illustrations_if_ready(
@@ -2444,6 +2507,7 @@ async def _run_locked_workflow(
                 book_id=book_id,
                 config_path=config_path,
                 cwd=repo_root,
+                expected_pairs=expected_pairs,
             )
             if generate_illustrations
             else False
@@ -2451,7 +2515,9 @@ async def _run_locked_workflow(
 
         epubcheck_summary: EpubCheckSummary | None = None
         if run_epubcheck:
-            if embedded_illustrations:
+            if embedded_illustrations or require_complete:
+                if require_complete:
+                    report_path.unlink(missing_ok=True)
                 epubcheck_prefix = _resolve_epubcheck_command(which_fn=which_fn)
                 if epubcheck_prefix:
                     epubcheck_cmd = [
@@ -2460,16 +2526,19 @@ async def _run_locked_workflow(
                         "--json",
                         str(report_path),
                     ]
+                    if require_complete and fail_on_epubcheck_warnings:
+                        epubcheck_cmd.append("--failonwarnings")
                     rc, out, err = await exec_cmd(
                         epubcheck_cmd,
                         "epubcheck-post-illustrations",
                         check=False,
                     )
-                    if report_path.is_file():
+                    if report_path.is_file() and (not require_complete or rc == 0):
                         epubcheck_summary = inspect_epubcheck_report(
                             report_path,
                             fail_on_warnings=fail_on_epubcheck_warnings,
                             log_fn=log_fn,
+                            require_results=require_complete,
                         )
                     elif rc != 0:
                         raise RuntimeError(
@@ -2479,6 +2548,8 @@ async def _run_locked_workflow(
                     else:
                         epubcheck_summary = EpubCheckSummary(status="passed_cli")
                 else:
+                    if require_complete:
+                        raise RuntimeError("EPUBCheck unavailable: install epubcheck or set run_epubcheck=false")
                     log_fn(
                         "[epubcheck] WARNING: neither `epubcheck` in PATH nor `java` + "
                         "`epubcheck.jar` was found after embedding illustrations; "
@@ -2510,6 +2581,7 @@ async def _run_locked_workflow(
 
         html_export_info: dict[str, Any] | None = None
         if export_html and html_output_dir is not None:
+            await confirm_generation()
             export_html_mod = _load_export_html_module()
             html_export_info = export_html_mod.export_epub_to_html(
                 output_epub,
@@ -2605,7 +2677,19 @@ async def _run_locked_workflow(
                 "warnings": epubcheck_summary.warnings,
             }
 
+        await confirm_generation()
         print(json.dumps(result_payload, ensure_ascii=False, indent=2))
         return result_payload
+    except (RuntimeError, ValueError, OSError) as exc:
+        if not illustration_release:
+            raise
+        result = {"status": "illustrations_incomplete", "book_id": book_id, "reason": str(exc)}
+        if illustrations_summary is not None:
+            illustrations_summary.pop("_expected_pairs", None)
+            result["illustrations_summary"] = illustrations_summary
+        if intermediate_epub is not None:
+            result["intermediate_epub"] = intermediate_epub
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return result
     finally:
         await bridge.stop(persist_metrics=persist_metrics)

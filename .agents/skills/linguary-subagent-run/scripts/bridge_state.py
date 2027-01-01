@@ -174,6 +174,7 @@ def inspect_epubcheck_report(
     *,
     fail_on_warnings: bool = False,
     log_fn: Callable[[str], None] = print,
+    require_results: bool = False,
 ) -> EpubCheckSummary:
     """Parse an EPUBCheck JSON report and enforce 0 fatals, 0 errors (and optionally 0 warnings)."""
     payload = json.loads(report_path.read_text(encoding="utf-8"))
@@ -182,6 +183,11 @@ def inspect_epubcheck_report(
 
     checker = payload.get("checker") if isinstance(payload.get("checker"), dict) else {}
     messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+    if require_results and (
+        not isinstance(payload.get("messages", []), list)
+        or any(type(checker.get(key)) is not int or checker[key] < 0 for key in ("nFatal", "nError", "nWarning"))
+    ):
+        raise RuntimeError(f"EPUBCheck report {report_path} has no valid result counts")
 
     fatals = int(checker.get("nFatal", 0) or 0)
     errors = int(checker.get("nError", 0) or 0)
