@@ -10,7 +10,7 @@ description: >-
 
 # Linguary Subagent Run (Local OpenAI Bridge)
 
-Both launchers run the Linguary CLI pipeline through the same local OpenAI-compatible HTTP bridge (`GET /v1/models`, `POST /v1/chat/completions`). Antigravity dispatches requests to `linguary-llm` via `run_workflow`. Codex starts a fresh `codex exec` session for each request and uses the CLI's OpenAI authentication. Everything is isolated in `<work_dir>` (`linguary_bridge.toml`, `bridge_options.json`, `bridge_metrics.jsonl`/`.json`, `linguary_data/`), with `proxy_mode = "direct"` and all `LINGUARY_*` env vars stripped so `~/.linguary` is never touched.
+Both launchers run the Linguary CLI pipeline through the same local OpenAI-compatible HTTP bridge (`GET /v1/models`, `POST /v1/chat/completions`). Antigravity dispatches requests to `linguary-llm` via `run_workflow`. Codex starts a fresh `codex exec` session for each request and uses the CLI's OpenAI authentication. Runs isolate config, options, metrics and data in `<work_dir>` with `proxy_mode = "direct"` and `LINGUARY_*` env vars stripped.
 
 Full parameter reference, `resume_from`/`BookConditions` rules, `slice_epub.py`, bridge contracts, and troubleshooting live in [references/reference.md](references/reference.md).
 
@@ -37,7 +37,7 @@ Explicit keys in `Args` always override the chosen preset. Elevated unit sizes (
 | **`max_quality`** | `6` | `true` / unset | `flash`/`pro`/`pro`/`pro`/`pro` | `false` / `false` | `28` / `8000` | `"full"` | `720`s |
 | **`debug`** | `4` | `false` / `false` | `flash`/`flash`/`flash`/`flash`/`flash` | `false` / `true` | `36` / `8000` | `"off"` | `600`s |
 
-All presets set `max_correction_request_bytes = 95000`, `extract_scene_visual_facts = false`, `debug_llm_payloads = false` (`true` in `debug`), `repair_tier = "flash"`, `native_schema = true`, `max_attempts = 2` (`3` in `max_quality`), `illustration_alias_tier = "flash"`, `illustration_selection_tier = "flash"` (`"pro"` in `max_quality`), and `export_html = false`.
+All presets set `max_correction_request_bytes = 95000`, `extract_scene_visual_facts = false`, `debug_llm_payloads = false` (`true` in `debug`), `repair_tier = "flash"`, `native_schema = true`, `max_attempts = 2` (`3` in `max_quality`), `illustration_alias_tier = "flash"`, `illustration_selection_tier = "flash"` (`"pro"` in `max_quality`), and `export_html = false`. Illustration extract/candidates use `flash` (`pro` in `max_quality`), and reference/prompts/design/prompt use `pro`.
 
 - **`fast_parallel` (recommended fast mode):** 100% `pro` prose, parallel seeded analysis (`ped=flash`, `rev=flash`), `concurrency=10`.
 - **`turbo` (economy/draft):** `smart_processing_tier=true` routes clean prose to `flash` (keeps retries, poems, wordplay/parody/speech_style/cultural_reference, dialect, mixed segments on `pro`); plainer Russian style on routine paragraphs.
@@ -45,7 +45,7 @@ All presets set `max_correction_request_bytes = 95000`, `extract_scene_visual_fa
 - **`route_ipa_only_to_flash`:** 0% routing in bilingual A2; useful in `english_help=true` or B2/C1 books with pure `READ_AS_IS` units.
 - **`english_help` (`false`) & `auto_accept_glossary` (`true`):** Keep `english_help=false` for bilingual A2; set `auto_accept_glossary=false` for fiction with speaking names to review flagged terms via `glossary decide` / `glossary note` before `resume_from="process"`.
 - **Warning (`extract_scene_visual_facts=true` + `narrative_tier="pro"`):** Expensive and slow per chapter; not required for `generate_illustrations=true`.
-- **`generate_illustrations` (`false`):** Opt-in local 4:3 landscape illustrations via Linguary prompts + `image-generator` + `linguary illustrations embed` / `scripts/embed_illustrations.py` shim (`resume_from="illustrations"`, `illustrations_per_chapter=1..5`, `illustration_style` `"monochrome_ink"`/`"ink_watercolor"`, `illustration_alias_tier`/`illustration_selection_tier`, `regenerate_moments`/`moment_prompt_hints`, Pillow JPEG, post-embed EPUBCheck). Stops on failure/mismatch unless `allow_missing_illustrations=true`.
+- **`generate_illustrations` (`false`):** Opt-in local 4:3 landscape illustrations via Linguary prompts + `image-generator` + `linguary illustrations embed` / `scripts/embed_illustrations.py` shim (`resume_from="illustrations"`, `illustrations_per_chapter=1..5`, `illustration_style` `"monochrome_ink"`/`"ink_watercolor"`, `illustration_alias_tier`/`illustration_selection_tier`, `regenerate_moments`/`moment_prompt_hints`, Pillow JPEG, post-embed EPUBCheck). Export blockers can be bypassed for one run with `allow_missing_illustrations=true`. Isolated image failures allow export.
 - **`export_html` (`false`) & `scripts/export_html.py`:** Opt-in static HTML shim over `linguary export-html` (`<work_dir>/html/index.html` or `html_output_dir`) with `localStorage` toggle state.
 
 ## Run in Antigravity
@@ -100,5 +100,5 @@ When `auto_accept_glossary=false`, the run pauses with `status: "awaiting_glossa
 
 1. `output_epub` exists and passes EPUBCheck (`0 fatals / 0 errors`; re-run after illustration embedding when `generate_illustrations=true`).
 2. Final JSON reports `preset`, `max_in_flight`, `stage_summary`, `quality_summary` (via `diagnostics summary --json`: `llm_validation_rejections`, `ipa_db_total`/`ipa_epub_rendered`), optional `illustrations_summary` (`image_generation_summary` in `illustrations_manifest.json`), optional `html_output_dir`/`html_index_path`, and `awaiting_human_candidates` with `corrections resolve` commands.
-3. `<work_dir>/bridge_metrics.jsonl` (live) and `bridge_metrics.json` (final) record per-call telemetry (`started_at`, `completed_at`, `in_flight_at_start`, `native_schema_used`, `schema_bytes`, `prompt_bytes`, `bridge_repairs`, `status`).
+3. `bridge_metrics.jsonl` (live) and `bridge_metrics.json` (final) include `prompt_bytes`, `bridge_repairs`, `elapsed_seconds`, `wall_elapsed_seconds`, `status`, and optional `timeout_reason`. See [all telemetry fields](references/reference.md#bridge-contracts--telemetry).
 4. `<work_dir>/linguary_data/linguary.db` has `books.status == 'COMPLETED'`.

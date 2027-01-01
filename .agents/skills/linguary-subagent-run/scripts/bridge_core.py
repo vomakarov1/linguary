@@ -232,6 +232,29 @@ BRIDGE_OPTION_KEYS: frozenset[str] = frozenset(
         "html_output_dir",
     }
 )
+# Public workflow arguments outside the sidecar allowlist and preset defaults.
+RUNTIME_ARG_KEYS: tuple[str, ...] = (
+    "acknowledge_unknown_outcome",
+    "allow_missing_illustrations",
+    "auto_accept_glossary",
+    "book_id",
+    "english_help",
+    "epub_path",
+    "fail_on_epubcheck_warnings",
+    "hard_prompt_limit_bytes",
+    "moment_prompt_hints",
+    "port",
+    "progress_interval_seconds",
+    "pronunciation_help",
+    "pronunciation_variant",
+    "reader_level",
+    "regenerate_moments",
+    "resume_from",
+    "run_epubcheck",
+    "smoke_test",
+    "strict_corrections",
+    "work_dir",
+)
 GLOSSARY_READY_STATUSES: frozenset[str] = frozenset({"GLOSSARY_REVIEW", "READY_TO_PROCESS"})
 ROOTED_TASK_TYPES: frozenset[str] = frozenset({"process_translation_unit", "regenerate_block"})
 _RESTART_UNKNOWN_REASONS: frozenset[str] = frozenset({"unknown_outcome", "interrupted"})
@@ -1103,6 +1126,11 @@ def _parse_glossary_summary(stdout: str) -> dict[str, int] | None:
         val = data.get(key) if key in ("total", "pending") else nested.get(key, data.get(key))
         if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
             summary[key] = val
+    policy_summary = data.get("policy_summary")
+    if isinstance(policy_summary, Mapping):
+        flagged = policy_summary.get("model_flagged_review")
+        if isinstance(flagged, int) and not isinstance(flagged, bool) and flagged >= 0:
+            summary["model_flagged_review"] = flagged
     return summary or None
 
 
@@ -1129,6 +1157,10 @@ def _awaiting_glossary_payload(
         f"uv run python -m linguary.cli --config {quoted_cfg} "
         f"glossary list {quoted_book} --full"
     )
+    inspect_flagged_cmd = (
+        f"uv run python -m linguary.cli --config {quoted_cfg} "
+        f"glossary list {quoted_book} --flagged"
+    )
     decide_cmd = (
         f"uv run python -m linguary.cli --config {quoted_cfg} "
         f"glossary decide {quoted_book} <concept_id> --action correct --translation <text>"
@@ -1146,9 +1178,11 @@ def _awaiting_glossary_payload(
         "data_root": str(data_root),
         "inspect_command": inspect_cmd,
         "inspect_full_command": inspect_full_cmd,
+        "inspect_flagged_command": inspect_flagged_cmd,
         "next_step": (
-            f"Inspect pending glossary items with `{inspect_cmd}` "
-            f"(or full glossary with `{inspect_full_cmd}`), approve/edit them "
+            f"Inspect pending glossary items with `{inspect_cmd}`. "
+            f"Use `{inspect_full_cmd}` for the full glossary or `{inspect_flagged_cmd}` for flagged items. "
+            "Add `--json` for structured output. Approve/edit them "
             f"(e.g. `{decide_cmd}`), "
             'then continue the workflow with `resume_from="process"`.'
         ),
@@ -1156,6 +1190,13 @@ def _awaiting_glossary_payload(
     if glossary_summary is not None:
         payload["glossary_summary"] = dict(glossary_summary)
     return payload
+
+
+def _corrections_inspect_command(config_path: Path, book_id: str) -> str:
+    return (
+        f"uv run python -m linguary.cli --config {shlex.quote(str(config_path))} "
+        f"corrections list {shlex.quote(book_id)} --awaiting-only"
+    )
 
 
 def _awaiting_correction_payload(
@@ -1174,10 +1215,7 @@ def _awaiting_correction_payload(
 ) -> dict[str, Any]:
     quoted_cfg = shlex.quote(str(config_path))
     quoted_book = shlex.quote(book_id)
-    inspect_cmd = (
-        f"uv run python -m linguary.cli --config {quoted_cfg} "
-        f"corrections list {quoted_book} --awaiting-only"
-    )
+    inspect_cmd = _corrections_inspect_command(config_path, book_id)
     resolve_cmd = (
         f"uv run python -m linguary.cli --config {quoted_cfg} "
         f"corrections resolve {quoted_book} <candidate_id> --action {{accept|keep}}"
@@ -1197,7 +1235,8 @@ def _awaiting_correction_payload(
         "awaiting_human_candidates": [dict(c) for c in awaiting_human_candidates],
         "inspect_command": inspect_cmd,
         "next_step": (
-            f"Inspect awaiting correction candidates with `{inspect_cmd}`, resolve them "
+            f"Inspect awaiting correction candidates with `{inspect_cmd} [--full] [--json]`, "
+            "resolve them "
             f"(e.g. `{resolve_cmd}`), "
             f'then continue the workflow with `resume_from="{next_resume}"`.'
         ),
@@ -2292,7 +2331,8 @@ with urllib.request.urlopen(req, timeout=120) as resp:
             log_fn(
                 f"[WARNING] {len(awaiting_human_candidates)} correction candidate(s) are "
                 "awaiting human review — inspect review_reason before choosing "
-                "--action keep or --action accept:"
+                "--action keep or --action accept. "
+                f"Run `{_corrections_inspect_command(config_path, book_id)}` to list candidates."
             )
             for cand in awaiting_human_candidates:
                 reason_part = f" — {cand['review_reason']}" if cand["review_reason"] else ""
