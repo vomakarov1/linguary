@@ -194,6 +194,42 @@ async def test_correction_cancel_while_queued_is_not_sent():
     assert [item.state for item in work.attempts.values()] == ["cancelled"]
 
 
+async def test_slow_correction_send_record_does_not_shorten_model_call_interval(monkeypatch):
+    now = 0.0
+    started = []
+
+    def clock():
+        return now
+
+    async def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    limiter = LLMRateLimiter(60, clock=clock, sleep=sleep)
+    transition_attempt = _Work.transition_attempt
+    generate = _Inner.generate
+
+    def record_send(work, attempt_id, state, **kwargs):
+        nonlocal now
+        if state == 'sent' and len(started) == 1:
+            now += 0.5
+        return transition_attempt(work, attempt_id, state, **kwargs)
+
+    async def record_start(inner, request):
+        started.append(now)
+        return await generate(inner, request)
+
+    monkeypatch.setattr(_Work, 'transition_attempt', record_send)
+    monkeypatch.setattr(_Inner, 'generate', record_start)
+    for _ in range(3):
+        error = LLMTransportError('HTTP 503', outcome='known_transient')
+        client, request, *_ = _client(error, limiter=limiter)
+        with pytest.raises(LLMTransportError):
+            await client.generate(request)
+
+    assert started == [0.0, 1.5, 2.5]
+
+
 @pytest.mark.asyncio
 async def test_correction_refuses_unacknowledged_unknown_before_another_send():
     prior = CallAttempt(str(uuid4()), "book-1", state="unknown", task_id="task-1")

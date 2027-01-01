@@ -442,10 +442,7 @@ def build_application(
             analysis_client = StageRoutedLLMClient(analysis_client, stages)
         if conditions is not None:
             analysis_client = ProvenanceClient(analysis_client, book_conditions, conditions.id)
-            processing_client = RateLimitedLLMClient(
-                inner=ProvenanceClient(processing_logged, book_conditions, conditions.id),
-                limiter=rate_limiter,
-            )
+            processing_client = ProvenanceClient(processing_logged, book_conditions, conditions.id, limiter=rate_limiter)
         else:
             processing_client = RateLimitedLLMClient(inner=processing_logged, limiter=rate_limiter)
         processing_seq = _processing_sequence(
@@ -768,7 +765,7 @@ def _model_client(
 
     The log records the duration of the provider call itself rather than queue waiting time,
     which is used to estimate remaining processing time. The limiter is single per application.
-    Processing does not use this helper: its provenance gate sits inside the limiter.
+    Processing lets the provenance client pace dispatch after it has recorded the send.
     """
     return RateLimitedLLMClient(
         inner=_logged_client(

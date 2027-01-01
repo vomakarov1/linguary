@@ -294,8 +294,7 @@ async def test_full_chain_not_sent_rollback_cancel_in_http_and_poisoned_diagnost
         root, attempt = await _running_attempt(app2, run.id)
         assert attempt.state == 'sent'
         # Make LoggingLLMClient._log fail on cancellation to prove CancelledError still propagates cleanly.
-        proc_client = _processing_client(app2)
-        logging_client = proc_client._inner.inner
+        logging_client = _processing_client(app2).inner
         async def _broken_log(*_a, **_kw):
             raise PersistenceError('hard failure')
         logging_client._log = _broken_log

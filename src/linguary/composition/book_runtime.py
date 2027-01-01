@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from linguary.adapters.config.settings import LLMSettings, ReadingSettings, CheckSettings, RecoverySettings
 from linguary.adapters.llm.logging import LoggingLLMClient
+from linguary.adapters.llm.rate_limit import LLMRateLimiter
 from linguary.adapters.pronunciation.source import DisabledPronunciationSource, IpaDictPronunciationSource, SOURCE_VERSION
 from linguary.application.book_conditions import (
     ConditionsError,
@@ -198,8 +199,9 @@ _CREATED_PROVENANCE_CLIENTS: ContextVar[list | None] = ContextVar(
 
 class ProvenanceClient:
     """Persist the designated conditions and actual physical response separately."""
-    def __init__(self, inner, service, conditions_id):
+    def __init__(self, inner, service, conditions_id, *, limiter: LLMRateLimiter | None = None):
         self.inner, self.service, self.conditions_id = inner, service, conditions_id
+        self._limiter = limiter
         self._attempts: ContextVar[tuple[str, ...]] = ContextVar(f'book_attempts_{id(self)}', default=())
         self._responses: ContextVar[tuple[Any, ...]] = ContextVar(f'book_responses_{id(self)}', default=())
         bucket = _CREATED_PROVENANCE_CLIENTS.get()
@@ -306,7 +308,7 @@ class ProvenanceClient:
                 self._cancel_created_attempt(request)
                 raise
 
-    async def generate(self, request):
+    def _prepare_send(self, request):
         self._ensure_observation_ready(request)
         rooted_context = (
             request.call_context
@@ -377,6 +379,27 @@ class ProvenanceClient:
                 gate_error = error
         if gate_error is not None:
             raise gate_error
+        return request, attempt, rooted
+
+    async def generate(self, request):
+        limiter = self._limiter
+        if limiter is None:
+            return await self._generate(request)
+        async with limiter.concurrency_slot():
+            try:
+                return await self._generate(request)
+            except LLMTransportError as error:
+                if error.retry_after_seconds is not None:
+                    limiter.hold(error.retry_after_seconds)
+                raise
+
+    async def _generate(self, request):
+        limiter = self._limiter
+        if limiter is None:
+            request, attempt, rooted = self._prepare_send(request)
+        else:
+            request, attempt, rooted = await limiter.prepare_dispatch(lambda: self._prepare_send(request))
+        context = request.call_context
         try:
             response = await self.inner.generate(request)
         except LLMTransportError as error:

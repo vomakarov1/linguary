@@ -496,13 +496,8 @@ class CorrectionProvenanceClient:
         if isinstance(selected_inner, RateLimitedLLMClient):
             limiter = selected_inner._limiter
             target = selected_inner._inner
-        acquired = False
-        received_response = False
-        try:
-            if limiter is not None:
-                await limiter.acquire_concurrency()
-                acquired = True
-                await limiter.acquire()
+
+        def prepare_send():
             if isinstance(target, LoggingLLMClient):
                 if target._observation_failed:
                     raise LLMConfigurationError("Запись наблюдения недоступна; новые вызовы остановлены")
@@ -517,6 +512,16 @@ class CorrectionProvenanceClient:
                 if thaw(current.context) != self._attempt_context(context, task, binding):
                     raise RecoveryError('interrupted')
                 transaction.work.transition_attempt(attempt.id, 'sent', expected_state='created')
+
+        acquired = False
+        received_response = False
+        try:
+            if limiter is not None:
+                await limiter.acquire_concurrency()
+                acquired = True
+                await limiter.prepare_dispatch(prepare_send)
+            else:
+                prepare_send()
             response = await target.generate(request)
             received_response = True
             expected_type = (ChapterCorrectionReviewResponse if reviewing else

@@ -171,6 +171,10 @@ class LLMRateLimiter:
             waiter.set_result(None)
 
     async def acquire(self) -> None:
+        await self.prepare_dispatch(lambda: None)
+
+    async def prepare_dispatch[T](self, prepare: Callable[[], T]) -> T:
+        """Keep the FIFO slot through synchronous preparation and pace from its completion."""
         loop = asyncio.get_running_loop()
         ticket: asyncio.Future[None] = loop.create_future()
         with self._lock:
@@ -189,11 +193,7 @@ class LLMRateLimiter:
                         now = self._clock()
                         delay = self._pacing_deadline_locked(now) - now
                         if delay <= 0:
-                            self._last_admitted = now
-                            self._pacing_waiters.popleft()
-                            self._head_wake = None
-                            self._signal_next_pacing_locked()
-                            return
+                            break
                         wake = loop.create_future()
                         self._head_wake = wake
                     else:
@@ -207,6 +207,10 @@ class LLMRateLimiter:
                 with self._lock:
                     if self._head_wake is wake:
                         self._head_wake = None
+            prepared = prepare()
+            with self._lock:
+                self._last_admitted = self._clock()
+            return prepared
         finally:
             with self._lock:
                 was_head = bool(self._pacing_waiters) and self._pacing_waiters[0] is ticket

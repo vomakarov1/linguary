@@ -18,6 +18,7 @@ from linguary.adapters.config import (
     StorageSettings,
     WorkerPoolSettings,
 )
+from linguary.adapters.db.work_state import SqlAlchemyWorkRepository
 from linguary.adapters.llm import FakeLLMClient
 from linguary.adapters.runtime import WorkerSettings
 from linguary.application.ports.llm import LLMClient, LLMPayload, LLMRequest, LLMResponse
@@ -34,11 +35,12 @@ class TimedLLMClient(LLMClient):
 
     inner: FakeLLMClient
     started: list[float] = field(default_factory=list)
+    clock: Callable[[], float] = time.monotonic
 
     async def generate[PayloadT: LLMPayload](
         self, request: LLMRequest[PayloadT]
     ) -> LLMResponse[PayloadT]:
-        self.started.append(time.monotonic())
+        self.started.append(self.clock())
         return await self.inner.generate(request)
 
 
@@ -143,6 +145,40 @@ async def test_requests_per_minute_spaces_calls_of_all_workers(
     assert len(client.started) == 3
     gaps = [later - earlier for earlier, later in pairwise(client.started)]
     assert all(gap >= 0.09 for gap in gaps), gaps
+
+
+async def test_slow_send_record_does_not_shorten_model_call_interval(
+    tmp_path: Path, build: Callable[..., Application], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+
+    def clock() -> float:
+        return now
+
+    async def sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    client = TimedLLMClient(FakeLLMClient.always(translated_reply()), clock=clock)
+    application = build(settings(tmp_path, concurrency=3, requests_per_minute=60), client)
+    application.rate_limiter._clock = clock
+    application.rate_limiter._sleep = sleep
+    mark_attempt_sent = SqlAlchemyWorkRepository.mark_attempt_sent
+
+    def mark_sent(repository, attempt_id, *, expected_root_generation):
+        nonlocal now
+        if len(client.started) == 1:
+            now += 0.5
+        return mark_attempt_sent(repository, attempt_id, expected_root_generation=expected_root_generation)
+
+    monkeypatch.setattr(SqlAlchemyWorkRepository, 'mark_attempt_sent', mark_sent)
+    store_processing_book(application.unit_of_work, chapters=SIX_CHAPTERS[:3])
+    choose_fixture_conditions(application, tmp_path)
+    await application.processing.start(BOOK_ID)
+
+    await drain_tasks(application)
+
+    assert client.started == [0.0, 1.5, 2.5]
 
 
 def choose_fixture_conditions(application, tmp_path):
