@@ -1481,8 +1481,13 @@ def _same_export_path(left: Path, right: Path) -> bool:
 def _validate_export_paths(output_epub: Path, html_dir: Path | None, reserved: Path) -> None:
     targets = [output_epub]
     if html_dir is not None:
-        targets.append((html_dir / "index.html").resolve())
+        html_index = (html_dir / "index.html").resolve()
+        if not html_index.is_relative_to(html_dir):
+            raise ValueError(f"HTML export target escapes its output directory: {html_index}")
+        targets.append(html_index)
     for i, target in enumerate(targets):
+        if target.is_dir() or any(parent.exists() and not parent.is_dir() for parent in target.parents):
+            raise ValueError(f"Invalid export file or parent directory: {target}")
         for other in [*targets[i + 1:], reserved]:
             if (
                 any(_same_export_path(target, candidate) for candidate in (other, *other.parents))
@@ -1710,7 +1715,7 @@ async def _run_locked_workflow(
 
     bridge = SubagentBridgeServer(
         agent_fn=agent_fn,
-        log_fn=log_fn,
+        log_fn=(lambda _: None) if smoke_test else log_fn,
         metrics_path=metrics_path,
         api_key=api_key,
         default_model=default_model,
