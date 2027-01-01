@@ -183,3 +183,26 @@ Prefix manual CLI commands with `uv run python -m linguary.cli --config <work_di
 - **Pedagogical timeouts:** Raise `timeout_seconds` or switch to `preset: "fast_parallel"` / `pedagogical_tier: "flash"`.
 - **Rooted task retry refusal (`process_translation_unit` / `regenerate_block`):** `retry_failed` reads bound `work_bindings` / `recovery_roots` from SQLite: for translation roots (`operation_kind="translation"`) it prints the ready `restart-translation <book_id> <root_id> --expected-generation <N>` command (adding `--acknowledge-unknown-outcome` on `unknown_outcome`/`interrupted` or `unknown`/`sent` attempts); for `regenerate_block` (`operation_kind="regeneration"`) it reports `root_id`/`generation`/`reason` and directs to submit a new block regeneration request (mentioning the Web API/UI call-limit extension only when `reason=limit`).
 - **`chapter_correction` with unknown outcome:** Re-run with `acknowledge_unknown_outcome: true` or `retry <task_id> --acknowledge-unknown-outcome`.
+
+## Run in Codex
+
+Run from the repository root with a current Codex CLI on `PATH`. Check authentication with `codex login status`.
+
+For a smoke test, save `{"smoke_test":true,"port":0,"work_dir":"/abs/path/to/scratch"}` to a JSON file in a temporary directory. For a book run or resume, save the same workflow arguments used by [Antigravity](../SKILL.md#3-run-full-pipeline) to a JSON file. Keep `work_dir` and `book_id` when resuming.
+
+```sh
+uv run python .agents/skills/linguary-subagent-run/scripts/codex_bridge_workflow.py /abs/path/to/args.json
+```
+
+The launcher prints the final JSON to stdout and progress to stderr. Smoke-test success is `status: "smoke_ok"`. By default all tiers use the CLI's default OpenAI model. Pass `--flash-model MODEL` for `flash` and `flash_lite` or `--pro-model MODEL` for `pro` to select models available to your Codex account. `inherit` uses the CLI default.
+
+Use Antigravity to generate illustrations. The Codex launcher can export EPUBs with illustrations already generated in the same `work_dir` via `resume_from="export"` and `generate_illustrations=true`.
+
+### Expected Antigravity Wall-Time (17 chapters, ~3,300 blocks, A2)
+
+| Mode | Key Settings | Expected Wall-Time |
+| --- | --- | --- |
+| **`turbo`** | `concurrency=12`, `smart_processing_tier=true`, `26/6500`, `flagged_only` | ~25–40 min |
+| **`fast_parallel`** | `concurrency=10`, `ped=flash`, `rev=flash`, `38/9500`, `flagged_only` | ~55–80 min |
+| **`balanced`** | `concurrency=6`, `ped=pro`, `rev=pro`, `36/8000`, `flagged_only` | ~1.5–2.2 h |
+| **`max_quality`** | `concurrency=6`, `ped=pro`, `rev=pro`, `28/8000`, `full` | ~3.5–5 h |

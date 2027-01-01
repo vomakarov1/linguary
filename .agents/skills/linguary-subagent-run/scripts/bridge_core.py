@@ -103,6 +103,7 @@ build_agent_prompt = _bridge_schema.build_agent_prompt
 _serialized_schema_bytes = _bridge_schema._serialized_schema_bytes
 
 _bridge_http = _load_sibling_module("bridge_http")
+continuous_monotonic = _bridge_http.continuous_monotonic
 MODEL_TIER_MAP = _bridge_http.MODEL_TIER_MAP
 VALID_TIERS = _bridge_http.VALID_TIERS
 VALID_REPAIR_TIERS = _bridge_http.VALID_REPAIR_TIERS
@@ -999,6 +1000,9 @@ async def run_cmd(
     env: Mapping[str, str] | None = None,
     check: bool = True,
     db_path: Path | None = None,
+    mono_clock: Callable[[], float] = time.monotonic,
+    wall_clock: Callable[[], float] = continuous_monotonic,
+    poll_interval: float | None = None,
     progress_interval_seconds: float = 90.0,
     bridge: SubagentBridgeServer | None = None,
     book_id: str | None = None,
@@ -1015,14 +1019,34 @@ async def run_cmd(
 
     async def _progress_monitor() -> None:
         assert db_path is not None
-        started = time.monotonic()
+        started = prev_mono = mono_clock()
+        started_wall = prev_wall = last_change = wall_clock()
+        last_snapshot = _read_progress_snapshot(db_path, bridge, book_id=book_id)
         try:
             while True:
-                await asyncio.sleep(progress_interval_seconds)
+                await asyncio.sleep(progress_interval_seconds if poll_interval is None else poll_interval)
+                now, wall = mono_clock(), wall_clock()
+                mono_step, wall_step = now - prev_mono, wall - prev_wall
+                prev_mono, prev_wall = now, wall
+                active = getattr(bridge, "in_flight_calls", {})
+                gap = wall_step - mono_step
+                if gap >= 30:
+                    log_fn(f"[progress {label}] WARNING: detected system sleep / suspension gap of +{int(gap)}s "
+                           f"(mono_step={int(mono_step)}s, wall_step={int(wall_step)}s, in_flight={len(active)})")
                 snapshot = _read_progress_snapshot(db_path, bridge, book_id=book_id)
+                if snapshot != last_snapshot:
+                    last_snapshot, last_change = snapshot, wall
                 if snapshot is not None:
-                    elapsed = int(time.monotonic() - started)
-                    log_fn(f"[progress {label} +{elapsed}s] {snapshot}")
+                    log_fn(f"[progress {label} +{int(now - started)}s wall=+{int(wall - started_wall)}s] {snapshot}")
+                running = active or "running=[" in (snapshot or "") or ":running=" in (snapshot or "")
+                if running and wall - last_change >= max(2 * progress_interval_seconds, 180):
+                    oldest = "none"
+                    if active:
+                        cid = min(active, key=lambda key: active[key]["start_wall"])
+                        call = active[cid]
+                        oldest = f"#{cid} {call['schema']} ({int(wall - call['start_wall'])}s wall)"
+                    log_fn(f"[progress {label}] WARNING: no progress for {int(wall - last_change)}s wall; "
+                           f"oldest_in_flight={oldest}")
         except asyncio.CancelledError:
             return
 

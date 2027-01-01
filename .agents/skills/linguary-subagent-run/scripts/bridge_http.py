@@ -12,11 +12,74 @@ import sys
 import tempfile
 import time
 import traceback
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+
+def continuous_monotonic() -> float:
+    """Elapsed time including system suspension where the platform supports it."""
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    if sys.platform == "darwin" and hasattr(time, "CLOCK_MONOTONIC"):
+        return time.clock_gettime(time.CLOCK_MONOTONIC)
+    return time.time()
+
+
+class WallClockTimeoutError(TimeoutError):
+    """The suspend-aware deadline expired."""
+
+
+async def await_with_wall_clock_timeout(
+    coro: Coroutine[Any, Any, Any], *,
+    mono_timeout: float, wall_timeout: float, wake_grace: float,
+    mono_clock: Callable[[], float], wall_clock: Callable[[], float],
+    poll_interval: float | None = None, on_wall_exceeded: Callable[[], None] | None = None,
+    _started_at: tuple[float, float] | None = None,
+) -> Any:
+    """Bound one stage by the remaining request budget, including suspension."""
+    if mono_timeout <= 0 or wall_timeout <= 0:
+        coro.close()
+        if mono_timeout <= 0:
+            raise TimeoutError
+        raise WallClockTimeoutError
+
+    start_mono, start_wall = (mono_clock(), wall_clock()) if _started_at is None else _started_at
+    deadline = start_mono + mono_timeout
+    interval = 1.0 if poll_interval is None else poll_interval
+    grace_active = False
+    task = asyncio.ensure_future(coro)
+    try:
+        while not task.done():
+            now = mono_clock()
+            remaining = deadline - now
+            if remaining <= 0:
+                if grace_active:
+                    raise WallClockTimeoutError
+                raise TimeoutError
+            wall_elapsed = wall_clock() - start_wall
+            if not grace_active and wall_elapsed >= wall_timeout:
+                gap = wall_elapsed - (now - start_mono)
+                if gap >= 1 or mono_timeout - wall_timeout >= 1:
+                    grace_active = True
+                    if on_wall_exceeded:
+                        on_wall_exceeded()
+                    remaining = min(remaining, wake_grace)
+                    deadline = now + remaining
+                    if remaining <= 0:
+                        raise WallClockTimeoutError
+            until_poll = min(interval, remaining)
+            if not grace_active and wall_elapsed < wall_timeout:
+                until_poll = min(until_poll, wall_timeout - wall_elapsed)
+            await asyncio.wait({task}, timeout=until_poll)
+        return task.result()
+    except BaseException:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
 
 
 def _load_sibling_module(
@@ -389,6 +452,10 @@ class SubagentBridgeServer:
         metrics_path: Path,
         default_model: str = "subagent-pro",
         timeout_seconds: float = 600.0,
+        mono_clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = continuous_monotonic,
+        wake_grace_seconds: float | None = None,
+        poll_interval: float | None = None,
         initial_metrics: list[dict[str, Any]] | None = None,
         hard_prompt_limit_bytes: int | None = PROMPT_HARD_LIMIT_BYTES,
         correction_review_tier: str | None = None,
@@ -403,12 +470,20 @@ class SubagentBridgeServer:
         smart_processing_tier: bool = False,
         route_ipa_only_to_flash: bool = True,
     ) -> None:
+        self.timeout_seconds = float(timeout_seconds)
         self.agent_fn = agent_fn
+        self.mono_clock = mono_clock
+        self.wall_clock = wall_clock
+        self.wake_grace = (
+            min(60.0, self.timeout_seconds * 0.25)
+            if wake_grace_seconds is None else wake_grace_seconds
+        )
+        self.poll_interval = poll_interval
+        self.in_flight_calls: dict[int, dict[str, Any]] = {}
         self.log_fn = log_fn
         self.metrics_path = metrics_path
         self.metrics_jsonl_path = metrics_path.with_suffix(".jsonl")
         self.default_model = default_model
-        self.timeout_seconds = float(timeout_seconds)
         parsed_hard_limit = None if hard_prompt_limit_bytes is None else int(hard_prompt_limit_bytes)
         self.hard_prompt_limit_bytes = (
             parsed_hard_limit if parsed_hard_limit is not None and parsed_hard_limit > 0 else None
@@ -476,6 +551,18 @@ class SubagentBridgeServer:
         deadline = t0 + effective_budget
         return safety_margin, min_repair_budget, deadline
 
+    async def _await_deadline(
+        self, coro: Coroutine[Any, Any, Any], deadline: float, wall_deadline: float,
+    ) -> Any:
+        # Anchor both remaining budgets to the readings used to calculate them.
+        start_mono, start_wall = self.mono_clock(), self.wall_clock()
+        return await await_with_wall_clock_timeout(
+            coro, mono_timeout=deadline - start_mono, wall_timeout=wall_deadline - start_wall,
+            _started_at=(start_mono, start_wall),
+            wake_grace=self.wake_grace, mono_clock=self.mono_clock, wall_clock=self.wall_clock,
+            poll_interval=self.poll_interval,
+        )
+
     def _record_metric(
         self,
         *,
@@ -491,6 +578,8 @@ class SubagentBridgeServer:
         repair_errors: Sequence[str],
         elapsed: float,
         status: str,
+        t0_wall: float | None = None,
+        timeout_reason: str | None = None,
         correlation: Mapping[str, str] | None = None,
         auto_fixed_json: bool = False,
         started_at: str | None = None,
@@ -512,6 +601,7 @@ class SubagentBridgeServer:
             "repair_errors": list(repair_errors),
             "auto_fixed_json": bool(auto_fixed_json),
             "elapsed_seconds": elapsed,
+            "wall_elapsed_seconds": elapsed if t0_wall is None else round(self.wall_clock() - t0_wall, 2),
             "status": status,
             "started_at": started_at,
             "completed_at": completed_at,
@@ -519,6 +609,8 @@ class SubagentBridgeServer:
             "native_schema_used": bool(native_schema_used),
             "schema_bytes": int(schema_bytes),
         }
+        if timeout_reason:
+            record["timeout_reason"] = timeout_reason
         if correlation:
             for key, value in correlation.items():
                 if value:
@@ -563,6 +655,7 @@ class SubagentBridgeServer:
         if self.in_flight > self.max_in_flight:
             self.max_in_flight = self.in_flight
 
+        cid: int | None = None
         worker: Any = None
         try:
             self.call_counter += 1
@@ -642,8 +735,16 @@ class SubagentBridgeServer:
             prompt_bytes = len(prompt.encode("utf-8"))
             truncation_risk = prompt_bytes >= PROMPT_TRUNCATION_RISK_BYTES
             started_at = datetime.now(timezone.utc).isoformat()
-            t0 = time.monotonic()
+            t0 = self.mono_clock()
             _, min_repair_budget, deadline = self._compute_repair_budget(t0)
+            t0_wall = self.wall_clock()
+            wall_deadline = t0_wall + (deadline - t0)
+            self.in_flight_calls[cid] = {"schema": schema_name, "start_wall": t0_wall}
+
+            def wall_suffix(elapsed: float) -> str:
+                wall = round(self.wall_clock() - t0_wall, 2)
+                return f" (wall={wall}s)" if wall - elapsed >= 5 else ""
+
             repairs = 0
             repair_errors: list[str] = []
             auto_fixed_json = False
@@ -674,12 +775,11 @@ class SubagentBridgeServer:
                     model=tier,
                 )
 
-                initial_timeout = max(0.01, min(self.timeout_seconds, deadline - time.monotonic()))
                 if use_native:
                     try:
-                        raw = await asyncio.wait_for(
+                        raw = await self._await_deadline(
                             worker(prompt, schema=inlined_schema),
-                            timeout=initial_timeout,
+                            deadline, wall_deadline,
                         )
                     except (
                         TimeoutError,
@@ -714,24 +814,25 @@ class SubagentBridgeServer:
                                 f"prompt_bytes={prompt_bytes} exceeds hard limit "
                                 f"{self.hard_prompt_limit_bytes}"
                             ) from native_exc
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0.01:
+                        if deadline - self.mono_clock() <= 0.01:
                             raise TimeoutError(
                                 "Deadline exhausted during native_schema fallback"
                             ) from native_exc
+                        if wall_deadline - self.wall_clock() <= 0.01:
+                            raise WallClockTimeoutError from native_exc
                         worker = self.agent_fn(
                             role=f"LLM #{cid}: {schema_name} ({tier})",
                             type_name="linguary-llm",
                             model=tier,
                         )
-                        raw = await asyncio.wait_for(
+                        raw = await self._await_deadline(
                             worker(prompt, schema={"type": "string"}),
-                            timeout=remaining,
+                            deadline, wall_deadline,
                         )
                 else:
-                    raw = await asyncio.wait_for(
+                    raw = await self._await_deadline(
                         worker(prompt, schema={"type": "string"}),
-                        timeout=initial_timeout,
+                        deadline, wall_deadline,
                     )
 
                 if _is_truncated_prompt_refusal(raw):
@@ -742,8 +843,9 @@ class SubagentBridgeServer:
 
                 if not expect_json:
                     content_str = "" if raw is None else str(raw)
-                    elapsed = round(time.monotonic() - t0, 2)
+                    elapsed = round(self.mono_clock() - t0, 2)
                     self._record_metric(
+                        t0_wall=t0_wall,
                         cid=cid,
                         schema_name=schema_name,
                         req_model=req_model,
@@ -764,7 +866,7 @@ class SubagentBridgeServer:
                         schema_bytes=schema_bytes,
                     )
                     self.log_fn(
-                        f"[bridge #{cid}] <- OK (plain) in {elapsed}s resp_chars={len(content_str)}"
+                        f"[bridge #{cid}] <- OK (plain) in {elapsed}s{wall_suffix(elapsed)} resp_chars={len(content_str)}"
                     )
                     return self._build_completion_response(cid, req_model, prompt, content_str)
 
@@ -819,7 +921,7 @@ class SubagentBridgeServer:
                         repair_errors.append(last_err[:500])
 
                     if attempt < 2:
-                        remaining = deadline - time.monotonic()
+                        remaining = min(deadline - self.mono_clock(), wall_deadline - self.wall_clock())
                         if remaining < min_repair_budget:
                             self.log_fn(
                                 f"[bridge #{cid}] skipping local schema repair #{repairs + 1}: "
@@ -861,9 +963,9 @@ class SubagentBridgeServer:
                                     "=== BROKEN JSON ===\n"
                                     f"{raw}"
                                 )
-                                repaired_raw = await asyncio.wait_for(
+                                repaired_raw = await self._await_deadline(
                                     repair_worker(flash_prompt, schema={"type": "string"}),
-                                    timeout=remaining,
+                                    deadline, wall_deadline,
                                 )
                             except (TimeoutError, asyncio.TimeoutError, asyncio.CancelledError):
                                 raise
@@ -922,7 +1024,7 @@ class SubagentBridgeServer:
                             repair_errors.append(
                                 f"lightweight repair ({self.repair_tier}) rejected by diff-guard or schema"
                             )
-                            remaining = deadline - time.monotonic()
+                            remaining = min(deadline - self.mono_clock(), wall_deadline - self.wall_clock())
                             if remaining < min_repair_budget:
                                 self.log_fn(
                                     f"[bridge #{cid}] skipping fallback repair on {tier}: "
@@ -955,9 +1057,9 @@ class SubagentBridgeServer:
                             if (use_native and inlined_schema is not None)
                             else {"type": "string"}
                         )
-                        raw = await asyncio.wait_for(
+                        raw = await self._await_deadline(
                             worker(repair_prompt, schema=repair_schema),
-                            timeout=remaining,
+                            deadline, wall_deadline,
                         )
 
                 if last_err is not None:
@@ -967,8 +1069,9 @@ class SubagentBridgeServer:
                     elif isinstance(raw, str) and bool(raw.strip()):
                         passthrough_str = raw
                     if passthrough_str is not None:
-                        elapsed = round(time.monotonic() - t0, 2)
+                        elapsed = round(self.mono_clock() - t0, 2)
                         self._record_metric(
+                            t0_wall=t0_wall,
                             cid=cid,
                             schema_name=schema_name,
                             req_model=req_model,
@@ -998,8 +1101,9 @@ class SubagentBridgeServer:
                     )
 
                 assert content_str is not None
-                elapsed = round(time.monotonic() - t0, 2)
+                elapsed = round(self.mono_clock() - t0, 2)
                 self._record_metric(
+                    t0_wall=t0_wall,
                     cid=cid,
                     schema_name=schema_name,
                     req_model=req_model,
@@ -1021,13 +1125,14 @@ class SubagentBridgeServer:
                     schema_bytes=schema_bytes,
                 )
                 self.log_fn(
-                    f"[bridge #{cid}] <- OK in {elapsed}s resp_chars={len(content_str)} "
+                    f"[bridge #{cid}] <- OK in {elapsed}s{wall_suffix(elapsed)} resp_chars={len(content_str)} "
                     f"repairs={repairs}" + (" (auto_fixed_json)" if auto_fixed_json else "")
                 )
                 return self._build_completion_response(cid, req_model, prompt, content_str)
             except ContextLengthExceededError as exc:
-                elapsed = round(time.monotonic() - t0, 2)
+                elapsed = round(self.mono_clock() - t0, 2)
                 self._record_metric(
+                    t0_wall=t0_wall,
                     cid=cid,
                     schema_name=schema_name,
                     req_model=req_model,
@@ -1050,13 +1155,14 @@ class SubagentBridgeServer:
                 self.log_fn(f"[bridge #{cid}] <- 400 CONTEXT_LENGTH_EXCEEDED in {elapsed}s: {exc}")
                 raise
             except (TimeoutError, asyncio.TimeoutError) as exc:
-                elapsed = round(time.monotonic() - t0, 2)
+                elapsed = round(self.mono_clock() - t0, 2)
                 msg = (
                     f"Subagent call timed out after {elapsed:.1f}s "
                     f"(budget={self.timeout_seconds:.0f}s, schema={schema_name}, "
                     f"tier={tier}, prompt_bytes={prompt_bytes}, repairs={repairs})"
                 )
                 self._record_metric(
+                    t0_wall=t0_wall,
                     cid=cid,
                     schema_name=schema_name,
                     req_model=req_model,
@@ -1069,6 +1175,7 @@ class SubagentBridgeServer:
                     repair_errors=repair_errors,
                     elapsed=elapsed,
                     status="timeout",
+                    timeout_reason="wall_clock_timeout" if isinstance(exc, WallClockTimeoutError) else "mono_timeout",
                     correlation=correlation,
                     started_at=started_at,
                     completed_at=datetime.now(timezone.utc).isoformat(),
@@ -1076,12 +1183,13 @@ class SubagentBridgeServer:
                     native_schema_used=use_native,
                     schema_bytes=schema_bytes,
                 )
-                self.log_fn(f"[bridge #{cid}] <- 503 TIMEOUT in {elapsed}s: {msg}")
+                self.log_fn(f"[bridge #{cid}] <- 503 TIMEOUT in {elapsed}s{wall_suffix(elapsed)}: {msg}")
                 raise SubagentTimeoutError(msg) from exc
             except Exception as exc:
-                elapsed = round(time.monotonic() - t0, 2)
+                elapsed = round(self.mono_clock() - t0, 2)
                 err_msg = str(exc).strip() or f"{type(exc).__name__} (no message)"
                 self._record_metric(
+                    t0_wall=t0_wall,
                     cid=cid,
                     schema_name=schema_name,
                     req_model=req_model,
@@ -1104,6 +1212,7 @@ class SubagentBridgeServer:
                 self.log_fn(f"[bridge #{cid}] <- ERROR in {elapsed}s: {err_msg}")
                 raise
         finally:
+            self.in_flight_calls.pop(cid, None)
             self.in_flight -= 1
             if worker is not None:
                 del worker
