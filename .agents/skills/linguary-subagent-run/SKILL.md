@@ -19,6 +19,8 @@ Full parameter reference, `resume_from`/`BookConditions` rules, `slice_epub.py`,
 From the repository root, run `uv run python .agents/skills/linguary-subagent-run/scripts/codex_bridge_workflow.py /abs/path/to/args.json`.
 See [Run in Codex](references/reference.md#run-in-codex) for authentication, smoke tests and model selection.
 
+For external images, strict release, or a request to open HTML, follow [the host workflow](references/reference.md#external-files-and-strict-release).
+
 ## Antigravity prerequisites
 
 1. Run from `<repo_root>` so `uv run` and `alembic/` resolve cleanly.

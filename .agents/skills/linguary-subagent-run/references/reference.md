@@ -30,6 +30,9 @@ Full parameter reference, resume semantics, EPUB slicing helper, bridge contract
 | `extract_scene_visual_facts` | `false` (from preset) | `[checks].extract_scene_visual_facts` (stays `false` unless explicitly passed `true`; not auto-enabled by `generate_illustrations`). **Cost/latency warning:** combining `extract_scene_visual_facts=true` with `narrative_tier="pro"` makes narrative analysis substantially slower and more expensive per chapter—keep `false` unless specifically auditing scene visual facts |
 | `compact_pronunciation_candidates` | `true` (all presets) | `[checks].compact_pronunciation_candidates` — compact flat IPA candidate schema v2 (`{block_id, quote, gloss}`) with contextual short translation glosses plus proper-name & homograph guards; frozen in `BookConditions` at `analyze` |
 | `generate_illustrations` | `false` | Bridge-only (persisted in `bridge_options.json`): enables local illustration prompt preparation, pipelined `image-generator` synthesis, optimized EPUB 3 embedding, and post-embed `epubcheck` |
+| `illustration_source` | launcher default | `"antigravity"` uses `image-generator`. `"local_files"` prepares scenes and reuses matching cached files. An explicit source persists on resume. |
+| `illustration_files` | unset | One-off input for `resume_from="illustrations"` with `illustration_source="local_files"`. Supplies one generation ID and the files keyed by chapter and moment. |
+| `require_complete_illustrations` | `false` | Requires every planned illustration and enables the illustration phase even when the preset disables it. Persists on resume together with `export_html`, `run_epubcheck` and `fail_on_epubcheck_warnings`. Explicit arguments override these settings. |
 | `illustrations_per_chapter` | `3` | Bridge-only (`1..5`, default `3`): maximum illustrated moments per chapter passed to `illustrations settings --max-per-chapter` |
 | `allow_missing_illustrations` | `false` | One-off export override for [illustration blockers](#local-illustrations-generate_illustrations--scriptsembed_illustrationspy). The sidecar omits it. Targeted `regenerate_moments` still requires a ready generation. |
 | `regenerate_moments` | unset | One-off `list[str]` (non-empty unique `moment_id`s, **not** persisted in `bridge_options.json`), allowed **strictly** with `resume_from="illustrations"`. Rejects `settings_changed=true`, non-`ready` generations, incomplete chapters, or unknown `moment_id`s with `ValueError` before modifying files; skips `worker --once`, bypasses local image cache only for listed moments, cleans stale extensions (`.png`/`.jpg`/`.jpeg`/`.webp`) for `<safe_stem>_<hash8>` and `legacy_stem` after atomic write, rebuilds `illustrations_manifest.json`, and runs `export → embed_illustrations → epubcheck → export_html` |
@@ -124,6 +127,25 @@ Each `image_generation_calls` record contains `moment_id`, `section_id`, `wave`,
 
 Export blocks when the registry reports a state outside `ready` or `skipped`, the generation is stale or no longer current, or `chapters_ready == 0` signals incomplete work. A skipped generation or a ready generation with zero expected chapters and no failures or incomplete chapters can be empty. On `resume_from="export"`, export also blocks for a requested style that differs from the active style, an unreadable manifest or one with a different generation ID or style, or a missing or empty manifest when status reports ready moments. Passing `allow_missing_illustrations=true` on that run permits export without embedding and adds `incomplete: true`, `allow_missing_illustrations: true`, and `warning` to `illustrations_summary`. The override applies only to these blockers and leaves targeted regeneration preconditions in force.
 
+### External files and strict release
+
+1. Use `generate_illustrations=true` and `illustration_source="local_files"` to get prompts and reuse the image cache. Set `require_complete_illustrations=true` when the user asks for the complete set. If a local file is missing, the bridge returns `awaiting_illustration_files`. Read `generation_id` and `style` once from `illustrations_summary`. Each entry in `awaiting_files` gives the chapter title, `section_id`, `moment_id` and the ready-to-use `prompt`.
+2. In a Codex host session with ImageGen available, generate the missing images from those prompts. Otherwise give the operator the style, prompts and identifiers. Put the PNG, JPEG or WebP files in `work_dir` and pass their paths, using up to 25 MiB per file. Resume with the same book and work directory. To recover after an Antigravity run, send the same input with `illustration_source="local_files"`.
+
+   ```json
+   {
+     "resume_from": "illustrations",
+     "illustration_source": "local_files",
+     "illustration_files": {
+       "generation_id": "gen-1",
+       "files": [{"section_id": "sec-1", "moment_id": "m1", "path": "drawing.png"}]
+     }
+   }
+   ```
+
+3. Keep the accepted generation's style, chapter limit and stage models for file submission or strict export. Strict release verifies the active generation, all chapter pages and each planned pair against the manifest and embedding report. A ready chapter with zero moments and an explicitly skipped chapter are valid. With `run_epubcheck=true`, the bridge checks the fresh EPUB after embedding or after a zero-moment export. It requires a successful exit and checks a fresh JSON report when present. `fail_on_epubcheck_warnings=true` applies in either case. An `illustrations_incomplete` result includes the reason and may include `intermediate_epub` for diagnosis. To deliberately release a partial set, pass `require_complete_illustrations=false` and `allow_missing_illustrations=true`. To omit illustrations altogether, pass `require_complete_illustrations=false`, `resume_from="export"` and `generate_illustrations=false`.
+4. If the user asks to open the result, set `export_html=true` and remember the request in the current host task through glossary, correction and file pauses. On a new request the operator can ask to open it again. Open only the new `html_index_path` returned by a completed run and only when asked. Setting `export_html=true` by itself writes the file. In the host summary, name the selected image source and, when known, who supplied the external file, such as ImageGen in the host session or the operator.
+
 Standalone CLI usage for re-embedding into an exported EPUB without re-running the workflow:
 
 ```sh
@@ -216,7 +238,7 @@ A Codex book run saves both tier assignments in `work_dir/codex_models.json` bef
 
 Codex metrics in both bridge metric files include `backend: "codex"` and `codex_model`. A `null` model means the CLI selected its default. The metric records the CLI assignment for the main request tier, including failures before launching Codex.
 
-Use Antigravity to generate illustrations. The Codex launcher can export EPUBs with illustrations already generated in the same `work_dir` via `resume_from="export"` and `generate_illustrations=true`.
+Use `illustration_source="local_files"` for [external images](#external-files-and-strict-release). For cached illustrations already prepared in the same `work_dir`, use `resume_from="export"` and `generate_illustrations=true`.
 
 ### Expected Antigravity Wall-Time (17 chapters, ~3,300 blocks, A2)
 
