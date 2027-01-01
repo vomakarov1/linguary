@@ -303,7 +303,7 @@ def _instruction_sentences(item: str) -> list[str]:
     depths = _paren_depths(item)
     start = 0
     pieces = []
-    for match in re.finditer(r"[.!?](?=\s+[А-ЯЁA-Z])", item):
+    for match in re.finditer(r"[.!?](?=\s+[А-ЯЁA-Z«„“\"])", item):
         pos = match.start()
         if depths[pos] or any(left <= pos < right for left, right in quoted):
             continue
@@ -314,6 +314,43 @@ def _instruction_sentences(item: str) -> list[str]:
         start = match.end()
     pieces.append(item[start:].strip())
     return pieces
+
+
+def _prune_lexical_item(item: str, defaults: Mapping[str, str]) -> str:
+    if not _conflicts_with_lexical_defaults(item, defaults):
+        return item
+    marker = _ITEM_MARKER.match(item)
+    body = item[marker.end():] if marker else item
+    kept_sentences = []
+    for sentence in _instruction_sentences(body):
+        if not _conflicts_with_lexical_defaults(sentence, defaults):
+            kept_sentences.append(sentence)
+            continue
+        quoted = [m.span() for m in _QUOTED.finditer(sentence)]
+        depths = _paren_depths(sentence)
+        # Commas introduce independent list members only before another lexical pair.
+        separators = re.finditer(r";|,(?=\s*«[^»]+»\s*[—–-]\s*«)", sentence)
+        start, separator = 0, ""
+        parts = []
+        for match in separators:
+            pos = match.start()
+            if depths[pos] or any(left <= pos < right for left, right in quoted):
+                continue
+            part = sentence[start:pos].strip()
+            if part and not _conflicts_with_lexical_defaults(part, defaults):
+                parts.append((separator if parts else "") + part)
+            start, separator = match.end(), match[0] + " "
+        tail = sentence[start:].strip()
+        if tail and not _conflicts_with_lexical_defaults(tail, defaults):
+            parts.append((separator if parts else "") + tail)
+        if parts:
+            surviving = "".join(parts)
+            if sentence[-1] in ".!?" and surviving[-1] not in ".!?":
+                surviving += sentence[-1]
+            kept_sentences.append(surviving)
+    if not kept_sentences:
+        return ""
+    return (marker[0] if marker else "") + " ".join(kept_sentences)
 
 
 def _prune_glossary_sentence(sentence: str, prepared: Sequence[_Decision]) -> str:
@@ -367,8 +404,7 @@ def instructions_respecting_glossary(
     kept: list[str] = []
     for item in _items(instructions):
         if defaults:
-            parts = [part for part in item.split(";") if not _conflicts_with_lexical_defaults(part, defaults)]
-            item = ";".join(parts).strip()
+            item = _prune_lexical_item(item, defaults)
             if not item:
                 continue
         if _contradicts(item, prepared) or _names_rejected(item, prepared):
