@@ -184,7 +184,7 @@ _DYNAMIC_WEAR_EXPRESSION_RE = re.compile(
 )
 _PHRASAL_WEAR_RE = re.compile(
     r"\b(?:wears?|wearing)\s+(?:off|away|thin|"
-    rf"on(?!\s+(?:{_WEAR_DETERMINERS_PATTERN}\s+)?(?:head|face|body|feet|hands|shoulders|neck)\b))\b"
+    rf"on(?!\s+{_WEAR_DETERMINERS_PATTERN}\s+(?:[\w-]+\s+){{1,4}}{_WEAR_CLOTHING_OBJECT_PATTERN}))\b"
     rf"(?!-|\s+{_WEAR_CLOTHING_OBJECT_PATTERN})",
     re.IGNORECASE,
 )

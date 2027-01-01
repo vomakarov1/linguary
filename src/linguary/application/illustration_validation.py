@@ -75,7 +75,7 @@ _SPEECH_BUBBLE_PREDICATE_RE = re.compile(
     re.IGNORECASE,
 )
 _SPEECH_BUBBLE_TRANSITIVE_PARTICIPLE_RE = re.compile(
-    r"\b(?:featuring|containing|depicting|displaying|emitting|showing)\s*$", re.IGNORECASE
+    r"\b(?:featuring|containing|depicting|displaying|emitting|showing)\b", re.IGNORECASE
 )
 _SPEECH_BUBBLE_AMBIGUOUS_PREDICATE_RE = re.compile(
     rf"\b{_SPEECH_BUBBLE_AMBIGUOUS_PREDICATE_PATTERN}\b", re.IGNORECASE
@@ -232,8 +232,12 @@ def _is_negated_speech_bubble(clause_left: str, text: str, term_end: int) -> boo
         words = list(_WORD_TOKEN_RE.finditer(item))
         if len(words) > 5 or _SPEECH_BUBBLE_PREDICATE_RE.search(item):
             return False
-        # In the open item, "arch featuring" takes the bubble term as an object.
-        if index == len(items) - 1 and len(words) > 1 and _SPEECH_BUBBLE_TRANSITIVE_PARTICIPLE_RE.search(item):
+        # In the open item, a participle after the subject can introduce the bubble as its object.
+        if (
+            index == len(items) - 1
+            and len(words) > 1
+            and _SPEECH_BUBBLE_TRANSITIVE_PARTICIPLE_RE.search(item, words[1].start())
+        ):
             return False
         # A final word like "frames" can be a noun before a list separator.
         if words and index < len(items) - 1:

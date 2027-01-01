@@ -4417,12 +4417,14 @@ def test_speech_bubble_predicates_after_negative_lists_remain_disallowed() -> No
         "No logos, empty courtyard, shadowed stone arches, speech bubbles float over the gate.",
         "No logos, empty courtyard, shadowed stone arches, speech bubbles are floating over the gate.",
         "No lettering, clean stone corridor, arch featuring speech bubbles.",
+        "No lettering, clean stone corridor, arch featuring bright speech bubbles.",
     ):
         assert find_speech_bubble_term(composition) == "speech bubbles", composition
 
     for composition in (
         "No logos, captions, or speech bubbles appear.",
         "No lettering, hanging banners, or speech bubbles.",
+        "No hanging speech bubbles.",
         "Without brightly painted signs, hovering drones, speech bubbles.",
     ):
         assert find_speech_bubble_term(composition) is None, composition
@@ -4435,6 +4437,7 @@ def test_dynamic_wear_distinguishes_clothing_from_expressions_and_phrasal_verbs(
         ("Subject 2 wears a calm expression and a heavy coat.", "wears"),
         ("Both subjects wear thin scarves.", "wear"),
         ("Subject 2 wears on her head a broad-brimmed hat.", "wears"),
+        ("Subject 2 wears on her wrists a pair of silk gloves.", "wears"),
         ("The lining wears thin where boots rub.", None),
         ("The patches wear thin because uniforms rub.", None),
         ("The fabric wears thin from boots.", None),
