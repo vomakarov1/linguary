@@ -679,6 +679,42 @@ def test_export_epub_to_html_mr8_reading_controls_lazy_images_theme_caption_and_
     assert '<figcaption class="lg-illustration-caption">Legacy caption</figcaption>' in content
 
 
+def test_export_html_groups_stanzas_and_keeps_legend_translation_visible(tmp_path: Path) -> None:
+    from lxml import html
+
+    files = _sample_epub_files()
+    legend = "OEBPS/linguary/legend.xhtml"
+    files[legend] = files[legend].replace(
+        b"</body>", b'<p class="lg-tr" id="legend-example">Visible example</p></body>'
+    )
+    chapter = "OEBPS/Text/ch1.xhtml"
+    verses = "".join(
+        f'<div class="lg-unit lg-poem lg-poem-stanza" id="{name}">'
+        f'<p class="lg-src">{name}</p><p class="lg-tr">{name} translation</p></div>'
+        for name in ("first", "second")
+    )
+    files[chapter] = files[chapter].replace(
+        b"</section>", f"{verses}</section>".encode("utf-8")
+    )
+
+    epub = tmp_path / "stanzas.epub"
+    _write_epub(epub, files)
+    result = export_html.export_epub_to_html(epub, tmp_path / "stanzas_html")
+    tree = html.parse(result["index_path"])
+    groups = tree.xpath('//div[@class="lg-stanza-group"]')
+    assert len(groups) == 1
+    assert [stanza.get("id") for stanza in groups[0]] == ["sec-1--first", "sec-1--second"]
+    assert all("lg-poem-stanza" in stanza.get("class").split() for stanza in groups[0])
+    examples = tree.xpath(
+        '//section[contains(@class, "lg-html-ref-section")]//p[@id="sec-0--legend-example"]'
+    )
+    assert len(examples) == 1
+    assert examples[0].text == "Visible example"
+    assert examples[0].get("hidden") is None
+    styles = "".join(tree.xpath("//style/text()"))
+    assert 'html[data-hide-tr="1"] .lg-html-ref-section .lg-tr { display: block; }' in styles
+
+
 def test_export_epub_to_html_mr8_viewer_js_runtime(tmp_path: Path) -> None:
     """MR H2: Execute viewer `<script>` in Node: lazy buttons, 1 delegated `<main>` listener, `.lg-poem-group`, `data-hide-tr`, and TOC autoclose."""
     node_bin = shutil.which("node")
@@ -819,6 +855,14 @@ const noTrCode = """
   const trPoem1 = p1.appendChild(new FakeEl("p", { cls: "lg-tr" }));
   const p2 = poemGroup.appendChild(new FakeEl("div", { cls: "lg-unit lg-poem" }));
   const trPoem2 = p2.appendChild(new FakeEl("p", { cls: "lg-tr" }));
+  const stanzaGroup = sec.appendChild(new FakeEl("div", { cls: "lg-stanza-group" }));
+  const stanzas = [stanzaGroup, stanzaGroup, sec].map((host) => {
+    const unit = host.appendChild(new FakeEl("div", { cls: "lg-unit lg-poem lg-poem-stanza" }));
+    const tr = unit.appendChild(new FakeEl("p", { cls: "lg-tr" }));
+    return { unit, tr };
+  });
+  const legend = main.appendChild(new FakeEl("section", { cls: "lg-html-section lg-html-ref-section" }));
+  legend.appendChild(new FakeEl("p", { cls: "lg-tr" }));
   sec.appendChild(new FakeEl("div", { id: "lg-tr-0" }));
 
   global.document = {
@@ -850,7 +894,7 @@ const noTrCode = """
   assert.strictEqual(globalBtn.textContent, "Показать переводы");
 
   const allBtns = root.querySelectorAll(".lg-tr-toggle");
-  assert.strictEqual(allBtns.length, 3); // heading + prose + 1 poem group
+  assert.strictEqual(allBtns.length, 6); // Heading, prose, legacy group, two stanzas, standalone poem
   allBtns.forEach((b) => assert.strictEqual((b.listeners.click || []).length, 0));
   assert.strictEqual(trHeading.id, "lg-tr-3");
   assert.strictEqual(trProse.id, "sec-1--keep-tr-id");
@@ -871,6 +915,21 @@ const noTrCode = """
   assert.strictEqual(poemGroup.classList.contains("lg-tr-revealed"), false);
   assert.strictEqual(poemBtn.textContent, "Показать перевод стиха");
 
+  const stanzaBtns = stanzas.map(({ unit, tr }, i) => {
+    const button = unit.querySelector(".lg-tr-toggle");
+    assert.ok(button);
+    const noun = i < 2 ? "куплета" : "стиха";
+    assert.strictEqual(button.textContent, `Показать перевод ${noun}`);
+    assert.strictEqual(button.getAttribute("aria-controls"), tr.id);
+    return button;
+  });
+  assert.strictEqual(legend.querySelectorAll(".lg-tr-toggle").length, 0);
+  stanzaBtns[0].click();
+  assert.strictEqual(stanzas[0].tr.classList.contains("lg-tr-revealed"), true);
+  assert.strictEqual(stanzas[1].tr.classList.contains("lg-tr-revealed"), false);
+  assert.strictEqual(stanzaBtns[0].getAttribute("aria-expanded"), "true");
+  assert.strictEqual(stanzaBtns[0].textContent, "Скрыть перевод куплета");
+
   const proseBtn = uProse.querySelector(".lg-tr-toggle");
   proseBtn.click();
   assert.strictEqual(trProse.classList.contains("lg-tr-revealed"), true);
@@ -881,10 +940,12 @@ const noTrCode = """
   assert.strictEqual(root.dataset.hideTr, undefined);
   assert.strictEqual(trProse.classList.contains("lg-tr-revealed"), false);
   assert.strictEqual(proseBtn.getAttribute("aria-expanded"), "false");
+  assert.strictEqual(stanzas[0].tr.classList.contains("lg-tr-revealed"), false);
+  assert.strictEqual(stanzaBtns[0].textContent, "Показать перевод куплета");
 
   globalBtn.click(); // ON again does not duplicate buttons
   assert.strictEqual(root.dataset.hideTr, "1");
-  assert.strictEqual(root.querySelectorAll(".lg-tr-toggle").length, 3);
+  assert.strictEqual(root.querySelectorAll(".lg-tr-toggle").length, 6);
 }
 
 // 2. Book without translations still runs TOC auto-close & return button script

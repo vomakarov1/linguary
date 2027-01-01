@@ -5247,6 +5247,12 @@ async def test_mr_e5_image_generation_telemetry_0644_and_bridge_metrics_list(
     assert summary["failed_moments"] == []
     assert len(summary["image_generation_calls"]) == 3  # m1 ok + m2 wave 0 error + m2 wave 1 ok
     timeout_call, = (call for call in summary["image_generation_calls"] if call["status"] == "timeout")
+    reference = (SKILL_DIR / "references" / "reference.md").read_text(encoding="utf-8")
+    fields_line = next(
+        line for line in reference.splitlines() if line.startswith("Each `image_generation_calls` record")
+    )
+    actual_fields = set().union(*(call.keys() for call in summary["image_generation_calls"]))
+    assert not (missing := actual_fields - set(fields_line.split("`")[1::2])), sorted(missing)
     assert timeout_call["wall_elapsed_seconds"] >= 3780
     assert timeout_call["error_kind"] == "transient_capacity_error"
     gen_sum = summary["image_generation_summary"]

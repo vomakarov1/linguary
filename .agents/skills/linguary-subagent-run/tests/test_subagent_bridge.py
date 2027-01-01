@@ -148,6 +148,113 @@ def _http_post_json(path: str, payload: dict[str, Any]) -> bytes:
     ).encode("ascii") + body
 
 
+@pytest.mark.parametrize("flagged", [0, 3, True, -1, "3"])
+def test_parse_glossary_summary_adds_valid_policy_counter(flagged: object) -> None:
+    legacy = {"total": 5, "pending": 2}
+    assert bridge_core._parse_glossary_summary(
+        json.dumps({**legacy, "model_flagged_review": 2})
+    ) == legacy
+    expected = {**legacy, "model_flagged_review": flagged} if type(flagged) is int and flagged >= 0 else legacy
+    assert bridge_core._parse_glossary_summary(
+        json.dumps({**legacy, "policy_summary": {"model_flagged_review": flagged}})
+    ) == expected
+
+
+def test_runtime_args_match_reference() -> None:
+    preset_and_sidecar_keys = bridge_core.BRIDGE_OPTION_KEYS | set(
+        bridge_core.BRIDGE_PRESETS["balanced"]
+    )
+    source = ast.parse(BRIDGE_CORE_PATH.read_text(encoding="utf-8"))
+    literal_keys = set()
+
+    def is_args(node: ast.AST) -> bool:
+        return isinstance(node, ast.Name) and node.id == "args"
+
+    for node in ast.walk(source):
+        candidates = []
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and is_args(node.func.value)
+            and node.func.attr == "get"
+        ):
+            candidates.extend(node.args[:1])
+        elif isinstance(node, ast.Subscript) and is_args(node.value):
+            candidates.append(node.slice)
+        elif isinstance(node, ast.Compare):
+            left_operands = [node.left, *node.comparators[:-1]]
+            for left, op, right in zip(left_operands, node.ops, node.comparators, strict=True):
+                if isinstance(op, (ast.In, ast.NotIn)) and is_args(right):
+                    candidates.append(left)
+        literal_keys.update(
+            key.value for key in candidates
+            if isinstance(key, ast.Constant) and isinstance(key.value, str)
+        )
+
+    runtime_keys = set(bridge_core.RUNTIME_ARG_KEYS)
+    assert runtime_keys == literal_keys - preset_and_sidecar_keys
+    reference = (SKILL_DIR / "references" / "reference.md").read_text(encoding="utf-8")
+    args_table = reference.split("## Full Workflow Arguments", 1)[1].split("\n## ", 1)[0]
+    documented = {
+        token
+        for line in args_table.splitlines()
+        if line.startswith("|")
+        for token in line.split("|")[1].split("`")[1::2]
+    }
+    assert not (missing := (preset_and_sidecar_keys | runtime_keys) - documented), sorted(missing)
+    skill = (SKILL_DIR / "SKILL.md").read_bytes()
+    assert len(skill) <= 9_000
+    assert len(skill.splitlines()) <= 130
+
+
+@pytest.mark.asyncio
+async def test_live_ok_and_timeout_metrics_match_reference(tmp_path: Path) -> None:
+    async def timeout_worker(_prompt: str) -> str:
+        await asyncio.Future()
+        raise AssertionError("pending worker unexpectedly resumed")
+
+    metrics_path = tmp_path / "bridge_metrics.json"
+    server = bridge_core.SubagentBridgeServer(
+        agent_fn=_make_fake_agent(["answer", timeout_worker])[0],
+        log_fn=lambda _message: None,
+        metrics_path=metrics_path,
+        timeout_seconds=0.1,
+        wake_grace_seconds=0,
+    )
+    port = await server.start(0)
+    request = _http_post_json(
+        "/v1/chat/completions",
+        {"model": "subagent-flash", "messages": [{"role": "user", "content": "ping"}]},
+    ).replace(
+        b"\r\n\r\n",
+        b"\r\nX-Linguary-Attempt-Id: attempt\r\nX-Linguary-Scope-Id: scope"
+        b"\r\nX-Linguary-Stage: processing\r\n\r\n",
+        1,
+    )
+    try:
+        assert (await _raw_http_exchange(port, request))[0] == 200
+        code, timeout = await _raw_http_exchange(port, request)
+        assert code == 503
+        assert timeout["error"]["code"] == "subagent_timeout"
+        ok_row, timeout_row = _read_jsonl(metrics_path.with_suffix(".jsonl"))
+        assert ok_row["status"] == "ok"
+        assert timeout_row["status"] == "timeout"
+        assert "timeout_reason" not in ok_row
+        assert timeout_row["timeout_reason"] == "mono_timeout"
+        for row in (ok_row, timeout_row):
+            assert row["attempt_id"] == "attempt"
+            assert row["scope_id"] == "scope"
+            assert row["stage"] == "processing"
+    finally:
+        await server.stop()
+
+    assert json.loads(metrics_path.read_text(encoding="utf-8")) == [ok_row, timeout_row]
+    reference = (SKILL_DIR / "references" / "reference.md").read_text(encoding="utf-8")
+    telemetry = next(line for line in reference.splitlines() if line.startswith("- **Per-call telemetry"))
+    actual_keys = set(ok_row) | set(timeout_row)
+    assert not (missing := actual_keys - set(telemetry.split("`")[1::2])), sorted(missing)
+
+
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return [
         json.loads(line)
@@ -5529,6 +5636,9 @@ async def test_mr8_max_attempts_preset_paths_in_bridge_options_and_glossary_summ
     }
     assert "glossary list b-mr8 --pending-only" in res_pause["inspect_command"]
     assert "glossary list b-mr8 --full" in res_pause["inspect_full_command"]
+    assert "glossary list b-mr8 --flagged" in res_pause["inspect_flagged_command"]
+    assert "--flagged" in res_pause["next_step"]
+    assert "--json" in res_pause["next_step"]
 
     parsed_toml = tomllib.loads((work_dir / "linguary_bridge.toml").read_text(encoding="utf-8"))
     assert parsed_toml["llm"]["max_attempts"] == 3
@@ -6209,6 +6319,8 @@ async def test_mr_s1_pause_on_awaiting_human_defaults_persistence_and_full_lifec
     assert f"--config {quoted_cfg_exp} corrections list book-pause-exp --awaiting-only" in res_pause_exp["inspect_command"]
     assert "corrections list" in res_pause_exp["next_step"]
     assert "corrections resolve" in res_pause_exp["next_step"]
+    assert "[--full]" in res_pause_exp["next_step"]
+    assert "[--json]" in res_pause_exp["next_step"]
     assert 'resume_from="export"' in res_pause_exp["next_step"]
     assert 'resume_from="illustrations"' not in res_pause_exp["next_step"]
     saved_opts_exp = json.loads((work_exp / bridge_core.BRIDGE_OPTIONS_FILENAME).read_text(encoding="utf-8"))
@@ -6230,7 +6342,7 @@ async def test_mr_s1_pause_on_awaiting_human_defaults_persistence_and_full_lifec
             "run_epubcheck": False,
         },
         agent_fn=_make_fake_agent([])[0],
-        log_fn=lambda _m: None,
+        log_fn=exp_logs.append,
         phase_fn=lambda _p: None,
         workspaces=[tmp_path],
         run_cmd_fn=fake_cmd_exp,
@@ -6238,6 +6350,10 @@ async def test_mr_s1_pause_on_awaiting_human_defaults_persistence_and_full_lifec
     capsys.readouterr()
     assert res_after_exp["status"] == "completed"
     assert "export" in exp_labels
+    assert any(
+        line.startswith("[WARNING]") and res_pause_exp["inspect_command"] in line
+        for line in exp_logs
+    )
 
     # 4. pause_on_awaiting_human=True + generate_illustrations=True -> pauses BEFORE illustrations with resume_from="illustrations"
     work_ill = tmp_path / "work_pause_ill"
