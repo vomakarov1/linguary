@@ -285,6 +285,9 @@ def test_codex_book_keeps_model_assignments_across_review_and_export(
     assert json.loads(calls_path.read_text().splitlines()[-1])["model"] is None
 
     sidecar.unlink()
+    mistyped = launch_codex_book(resume_from="process", book_id="misspelled-book")
+    assert mistyped.returncode != 0 and "was not found" in mistyped.stderr
+    assert not sidecar.exists()
     legacy = launch_codex_book("--pro-model", "quality", resume_from="worker")
     assert completed(legacy)["status"] == "completed"
     assert "unavailable" in legacy.stderr
@@ -324,6 +327,35 @@ def test_model_resume_rejects_nonregular_saved_state(
         sidecar.mkdir()
     result = launch_codex_book(resume_from="process")
     assert result.returncode != 0 and str(sidecar) in result.stderr
+    assert not (tmp_path / "calls.jsonl").exists()
+
+
+@pytest.mark.parametrize("blocked_by", ["directory", "permissions"])
+def test_failed_fresh_model_setup_preserves_previous_book(tmp_path: Path, launch_codex_book, blocked_by: str) -> None:
+    work = tmp_path / "work"
+    data = work / "linguary_data"
+    data.mkdir(parents=True)
+    sidecar = work / "codex_models.json"
+    previous = {
+        data / "linguary.db": b"previous book",
+        work / "bridge_metrics.json": b'[{"call_id":1}]',
+        work / "bridge_options.json": b'{"preset":"fast_parallel"}',
+    }
+    if blocked_by == "directory":
+        sidecar.mkdir()
+        previous[sidecar / "index.html"] = b"previous HTML export"
+    elif os.geteuid() == 0:
+        pytest.skip("Owner write permission must be enforced")
+    for path, content in previous.items():
+        path.write_bytes(content)
+    if blocked_by == "permissions":
+        work.chmod(0o500)
+    try:
+        result = launch_codex_book("--pro-model", "new")
+    finally:
+        work.chmod(0o700)
+    assert result.returncode != 0
+    assert {path: path.read_bytes() for path in previous} == previous
     assert not (tmp_path / "calls.jsonl").exists()
 
 

@@ -24,6 +24,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -1904,24 +1905,33 @@ async def _run_locked_workflow(
         models_for_book = codex_models if resume_from != "export" else None
         if models_for_book is not None and resume_from:
             models_for_book.restore(models_path, book_id, log_fn)
+            db_uri = f"{db_path.resolve().as_uri()}?mode=ro"
+            with contextlib.closing(sqlite3.connect(db_uri, uri=True)) as connection:
+                if connection.execute("SELECT 1 FROM books WHERE id = ?", (book_id,)).fetchone() is None:
+                    raise RuntimeError(f"Book {book_id!r} was not found in {db_path}")
+        if not resume_from and models_path.is_dir() and not models_path.is_symlink():
+            raise RuntimeError(f"Expected a file for Codex model assignments in {models_path}")
         actual_port = await start_bridge()
         if not resume_from:
-            if data_root.exists():
-                shutil.rmtree(data_root)
-            illustrations_dir = work_dir / "illustrations"
-            if illustrations_dir.exists():
-                shutil.rmtree(illustrations_dir)
-            html_dir = work_dir / "html"
-            if html_dir.exists():
-                shutil.rmtree(html_dir)
-            options_path.unlink(missing_ok=True)
-
-        if models_for_book is not None:
-            models_for_book.save(models_path, book_id)
-        elif not resume_from:
-            models_path.unlink(missing_ok=True)
-        if not resume_from:
+            with contextlib.ExitStack() as staging:
+                staged_models = None
+                if models_for_book is not None:
+                    stage_dir = staging.enter_context(
+                        tempfile.TemporaryDirectory(dir=work_dir, prefix=".linguary-models-")
+                    )
+                    staged_models = Path(stage_dir) / models_path.name
+                    models_for_book.save(staged_models, book_id)
+                for directory in (data_root, work_dir / "illustrations", work_dir / "html"):
+                    if directory.exists():
+                        shutil.rmtree(directory)
+                options_path.unlink(missing_ok=True)
+                if staged_models is not None:
+                    staged_models.replace(models_path)
+                else:
+                    models_path.unlink(missing_ok=True)
             bridge.reset_metrics()
+        elif models_for_book is not None:
+            models_for_book.save(models_path, book_id)
         persist_metrics = True
 
         def _persist_config() -> None:
