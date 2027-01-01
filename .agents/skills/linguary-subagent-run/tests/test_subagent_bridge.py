@@ -6913,7 +6913,7 @@ async def test_real_worker_resumes_with_stored_key_and_rejects_a_different_endpo
     engine = create_database_engine(data / "linguary.db")
     store = SystemSettingsStore(engine)
     overrides = {
-        "provider": OPENAI_COMPATIBLE_PROVIDER, "model": "subagent-pro", "base_url": f"http://127.0.0.1:{port}/v1",
+        "provider": OPENAI_COMPATIBLE_PROVIDER, "model": "subagent-pro", "base_url": f"http://127.0.0.1:{port}/v1/",
         "requests_per_minute": None, "concurrency": 4,
     }
     store.save(overrides, "fixture-stored-key", expected_revision=0)
