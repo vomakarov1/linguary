@@ -1729,6 +1729,9 @@ async def test_v2_text_evidence_reports_the_problem_and_repairs_the_same_scope(
             "missing-text": "evidence_text не найден внутри quote",
         }[problem] in detail
     assert expected_label in detail
+    assert "unique excerpt from visible block_id text" in initial.instructions
+    assert "evidence_text: from quote" in initial.instructions
+    assert "evidence_occurrence: its 1-based match number in quote" in initial.instructions
     assert 'Mira opened the door. Then Mira waved.' in initial.instructions
     assert 'quote="Then Mira waved."' in initial.instructions
     assert 'evidence_text="Mira"' in initial.instructions
@@ -3461,8 +3464,8 @@ async def test_v2_design_planning(tmp_path: Path, tight_budget: bool) -> None:
     policy = (
         IllustrationPolicy(
             policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
-            # Leave room for the EXTRACT instructions while keeping the 2200-byte DESIGN target.
-            max_request_bytes=6100, repair_reserve_bytes=3900,
+            # Leave room for EXTRACT while keeping the 2200-byte DESIGN target.
+            max_request_bytes=5700, repair_reserve_bytes=3500,
         )
         if tight_budget else IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY)
     )
@@ -6484,8 +6487,7 @@ async def test_mr3_design_batch_packing_8_card_cap_singleton_fallback_and_wire_b
     size_2, size_3 = _probe_batch_bytes(2), _probe_batch_bytes(3)
     assert size_2 < size_3
     tight_target = size_2 + 20
-    # EXTRACT uses the full limit; DESIGN packs to tight_target.
-    tight_policy = IllustrationPolicy(max_request_bytes=tight_target + 1600, repair_reserve_bytes=1600)
+    tight_policy = IllustrationPolicy(max_request_bytes=tight_target + 1200, repair_reserve_bytes=1200)
     tight_dir = tmp_path / "tight"
     tight_dir.mkdir()
     h_tight = _seed_book_with_narrative(
