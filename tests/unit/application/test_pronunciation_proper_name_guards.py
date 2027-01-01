@@ -790,3 +790,75 @@ async def test_isolated_line_p_homo_toponym_preserves_proper_case_without_breaki
         ("b2", "Surrey", "/ˈsʌri/", True),
         ("b3", "Surrey", "/ˈsʌri/", True),
     ]
+
+
+async def test_real_glossary_backfill_preserves_dictionary_case_and_blocks_common_name_homographs():
+    from linguary.adapters.db.mapping import _decode_pronunciation, _encode_pronunciation
+    from linguary.application.block_processing import _backfill_opaque_proper_name_pronunciations
+    from linguary.application.validators.pronunciation import PronunciationSelection
+
+    types = {
+        "Hogwarts": ConceptType.PLACE, "Muggle": ConceptType.FICTIONAL_CONCEPT,
+        "Galleon": ConceptType.TERM, "Sickle": ConceptType.TERM,
+        "Professor Dumbledore": ConceptType.PERSON, "Privet Drive": ConceptType.PLACE,
+    }
+    glossary = GlossarySnapshot(tuple(
+        GlossarySnapshotEntry(form, "перевод", kind, TermStatus.APPROVED) for form, kind in types.items()
+    ))
+    selection = await _backfill_opaque_proper_name_pronunciations(
+        PronunciationSelection(), source=IpaDictPronunciationSource(), variant="uk", scope_id="run",
+        texts={"b": "At Hogwarts the Muggle held a Galleon and a Sickle near Dumbledore and Privet."},
+        glossary=glossary,
+    )
+    assert [(item.form, item.evidence.dictionary_form) for item in selection.accepted] == [
+        ("Hogwarts", "Hogwarts"), ("Muggle", "muggle"), ("Galleon", "galleon"), ("Sickle", "sickle"),
+    ]
+    assert _decode_pronunciation(_encode_pronunciation(selection.accepted)) == selection.accepted
+
+
+async def test_real_compound_ordinary_term_guard_keeps_proper_phrases_blocked():
+    from linguary.application.block_processing import _glossary_allowed_term_keys
+
+    glossary = GlossarySnapshot((
+        GlossarySnapshotEntry("Draught of Living Death", "напиток", ConceptType.TERM, TermStatus.APPROVED),
+    ))
+    selection = await verify_candidates(
+        [_v2_candidate("b", word) for word in ("Draught", "Living", "Cauldron")],
+        source=IpaDictPronunciationSource(), variant="uk", scope_id="run",
+        texts={"b": "Try the Draught of Living Death at the Leaky Cauldron."},
+        proper_name_phrases={"Leaky Cauldron"}, allowed_compound_term_keys=_glossary_allowed_term_keys(
+            glossary, compound=True,
+        ),
+    )
+    assert [item.anchor.quote for item in selection.accepted] == ["Draught"]
+
+
+async def test_real_term_backfill_skips_place_alias_before_lookup_and_allows_independent_anchor():
+    from linguary.application.block_processing import _backfill_opaque_proper_name_pronunciations
+    from linguary.application.validators.pronunciation import PronunciationSelection
+
+    glossary = GlossarySnapshot((
+        GlossarySnapshotEntry("Sickle", "монета", ConceptType.TERM, TermStatus.APPROVED),
+        GlossarySnapshotEntry("Silver Lane", "переулок", ConceptType.PLACE, TermStatus.APPROVED,
+                              aliases=("Silver Sickle",)),
+    ))
+
+    class Source(IpaDictPronunciationSource):
+        def __init__(self):
+            self.calls = []
+
+        async def lookup(self, form, variant):
+            self.calls.append(form)
+            return await super().lookup(form, variant)
+
+    for tail in ("", " and a Sickle"):
+        source = Source()
+        text = f"We visited Silver Sickle{tail}."
+        result = await _backfill_opaque_proper_name_pronunciations(
+            PronunciationSelection(), source=source, variant="uk", scope_id="run",
+            texts={"b": text}, glossary=glossary,
+        )
+        assert [item.anchor.start for item in result.accepted if item.form == "Sickle"] == (
+            [text.rindex("Sickle")] if tail else []
+        )
+        assert source.calls.count("sickle") == int(bool(tail))

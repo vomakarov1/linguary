@@ -207,7 +207,7 @@ def test_au_ew_opaque_spelling_and_opaque_a1_stoplist_cleanup() -> None:
     assert phonetic_difficulty_score("sew", "/səʊ/") == 0
     assert phonetic_difficulty_score("desk", "/dɛsk/") == 0
 
-    for removed in ("bought", "brought", "caught", "knee", "answer", "listen"):
+    for removed in ("bought", "brought", "caught", "knee", "listen"):
         assert removed not in _OPAQUE_A1_IPA_EXCEPTIONS
     for kept in ("laugh", "clothes", "island", "taught", "knife", "knock"):
         assert kept in _OPAQUE_A1_IPA_EXCEPTIONS

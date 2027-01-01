@@ -98,6 +98,8 @@ from linguary.domain.pronunciation import (
     canonicalize_pronunciation_apostrophes,
 )
 from linguary.domain.pronunciation_normalize import (
+    _GLOSSARY_PROPER_NAME_STOPWORDS,
+    _OPAQUE_A1_IPA_EXCEPTIONS,
     are_pronunciation_cognates,
     has_opaque_spelling_or_rare_ipa,
     phonetic_difficulty_score,
@@ -116,64 +118,6 @@ _MIN_STANDALONE_IPA_SCORE = 2
 _CORE_A2_IPA_PENALTY = 3
 _GLOSSARY_PROPER_NAME_TYPES: frozenset[ConceptType] = frozenset(
     {ConceptType.PERSON, ConceptType.PLACE, ConceptType.ORGANIZATION}
-)
-_GLOSSARY_PROPER_NAME_STOPWORDS: frozenset[str] = frozenset(
-    {
-        "mr", "mrs", "ms", "miss", "dr", "prof", "professor", "sir", "lord", "lady",
-        "madam", "madame", "captain", "colonel", "general", "king", "queen",
-        "prince", "princess", "uncle", "aunt", "saint", "st", "the", "of", "and",
-    }
-)
-_OPAQUE_A1_IPA_EXCEPTIONS: frozenset[str] = frozenset(
-    {
-        "laugh",
-        "laughed",
-        "laughing",
-        "clothes",
-        "island",
-        "climb",
-        "comb",
-        "knife",
-        "knock",
-        "honest",
-        "autumn",
-        "castle",
-        "sugar",
-        "sure",
-        "busy",
-        "business",
-        "calm",
-        "taught",
-        "blood",
-        "flood",
-        "shoe",
-        "shoes",
-        "scissors",
-        "handkerchief",
-        "sign",
-        "ache",
-        "stomach",
-        "choir",
-        "queue",
-        "sword",
-        "debt",
-        "doubt",
-        "receipt",
-        "subtle",
-        "ghost",
-        "guard",
-        "guess",
-        "guest",
-        "guide",
-        "guitar",
-        "biscuit",
-        "circuit",
-        "cupboard",
-        "wednesday",
-        "february",
-        "colonel",
-        "iron",
-    }
 )
 _BASIC_A1_IPA_STOPLIST: frozenset[str] = frozenset(
     {
@@ -243,8 +187,6 @@ _BASIC_A1_IPA_STOPLIST: frozenset[str] = frozenset(
         "something",
         "somewhere",
         "themselves",
-        "though",
-        "through",
         "trolley",
         "tsunami",
         "umbrella",
@@ -755,6 +697,8 @@ class _StandaloneCandidate:
     seen_in_prior_chapters: bool = False
     is_proper_noun: bool = False
     is_glossary_proper_name: bool = False
+    book_occurrences: int = 0
+    frequent_glossary_entity: bool = False
     is_core_a2_simple: bool = False
 
 
@@ -1230,6 +1174,8 @@ def _select_chapter_standalone_ipa(
         return set()
     def _effective_score(cand: _StandaloneCandidate) -> int:
         eff = cand.score
+        if not cand.is_core_a2_simple and cand.score >= _MIN_STANDALONE_IPA_SCORE:
+            eff += int(cand.book_occurrences >= 5) + int(cand.book_occurrences >= 15)
         if (
             mixed_treatments
             and cand.is_read_as_is
@@ -1248,7 +1194,7 @@ def _select_chapter_standalone_ipa(
     eligible = [
         cand
         for cand in candidates
-        if cand.score >= _MIN_STANDALONE_IPA_SCORE or _is_glossary_approved_occ(cand.occ)
+        if cand.score >= _MIN_STANDALONE_IPA_SCORE or cand.frequent_glossary_entity or _is_glossary_approved_occ(cand.occ)
     ]
     if not eligible:
         return set()
@@ -1331,6 +1277,56 @@ def _select_chapter_standalone_ipa(
     return chosen_keys
 
 
+def _book_pronunciation_frequencies(
+    document: CanonicalDocument,
+    numbers: Mapping[str, int],
+    pronunciations: Sequence[PronunciationOccurrence],
+    concepts: Sequence[TermConcept],
+    results: Mapping[str, BlockProcessingResult],
+    glossary_proper_tokens: frozenset[str],
+) -> tuple[dict[str, int], set[PronunciationOccurrence]]:
+    if not pronunciations:
+        return {}, set()
+    term_forms = {
+        concept.canonical_source_text.strip() for concept in concepts
+        if concept.type in (ConceptType.TERM, ConceptType.FICTIONAL_CONCEPT)
+        and concept.status.is_user_decision and len(concept.canonical_source_text.split()) == 1
+    }
+    lexicon_refs = {
+        item.evidence.entry_id for result in results.values() for item in result.pronunciation_assistances
+        if item.evidence.kind == "lexicon_form"
+    }
+    entity_forms: dict[PronunciationOccurrence, str] = {}
+    for occ in pronunciations:
+        if occ.source_ref not in lexicon_refs or phonetic_difficulty_score(occ.quote, occ.ipa) >= _MIN_STANDALONE_IPA_SCORE:
+            continue
+        if occ.quote in term_forms or (occ.preserve_case and occ.quote.casefold() in glossary_proper_tokens):
+            entity_forms[occ] = occ.quote
+        elif occ.quote.casefold() in term_forms:
+            entity_forms[occ] = occ.quote.casefold()
+    entities = set(entity_forms.values())
+    frequencies: dict[str, int] = {}
+    mentions: dict[str, int] = {}
+    chapters: dict[str, set[str]] = {}
+    candidate_forms = {occ.quote.casefold() for occ in pronunciations}
+    for section in document.ordered_sections:
+        if section.id not in numbers:
+            continue
+        for block in section.blocks:
+            for word in re.findall(r"[\w]+(?:['’\-][\w]+)*", block.text):
+                surface = word.removesuffix("'s").removesuffix("’s")
+                folded = surface.casefold()
+                if folded not in candidate_forms:
+                    continue
+                frequencies[folded] = frequencies.get(folded, 0) + 1
+                for entity in {surface, folded} & entities:
+                    mentions[entity] = mentions.get(entity, 0) + 1
+                    chapters.setdefault(entity, set()).add(section.id)
+    frequent = [entity for entity, count in mentions.items() if count >= 5 or len(chapters[entity]) >= 2]
+    selected = set(sorted(frequent, key=lambda entity: (-mentions[entity], entity))[:15])
+    return frequencies, {occ for occ, entity in entity_forms.items() if entity in selected}
+
+
 def build_book_layout(inputs: LayoutInputs) -> BookLayout:
     """Project `inputs` into chapters, legend lines, and the book-level lists.
 
@@ -1391,6 +1387,9 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
     block_positions = _block_positions(document)
     pronunciations = project_pronunciations(tuple(document.blocks()), inputs.results)
     glossary_proper_tokens = _glossary_proper_name_tokens(inputs.concepts)
+    frequencies, frequent_entity_occurrences = _book_pronunciation_frequencies(
+        document, numbers, pronunciations, inputs.concepts, inputs.results, glossary_proper_tokens,
+    )
     approved_proper_names = _approved_proper_name_translations(inputs.concepts, document.target_language)
     standalone_gloss_lookup = (
         None
@@ -1521,7 +1520,8 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                         lemma in _OPAQUE_A1_IPA_EXCEPTIONS
                         or occ.quote.strip().casefold() in _OPAQUE_A1_IPA_EXCEPTIONS
                     )
-                    if not is_opaque_exception and (
+                    frequent_entity = occ in frequent_entity_occurrences
+                    if not frequent_entity and not is_opaque_exception and (
                         is_trivial_a1_hint(occ.quote)
                         or is_trivial_a1_hint(lemma)
                         or occ.quote.strip().casefold() in _BASIC_A1_IPA_STOPLIST
@@ -1534,6 +1534,9 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                         )
                     ):
                         continue
+                    score = phonetic_difficulty_score(occ.quote, occ.ipa)
+                    if score < _MIN_STANDALONE_IPA_SCORE and not frequent_entity:
+                        continue
                     chapter_seen_lemmas.add(lemma)
                     is_glossary_proper_name = (
                         is_proper_noun
@@ -1542,6 +1545,7 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                     is_core_a2_simple = (
                         is_a2
                         and not is_opaque_exception
+                        and not frequent_entity
                         and not is_proper_noun
                         and is_core_a2_word(occ.quote)
                     )
@@ -1551,7 +1555,9 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                             block_id=block.id,
                             occ=occ,
                             lemma=lemma,
-                            score=phonetic_difficulty_score(occ.quote, occ.ipa),
+                            book_occurrences=frequencies.get(occ.quote.casefold(), 0),
+                            frequent_glossary_entity=frequent_entity,
+                            score=score,
                             is_read_as_is=_occ_is_read_as_is(block, treatments, occ),
                             seen_in_prior_chapters=lemma in prior_chapter_lemmas,
                             is_proper_noun=is_proper_noun,

@@ -8,6 +8,99 @@ import unicodedata
 
 from linguary.domain.errors import DomainError
 
+_OPAQUE_A1_IPA_EXCEPTIONS: frozenset[str] = frozenset(
+    {
+        "owl", "owls", "ceiling", "bury", "buried", "honour", "honor", "giant",
+        "through", "though", "thought", "enough", "heart", "answer", "answered",
+        "laugh",
+        "laughed",
+        "laughing",
+        "clothes",
+        "island",
+        "climb",
+        "comb",
+        "knife",
+        "knock",
+        "honest",
+        "autumn",
+        "castle",
+        "sugar",
+        "sure",
+        "busy",
+        "business",
+        "calm",
+        "taught",
+        "blood",
+        "flood",
+        "shoe",
+        "shoes",
+        "scissors",
+        "handkerchief",
+        "sign",
+        "ache",
+        "stomach",
+        "choir",
+        "queue",
+        "sword",
+        "debt",
+        "doubt",
+        "receipt",
+        "subtle",
+        "ghost",
+        "guard",
+        "guess",
+        "guest",
+        "guide",
+        "guitar",
+        "biscuit",
+        "circuit",
+        "cupboard",
+        "wednesday",
+        "february",
+        "colonel",
+        "iron",
+    }
+)
+
+_GLOSSARY_PROPER_NAME_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "mr", "mrs", "ms", "miss", "dr", "prof", "professor", "sir", "lord", "lady",
+        "madam", "madame", "captain", "colonel", "general", "king", "queen",
+        "prince", "princess", "uncle", "aunt", "saint", "st", "the", "of", "and",
+    }
+)
+
+_PROPER_NAME_TITLE_STOPLIST: frozenset[str] = frozenset(
+    {
+        "mr",
+        "mrs",
+        "ms",
+        "miss",
+        "dr",
+        "professor",
+        "uncle",
+        "aunt",
+        "sir",
+        "lord",
+        "lady",
+        "king",
+        "queen",
+        "prince",
+        "captain",
+        "colonel",
+        "lieutenant",
+        "sergeant",
+        "general",
+        "madam",
+        "father",
+        "mother",
+        "brother",
+        "sister",
+        "saint",
+        "st",
+    }
+)
+
 _ED_VOICELESS_RE = re.compile(r"([pkfʃ]|tʃ)d$")
 _S_VOICELESS_RE = re.compile(r"([pkftθ])z$")
 _POSSESSIVE_SUFFIX_RE = re.compile(r"['’]s$")
@@ -684,6 +777,8 @@ def phonetic_difficulty_score(form: str, display_ipa: str) -> int:
 def _has_opaque_spelling(letters: str, stem_no_tion: str, ipa_clean: str) -> bool:
     return (
         _OPAQUE_SPELLING_RE.search(letters) is not None
+        or ("cei" in letters and "siː" in ipa_clean)
+        or (re.match(r"^h[aeiou]", letters) is not None and "h" not in ipa_clean)
         or ("ch" in letters and "tʃ" not in ipa_clean)
         or (
             _SC_SOFT_RE.search(letters) is not None
@@ -739,6 +834,11 @@ def _has_opaque_spelling(letters: str, stem_no_tion: str, ipa_clean: str) -> boo
             and "tʃ" not in ipa_clean
         )
     )
+
+
+def has_opaque_spelling(form: str, display_ipa: str) -> bool:
+    letters, ipa = _clean_letters_and_ipa(form, display_ipa)
+    return bool(letters and ipa and _has_opaque_spelling(letters, _TION_SUFFIX_RE.sub("", letters), ipa))
 
 
 def has_opaque_spelling_or_rare_ipa(form: str, display_ipa: str) -> bool:

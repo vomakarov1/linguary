@@ -191,14 +191,8 @@ def test_standalone_ipa_limit_and_opaque_a1_whitelist() -> None:
         "eyes",
         "half",
         "hour",
-        "answer",
         "listen",
-        "through",
-        "though",
-        "thought",
-        "enough",
         "heard",
-        "heart",
         "buy",
         "build",
         "built",
@@ -540,13 +534,13 @@ def test_mixed_chapter_standalone_ipa_read_as_is_priority_opaque_a1_and_prior_ch
     ch1_intro = _block("c1", 0, "The old colonel waited quietly by the gate.")
 
     # Chapter 2 (short chapter ~220 words -> limit = 2):
-    # - `eight`, `another`, `together`, `school`, `because`, `would`, `should`, `people`, `through`: banned A1 -> MUST be filtered out.
+    # - `eight`, `another`, `together`, `school`, `because`, `would`, `should`, `people`: banned A1 -> MUST be filtered out.
     # - `laugh`: in `_OPAQUE_A1_IPA_EXCEPTIONS` (score=5) on READ_AS_IS -> eligible!
     # - `bunk`: score=0 on READ_AS_IS -> MUST NOT displace `moustache` (score=7) on TRANSLATE!
     # - `moustache`: score=7 on TRANSLATE -> MUST win over `bunk` (score=0)!
     # - `colonel`: score=5 on TRANSLATE, seen in ch1 prose -> penalized by -2 (effective=3), loses to `laugh` (5+2=7) & `moustache` (7)!
     filler = " ".join(["calm"] * 45)
-    b_banned = _block("c2", 0, f"Eight another together school because would should people through {filler}.")
+    b_banned = _block("c2", 0, f"Eight another together school because would should people {filler}.")
     b_read_zero = _block("c2", 1, f"A wooden bunk stood nearby {filler}.")
     b_read_opaque = _block("c2", 2, f"She let out a loud laugh {filler}.")
     b_tr_hard = _block("c2", 3, f"He stroked his thick moustache {filler}.")
@@ -566,7 +560,6 @@ def test_mixed_chapter_standalone_ipa_read_as_is_priority_opaque_a1_and_prior_ch
                 _pron(b_banned, "would", "wʊd", "p-would"),
                 _pron(b_banned, "should", "ʃʊd", "p-should"),
                 _pron(b_banned, "people", "ˈpiːpəl", "p-people"),
-                _pron(b_banned, "through", "θruː", "p-through"),
             ),
         ),
         b_read_zero.id: BlockProcessingResult(
@@ -610,7 +603,7 @@ def test_mixed_chapter_standalone_ipa_read_as_is_priority_opaque_a1_and_prior_ch
     assert set(ch2_standalone_terms) == {"laugh", "moustache"}
     assert "bunk" not in ch2_standalone_terms
     assert "colonel" not in ch2_standalone_terms
-    for banned in ("eight", "another", "together", "school", "because", "would", "should", "people", "through"):
+    for banned in ("eight", "another", "together", "school", "because", "would", "should", "people"):
         assert banned not in ch2_standalone_terms
 
 
@@ -740,3 +733,105 @@ def test_mr6_standalone_ipa_selection_exceptions_silent_mb_and_internationalisms
     }
     assert chosen_terms == {"climbing", "scissors", "handkerchief", "sign"}
 
+
+
+@pytest.mark.parametrize("word", "owl ceiling through though thought enough heart giant answer buried honour Draught".split())
+async def test_real_dictionary_a2_targets_reach_standalone_layout(word: str) -> None:
+    from linguary.adapters.pronunciation.source import IpaDictPronunciationSource
+
+    block = _block("c", 0, f"We noticed {word} today.")
+    entry, = (await IpaDictPronunciationSource().lookup(word.casefold(), "uk")).entries
+    result = BlockProcessingResult(block.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(
+        PronunciationAssistance(SourceAnchor(block.id, 11, 11 + len(word), word),
+                                entry.form, entry.ipa, "uk", "hint", entry.evidence),
+    ))
+    layout = build_book_layout(LayoutInputs(
+        _document((_section("c", 0, "Chapter", (block,)),)), {block.id: result}, (), (), "a2",
+    ))
+    assert [n.term.casefold() for n in _notes_for(layout, "c", block.id) if n.is_standalone_ipa] == [word.casefold()]
+
+
+@pytest.mark.parametrize("count,chapters,expected", [(4, 1, False), (5, 1, True), (2, 2, True)])
+async def test_low_score_approved_term_uses_book_mentions(count, chapters, expected):
+    from dataclasses import replace
+
+    from linguary.adapters.pronunciation.source import IpaDictPronunciationSource
+
+    entry, = (await IpaDictPronunciationSource().lookup("sickle", "uk")).entries
+    blocks = [
+        _block(f"c{i}", 0, "They found " + " and ".join(["Sickle"] * (count - chapters + 1 if i == 0 else 1)) + ".")
+        for i in range(chapters)
+    ]
+    sections = tuple(_section(f"c{i}", i, f"Chapter {i}", (block,)) for i, block in enumerate(blocks))
+    first = blocks[0]
+    result = BlockProcessingResult(first.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(
+        PronunciationAssistance(SourceAnchor(first.id, 11, 17, "Sickle"), "Sickle", entry.ipa, "uk", "hint", entry.evidence),
+    ))
+    concept = replace(_concept("term", "Sickle", "серп"), type=ConceptType.TERM)
+    layout = build_book_layout(LayoutInputs(_document(sections), {first.id: result}, (), (concept,), "a2"))
+    assert any(n.is_standalone_ipa for n in _notes_for(layout, "c0", first.id)) is expected
+
+
+async def test_low_score_approved_terms_have_a_book_wide_limit():
+    from dataclasses import replace
+
+    from linguary.adapters.pronunciation.source import IpaDictPronunciationSource
+
+    words = "cat dog pig hen fox bun ram cob rod bed pen tin bin cup gum lip".split()
+    sections = []
+    results = {}
+    concepts = []
+    source = IpaDictPronunciationSource()
+    for i, word in enumerate(words):
+        term = word.title()
+        block = _block(word, 0, " ".join([term] * 5))
+        sections.append(_section(word, i, f"Chapter {i}", (block,)))
+        entry, = (await source.lookup(word, "uk")).entries
+        results[block.id] = BlockProcessingResult(block.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(
+            PronunciationAssistance(SourceAnchor(block.id, 0, len(word), term), term, entry.ipa, "uk", word, entry.evidence),
+        ))
+        concepts.append(replace(_concept(word, term, "термин"), type=ConceptType.TERM))
+    layout = build_book_layout(LayoutInputs(_document(sections), results, (), concepts, "a2"))
+    shown = [note for section in sections for note in _notes_for(layout, section.id, section.blocks[0].id)
+             if note.is_standalone_ipa]
+    assert len(shown) == 15
+
+
+@pytest.mark.parametrize("count,opponent_score,wins", [(4, 3, False), (5, 3, True), (14, 4, False), (15, 4, True)])
+def test_frequency_bonus_at_five_and_fifteen_mentions(count, opponent_score, wins):
+    from linguary.application.layout.book import _select_chapter_standalone_ipa, _StandaloneCandidate
+    from linguary.application.pronunciation_projection import PronunciationOccurrence
+
+    def candidate(block_id, quote, ipa, score, mentions, index):
+        occurrence = PronunciationOccurrence(block_id, block_id, 0, len(quote), quote, ipa, "uk", "Dictionary", None, True)
+        return _StandaloneCandidate(index, block_id, occurrence, quote, score, book_occurrences=mentions)
+
+    candidates = [candidate("early", "cat", "/kæt/", opponent_score, 1, 0),
+                  candidate("later", "owl", "/aʊl/", 3, count, 1)]
+    chosen = _select_chapter_standalone_ipa(candidates, total_blocks=2, limit=1)
+    assert (("later", 0, 3) in chosen) is wins
+
+
+@pytest.mark.parametrize(("canonical", "expected"), [("Sickle", False), ("sickle", True)])
+async def test_ordinary_term_counts_only_glossary_case_across_chapters(canonical, expected):
+    from dataclasses import replace
+
+    from linguary.adapters.pronunciation.source import IpaDictPronunciationSource
+    from linguary.application.block_processing import _backfill_opaque_proper_name_pronunciations
+    from linguary.application.validators.pronunciation import PronunciationSelection
+    from linguary.domain.processing import GlossarySnapshot, GlossarySnapshotEntry
+
+    blocks = (_block("c0", 0, "One Sickle."), _block("c1", 0, "One sickle, two sickle, three sickle, four sickle."))
+    sections = tuple(_section(f"c{i}", i, f"Chapter {i}", (block,)) for i, block in enumerate(blocks))
+    concept = replace(_concept("term", canonical, "монета"), type=ConceptType.TERM)
+    glossary = GlossarySnapshot((GlossarySnapshotEntry(canonical, "монета", ConceptType.TERM, TermStatus.APPROVED),))
+    selection = await _backfill_opaque_proper_name_pronunciations(
+        PronunciationSelection(), source=IpaDictPronunciationSource(), variant="uk", scope_id="run",
+        texts={block.id: block.text for block in blocks}, glossary=glossary,
+    )
+    results = {block.id: BlockProcessingResult(block.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=tuple(
+        item for item in selection.accepted if item.anchor.block_id == block.id
+    )) for block in blocks}
+    layout = build_book_layout(LayoutInputs(_document(sections), results, (), (concept,), "a2"))
+    shown = [n for section in sections for n in _notes_for(layout, section.id, section.blocks[0].id) if n.is_standalone_ipa]
+    assert bool(shown) is expected
