@@ -1401,3 +1401,20 @@ def test_preserve_valid_clause_and_following_sentence_in_same_bullet():
     assert instructions_respecting_glossary(text, decisions=(speaker,)) == (
         "- Ада: просторечная речь. Сохраняй темп."
     )
+
+
+@pytest.mark.parametrize("suggested", (False, True))
+@pytest.mark.parametrize(("item", "expected"), (
+    ("1. Алекс к Бобу на «ты». «vault» — «хранилище».", "1. Алекс к Бобу на «ты»."),
+    ("1. «vault» — «хранилище». Алекс к Бобу на «ты».", "1. Алекс к Бобу на «ты»."),
+    ("1. «vault» — «хранилище», «term» — «триместр».", "1. «term» — «триместр»."),
+    ("1. «term» — «триместр», «vault» — «хранилище».", "1. «term» — «триместр»."),
+    ("1. Цитируй «Да; конечно. Верно?». «vault» — «хранилище».", "1. Цитируй «Да; конечно. Верно?»."),
+))
+def test_lexical_conflicts_preserve_independent_instructions(item, expected, suggested):
+    term = GlossarySnapshotEntry(source_text="vault", translation="сейф", type=ConceptType.TERM,
+                                 status=TermStatus.SUGGESTED)
+    assert instructions_respecting_glossary(
+        item, decisions=(), prior_lexical_rules=() if suggested else ("«vault» — «сейф»",),
+        suggested_terms=(term,) if suggested else (),
+    ) == expected
