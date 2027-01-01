@@ -4949,7 +4949,10 @@ async def test_mr2_pinned_deterministic_links_prevent_mid_generation_term_drift_
 
 
 def test_mr2_before_after_measurement_on_fixed_multi_chapter_fixture_with_real_sizer() -> None:
-    """MR 2: verify exact policy limits unchanged and >=70% pair + >=65% wire-sized ALIAS scope reduction with 0 false merges."""
+    """Verify MR 2 ALIAS reductions under I2's larger request and page defaults.
+
+    Require at least 70% fewer pairs and 60% fewer wire-sized scopes, with zero false merges.
+    """
     from collections import Counter, defaultdict
     from collections.abc import Mapping, Sequence
 
