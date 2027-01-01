@@ -37,6 +37,7 @@ async def await_with_wall_clock_timeout(
     mono_timeout: float, wall_timeout: float, wake_grace: float,
     mono_clock: Callable[[], float], wall_clock: Callable[[], float],
     poll_interval: float | None = None, on_wall_exceeded: Callable[[], None] | None = None,
+    _started_at: tuple[float, float] | None = None,
 ) -> Any:
     """Bound one stage by the remaining request budget, including suspension."""
     if mono_timeout <= 0 or wall_timeout <= 0:
@@ -45,7 +46,7 @@ async def await_with_wall_clock_timeout(
             raise TimeoutError
         raise WallClockTimeoutError
 
-    start_mono, start_wall = mono_clock(), wall_clock()
+    start_mono, start_wall = (mono_clock(), wall_clock()) if _started_at is None else _started_at
     deadline = start_mono + mono_timeout
     interval = 1.0 if poll_interval is None else poll_interval
     grace_active = False
@@ -553,8 +554,11 @@ class SubagentBridgeServer:
     async def _await_deadline(
         self, coro: Coroutine[Any, Any, Any], deadline: float, wall_deadline: float,
     ) -> Any:
+        # Anchor both remaining budgets to the readings used to calculate them.
+        start_mono, start_wall = self.mono_clock(), self.wall_clock()
         return await await_with_wall_clock_timeout(
-            coro, mono_timeout=deadline - self.mono_clock(), wall_timeout=wall_deadline - self.wall_clock(),
+            coro, mono_timeout=deadline - start_mono, wall_timeout=wall_deadline - start_wall,
+            _started_at=(start_mono, start_wall),
             wake_grace=self.wake_grace, mono_clock=self.mono_clock, wall_clock=self.wall_clock,
             poll_interval=self.poll_interval,
         )

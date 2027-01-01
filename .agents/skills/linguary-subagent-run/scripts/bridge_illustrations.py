@@ -1233,6 +1233,7 @@ async def _run_illustrations_phase(
                         type_name="image-generator",
                     ),
                     mono_timeout=timeout_seconds, wall_timeout=timeout_seconds,
+                    _started_at=(t0, t0_wall),
                     wake_grace=min(60.0, timeout_seconds * .25) if wake_grace_seconds is None else wake_grace_seconds,
                     mono_clock=mono_clock, wall_clock=wall_clock, poll_interval=poll_interval,
                 )

@@ -6534,3 +6534,26 @@ async def test_wall_timeout_carries_gap_from_previous_stage():
                 released.wait(), mono_timeout=500, wall_timeout=.01, wake_grace=0,
                 mono_clock=clock, wall_clock=clock, poll_interval=.001,
             )
+
+
+@pytest.mark.asyncio
+async def test_wall_deadline_survives_suspend_between_remaining_budget_and_wait(tmp_path):
+    wall_reads = 0
+
+    def wall_clock():
+        nonlocal wall_reads
+        wall_reads += 1
+        return 0 if wall_reads == 1 else 3780
+
+    server = bridge_core.SubagentBridgeServer(
+        agent_fn=_make_fake_agent([])[0], log_fn=lambda line: None,
+        metrics_path=tmp_path / "metrics.json", mono_clock=lambda: 0,
+        wall_clock=wall_clock, wake_grace_seconds=0,
+    )
+    pending = asyncio.Event().wait()
+    tasks_before = asyncio.all_tasks()
+    async with asyncio.timeout(.2):
+        with pytest.raises(bridge_core._bridge_http.WallClockTimeoutError):
+            await server._await_deadline(pending, 30, 30)
+    assert pending.cr_frame is None
+    assert asyncio.all_tasks() == tasks_before
