@@ -145,12 +145,15 @@ from linguary.domain.llm_log import LLMCallStage
 _CLOTHING_STATE_CHANGE_SLOTS = frozenset({"upper", "lower", "footwear", "headwear"})
 _TRANSIENT_STATE_CHANGE_SLOTS = frozenset({"accessory", "face", "surface"})
 _CLOTHING_EXTRACT_RULES_VERSION = 2
+_CLOTHING_NOUNS_PATTERN = (
+    r"(?:robes?|cloaks?|coats?|jackets?|shirts?|trousers|pants|dress(?:es)?|gowns?|uniforms?|suits?|"
+    r"pyjamas|pajamas|boots?|shoes?|tunics?|sweaters?|jumpers?|capes?|vests?)"
+)
 _APPEARANCE_IN_COMPOSITION_RE = re.compile(
     r"\b(?:wears?|wearing|dressed in|clad in|clothed in|attired in|garbed in|haired"
     r"|(?:subjects?\s+\d+(?:\s+and\s+(?:subject\s+)?\d+)?|both\s+subjects?),?\s+in\s+"
     r"(?:(?:a|an|the|his|her|their)\s+)?(?:(?!(?:a|an|the|in|on|at|to|of|by|for|from|with|and|or)\b)[\w-]+\s+){0,2}"
-    r"(?:robes?|cloaks?|coats?|jackets?|shirts?|trousers|pants|dresses?|gowns?|uniforms?|suits?|"
-    r"pyjamas|pajamas|boots?|shoes?|tunics?|sweaters?|jumpers?|capes?|vests?)"
+    rf"{_CLOTHING_NOUNS_PATTERN}"
     r"|(?:blue|green|brown|hazel|grey|gray|dark|pale|almond|beetle|black|red|amber|emerald|silver|gold(?:en)?)-eyed"
     r"|fur[- ]covered"
     r"|(?:has|with) (?:[\w-]+ ){1,3}(?:hair|eyes|fur|skin|beard|scar|freckles)"
@@ -160,6 +163,19 @@ _APPEARANCE_IN_COMPOSITION_RE = re.compile(
 _DYNAMIC_EYE_EXPRESSION_RE = re.compile(
     r"\bwith\s+(?:wide|widened|squinted|squinting|squeezed-shut|startled|horrified|"
     r"shocked|tearful|frightened|bright|shining|gleaming|narrowed|closed|shut)\s+eyes\b",
+    re.IGNORECASE,
+)
+_WEAR_DETERMINERS_PATTERN = r"(?:a|an|the|his|her|their)"
+_DYNAMIC_WEAR_EXPRESSION_RE = re.compile(
+    r"\b(?:wears?|wearing)\s+(?:"
+    r"(?:on|off|away)\b|"
+    rf"thin\b(?!\s+(?:(?!(?:and|or|as|after|when|while|with|in|over|under)\b)[\w-]+\s+){{0,3}}"
+    rf"{_CLOTHING_NOUNS_PATTERN}\b)|"
+    rf"(?:{_WEAR_DETERMINERS_PATTERN}\s+)?"
+    rf"(?:(?!(?:{_WEAR_DETERMINERS_PATTERN}|{_CLOTHING_NOUNS_PATTERN}|with|in|over|under|and)\b)"
+    r"[\w-]+(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s+)){0,4}"
+    r"(?:expressions?|smiles?|grins?|frowns?|scowls?|smirks?|looks?|grimaces?|"
+    r"sneers?|glares?|stares?|gazes?|air|demeanou?r)\b)",
     re.IGNORECASE,
 )
 _DIRECT_SPEECH_START_RE = re.compile(r'^(?:["\u201c\u2018\'\u00ab]|[\u2014\u2013]\s*\w)')
@@ -277,7 +293,7 @@ def find_disallowed_appearance_in_composition(text: str) -> str | None:
         return None
     for match in _APPEARANCE_IN_COMPOSITION_RE.finditer(text):
         matched = match.group(0)
-        if _DYNAMIC_EYE_EXPRESSION_RE.fullmatch(matched):
+        if _DYNAMIC_EYE_EXPRESSION_RE.fullmatch(matched) or _DYNAMIC_WEAR_EXPRESSION_RE.match(text, match.start()):
             continue
         return matched
     return None
@@ -4808,13 +4824,17 @@ class IllustrationChapter:
                     ("camera_en", payload.camera_en),
                     ("lighting_en", payload.lighting_en),
                 )
+                sentences: list[str] = []
                 for field_name, value in named_fields:
-                    if not value.strip():
+                    sentence = value.strip()
+                    if not sentence:
                         return _ValidationOutcome(
                             ok=False,
                             repair_reason=f"поле {field_name} не должно быть пустым",
                         )
-                composition = " ".join(value.strip().rstrip(".") + "." for _, value in named_fields)
+                    sentence = re.sub(r"\.{2,}$", ".", sentence)
+                    sentences.append(sentence if sentence[-1] in ".!?" else sentence + ".")
+                composition = " ".join(sentences)
                 characters = scope.summary["characters"]
                 expected = {str(index) for index in range(1, len(characters) + 1)}
                 referenced = set(re.findall(r"\bsubjects?\s+(\d+)\b", composition, re.IGNORECASE))

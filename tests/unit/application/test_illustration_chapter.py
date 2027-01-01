@@ -4420,7 +4420,7 @@ def test_mr1a_speech_bubble_negation_dynamic_eyes_and_per_field_prompt_diagnosti
         IllustrationSettingsRevision,
     )
 
-    # 1. Negated speech-bubble mentions within 6 words in same clause are allowed.
+    # 1. Direct negations and negative enumerations are allowed.
     for allowed in (
         "Clean ink scene, no speech bubbles.",
         "Pure illustration without any speech bubbles or text boxes.",
@@ -4429,10 +4429,29 @@ def test_mr1a_speech_bubble_negation_dynamic_eyes_and_per_field_prompt_diagnosti
         "Avoid speech balloons.",
         "Zero text boxes in the corner.",
         "Neither speech bubbles nor thought bubbles appear.",
+        "Frame the scene, free of any decorative edges, captions, text, watermarks, or speech bubbles.",
+        "Free of decorative frames, captions, text, watermarks, or speech bubbles.",
+        "No text, watermarks, captions, speech bubbles.",
+        "No decorative frames, captions, text, watermarks, or speech bubbles.",
+        "Neither captions nor visible full-width outlined overhead comic speech bubbles.",
+        "Without a speech bubble.",
+        "Avoid a speech bubble.",
+        "Never draw a speech bubble.",
     ):
         assert find_speech_bubble_term(allowed) is None, allowed
 
-    # Clause boundary or >6-word distance resets negation.
+    # Positive depictions remain forbidden after a clause boundary or an unrelated negation.
+    for forbidden in (
+        "No dialogue, tall stone arches surround a bright speech bubble.",
+        "No signs, and a speech bubble floats above.",
+        "No signs, tall arches frame cloud or speech bubble",
+        "No signs, a speech bubble floats above.",
+        "No decorative lettering anywhere above the bright wide speech bubble.",
+        "Without text, a speech bubble floats above.",
+        "Without an extremely large ornate speech bubble.",
+    ):
+        assert find_speech_bubble_term(forbidden) == "speech bubble", forbidden
+
     assert find_speech_bubble_term("No dialogue. A speech bubble floats above.") == "speech bubble"
     assert find_speech_bubble_term("No labels; thought bubble hovers.") == "thought bubble"
     assert find_speech_bubble_term("No signs:\nA comic caption sits below.") == "comic caption"
@@ -4460,7 +4479,31 @@ def test_mr1a_speech_bubble_negation_dynamic_eyes_and_per_field_prompt_diagnosti
     assert find_disallowed_appearance_in_composition("A beetle-eyed figure glares.") == "beetle-eyed"
     assert find_disallowed_appearance_in_composition("A golden-eyed watcher waits.") == "golden-eyed"
     assert find_disallowed_appearance_in_composition("Subject 1 looks with bright green eyes.") == "with bright green eyes"
-    assert find_disallowed_appearance_in_composition("Subject 1 is wearing a coat.") == "wearing"
+    for allowed_comp in (
+        "while Subject 2 wears a calm, resolute expression.",
+        "Both subjects wear calm, resolute expressions.",
+        "wearing a tight-lipped smile",
+        "wearing a calm and resolute grin",
+        "The excitement wears off.",
+        "Her patience is wearing thin.",
+        "As the hours wear on, the door creaks.",
+        "The marks wear away.",
+        "Patience wears thin as the coats pile up.",
+    ):
+        assert find_disallowed_appearance_in_composition(allowed_comp) is None, allowed_comp
+
+    for forbidden, wear in (
+        ("Subject 1 is wearing a coat.", "wearing"),
+        ("Subject 2 wears a travelling cloak.", "wears"),
+        ("Both subjects wear dark cloaks and calm expressions.", "wear"),
+        ("Both subjects wear school uniforms and eager expressions.", "wear"),
+        ("Subject 2 wears a wool gown and pale expression.", "wears"),
+        ("Subject 2 wears a white dress and pale expression.", "wears"),
+        ("Both subjects wear thin wool cloaks.", "wear"),
+        ("Subject 2 wears a jacket with a pale expression.", "wears"),
+        ("Subject 2 wears her the pale expression.", "wears"),
+    ):
+        assert find_disallowed_appearance_in_composition(forbidden) == wear, forbidden
 
     # 3. Per-field diagnostics in _validate_render_response v2 PROMPT + caption_en checks.
     chapter = IllustrationChapter.__new__(IllustrationChapter)

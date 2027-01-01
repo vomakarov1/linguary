@@ -3,9 +3,22 @@
 from linguary.domain.illustration_appearance import (
     CharacterCard,
     FormEvidence,
+    ResolvedAppearance,
     VisualPart,
     resolve_character_appearance,
 )
+
+
+def test_visual_anchor_trims_each_part_and_keeps_terminal_punctuation() -> None:
+    parts = (
+        VisualPart(("hair",), "  Untidy hair. ", "design_assumption"),
+        VisualPart(("face",), " .;, ", "design_assumption"),
+        VisualPart(("mark",), " Faint freckles;, ", "design_assumption"),
+        VisualPart(("footwear",), " Sturdy boots! ", "design_assumption"),
+    )
+
+    assert ResolvedAppearance(parts).visual_anchor_en == "Untidy hair, Faint freckles, Sturdy boots!"
+    assert ResolvedAppearance(parts[1:2]).visual_anchor_en == ""
 
 
 def test_atomic_clothing_part_is_removed_when_a_single_slot_changes() -> None:
@@ -580,7 +593,7 @@ def test_mr1_rules_versions_and_indelible_permanent_traits_cross_age_and_jump_ba
         build_form_key,
     )
 
-    assert APPEARANCE_RULES_VERSION == 7
+    assert APPEARANCE_RULES_VERSION == 8
     assert FORM_KEY_RULES_VERSION == 2
 
     fk_infant = build_form_key("human", "baby", "infant")

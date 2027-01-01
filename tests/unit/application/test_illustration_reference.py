@@ -4176,7 +4176,7 @@ def test_validate_card_unblocks_persisted_descriptionless_set_fact_while_guardin
         IllustrationDesignV2Response(
             "fk-infant",
             (
-                IllustrationVisualPartDTO(("silhouette",), "Small boy proportions", "design_assumption", (), "Пропорции младенца"),
+                IllustrationVisualPartDTO(("silhouette",), "Small boy proportions.", "design_assumption", (), "Пропорции младенца"),
                 eye_part,
             ),
         ),
@@ -4250,9 +4250,17 @@ def test_validate_card_unblocks_persisted_descriptionless_set_fact_while_guardin
         parts = (bad_part,) if bad_part.slots == ("face",) else (eye_part, bad_part)
         assert not ref._validate_card(scope, IllustrationDesignV2Response("fk-infant", parts)).ok
 
-    # Persisted DB card payload dict passes the exact same contract.
+    # Both clean and legacy anchors remain reusable, with the clean anchor returned.
     persisted = dict(res_assumption.payload)
+    clean_anchor = "Small boy proportions, Bright green eyes."
+    assert persisted["visual_anchor_en"] == clean_anchor
     assert ref._validate_card(scope, persisted).ok
+    reused = ref._validate_card(
+        scope, {**persisted, "visual_anchor_en": "Small boy proportions., Bright green eyes."},
+    )
+    assert reused.ok and reused.payload is not None
+    assert reused.payload["visual_anchor_en"] == clean_anchor
+    assert reused.payload["parts"] == persisted["parts"]
     assert not ref._validate_card(scope, {**persisted, "schema_version": 2.0}).ok
     bad_persisted_empty_fids = {
         **persisted,
