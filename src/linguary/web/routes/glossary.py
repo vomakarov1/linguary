@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Form, Request
+from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import RedirectResponse
 
 from linguary.application.glossary_review import GlossaryNotFoundError
@@ -55,6 +55,11 @@ def accept_all_required_items(
     return GlossaryReviewResponse.of_review(application.approve_glossary.review(book_id))
 
 
+async def _has_ipa_field(request: Request) -> bool:
+    # FastAPI resolves an explicitly empty optional form field to None.
+    return "pronunciation_ipa" in await request.form()
+
+
 @router.post("/{concept_id}", response_model=GlossaryItemResponse)
 def decide_glossary_item(
     http_request: Request,
@@ -62,16 +67,20 @@ def decide_glossary_item(
     book_id: str,
     concept_id: str,
     request: Annotated[GlossaryDecisionRequest, Form()],
+    has_ipa: Annotated[bool, Depends(_has_ipa_field)],
 ) -> GlossaryItemResponse | RedirectResponse:
     """Accept, correct, fix, or skip a single detected term."""
     if not concept_id.strip():
         raise GlossaryNotFoundError(
             f"в глоссарии книги {book_id} нет понятия {concept_id!r}"
         )
+    if has_ipa and request.action.value == "skip":
+        raise HTTPException(422, "при пропуске термина нельзя указать IPA")
     concept = application.approve_glossary(
         GlossaryDecisionCommand(
             book_id=book_id,
             decision=request.action,
+            pronunciation_ipa=(request.pronunciation_ipa or "") if has_ipa else None,
             translation=request.text,
             concept_id=concept_id,
             note=request.note,

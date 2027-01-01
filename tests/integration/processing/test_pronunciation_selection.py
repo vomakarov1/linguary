@@ -940,3 +940,25 @@ async def test_verify_candidates_sanitizes_gloss_without_dropping_candidate_and_
     )
     assert v2_sel.skipped == ()
     assert [(item.form, item.gloss) for item in v2_sel.accepted] == [("mysterious", "таинственный")]
+
+@pytest.mark.parametrize(("source", "ipa", "text", "pairs"), [
+    ("Professor McGonagall", "/məˈɡɒnəɡəl/", "Professor McGonagall.", [("McGonagall", "məˈɡɒnəɡəl")]),
+    ("Mr. Bennet", "/ˈbɛnɪt/", "Mr. Bennet.", [("Bennet", "ˈbɛnɪt")]),
+    ("King's Cross", "/kɪŋz/", "King’s Cross. Cross here.", [("King’s", "kɪŋz")]),
+    ("Privet Drive", "/ˈprɪvɪt draɪv/", "Drive faster! Privet Drive. privet.", [("Privet", "ˈprɪvɪt")]),
+    ("Albus Dumbledore", "/ˈælbəs ˈdʌmbəldɔː/", "Albus Dumbledore.", [("Albus", "ˈælbəs"), ("Dumbledore", "ˈdʌmbəldɔː")]),
+    ("Diagon Alley", "/daɪˈæɡən/", "Diagon Alley.", [("Diagon", "daɪˈæɡən")]),
+    ("Sirius Black", "/ˈsɪriəs blæk/", "Sirius Black.", [("Sirius", "ˈsɪriəs")]),
+    ("Black Forest", "/blæk/", "Black Forest.", [("Black", "blæk")]),
+    ("Bennet", "/bɛnɪt/", "Bennet.", [("Bennet", "bɛnɪt")]),  # Legacy IPA without stress.
+])
+def test_manual_glossary_ipa_anchors(source, ipa, text, pairs):
+    from linguary.application.validators.pronunciation import match_glossary_pronunciations
+    from linguary.domain import ConceptType, GlossarySnapshot, GlossarySnapshotEntry, TermStatus
+
+    entry = GlossarySnapshotEntry(source_text=source, translation="Перевод", type=ConceptType.PLACE,
+                                  status=TermStatus.APPROVED, pronunciation_ipa=ipa)
+    items = match_glossary_pronunciations(GlossarySnapshot(entries=(entry,)), texts={"b": text},
+                                          variant="uk", scope_id="run")
+    assert [(item.anchor.quote, item.ipa) for item in items] == pairs
+    assert all(text[item.anchor.start:item.anchor.end] == item.anchor.quote for item in items)

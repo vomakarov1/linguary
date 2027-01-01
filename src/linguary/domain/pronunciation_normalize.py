@@ -511,6 +511,53 @@ def validate_learner_ipa(ipa: str, *, variant: str = "uk", strict: bool = False)
     return canonical
 
 
+_GENERIC_PLACE_AND_ORG_NOUNS = frozenset(
+    "alley drive street road lane avenue square bank house hall castle school college academy "
+    "forest wood woods tower bridge station express pub inn tavern shop park garden way cross "
+    "hill mount mountain river lake sea island ministry office department order club society".split()
+)
+_PHRASE_STOPWORDS = _PROPER_NAME_TITLE_STOPLIST | _GLOSSARY_PROPER_NAME_STOPWORDS | _GENERIC_PLACE_AND_ORG_NOUNS
+
+
+def _phrase_ipa_parts(source_text: str, ipa: str, variant: str) -> tuple[list[str], list[int], list[str]]:
+    words = source_text.translate(str.maketrans("’‘ʼ", "'" * 3)).split()
+    distinctive = []
+    for index, word in enumerate(words):
+        if word.endswith(".") and word[:-1].casefold() in {"mr", "mrs", "ms", "dr", "st", "prof"}:
+            word = word[:-1]
+        segments = re.split("['-]", word)
+        if len(word) > 200 or not all(
+            part and part[0].isalpha()
+            and all(char.isalpha() or unicodedata.category(char).startswith("M") for char in part)
+            for part in segments
+        ):
+            raise DomainError("недопустимая форма слова для транскрипции IPA")
+        if word.casefold() not in _PHRASE_STOPWORDS:
+            distinctive.append(index)
+    body = ipa.strip()
+    if body.startswith("/") and body.endswith("/"):
+        body = body[1:-1]
+    if "/" in body:
+        raise DomainError("неверные слэши в транскрипции IPA")
+    readings = [validate_learner_ipa(token, variant=variant, strict=True).strip("/") for token in body.split()]
+    if not distinctive or not readings or not (
+        len(readings) == len(words) or len(readings) == len(distinctive) == 1
+    ):
+        raise DomainError("число слов в транскрипции IPA не соответствует термину")
+    return words, distinctive, readings
+
+
+def validate_phrase_learner_ipa(source_text: str, ipa: str, *, variant: str) -> str:
+    """Return canonical IPA after aligning the reading with the source phrase."""
+    _, _, readings = _phrase_ipa_parts(source_text, ipa, variant)
+    return "/" + " ".join(readings) + "/"
+
+
+def distinctive_phrase_readings(source_text: str, ipa: str, *, variant: str) -> tuple[tuple[str, str], ...]:
+    words, distinctive, readings = _phrase_ipa_parts(source_text, ipa, variant)
+    return tuple((words[i], readings[i] if len(readings) > 1 else readings[0]) for i in distinctive)
+
+
 def normalize_display_ipa(
     ipa: str,
     *,

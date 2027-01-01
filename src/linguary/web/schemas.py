@@ -73,6 +73,7 @@ class GlossaryDecisionRequest(BaseModel):
     """
 
     action: GlossaryDecision
+    pronunciation_ipa: str | None = None
     text: str | None = None
     note: str | None = None
     type: ConceptType | None = None
@@ -80,6 +81,8 @@ class GlossaryDecisionRequest(BaseModel):
     @model_validator(mode="after")
     def validate_text_for_action(self) -> Self:
         """Text is required only for variant correction; type is accepted only with text."""
+        if self.action is GlossaryDecision.SKIP and self.pronunciation_ipa is not None:
+            raise ValueError("при пропуске термина нельзя указать IPA")
         has_text = bool(self.text and self.text.strip())
         if self.action is GlossaryDecision.CORRECT and not has_text:
             raise ValueError("для исправления укажите новый вариант перевода")
@@ -121,6 +124,7 @@ class GlossaryItemResponse(BaseModel):
     source_text: str
     type: str
     suggested_translation: str
+    pronunciation_ipa: str | None = None
     translation: str | None = None
     status: str | None = None
     status_label: str | None = None
@@ -147,6 +151,7 @@ class GlossaryItemResponse(BaseModel):
             source_text=item.source_text,
             type=item.concept_type.value,
             suggested_translation=item.suggested_translation,
+            pronunciation_ipa=decision.pronunciation_ipa if decision else None,
             translation=translation,
             status=decision.status.value if decision is not None else None,
             status_label=(

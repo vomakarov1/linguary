@@ -44,6 +44,7 @@ def test_glossary_review_exposes_pending_items(
                 "type": "person",
                 "suggested_translation": "мистер Беннет",
                 "translation": None,
+                "pronunciation_ipa": None,
                 "status": None,
                 "status_label": None,
                 "confidence": 0.95,
@@ -660,3 +661,14 @@ def test_glossary_html_post_routes_avoid_redundant_review_passes(
     assert load_review_calls == 2
     assert read_tx_calls == 1
 
+
+@pytest.mark.parametrize("clear", ["", "   "])
+def test_glossary_ipa_form_set_keep_clear(client, application, clear):
+    candidate = glossary_candidate()
+    book = store_book(application, glossary_candidates={0: (candidate,)})
+    url = f"/books/{book.book_id}/glossary/{candidate.id}"
+    ipa = "/ˈbɛnɪt/"
+    assert client.post(url, data={"action": "accept", "pronunciation_ipa": ipa}).json()["pronunciation_ipa"] == ipa
+    assert client.post(url, data={"action": "lock"}).json()["pronunciation_ipa"] == ipa
+    assert client.post(url, data={"action": "skip", "pronunciation_ipa": clear}).status_code == 422
+    assert client.post(url, data={"action": "correct", "text": "Беннет", "pronunciation_ipa": clear}).json()["pronunciation_ipa"] is None

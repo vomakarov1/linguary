@@ -774,7 +774,7 @@ def test_cli_glossary_ipa_decide_apply_list_and_validation(
     assert json.loads(capsys.readouterr().out)["pronunciation_ipa"] == "/məˈɡɒnəɡəl/"
 
     # 2. Invalid IPA (foreign symbol, stressed_schwa, spaces) and --ipa on skip are rejected.
-    for bad_ipa in ("/bɑːx/", "/əˈhəm/", "   ", "/mə ɡɒnəɡəl/"):
+    for bad_ipa in ("/bɑːx/", "/əˈhəm/", "/mə ɡɒnəɡəl/"):
         rc_bad = cli_app.main(
             [
                 "glossary", "decide", "book-ipa-cli", "cand-hag",
@@ -886,11 +886,11 @@ def test_cli_glossary_ipa_decide_apply_list_and_validation(
     assert json.loads(capsys.readouterr().out)["pronunciation_ipa"] is None
 
 
-def test_cli_glossary_decide_rejects_ipa_for_multiword_term_diagon_alley(
+def test_cli_glossary_decide_sets_and_clears_ipa_for_multiword_term(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """MR 5b blocker 2: CLI rejects --ipa on multi-word terms like 'Diagon Alley'."""
+    """A single distinctive token accepts its own IPA."""
     config_path = _seed_glossary_book(tmp_path / "multiword", book_id="book-multi")
     settings = load_settings(config_path=str(config_path))
     app = build_application(settings=settings)
@@ -928,13 +928,13 @@ def test_cli_glossary_decide_rejects_ipa_for_multiword_term_diagon_alley(
         [
             "glossary", "decide", "book-multi", "--source", "Diagon Alley",
             "--action", "accept", "--ipa", "/daɪˈæɡən/",
-            "--config", str(config_path),
+            "--config", str(config_path), "--json",
         ]
     )
-    assert rc == 1
-    assert "однословных" in capsys.readouterr().err
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)["pronunciation_ipa"] == "/daɪˈæɡən/"
 
-    # Empty --ipa "" (clear) is still accepted for multi-word terms.
+    # An explicitly empty value clears the saved reading.
     rc_clear = cli_app.main(
         [
             "glossary", "decide", "book-multi", "--source", "Diagon Alley",

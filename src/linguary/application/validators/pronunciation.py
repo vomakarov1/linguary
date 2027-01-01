@@ -21,7 +21,7 @@ from linguary.domain.pronunciation import (
     canonical_pronunciation_form,
     canonicalize_pronunciation_apostrophes,
 )
-from linguary.domain.pronunciation_normalize import has_opaque_spelling, validate_learner_ipa
+from linguary.domain.pronunciation_normalize import distinctive_phrase_readings, has_opaque_spelling, validate_learner_ipa
 
 
 @dataclass(frozen=True, slots=True)
@@ -842,11 +842,25 @@ def match_glossary_pronunciations(
     if glossary is None or not glossary.entries or variant not in {'uk', 'us'}:
         return ()
     by_folded: dict[str, list[tuple[str, str, bool, str | None]]] = {}
+    phrase_by_folded: dict[str, list[tuple[str, str, bool, str | None]]] = {}
     plural_by_folded: dict[str, list[tuple[str, str, bool, str | None]]] = {}
     for entry in glossary.entries:
         if not entry.status.is_user_decision or entry.pronunciation_ipa is None:
             continue
         canonical_form = canonicalize_pronunciation_apostrophes(entry.source_text.strip())
+        if len(canonical_form.split()) > 1:
+            try:
+                readings = distinctive_phrase_readings(canonical_form, entry.pronunciation_ipa, variant=variant)
+            except DomainError:
+                continue
+            has_nontrivial = any(not is_trivial_a1_hint(word.casefold()) for word, _ in readings)
+            gloss = sanitize_pronunciation_gloss(entry.translation, canonical_form)
+            for word, reading in readings:
+                if has_nontrivial and is_trivial_a1_hint(word.casefold()):
+                    continue
+                require_capital = entry.type in _CAPITAL_SENSITIVE_GLOSSARY_TYPES and word[:1].isupper()
+                phrase_by_folded.setdefault(canonical_pronunciation_form(word), []).append((word, reading, require_capital, gloss))
+            continue
         if not valid_lookup_form(canonical_form):
             continue
         try:
@@ -874,7 +888,7 @@ def match_glossary_pronunciations(
             plural_by_folded.setdefault(f"{folded_form}s", []).append(
                 (plural_form, plural_ipa, require_capital, plural_gloss)
             )
-    if not by_folded:
+    if not by_folded and not phrase_by_folded:
         return ()
 
     matched: list[PronunciationAssistance] = []
@@ -884,7 +898,7 @@ def match_glossary_pronunciations(
             folded_quote = canonical_pronunciation_form(quote)
             canonical_quote = canonicalize_pronunciation_apostrophes(quote)
             chosen: tuple[str, str, bool, str | None] | None = None
-            for lookup in (by_folded, plural_by_folded):
+            for lookup in (by_folded, plural_by_folded, phrase_by_folded):
                 specs = lookup.get(folded_quote)
                 if not specs:
                     continue

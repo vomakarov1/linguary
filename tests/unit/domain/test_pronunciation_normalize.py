@@ -16,6 +16,7 @@ from linguary.domain.pronunciation_normalize import (
     phonetic_difficulty_score,
     pronunciation_lemma_key,
     validate_learner_ipa,
+    validate_phrase_learner_ipa,
 )
 
 
@@ -869,3 +870,12 @@ def test_opaque_spelling_is_independent_of_rare_phonemes(word, ipa, opaque):
     from linguary.domain.pronunciation_normalize import has_opaque_spelling
 
     assert has_opaque_spelling(word, ipa) is opaque
+
+@pytest.mark.parametrize(("source", "ipa"), [
+    ("Albus Dumbledore", "/ˈælbəs/"), ("Diagon Alley", "/daɪˈæɡən æl i/"),
+    ("Mr.", "/mɪs/"), ("!!!", "/mɪs/"), ("King's! Cross", "/kɪŋz/"),
+    ("North Beacon", "/nɔːθ biːkən/"), ("St. James", "/dʒeɪmz"),
+])
+def test_phrase_ipa_rejects_unaligned_or_invalid_readings(source, ipa):
+    with pytest.raises(DomainError):
+        validate_phrase_learner_ipa(source, ipa, variant="uk")
