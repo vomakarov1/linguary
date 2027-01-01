@@ -831,3 +831,34 @@ async def test_real_compound_ordinary_term_guard_keeps_proper_phrases_blocked():
         ),
     )
     assert [item.anchor.quote for item in selection.accepted] == ["Draught"]
+
+
+async def test_real_term_backfill_skips_place_alias_before_lookup_and_allows_independent_anchor():
+    from linguary.application.block_processing import _backfill_opaque_proper_name_pronunciations
+    from linguary.application.validators.pronunciation import PronunciationSelection
+
+    glossary = GlossarySnapshot((
+        GlossarySnapshotEntry("Sickle", "монета", ConceptType.TERM, TermStatus.APPROVED),
+        GlossarySnapshotEntry("Silver Lane", "переулок", ConceptType.PLACE, TermStatus.APPROVED,
+                              aliases=("Silver Sickle",)),
+    ))
+
+    class Source(IpaDictPronunciationSource):
+        def __init__(self):
+            self.calls = []
+
+        async def lookup(self, form, variant):
+            self.calls.append(form)
+            return await super().lookup(form, variant)
+
+    for tail in ("", " and a Sickle"):
+        source = Source()
+        text = f"We visited Silver Sickle{tail}."
+        result = await _backfill_opaque_proper_name_pronunciations(
+            PronunciationSelection(), source=source, variant="uk", scope_id="run",
+            texts={"b": text}, glossary=glossary,
+        )
+        assert [item.anchor.start for item in result.accepted if item.form == "Sickle"] == (
+            [text.rindex("Sickle")] if tail else []
+        )
+        assert source.calls.count("sickle") == int(bool(tail))

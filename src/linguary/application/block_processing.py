@@ -45,6 +45,8 @@ from linguary.application.ports.pronunciation import (
 from linguary.application.validators.pronunciation import (
     PronunciationSelection,
     PronunciationSkip,
+    _compile_phrase_patterns,
+    _is_lexicon_proper_name,
     _iter_pronunciation_word_spans,
     _possessive_base_end,
     is_complete_pronunciation_form,
@@ -367,6 +369,9 @@ async def _backfill_opaque_proper_name_pronunciations(
             )
         elif concept.type in _ALLOWED_TERM_CONCEPT_TYPES and len(parts) == 1:
             term_forms[parts[0].casefold()] = parts[0]
+    proper_keys, proper_phrases = _glossary_proper_name_filters(glossary)
+    proper_patterns = _compile_phrase_patterns(proper_phrases)
+    allowed_terms = frozenset(term_forms)
     covered_by_block: dict[str, set[str]] = {}
     for item in selection.accepted:
         covered_by_block.setdefault(item.anchor.block_id, set()).add(
@@ -399,6 +404,11 @@ async def _backfill_opaque_proper_name_pronunciations(
             if folded in block_covered or folded in seen_in_block:
                 continue
             anchor = SourceAnchor(block_id, word_start, end, token)
+            if term and _is_lexicon_proper_name(
+                anchor, text, proper_name_keys=proper_keys, proper_name_patterns=proper_patterns,
+                allowed_term_keys=allowed_terms,
+            ):
+                continue
             if any(_spans_overlap(existing.anchor, anchor) for existing in merged_accepted):
                 continue
             seen_in_block.add(folded)

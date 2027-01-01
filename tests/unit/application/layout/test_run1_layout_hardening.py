@@ -810,3 +810,28 @@ def test_frequency_bonus_at_five_and_fifteen_mentions(count, opponent_score, win
                   candidate("later", "owl", "/aʊl/", 3, count, 1)]
     chosen = _select_chapter_standalone_ipa(candidates, total_blocks=2, limit=1)
     assert (("later", 0, 3) in chosen) is wins
+
+
+@pytest.mark.parametrize(("canonical", "expected"), [("Sickle", False), ("sickle", True)])
+async def test_ordinary_term_counts_only_glossary_case_across_chapters(canonical, expected):
+    from dataclasses import replace
+
+    from linguary.adapters.pronunciation.source import IpaDictPronunciationSource
+    from linguary.application.block_processing import _backfill_opaque_proper_name_pronunciations
+    from linguary.application.validators.pronunciation import PronunciationSelection
+    from linguary.domain.processing import GlossarySnapshot, GlossarySnapshotEntry
+
+    blocks = (_block("c0", 0, "One Sickle."), _block("c1", 0, "One sickle, two sickle, three sickle, four sickle."))
+    sections = tuple(_section(f"c{i}", i, f"Chapter {i}", (block,)) for i, block in enumerate(blocks))
+    concept = replace(_concept("term", canonical, "монета"), type=ConceptType.TERM)
+    glossary = GlossarySnapshot((GlossarySnapshotEntry(canonical, "монета", ConceptType.TERM, TermStatus.APPROVED),))
+    selection = await _backfill_opaque_proper_name_pronunciations(
+        PronunciationSelection(), source=IpaDictPronunciationSource(), variant="uk", scope_id="run",
+        texts={block.id: block.text for block in blocks}, glossary=glossary,
+    )
+    results = {block.id: BlockProcessingResult(block.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=tuple(
+        item for item in selection.accepted if item.anchor.block_id == block.id
+    )) for block in blocks}
+    layout = build_book_layout(LayoutInputs(_document(sections), results, (), (concept,), "a2"))
+    shown = [n for section in sections for n in _notes_for(layout, section.id, section.blocks[0].id) if n.is_standalone_ipa]
+    assert bool(shown) is expected

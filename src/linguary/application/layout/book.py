@@ -1284,42 +1284,47 @@ def _book_pronunciation_frequencies(
     concepts: Sequence[TermConcept],
     results: Mapping[str, BlockProcessingResult],
     glossary_proper_tokens: frozenset[str],
-) -> tuple[dict[str, int], set[str]]:
+) -> tuple[dict[str, int], set[PronunciationOccurrence]]:
     if not pronunciations:
         return {}, set()
-    term_tokens = {
-        concept.canonical_source_text.strip().casefold() for concept in concepts
+    term_forms = {
+        concept.canonical_source_text.strip() for concept in concepts
         if concept.type in (ConceptType.TERM, ConceptType.FICTIONAL_CONCEPT)
         and concept.status.is_user_decision and len(concept.canonical_source_text.split()) == 1
     }
+    lexicon_refs = {
+        item.evidence.entry_id for result in results.values() for item in result.pronunciation_assistances
+        if item.evidence.kind == "lexicon_form"
+    }
+    entity_forms: dict[PronunciationOccurrence, str] = {}
+    for occ in pronunciations:
+        if occ.source_ref not in lexicon_refs or phonetic_difficulty_score(occ.quote, occ.ipa) >= _MIN_STANDALONE_IPA_SCORE:
+            continue
+        if occ.quote in term_forms or (occ.preserve_case and occ.quote.casefold() in glossary_proper_tokens):
+            entity_forms[occ] = occ.quote
+        elif occ.quote.casefold() in term_forms:
+            entity_forms[occ] = occ.quote.casefold()
+    entities = set(entity_forms.values())
     frequencies: dict[str, int] = {}
-    chapters_by_form: dict[str, set[str]] = {}
+    mentions: dict[str, int] = {}
+    chapters: dict[str, set[str]] = {}
     candidate_forms = {occ.quote.casefold() for occ in pronunciations}
     for section in document.ordered_sections:
         if section.id not in numbers:
             continue
         for block in section.blocks:
-            for word in re.findall(r"[\w]+(?:['’\-][\w]+)*", block.text.casefold()):
-                form = word.removesuffix("'s").removesuffix("’s")
-                if form in candidate_forms:
-                    frequencies[form] = frequencies.get(form, 0) + 1
-                    chapters_by_form.setdefault(form, set()).add(section.id)
-    lexicon_refs = {
-        item.evidence.entry_id for result in results.values() for item in result.pronunciation_assistances
-        if item.evidence.kind == "lexicon_form"
-    }
-    eligible_refs = {
-        (occ.quote.casefold(), occ.source_ref) for occ in pronunciations
-        if ((occ.preserve_case and occ.quote.casefold() in glossary_proper_tokens)
-            or occ.quote.casefold() in term_tokens)
-        and occ.source_ref is not None and occ.source_ref in lexicon_refs
-        and phonetic_difficulty_score(occ.quote, occ.ipa) < _MIN_STANDALONE_IPA_SCORE
-        and (frequencies.get(occ.quote.casefold(), 0) >= 5
-             or len(chapters_by_form.get(occ.quote.casefold(), ())) >= 2)
-    }
-    forms = {form for form, _ in eligible_refs}
-    selected = set(sorted(forms, key=lambda key: (-frequencies[key], key))[:15])
-    return frequencies, {ref for form, ref in eligible_refs if form in selected}
+            for word in re.findall(r"[\w]+(?:['’\-][\w]+)*", block.text):
+                surface = word.removesuffix("'s").removesuffix("’s")
+                folded = surface.casefold()
+                if folded not in candidate_forms:
+                    continue
+                frequencies[folded] = frequencies.get(folded, 0) + 1
+                for entity in {surface, folded} & entities:
+                    mentions[entity] = mentions.get(entity, 0) + 1
+                    chapters.setdefault(entity, set()).add(section.id)
+    frequent = [entity for entity, count in mentions.items() if count >= 5 or len(chapters[entity]) >= 2]
+    selected = set(sorted(frequent, key=lambda entity: (-mentions[entity], entity))[:15])
+    return frequencies, {occ for occ, entity in entity_forms.items() if entity in selected}
 
 
 def build_book_layout(inputs: LayoutInputs) -> BookLayout:
@@ -1382,7 +1387,7 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
     block_positions = _block_positions(document)
     pronunciations = project_pronunciations(tuple(document.blocks()), inputs.results)
     glossary_proper_tokens = _glossary_proper_name_tokens(inputs.concepts)
-    frequencies, frequent_entity_refs = _book_pronunciation_frequencies(
+    frequencies, frequent_entity_occurrences = _book_pronunciation_frequencies(
         document, numbers, pronunciations, inputs.concepts, inputs.results, glossary_proper_tokens,
     )
     approved_proper_names = _approved_proper_name_translations(inputs.concepts, document.target_language)
@@ -1515,7 +1520,7 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                         lemma in _OPAQUE_A1_IPA_EXCEPTIONS
                         or occ.quote.strip().casefold() in _OPAQUE_A1_IPA_EXCEPTIONS
                     )
-                    frequent_entity = occ.source_ref is not None and occ.source_ref in frequent_entity_refs
+                    frequent_entity = occ in frequent_entity_occurrences
                     if not frequent_entity and not is_opaque_exception and (
                         is_trivial_a1_hint(occ.quote)
                         or is_trivial_a1_hint(lemma)
@@ -1528,6 +1533,9 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                             )
                         )
                     ):
+                        continue
+                    score = phonetic_difficulty_score(occ.quote, occ.ipa)
+                    if score < _MIN_STANDALONE_IPA_SCORE and not frequent_entity:
                         continue
                     chapter_seen_lemmas.add(lemma)
                     is_glossary_proper_name = (
@@ -1549,7 +1557,7 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                             lemma=lemma,
                             book_occurrences=frequencies.get(occ.quote.casefold(), 0),
                             frequent_glossary_entity=frequent_entity,
-                            score=phonetic_difficulty_score(occ.quote, occ.ipa),
+                            score=score,
                             is_read_as_is=_occ_is_read_as_is(block, treatments, occ),
                             seen_in_prior_chapters=lemma in prior_chapter_lemmas,
                             is_proper_noun=is_proper_noun,
