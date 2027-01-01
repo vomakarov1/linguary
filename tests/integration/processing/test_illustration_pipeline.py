@@ -1031,7 +1031,7 @@ def test_v2_character_anchors_end_to_end_forms_override_unresolved_participant_b
             include_openrouter_provider=False,
         )
         max_wire_bytes = max(wire_sizer.measure(req).size_bytes for req in ill_requests)
-        assert max_wire_bytes <= 24576
+        assert max_wire_bytes <= 40_960
 
         # 2. Verify registry cards (AC-001, AC-002, AC-007, AC-008/009 provenance).
         reg = app.illustrations.get_registry(

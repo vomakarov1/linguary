@@ -58,10 +58,10 @@ _WIRE_ID_ALIAS_MIN_LEN = 16
 
 _STAGE_COMPLETION_TOKEN_CAPS: Mapping[IllustrationScopeStage, int] = {
     IllustrationScopeStage.DESIGN: MIN_ILLUSTRATION_STAGE_COMPLETION_TOKENS,
-    IllustrationScopeStage.SELECTION: MIN_ILLUSTRATION_STAGE_COMPLETION_TOKENS,
+    IllustrationScopeStage.SELECTION: 8192,
     IllustrationScopeStage.FACT_SCOPE: MIN_ILLUSTRATION_STAGE_COMPLETION_TOKENS,
     IllustrationScopeStage.PROMPT: MIN_ILLUSTRATION_STAGE_COMPLETION_TOKENS,
-    IllustrationScopeStage.EXTRACT: 8192,
+    IllustrationScopeStage.EXTRACT: 12288,
     IllustrationScopeStage.ALIAS: 8192,
     IllustrationScopeStage.CANDIDATES: 8192,
 }

@@ -228,7 +228,7 @@ def format_position_key(section_order: int, block_order: int, char_start: int) -
 class IllustrationPolicy:
     """Hidden execution policy persisted verbatim in every settings revision."""
 
-    max_request_bytes: int = 24576
+    max_request_bytes: int = 40960
     repair_reserve_bytes: int = 1200
     max_completion_tokens: int = 16384
     max_split_depth: int = 8
@@ -236,9 +236,9 @@ class IllustrationPolicy:
     max_scopes_per_generation: int = 8192
     max_calls_per_scope_activation: int = 3
     max_repair_turns: int = 2
-    identity_candidate_page_size: int = 40
+    identity_candidate_page_size: int = 64
     max_candidates_per_scene: int = 2
-    selection_fan_in: int = 16
+    selection_fan_in: int = 40
     temperature: float | None = None
     policy_version: str = ILLUSTRATION_POLICY_VERSION
 

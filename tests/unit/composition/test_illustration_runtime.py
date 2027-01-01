@@ -187,6 +187,16 @@ async def test_illustration_runtime_sizer_without_key_route_unavailable_injected
 
 def test_illustration_policy_defaults_backward_compat_and_temperature_validation() -> None:
     default_policy = IllustrationPolicy()
+    assert (
+        default_policy.max_request_bytes,
+        default_policy.identity_candidate_page_size,
+        default_policy.selection_fan_in,
+    ) == (40_960, 64, 40)
+    assert default_policy.initial_target_bytes == 39_760
+    omitted = IllustrationPolicy.from_payload({})
+    assert (omitted.max_request_bytes, omitted.identity_candidate_page_size, omitted.selection_fan_in) == (
+        24_576, 16, 8,
+    )
     assert default_policy.temperature is None
     assert default_policy.max_completion_tokens == 16384
     assert default_policy.max_repair_turns == 2
@@ -368,17 +378,18 @@ async def test_stage_max_completion_tokens_and_reasoning_max_tokens_stage_cap(
     default_policy = IllustrationPolicy()
     for small_stage in (
         IllustrationScopeStage.DESIGN,
-        IllustrationScopeStage.SELECTION,
         IllustrationScopeStage.FACT_SCOPE,
         IllustrationScopeStage.PROMPT,
     ):
         assert _stage_max_completion_tokens(small_stage, default_policy) == 6144
     for large_stage in (
-        IllustrationScopeStage.EXTRACT,
+        IllustrationScopeStage.SELECTION,
         IllustrationScopeStage.ALIAS,
         IllustrationScopeStage.CANDIDATES,
     ):
         assert _stage_max_completion_tokens(large_stage, default_policy) == 8192
+
+    assert _stage_max_completion_tokens(IllustrationScopeStage.EXTRACT, default_policy) == 12288
 
     tight_policy = IllustrationPolicy(max_completion_tokens=4096)
     assert _stage_max_completion_tokens(IllustrationScopeStage.DESIGN, tight_policy) == 4096
@@ -402,7 +413,7 @@ async def test_stage_max_completion_tokens_and_reasoning_max_tokens_stage_cap(
         conditions_id=None,
         policy=default_policy,
     )
-    assert extract_req.max_completion_tokens == 8192
+    assert extract_req.max_completion_tokens == 12288
 
     # OpenRouter with base_llm.reasoning_max_tokens=8192 (or 6144) must clear reasoning_max_tokens
     # so serialize_request on DESIGN (max_completion_tokens=6144) never raises LLMConfigurationError.
