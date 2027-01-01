@@ -1380,3 +1380,15 @@ def test_unknown_interlocutor_and_plural_groups_do_not_override_singular_address
     for item in ("Ада к ученику на «ты».", "Ада к обоим на «ты»."):
         assert instructions_respecting_glossary(item, decisions=(speaker,)) == item
     assert not instructions_respecting_glossary("Ада со стариком на «ты».", decisions=(speaker,))
+
+
+def test_address_qualifier_before_comma_and_independent_sentences():
+    from dataclasses import replace
+    speaker = GlossarySnapshotEntry(source_text="Ada", translation="Ада", type=ConceptType.PERSON,
+                                    status=TermStatus.APPROVED, note="Если нужно, с преподавателями на «вы».")
+    good = "Ада с учеником на «ты»."
+    assert instructions_respecting_glossary(good, decisions=(speaker,)) == good
+    speaker = replace(speaker, note="Со стариком на «вы».")
+    for ending in ("Сохраняй просторечие.", "Передай реплику «И. И. Иванов. Верно?» точно."):
+        text = f"- Ада со стариком на «ты». {ending}"
+        assert instructions_respecting_glossary(text, decisions=(speaker,)) == f"- {ending}"

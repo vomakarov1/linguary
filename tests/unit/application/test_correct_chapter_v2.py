@@ -5480,3 +5480,30 @@ def test_suggested_short_term_in_correction_instructions():
     approved = replace(entry, source_text="points", translation="баллы", status=TermStatus.APPROVED, note="")
     result = _llm_chapter_analysis(analysis, {}, suggested_terms=(entry,), mandatory_glossary=(approved,))
     assert result["translation_instructions"].split() == analysis["translation_instructions"].split()
+
+
+def test_correction_window_preserves_explicit_short_term_note():
+    from linguary.application.use_cases.correct_chapter import _filtered_chapter_context
+    from linguary.domain import ConceptType, GlossarySnapshotEntry, TermStatus
+
+    section = make_analysis_section(texts=("Two marks.",))
+    block, = section.blocks
+    entry = GlossarySnapshotEntry(
+        source_text="house points", translation="очки", type=ConceptType.TERM,
+        status=TermStatus.SUGGESTED, note="краткое «marks» переводить как «очки»",
+    )
+    analysis = ChapterAnalysis.create(
+        id="a", section_id=section.id,
+        treatment_plan=TreatmentPlan.of_treatments(section.id, ((block.id, BlockTreatment.TRANSLATE),)),
+        expected_block_ids=(block.id,), translation_instructions="«marks» — «баллы»; сохраняй темп.",
+        chapter_summary="",
+    )
+    inputs = CorrectionInputs(
+        make_analysis_document((section,)), section, analysis,
+        SimpleNamespace(glossary_snapshot=GlossarySnapshot((entry,))),
+        SimpleNamespace(), SimpleNamespace(), section.blocks, {}, {},
+    )
+    assert inputs.context["run_glossary"]["entries"] == []
+    request = _filtered_chapter_context(inputs, (block.id,))
+    assert request["run_glossary"]["entries"][0]["note"] == entry.note
+    assert request["chapter_analysis"]["translation_instructions"] == "сохраняй темп."

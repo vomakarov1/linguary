@@ -23,6 +23,7 @@ from linguary.application.block_processing import (
     run_note_numbering,
 )
 from linguary.application.chapter_instructions import (
+    explicit_short_form,
     instructions_respecting_glossary,
     note_respecting_glossary,
 )
@@ -266,6 +267,10 @@ def _filter_llm_run_glossary(glossary: Any, window_text: str) -> Any:
     def _matches(entry: Any) -> bool:
         if not isinstance(entry, Mapping):
             return True
+        if entry.get("type") == "term" and entry.get("status") == "suggested":
+            short = explicit_short_form(entry.get("note", ""))
+            if short and re.search(rf"(?<!\w){re.escape(short[0])}(?!\w)", window_text, re.I):
+                return True
         return matches_glossary_entry_in_text(
             entry,
             window_text,

@@ -248,8 +248,8 @@ _SHORT_FORM = re.compile(r"\bкраткое\s+«([^»]+)»\s+переводит�
 _PLURAL = re.compile(r"(?i:во множественном числе|к (?:обоим|обеим|семье|группе)\b)|(?i:ко всем )(?=[А-ЯЁ])")
 
 
-def explicit_short_form(entry: GlossarySnapshotEntry) -> tuple[str, str] | None:
-    if entry.type is ConceptType.TERM and (match := _SHORT_FORM.search(entry.note or "")):
+def explicit_short_form(note: str) -> tuple[str, str] | None:
+    if match := _SHORT_FORM.search(note or ""):
         return match[1], match[2]
     return None
 
@@ -297,6 +297,25 @@ def legacy_book_address_rules(
         return prior_book_address_rules(prior, decisions=decisions)
 
 
+def _instruction_sentences(item: str) -> list[str]:
+    """Split prose at sentence boundaries outside quoted examples and parentheses."""
+    quoted = [match.span() for match in _QUOTED.finditer(item)]
+    depths = _paren_depths(item)
+    start = 0
+    pieces = []
+    for match in re.finditer(r"[.!?](?=\s+[А-ЯЁA-Z])", item):
+        pos = match.start()
+        if depths[pos] or any(left <= pos < right for left, right in quoted):
+            continue
+        prefix = item[start:match.end()]
+        if _ABBREV_DOT_RE.search(prefix) or re.search(r"\b[А-ЯЁA-Z]\.$", prefix):
+            continue
+        pieces.append(prefix.strip())
+        start = match.end()
+    pieces.append(item[start:].strip())
+    return pieces
+
+
 def instructions_respecting_glossary(
     instructions: str,
     *,
@@ -314,7 +333,7 @@ def instructions_respecting_glossary(
             continue
         if any(glossary_key(k) in mandatory for k in (entry.source_text, *entry.aliases)):
             continue
-        for pair in ((entry.source_text, entry.translation), explicit_short_form(entry)):
+        for pair in ((entry.source_text, entry.translation), explicit_short_form(entry.note)):
             if pair and glossary_key(pair[0]) not in mandatory:
                 defaults.setdefault(glossary_key(pair[0]), glossary_key(pair[1]))
     if (not decisions and not prior_address_rules and not defaults) or not instructions.strip():
@@ -332,6 +351,18 @@ def instructions_respecting_glossary(
             if _LEGACY_ADDRESS.get() or _contradicts(item, prepared, gender_only=True):
                 continue
             cleaned = re.sub(r"\s*\([^()]*(?:прописн|заглавн)[^()]*\)", "", item, flags=re.I)
+            sentences = _instruction_sentences(cleaned)
+            if len(sentences) > 1:
+                marker = _ITEM_MARKER.match(cleaned)
+                remaining = [
+                    sentence for sentence in sentences
+                    if not _contradicts(sentence, prepared) and not _names_rejected(sentence, prepared)
+                ]
+                if not remaining:
+                    continue
+                cleaned = " ".join(remaining)
+                if marker and remaining[0] != sentences[0]:
+                    cleaned = marker[0] + cleaned
             kept_parts = []
             for part in cleaned.split(";"):
                 prefix = ";".join((*kept_parts, part))
@@ -763,6 +794,13 @@ def _address_form_matches(text: str) -> list[tuple[int, int, str]]:
     ]
 
 
+def address_note_clauses(note: str) -> Iterable[str]:
+    """Glossary guidance clauses explicitly specifying an address form."""
+    for clause in _split_sentence_clauses(note):
+        if _address_form_matches(clause):
+            yield clause
+
+
 def _paren_depths(text: str) -> list[int]:
     depths, depth = [], 0
     for ch in text:
@@ -946,7 +984,7 @@ def _extract_prepositional_targets(
                 if is_interloc:
                     stems.add(_normalize_target_stem(folded))
                 end, prev_end, expecting, prev_mod, prev_cap = tok.end(), tok.end(), False, True, None
-            elif is_cap or is_interloc or is_known or (not _LEGACY_ADDRESS.get() and expecting and not stems and not clause[:prep.start()].rstrip().endswith(",")):
+            elif is_cap or is_interloc or is_known or (not _LEGACY_ADDRESS.get() and expecting and not stems and not (clause[:prep.start()].rstrip().endswith(",") and _address_form_matches(clause[:prep.start()]))):
                 stems.add(_normalize_target_stem(folded))
                 end, prev_end, expecting, prev_mod, prev_cap = tok.end(), tok.end(), False, False, (folded if is_cap else None)
             else:

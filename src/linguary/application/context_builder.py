@@ -1733,7 +1733,7 @@ class ContextBuilder:
                     normalized_blocks_text=normalized_blocks_text,
                     aliases=entry.aliases,
                 ) or (
-                    (short := explicit_short_form(entry)) is not None
+                    entry.type is ConceptType.TERM and (short := explicit_short_form(entry.note)) is not None
                     and re.search(rf"(?<!\w){re.escape(short[0])}(?!\w)", blocks_text, re.I)
                 )
             )

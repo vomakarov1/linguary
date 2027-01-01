@@ -536,9 +536,9 @@ def test_sanitize_glossary_note_analysis_payload_and_review_preserve_user_decisi
 def test_review_merges_only_later_address_clauses():
     first = _person_candidate("one", "Ada", "Ада", note="С детьми на «ты».")
     later = replace(first, id="two", analysis_id="a2", confidence=0.8,
-                    note="Другой акцент. С детьми на «ты». К врачу на «вы».")
+                    note="Другой акцент. С детьми на «ты». К врачу — «вы».")
     review = build_glossary_review(
         book_id="book-1", analyses=(_analysis("a1", "s1", first), _analysis("a2", "s2", later)),
         confidence_threshold=0.75,
     )
-    assert review.items[0].note == "С детьми на «ты». К врачу на «вы»."
+    assert review.items[0].note == "С детьми на «ты». К врачу — «вы»."
