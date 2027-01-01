@@ -765,7 +765,7 @@ async def test_low_score_approved_term_uses_book_mentions(count, chapters, expec
     sections = tuple(_section(f"c{i}", i, f"Chapter {i}", (block,)) for i, block in enumerate(blocks))
     first = blocks[0]
     result = BlockProcessingResult(first.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(
-        PronunciationAssistance(SourceAnchor(first.id, 11, 17, "Sickle"), "Sickle", entry.ipa, "uk", "hint", entry.evidence),
+        PronunciationAssistance(SourceAnchor(first.id, 11, 17, "Sickle"), entry.form, entry.ipa, "uk", "hint", entry.evidence),
     ))
     concept = replace(_concept("term", "Sickle", "серп"), type=ConceptType.TERM)
     layout = build_book_layout(LayoutInputs(_document(sections), {first.id: result}, (), (concept,), "a2"))
@@ -788,7 +788,7 @@ async def test_low_score_approved_terms_have_a_book_wide_limit():
         sections.append(_section(word, i, f"Chapter {i}", (block,)))
         entry, = (await source.lookup(word, "uk")).entries
         results[block.id] = BlockProcessingResult(block.id, BlockTreatment.READ_AS_IS, pronunciation_assistances=(
-            PronunciationAssistance(SourceAnchor(block.id, 0, len(word), term), term, entry.ipa, "uk", word, entry.evidence),
+            PronunciationAssistance(SourceAnchor(block.id, 0, len(word), term), entry.form, entry.ipa, "uk", word, entry.evidence),
         ))
         concepts.append(replace(_concept(word, term, "термин"), type=ConceptType.TERM))
     layout = build_book_layout(LayoutInputs(_document(sections), results, (), concepts, "a2"))
