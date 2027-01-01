@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import importlib.util
 import json
+import secrets
 import math
 import os
 import sys
@@ -136,6 +137,8 @@ MODEL_TIER_MAP: dict[str, str] = {
     "subagent-pro": "pro",
     "subagent-inherit": "inherit",
 }
+_MODEL_PATHS = ("/models", "/v1/models")
+_COMPLETION_PATHS = ("/chat/completions", "/v1/chat/completions")
 VALID_TIERS: frozenset[str] = frozenset({"flash_lite", "flash", "pro", "inherit"})
 VALID_REPAIR_TIERS: frozenset[str] = VALID_TIERS | frozenset({"same"})
 PROMPT_WARN_BYTES = 105_000
@@ -161,6 +164,10 @@ class SubagentTimeoutError(Exception):
 
 class NativeSchemaRejectedError(Exception):
     """The Codex provider explicitly rejected the native schema."""
+
+
+class _UnauthorizedError(Exception):
+    """Missing or invalid bridge credentials."""
 
 
 class _EmptyConnectionError(Exception):
@@ -360,6 +367,8 @@ def load_existing_metrics(metrics_path: Path) -> list[dict[str, Any]]:
 
 async def read_http_request(
     reader: asyncio.StreamReader,
+    *,
+    api_key: str | None = None,
 ) -> tuple[str, str, dict[str, str], bytes]:
     """Read and parse a single HTTP/1.1 request, raising `BadRequestError` on malformed input."""
     try:
@@ -376,18 +385,31 @@ async def read_http_request(
     request_line = lines[0].strip()
     parts = request_line.split(" ")
     if len(parts) < 2 or not parts[0] or not parts[1]:
-        raise BadRequestError(f"Malformed HTTP request line: {request_line!r}")
+        raise BadRequestError("Malformed HTTP request line")
     method = parts[0].upper()
-    path = parts[1]
+    path = urlsplit(parts[1]).path.rstrip("/")
 
     headers: dict[str, str] = {}
+    authorization: list[str] = []
     for line in lines[1:]:
         if not line:
             continue
         if ":" not in line:
-            raise BadRequestError(f"Malformed HTTP header line: {line!r}")
+            raise BadRequestError("Malformed HTTP header line")
         k, v = line.split(":", 1)
-        headers[k.strip().lower()] = v.strip()
+        name = k.strip().lower()
+        if name == "authorization":
+            authorization.append(v)
+        else:
+            headers[name] = v.strip()
+
+    if not ((method == "GET" and path in _MODEL_PATHS)
+            or (method == "POST" and path in _COMPLETION_PATHS)):
+        return method, path, headers, b""
+    if api_key is not None:
+        parts = authorization[0].split() if len(authorization) == 1 and authorization[0].isascii() else []
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not secrets.compare_digest(parts[1], api_key):
+            raise _UnauthorizedError
 
     if headers.get("transfer-encoding", "").lower() == "chunked":
         chunks: list[bytes] = []
@@ -416,7 +438,7 @@ async def read_http_request(
         try:
             length = int(raw_length)
         except ValueError as exc:
-            raise BadRequestError(f"Invalid Content-Length: {raw_length!r}") from exc
+            raise BadRequestError("Invalid Content-Length") from exc
         if length < 0:
             raise BadRequestError(f"Negative Content-Length: {length}")
         try:
@@ -432,13 +454,17 @@ async def send_http_json(
     status_code: int,
     reason: str,
     payload: Mapping[str, Any],
+    *,
+    authenticate: bool = False,
 ) -> None:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    challenge = "WWW-Authenticate: Bearer\r\n" if authenticate else ""
     header = (
         f"HTTP/1.1 {status_code} {reason}\r\n"
         f"Content-Type: application/json; charset=utf-8\r\n"
         f"Content-Length: {len(body)}\r\n"
         f"Connection: close\r\n"
+        f"{challenge}"
         f"\r\n"
     ).encode("ascii")
     writer.write(header + body)
@@ -454,6 +480,7 @@ class SubagentBridgeServer:
         agent_fn: Callable[..., Any],
         log_fn: Callable[[str], None],
         metrics_path: Path,
+        api_key: str | None = None,
         default_model: str = "subagent-pro",
         timeout_seconds: float = 600.0,
         mono_clock: Callable[[], float] = time.monotonic,
@@ -477,6 +504,7 @@ class SubagentBridgeServer:
     ) -> None:
         self.timeout_seconds = float(timeout_seconds)
         self.agent_fn = agent_fn
+        self.api_key = api_key
         self.mono_clock = mono_clock
         self.wall_clock = wall_clock
         self.wake_grace = (
@@ -1245,10 +1273,9 @@ class SubagentBridgeServer:
         if current is not None:
             self.active_tasks.add(current)
         try:
-            method, raw_path, headers, body_bytes = await read_http_request(reader)
-            clean_path = urlsplit(raw_path).path.rstrip("/")
+            method, path, headers, body_bytes = await read_http_request(reader, api_key=self.api_key)
 
-            if method == "GET" and clean_path in ("/models", "/v1/models"):
+            if method == "GET" and path in _MODEL_PATHS:
                 await send_http_json(
                     writer,
                     200,
@@ -1260,7 +1287,7 @@ class SubagentBridgeServer:
                 )
                 return
 
-            if method == "POST" and clean_path in ("/chat/completions", "/v1/chat/completions"):
+            if method == "POST" and path in _COMPLETION_PATHS:
                 try:
                     body = json.loads(body_bytes.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -1279,10 +1306,14 @@ class SubagentBridgeServer:
                 writer,
                 404,
                 "Not Found",
-                {"error": {"message": f"Unknown route: {method} {clean_path or '/'}"}},
+                {"error": {"message": f"Unknown route: {method} {path or '/'}"}},
             )
         except _EmptyConnectionError:
             pass
+        except _UnauthorizedError:
+            await send_http_json(
+                writer, 401, "Unauthorized", {"error": {"message": "Unauthorized"}}, authenticate=True,
+            )
         except ContextLengthExceededError as exc:
             self.log_fn(f"[bridge] 400 Context Length Exceeded: {exc}")
             with contextlib.suppress(Exception):

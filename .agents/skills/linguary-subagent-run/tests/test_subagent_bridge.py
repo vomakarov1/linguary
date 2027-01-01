@@ -6673,3 +6673,288 @@ async def test_wall_deadline_survives_suspend_between_remaining_budget_and_wait(
             await server._await_deadline(pending, 30, 30)
     assert pending.cr_frame is None
     assert asyncio.all_tasks() == tasks_before
+
+
+@pytest.mark.asyncio
+async def test_workflow_excludes_other_launches_and_isolates_smoke_metrics(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(work, target_is_directory=True)
+    old = {
+        work / "bridge_metrics.json": b'[{"call_id": 41}]',
+        work / "bridge_metrics.jsonl": b'{"call_id":41}\n',
+        work / "linguary_bridge.toml": b"# previous run\n",
+        work / "bridge_options.json": b'{"preset":"fast_parallel"}',
+        work / "linguary_data" / "linguary.db": b"previous book data",
+    }
+    for path, content in old.items():
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(content)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    def agent(**_kwargs):
+        async def answer(_prompt, *, schema):
+            started.set()
+            await release.wait()
+            return {"result": {"greeting": "Привет"}}
+        return answer
+
+    pending = asyncio.create_task(bridge_core.run_workflow_main(
+        args={"work_dir": str(work), "port": 0, "smoke_test": True},
+        agent_fn=agent, log_fn=lambda _: None, phase_fn=lambda _: None,
+    ))
+    try:
+        await asyncio.wait_for(started.wait(), 10)
+        with pytest.raises(RuntimeError, match=r"\.linguary-bridge\.lock"):
+            await _run_smoke(alias)
+        assert (await _run_smoke(tmp_path / "independent"))["status"] == "smoke_ok"
+    finally:
+        release.set()
+        result = await pending
+    assert result["status"] == "smoke_ok"
+    assert (await _run_smoke(alias))["status"] == "smoke_ok"
+    assert {path: path.read_bytes() for path in old} == old
+    assert (work / ".linguary-bridge.lock").stat().st_mode & 0o777 == 0o600
+
+
+async def _run_smoke(work: Path, greeting: str = "Привет", **options: Any) -> dict[str, Any]:
+    agent, _, _ = _make_fake_agent([{"result": {"greeting": greeting}}] * 3)
+    return await bridge_core.run_workflow_main(
+        args={"work_dir": str(work), "port": 0, "smoke_test": True, **options},
+        agent_fn=agent, log_fn=lambda _: None, phase_fn=lambda _: None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_smoke_rejects_empty_greeting_without_leaking_response(tmp_path: Path, capsys) -> None:
+    with pytest.raises(RuntimeError, match=r"Smoke test.*greeting"):
+        await _run_smoke(tmp_path, " \t ")
+    assert "SMOKE_OK" not in capsys.readouterr().out
+    assert list(tmp_path.iterdir()) == [tmp_path / ".linguary-bridge.lock"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collision", ["same-file", "parent", "index-symlink", "case-alias"])
+async def test_workflow_rejects_export_collisions_before_mutation(tmp_path: Path, collision: str) -> None:
+    import socket
+
+    work = tmp_path / "work"
+    work.mkdir()
+    metrics = work / "bridge_metrics.json"
+    metrics.write_bytes(b'[{"call_id":42}]')
+    epub = tmp_path / "input.epub"
+    epub.touch()
+    html = work / "html"
+    output = html / "index.html"
+    if collision == "parent":
+        output = html
+    elif collision == "index-symlink":
+        html.mkdir()
+        output.symlink_to(work / ".linguary-bridge.lock")
+        output = work / "book.epub"
+    elif collision == "case-alias":
+        probe = work / "MiXeD"
+        probe.touch()
+        if not (work / "mixed").exists():
+            pytest.skip("This file system distinguishes case")
+        output = html / "INDEX.HTML"
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        with pytest.raises(ValueError, match=r"(?i)(output|export|index\.html)"):
+            await bridge_core.run_workflow_main(
+                args={"work_dir": str(work), "port": busy.getsockname()[1],
+                      "epub_path": str(epub), "output_epub": str(output),
+                      "export_html": True, "html_output_dir": str(html)},
+                agent_fn=_make_fake_agent([])[0], log_fn=lambda _: None, phase_fn=lambda _: None,
+            )
+    assert metrics.read_bytes() == b'[{"call_id":42}]'
+    assert (await _run_smoke(work))["status"] == "smoke_ok"
+
+
+@pytest.mark.asyncio
+async def test_bridge_authenticates_known_routes_before_reading_body(tmp_path: Path) -> None:
+    agent, _, _ = _make_fake_agent(["pong"])
+    server = bridge_core.SubagentBridgeServer(
+        agent_fn=agent, log_fn=lambda _: None, metrics_path=tmp_path / "metrics.json",
+        api_key="fixture-current-key",
+    )
+    port = await server.start(0)
+    try:
+        for auth in (
+            b"",
+            b"Authorization: Bearer fixture-previous-key\r\n",
+            b"Authorization: Bearer fixture-current-key\r\nAuthorization: Bearer fixture-current-key\r\n",
+            b"Authorization:\xa0Bearer fixture-current-key\r\n",
+        ):
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                writer.write(b"POST /chat/completions HTTP/1.1\r\nContent-Length: 55\r\n" + auth + b"\r\n")
+                await writer.drain()
+                reply = await asyncio.wait_for(reader.read(), 2)
+                assert reply.startswith(b"HTTP/1.1 401 ")
+                assert b"\r\nWWW-Authenticate: Bearer\r\n" in reply
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        code, _ = await _raw_http_exchange(port, b"GET /unknown HTTP/1.1\r\n\r\n")
+        assert code == 404
+        for path in (b"/models", b"/v1/models"):
+            code, result = await _raw_http_exchange(
+                port, b"GET " + path + b" HTTP/1.1\r\nAuthorization: Bearer fixture-current-key\r\n\r\n",
+            )
+            assert code == 200 and result["object"] == "list"
+        assert server.metrics == []
+    finally:
+        await server.stop()
+
+
+def _synthetic_book_reply(prompt: str, properties: dict[str, Any]) -> dict[str, Any]:
+    import re
+
+    aliases = list(dict.fromkeys(re.findall(r"(?m)^\[(b\d+)\](?:$| режим )", prompt)))
+    assert aliases, prompt[:500]
+    if "chapter_summary" in properties:
+        return {
+            "translation_instructions": "Сохранить нейтральное повествование.",
+            "chapter_summary": "The scene continues.",
+            "glossary_candidates": [], "context_facts": [],
+            "scenes": [{
+                "start_block_id": aliases[0], "end_block_id": aliases[-1],
+                "summary": "Действие продолжается.", "location": None, "participants": [],
+                "visual_facts": [], "visual_assumptions": [], "continues_previous_scene": False,
+            }],
+        }
+    if "treatment_plan" in properties:
+        result = {
+            "treatment_plan": [
+                {"source_block_id": alias, "treatment": "TRANSLATE", "segments": []}
+                for alias in aliases
+            ],
+            "before_you_read": [], "difficulties": [],
+        }
+        if "reader_chapter_summary" in properties:
+            result["reader_chapter_summary"] = "The story continued."
+        return result
+    assert "blocks" in properties
+    block_props = properties["blocks"]["items"]["properties"]
+    block_results = [
+        {"source_block_id": alias, "treatment": "TRANSLATE", "segments": [],
+         "translated_text": "Действие продолжается.", "glossary_hints": []}
+        for alias in aliases
+    ]
+    return {
+        "blocks": [{k: v for k, v in block.items() if k in block_props} for block in block_results],
+        "language_notes": [],
+        **({"fragment_assistances": []} if "fragment_assistances" in properties else {}),
+    }
+
+
+@pytest.mark.asyncio
+async def test_real_worker_resumes_with_stored_key_and_rejects_a_different_endpoint(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    import os
+    import socket
+
+    from linguary.adapters.config.settings import OPENAI_COMPATIBLE_PROVIDER
+    from linguary.adapters.db.engine import create_database_engine
+    from linguary.adapters.db.system_settings import SystemSettingsStore
+
+    repo = Path(__file__).resolve().parents[4]
+    work = tmp_path / "work"
+    config = work / "linguary_bridge.toml"
+    data = work / "linguary_data"
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    fixture = repo / "tests" / "fixtures" / "epub" / "synthetic_story.epub"
+    book = "auth-regression"
+    cli = [sys.executable, "-m", "linguary.cli", "--config", str(config)]
+    bridge_core.write_config(
+        config, port=port, data_root=data, default_model="subagent-pro",
+        narrative_model="subagent-flash", pedagogical_model="subagent-pro",
+        processing_model="subagent-pro", correction_model="subagent-pro",
+        timeout_seconds=5, max_attempts=1, auto_accept_glossary=False,
+        sequential_analysis=True, concurrency=4, reader_level="a2", correction_mode="off",
+    )
+    await bridge_core.run_cmd([*cli, "import", str(fixture), "--book-id", book], "import", cwd=repo)
+    await bridge_core.run_cmd([*cli, "worker", "--once"], "import-worker", cwd=repo)
+    engine = create_database_engine(data / "linguary.db")
+    store = SystemSettingsStore(engine)
+    overrides = {
+        "provider": OPENAI_COMPATIBLE_PROVIDER, "model": "subagent-pro", "base_url": f"http://127.0.0.1:{port}/v1",
+        "requests_per_minute": None, "concurrency": 4,
+    }
+    store.save(overrides, "fixture-stored-key", expected_revision=0)
+    models: list[str] = []
+
+    def agent(*, role, type_name, model):
+        assert type_name == "linguary-llm"
+
+        async def answer(prompt, *, schema):
+            models.append(model)
+            return _synthetic_book_reply(prompt, schema["properties"])
+        return answer
+
+    async def workflow(stage: str) -> dict[str, Any]:
+        return await bridge_core.run_workflow_main(
+            args={"work_dir": str(work), "book_id": book, "resume_from": stage,
+                  "auto_accept_glossary": False},
+            agent_fn=agent, log_fn=print, phase_fn=lambda _: None, workspaces=(repo,),
+        )
+
+    try:
+        paused = await workflow("analyze")
+        assert paused["status"] == "awaiting_glossary_review"
+        assert {"flash", "pro"} <= set(models)
+        assert store.load().api_key == "fixture-stored-key"
+        assert 'api_key = "local-subagent-bridge-key"' in config.read_text()
+        assert (await workflow("process"))["status"] == "completed"
+
+        previous_calls = len(models)
+        store.save({**overrides, "base_url": "http://127.0.0.1:1/v1"},
+                   "fixture-stored-key", expected_revision=1)
+        rc, _, err = await bridge_core.run_cmd(
+            [*cli, "worker", "--once"], "wrong-endpoint", check=False, cwd=repo,
+            env={**bridge_core.clean_subprocess_env(), "LINGUARY_BRIDGE_API_KEY": "fixture-run-key"},
+        )
+        assert rc == 1 and "Адрес LLM не совпадает с адресом локального моста" in err
+        assert len(models) == previous_calls
+    finally:
+        engine.dispose()
+
+    if bridge_core._resolve_epubcheck_command() is None:
+        return
+    java = tmp_path / "java"
+    reached = tmp_path / "epubcheck-running"
+    stopped = tmp_path / "unexpected-epubcheck-write"
+    java.write_text(
+        f"#!{sys.executable}\n"
+        "import os, time\nfrom pathlib import Path\n"
+        f"Path({str(reached)!r}).write_text(str(os.getpid()))\n"
+        "time.sleep(2)\n"
+        f"Path({str(stopped)!r}).touch()\n"
+    )
+    java.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    export = asyncio.create_task(workflow("export"))
+    try:
+        async with asyncio.timeout(10):
+            while not reached.is_file():
+                if export.done():
+                    await export
+                    pytest.fail("CLI export did not start EPUBCheck")
+                await asyncio.sleep(0.02)
+        with pytest.raises(RuntimeError, match=r"\.linguary-bridge\.lock"):
+            await _run_smoke(work)
+    finally:
+        export.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await export
+
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(reached.read_text()), 0)
+    assert not stopped.exists()
+    assert (await _run_smoke(work))["status"] == "smoke_ok"

@@ -13,17 +13,23 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import hashlib
 import importlib.util
 import json
 import math
 import os
 import re
+import secrets
 import shlex
 import shutil
+import signal
+import stat
 import sys
+import tempfile
 import time
 import tomllib
+import unicodedata
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -1033,13 +1039,22 @@ async def run_cmd(
 ) -> tuple[int, str, str]:
     """Execute a subprocess with cleaned env, optional read-only progress monitor, and clean cancel."""
     log_fn(f"Running {label}: {' '.join(cmd)}")
-    proc = await asyncio.create_subprocess_exec(
+    spawn = asyncio.create_task(asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd=str(cwd),
         env=dict(clean_subprocess_env() if env is None else env),
-    )
+        start_new_session=True,
+    ))
+    try:
+        proc = await asyncio.shield(spawn)
+    except asyncio.CancelledError:
+        proc = await spawn
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        await proc.communicate()
+        raise
 
     async def _progress_monitor() -> None:
         assert db_path is not None
@@ -1078,22 +1093,13 @@ async def run_cmd(
     if db_path is not None and progress_interval_seconds > 0:
         monitor_task = asyncio.create_task(_progress_monitor())
 
+    communication = asyncio.create_task(proc.communicate())
     try:
-        out_b, err_b = await proc.communicate()
+        out_b, err_b = await asyncio.shield(communication)
     except asyncio.CancelledError:
-        if proc.returncode is None:
-            try:
-                proc.terminate()
-            except ProcessLookupError:
-                pass
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=5.0)
-            except (TimeoutError, asyncio.TimeoutError):
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-                await proc.wait()
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        await communication
         raise
     finally:
         if monitor_task is not None:
@@ -1361,6 +1367,131 @@ def _resolve_html_output_dir(
     return html_dir.resolve()
 
 
+def _strict_smoke_json(raw: str) -> Any:
+    def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("Duplicate JSON key")
+        return obj
+
+    def reject_constant(value: str) -> Any:
+        raise ValueError(f"Invalid JSON constant: {value}")
+
+    return json.loads(raw, object_pairs_hook=unique_keys, parse_constant=reject_constant)
+
+
+async def _smoke_test(port: int, repo_root: Path, env: Mapping[str, str]) -> str:
+    schema = {
+        "type": "object",
+        "$defs": {"Inner": {
+            "type": "object", "properties": {"greeting": {"type": "string"}},
+            "required": ["greeting"], "additionalProperties": False,
+        }},
+        "properties": {"result": {"$ref": "#/$defs/Inner"}},
+        "required": ["result"], "additionalProperties": False,
+    }
+    body = json.dumps({
+        "model": "subagent-flash",
+        "messages": [
+            {"role": "system", "content": "Return JSON with nested item."},
+            {"role": "user", "content": "Say hello in Russian inside result.greeting."},
+        ],
+        "response_format": {"type": "json_schema", "json_schema": {
+            "name": "smoke_test", "strict": True, "schema": schema,
+        }},
+    }).encode()
+    client = f"""
+import os, urllib.error, urllib.request
+request = urllib.request.Request(
+    "http://127.0.0.1:{port}/v1/chat/completions", {body!r},
+    {{"Content-Type": "application/json",
+      "Authorization": "Bearer " + os.environ["LINGUARY_BRIDGE_API_KEY"]}},
+)
+try:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({{}})).open(request, timeout=120) as reply:
+        print(reply.read().decode("utf-8"))
+except urllib.error.HTTPError as error:
+    raise SystemExit(f"HTTP {{error.code}}") from None
+except (OSError, UnicodeError) as error:
+    raise SystemExit(type(error).__name__) from None
+"""
+    rc, out, err = await run_cmd(
+        ["uv", "run", "python", "-c", client], "smoke_test",
+        cwd=repo_root, env=env, log_fn=lambda _: None, check=False,
+    )
+    if rc:
+        last_line = (err.strip().splitlines() or [""])[-1]
+        reason = last_line if re.fullmatch(r"HTTP [0-9]{3}|[A-Za-z]+Error", last_line) else f"client exit {rc}"
+        raise RuntimeError(f"Smoke test HTTP request failed: {reason}")
+    try:
+        response = _strict_smoke_json(out)
+        content = _strict_smoke_json(response["choices"][0]["message"]["content"])
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise RuntimeError("Smoke test response is not a valid JSON completion") from None
+    if validate_json_schema(content, schema) or not content["result"]["greeting"].strip():
+        raise RuntimeError("Smoke test response must contain only result.greeting with a non-empty string")
+    return out
+
+
+_LOCK_FILENAME = ".linguary-bridge.lock"
+
+
+@contextlib.contextmanager
+def _lock_work_dir(work_dir: Path):
+    work_dir.mkdir(parents=True, exist_ok=True)
+    path = work_dir / _LOCK_FILENAME
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        raise RuntimeError(f"Cannot open bridge lock {path}: {exc.strerror}") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise RuntimeError(f"Bridge lock is not a regular file: {path}")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError(f"Cannot lock {path}: {exc.strerror}") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def _same_export_path(left: Path, right: Path) -> bool:
+    if left == right:
+        return True
+    if left.exists() and right.exists():
+        return left.samefile(right)
+    if left == left.parent or right == right.parent:
+        return False
+    left_dir = next(parent for parent in left.parents if parent.is_dir())
+    right_dir = next(parent for parent in right.parents if parent.is_dir())
+    left_relative = left.relative_to(left_dir)
+    right_relative = right.relative_to(right_dir)
+    left_name = unicodedata.normalize("NFC", str(left_relative).casefold())
+    right_name = unicodedata.normalize("NFC", str(right_relative).casefold())
+    if left_name != right_name or not left_dir.samefile(right_dir):
+        return False
+    # Probe the two spellings in the destination filesystem, including nonexistent parents.
+    with tempfile.TemporaryDirectory(dir=left_dir, prefix=".linguary-case-") as scratch:
+        probe = Path(scratch) / left_relative
+        probe.parent.mkdir(parents=True, exist_ok=True)
+        probe.touch()
+        return (Path(scratch) / right_relative).exists()
+
+
+def _validate_export_paths(output_epub: Path, html_dir: Path | None, reserved: Path) -> None:
+    targets = [output_epub]
+    if html_dir is not None:
+        targets.append((html_dir / "index.html").resolve())
+    for i, target in enumerate(targets):
+        for other in [*targets[i + 1:], reserved]:
+            if (
+                any(_same_export_path(target, candidate) for candidate in (other, *other.parents))
+                or any(_same_export_path(other, parent) for parent in target.parents)
+            ):
+                raise ValueError(f"Conflicting export paths: {target} and {other}")
+
+
 async def run_workflow_main(
     *,
     args: Mapping[str, Any],
@@ -1376,6 +1507,35 @@ async def run_workflow_main(
 ) -> dict[str, Any]:
     """Execute the end-to-end Linguary subagent bridge workflow."""
     repo_root = Path(workspaces[0]) if workspaces else Path.cwd()
+    work_dir = _expand_path(args.get("work_dir") or (repo_root / ".linguary_subagent_work")).resolve()
+    with _lock_work_dir(work_dir), contextlib.ExitStack() as stack:
+        metrics_dir = work_dir
+        if parse_bool(args.get("smoke_test"), False):
+            metrics_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="linguary-smoke-")))
+        return await _run_locked_workflow(
+            args=args, agent_fn=agent_fn, log_fn=log_fn, phase_fn=phase_fn,
+            repo_root=repo_root, work_dir=work_dir, metrics_path=metrics_dir / "bridge_metrics.json",
+            run_cmd_fn=run_cmd_fn, which_fn=which_fn, allowed_image_roots=allowed_image_roots,
+            supports_image_generation=supports_image_generation,
+            codex_model_for_tier=codex_model_for_tier,
+        )
+
+
+async def _run_locked_workflow(
+    *,
+    args: Mapping[str, Any],
+    agent_fn: Callable[..., Any],
+    log_fn: Callable[[str], None],
+    phase_fn: Callable[[str], None],
+    repo_root: Path,
+    work_dir: Path,
+    metrics_path: Path,
+    run_cmd_fn: Callable[..., Awaitable[tuple[int, str, str]]] | None = None,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    allowed_image_roots: Sequence[str | Path] | None = None,
+    supports_image_generation: bool = True,
+    codex_model_for_tier: Callable[[str], str | None] | None = None,
+) -> dict[str, Any]:
     cmd_runner = run_cmd_fn or run_cmd
     progress_interval_seconds = float(args.get("progress_interval_seconds", 90.0))
 
@@ -1404,13 +1564,9 @@ async def run_workflow_main(
     else:
         regenerate_moments, moment_prompt_hints = (), {}
 
-    work_dir = _expand_path(args.get("work_dir") or (repo_root / ".linguary_subagent_work"))
-    work_dir.mkdir(parents=True, exist_ok=True)
-
     data_root = work_dir / "linguary_data"
     db_path = data_root / "linguary.db"
     config_path = work_dir / "linguary_bridge.toml"
-    metrics_path = work_dir / "bridge_metrics.json"
     options_path = work_dir / BRIDGE_OPTIONS_FILENAME
 
     existing_cfg: dict[str, Any] = (
@@ -1552,12 +1708,15 @@ async def run_workflow_main(
     )
     default_model = _resolve_stage_model("default_tier", "default_model")
 
-    initial_metrics = load_existing_metrics(metrics_path) if resume_from else []
+    initial_metrics = load_existing_metrics(metrics_path) if resume_from and not smoke_test else []
+    api_key = secrets.token_urlsafe(32)
+    worker_env = {**clean_subprocess_env(), "LINGUARY_BRIDGE_API_KEY": api_key}
 
     bridge = SubagentBridgeServer(
         agent_fn=agent_fn,
         log_fn=log_fn,
         metrics_path=metrics_path,
+        api_key=api_key,
         default_model=default_model,
         timeout_seconds=timeout_seconds,
         initial_metrics=initial_metrics,
@@ -1584,13 +1743,14 @@ async def run_workflow_main(
         *,
         check: bool = True,
     ) -> tuple[int, str, str]:
-        if run_cmd_fn is None and label.startswith("worker"):
+        if run_cmd_fn is None and tuple(cmd[-2:]) == ("worker", "--once"):
             return await run_cmd(
                 cmd,
                 label,
                 cwd=repo_root,
                 log_fn=log_fn,
                 check=check,
+                env=worker_env,
                 db_path=db_path,
                 progress_interval_seconds=progress_interval_seconds,
                 bridge=bridge,
@@ -1598,51 +1758,16 @@ async def run_workflow_main(
             )
         return await cmd_runner(cmd, label, cwd=repo_root, log_fn=log_fn, check=check)
 
-    phase_fn("Start Local OpenAI Bridge")
-    actual_port = await bridge.start(bind_port)
+    async def start_bridge() -> int:
+        phase_fn("Start Local OpenAI Bridge")
+        return await bridge.start(bind_port)
 
     try:
         if smoke_test:
+            actual_port = await start_bridge()
             phase_fn("Smoke Test")
-            test_code = f"""
-import urllib.request, json
-req = urllib.request.Request(
-    "http://127.0.0.1:{actual_port}/v1/chat/completions",
-    data=json.dumps({{
-        "model": "subagent-flash",
-        "messages": [
-            {{"role": "system", "content": "Return JSON with nested item."}},
-            {{"role": "user", "content": "Say hello in Russian inside result.greeting."}}
-        ],
-        "response_format": {{
-            "type": "json_schema",
-            "json_schema": {{
-                "name": "smoke_test",
-                "strict": True,
-                "schema": {{
-                    "type": "object",
-                    "$defs": {{
-                        "Inner": {{
-                            "type": "object",
-                            "properties": {{"greeting": {{"type": "string"}}}},
-                            "required": ["greeting"],
-                            "additionalProperties": False
-                        }}
-                    }},
-                    "properties": {{"result": {{"$ref": "#/$defs/Inner"}}}},
-                    "required": ["result"],
-                    "additionalProperties": False
-                }}
-            }}
-        }}
-    }}).encode("utf-8"),
-    headers={{"Content-Type": "application/json", "Authorization": "Bearer test"}}
-)
-with urllib.request.urlopen(req, timeout=120) as resp:
-    print(resp.read().decode("utf-8"))
-"""
-            _, out, _ = await exec_cmd(["uv", "run", "python", "-c", test_code], "smoke_test")
-            print("SMOKE_OK:", out)
+            out = await _smoke_test(actual_port, repo_root, worker_env)
+            print("SMOKE_OK")
             return {"status": "smoke_ok", "output": out, "port": actual_port}
 
         raw_epub = args.get("epub_path")
@@ -1694,6 +1819,9 @@ with urllib.request.urlopen(req, timeout=120) as resp:
                     'resume_from="illustrations" requires a processed book in '
                     f"{sorted(EXPORTABLE_STATUSES)}."
                 )
+
+        _validate_export_paths(output_epub, html_output_dir, work_dir / _LOCK_FILENAME)
+        actual_port = await start_bridge()
 
         if not resume_from:
             if data_root.exists():
