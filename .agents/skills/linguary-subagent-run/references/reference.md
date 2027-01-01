@@ -212,6 +212,10 @@ uv run python .agents/skills/linguary-subagent-run/scripts/codex_bridge_workflow
 
 The launcher prints the final JSON to stdout and progress to stderr. Smoke-test success is `status: "smoke_ok"`. By default all tiers use the CLI's default OpenAI model. Pass `--flash-model MODEL` for `flash` and `flash_lite` or `--pro-model MODEL` for `pro` to select models available to your Codex account. `inherit` uses the CLI default.
 
+A Codex book run saves both tier assignments in `work_dir/codex_models.json` before starting model work. A model-capable resume keeps the saved models unless a tier is explicitly overridden. Older runs without the file use the provided flags and the CLI default. A malformed file, a different book ID, or an unsupported version stops a model-capable resume. Export-only and smoke runs leave the file in place. A fresh book run replaces prior model assignments.
+
+Codex metrics in both bridge metric files include `backend: "codex"` and `codex_model`. A `null` model means the CLI selected its default. The metric records the CLI assignment for the main request tier, including failures before launching Codex.
+
 Use Antigravity to generate illustrations. The Codex launcher can export EPUBs with illustrations already generated in the same `work_dir` via `resume_from="export"` and `generate_illustrations=true`.
 
 ### Expected Antigravity Wall-Time (17 chapters, ~3,300 blocks, A2)

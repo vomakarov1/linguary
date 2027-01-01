@@ -643,6 +643,9 @@ class SubagentBridgeServer:
             "native_schema_used": bool(native_schema_used),
             "schema_bytes": int(schema_bytes),
         }
+        if self.codex_model_for_tier is not None:
+            record["backend"] = "codex"
+            record["codex_model"] = self.codex_model_for_tier(tier)
         if timeout_reason:
             record["timeout_reason"] = timeout_reason
         if correlation:
@@ -1380,7 +1383,7 @@ class SubagentBridgeServer:
         self.log_fn(f"Bridge listening on http://127.0.0.1:{self.actual_port}/v1")
         return self.actual_port
 
-    async def stop(self) -> None:
+    async def stop(self, *, persist_metrics: bool = True) -> None:
         if self.server is None:
             return
         try:
@@ -1396,5 +1399,6 @@ class SubagentBridgeServer:
             await self.server.wait_closed()
             self.server = None
         finally:
-            self.flush_metrics()
+            if persist_metrics:
+                self.flush_metrics()
         self.log_fn("Bridge stopped.")

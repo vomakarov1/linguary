@@ -31,6 +31,7 @@ import time
 import tomllib
 import unicodedata
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -1433,6 +1434,62 @@ except (OSError, UnicodeError) as error:
     return out
 
 
+_CODEX_MODELS_FILENAME = "codex_models.json"
+
+
+@dataclass(slots=True)
+class CodexModels:
+    """Codex CLI model assignments for one workflow."""
+
+    flash_model: str | None
+    pro_model: str | None
+
+    def __post_init__(self) -> None:
+        for tier, model in (("flash", self.flash_model), ("pro", self.pro_model)):
+            if model is not None and (
+                not isinstance(model, str) or not model.strip() or "\x00" in model or model.startswith("-")
+            ):
+                raise ValueError(f"Invalid Codex {tier} model assignment")
+
+    def for_tier(self, tier: str) -> str | None:
+        if tier in {"flash", "flash_lite"}:
+            return self.flash_model
+        return self.pro_model if tier == "pro" else None
+
+    def restore(self, path: Path, book_id: str, log_fn: Callable[[str], None]) -> None:
+        try:
+            stored = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            log_fn(f"Previous Codex model assignments are unavailable: {path}")
+            return
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"Cannot read Codex model assignments in {path}: {exc}") from exc
+        if not isinstance(stored, dict) or type(stored.get("version")) is not int or stored["version"] != 1:
+            raise ValueError(f"Unsupported Codex model assignments version in {path}")
+        if stored.get("book_id") != book_id:
+            raise ValueError(f"Codex model assignments in {path} belong to a different book")
+        try:
+            previous = CodexModels(stored["flash_model"], stored["pro_model"])
+        except (KeyError, ValueError) as exc:
+            raise ValueError(f"Invalid Codex model assignments in {path}: {exc}") from exc
+        for key in ("flash_model", "pro_model"):
+            old_model = getattr(previous, key)
+            explicit_model = getattr(self, key)
+            if explicit_model is None:
+                setattr(self, key, old_model)
+            elif explicit_model != old_model:
+                log_fn(f"Changing Codex {key} from {old_model!r} to {explicit_model!r}")
+
+    def save(self, path: Path, book_id: str) -> None:
+        try:
+            write_json_atomic(path, {
+                "version": 1, "book_id": book_id,
+                "flash_model": self.flash_model, "pro_model": self.pro_model,
+            })
+        except OSError as exc:
+            raise RuntimeError(f"Cannot save Codex model assignments in {path}: {exc}") from exc
+
+
 _LOCK_FILENAME = ".linguary-bridge.lock"
 
 
@@ -1479,7 +1536,9 @@ def _same_export_path(left: Path, right: Path) -> bool:
         return (Path(scratch) / right_relative).exists()
 
 
-def _validate_export_paths(output_epub: Path, html_dir: Path | None, reserved: Path) -> None:
+def _validate_export_paths(
+    output_epub: Path, html_dir: Path | None, reserved: Sequence[Path],
+) -> None:
     targets = [output_epub]
     if html_dir is not None:
         html_index = (html_dir / "index.html").resolve()
@@ -1489,7 +1548,7 @@ def _validate_export_paths(output_epub: Path, html_dir: Path | None, reserved: P
     for i, target in enumerate(targets):
         if target.is_dir() or any(parent.exists() and not parent.is_dir() for parent in target.parents):
             raise ValueError(f"Invalid export file or parent directory: {target}")
-        for other in [*targets[i + 1:], reserved]:
+        for other in [*targets[i + 1:], *reserved]:
             if (
                 any(_same_export_path(target, candidate) for candidate in (other, *other.parents))
                 or any(_same_export_path(other, parent) for parent in target.parents)
@@ -1508,7 +1567,7 @@ async def run_workflow_main(
     which_fn: Callable[[str], str | None] = shutil.which,
     allowed_image_roots: Sequence[str | Path] | None = None,
     supports_image_generation: bool = True,
-    codex_model_for_tier: Callable[[str], str | None] | None = None,
+    codex_models: CodexModels | None = None,
 ) -> dict[str, Any]:
     """Execute the end-to-end Linguary subagent bridge workflow."""
     repo_root = Path(workspaces[0]) if workspaces else Path.cwd()
@@ -1522,7 +1581,7 @@ async def run_workflow_main(
             repo_root=repo_root, work_dir=work_dir, metrics_path=metrics_dir / "bridge_metrics.json",
             run_cmd_fn=run_cmd_fn, which_fn=which_fn, allowed_image_roots=allowed_image_roots,
             supports_image_generation=supports_image_generation,
-            codex_model_for_tier=codex_model_for_tier,
+            codex_models=codex_models,
         )
 
 
@@ -1539,7 +1598,7 @@ async def _run_locked_workflow(
     which_fn: Callable[[str], str | None] = shutil.which,
     allowed_image_roots: Sequence[str | Path] | None = None,
     supports_image_generation: bool = True,
-    codex_model_for_tier: Callable[[str], str | None] | None = None,
+    codex_models: CodexModels | None = None,
 ) -> dict[str, Any]:
     cmd_runner = run_cmd_fn or run_cmd
     progress_interval_seconds = float(args.get("progress_interval_seconds", 90.0))
@@ -1737,7 +1796,7 @@ async def _run_locked_workflow(
         native_schema=native_schema,
         smart_processing_tier=smart_processing_tier,
         route_ipa_only_to_flash=route_ipa_only_to_flash,
-        codex_model_for_tier=codex_model_for_tier,
+        codex_model_for_tier=codex_models.for_tier if codex_models is not None else None,
     )
 
     current_book_id: str | None = None
@@ -1767,9 +1826,11 @@ async def _run_locked_workflow(
         phase_fn("Start Local OpenAI Bridge")
         return await bridge.start(bind_port)
 
+    persist_metrics = False
     try:
         if smoke_test:
             actual_port = await start_bridge()
+            persist_metrics = True
             phase_fn("Smoke Test")
             out = await _smoke_test(actual_port, repo_root, worker_env)
             print("SMOKE_OK")
@@ -1825,8 +1886,17 @@ async def _run_locked_workflow(
                     f"{sorted(EXPORTABLE_STATUSES)}."
                 )
 
-        _validate_export_paths(output_epub, html_output_dir, work_dir / _LOCK_FILENAME)
+        models_path = work_dir / _CODEX_MODELS_FILENAME
+        _validate_export_paths(output_epub, html_output_dir, (work_dir / _LOCK_FILENAME, models_path))
+        models_for_book = codex_models if resume_from != "export" else None
+        if models_for_book is not None and resume_from:
+            models_for_book.restore(models_path, book_id, log_fn)
         actual_port = await start_bridge()
+        if models_for_book is not None:
+            models_for_book.save(models_path, book_id)
+        elif not resume_from:
+            models_path.unlink(missing_ok=True)
+        persist_metrics = True
 
         if not resume_from:
             if data_root.exists():
@@ -2514,4 +2584,4 @@ async def _run_locked_workflow(
         print(json.dumps(result_payload, ensure_ascii=False, indent=2))
         return result_payload
     finally:
-        await bridge.stop()
+        await bridge.stop(persist_metrics=persist_metrics)

@@ -13,7 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from bridge_core import NativeSchemaRejectedError, run_workflow_main
+from bridge_core import CodexModels, NativeSchemaRejectedError, run_workflow_main
 
 COMPLETION_INSTRUCTIONS = (
     "Act as the stateless completion backend for Linguary. Use only the supplied prompt, "
@@ -155,10 +155,10 @@ def main() -> None:
     if not executable:
         parser.error("Codex CLI is required on PATH")
     executable = str(Path(executable).absolute())
-    def model_for_tier(tier: str) -> str | None:
-        if tier in {"flash", "flash_lite"}:
-            return options.flash_model or None
-        return (options.pro_model or None) if tier == "pro" else None
+    try:
+        models = CodexModels(options.flash_model, options.pro_model)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     def agent(*, role: str, type_name: str, model: str):
         if type_name != "linguary-llm":
@@ -181,7 +181,7 @@ def main() -> None:
                 request,
                 schema=schema,
                 executable=executable,
-                model=model_for_tier(model),
+                model=models.for_tier(model),
             )
             return previous_result
 
@@ -197,7 +197,7 @@ def main() -> None:
                 phase_fn=partial(print, "[phase]", file=sys.stderr, flush=True),
                 workspaces=(repo_root,),
                 supports_image_generation=False,
-                codex_model_for_tier=model_for_tier,
+                codex_models=models,
             )
         )
     print(json.dumps(result, ensure_ascii=False, indent=2))

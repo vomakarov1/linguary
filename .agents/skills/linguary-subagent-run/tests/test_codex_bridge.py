@@ -19,9 +19,9 @@ def _executable(path: Path, source: str) -> None:
     path.chmod(0o700)
 
 
-@pytest.mark.parametrize("pro_model", ["shared", "other", ""])
+@pytest.mark.parametrize("pro_model", ["shared", "other", None])
 def test_codex_schema_rejection_is_scoped_and_other_failures_preserve_native(
-    tmp_path: Path, pro_model: str,
+    tmp_path: Path, pro_model: str | None,
 ) -> None:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -32,7 +32,7 @@ def test_codex_schema_rejection_is_scoped_and_other_failures_preserve_native(
     args_file = tmp_path / "args.json"
     args_file.write_text(json.dumps({
         "epub_path": str(epub), "work_dir": str(work), "port": port,
-        "timeout_seconds": 1.5, "auto_accept_glossary": False,
+        "timeout_seconds": 1.5, "auto_accept_glossary": False, "hard_prompt_limit_bytes": 5000,
     }))
     _executable(tmp_path / "codex", r'''
         import json, os, sys, time
@@ -113,6 +113,7 @@ def test_codex_schema_rejection_is_scoped_and_other_failures_preserve_native(
             ("inherit", "default-model", "ordinary"),
             ("pro", "repair-failure", "generic-repair"),
             ("pro", "repair-failure", "ordinary"),
+            ("inherit", "over-limit", "oversize " * 1000),
         ]:
             body = {
                 "model": "subagent-" + tier,
@@ -138,7 +139,7 @@ def test_codex_schema_rejection_is_scoped_and_other_failures_preserve_native(
     ''')
     result = subprocess.run(
         [sys.executable, str(LAUNCHER), str(args_file),
-         "--flash-model", "shared", "--pro-model", pro_model],
+         "--flash-model", "shared", *(("--pro-model", pro_model) if pro_model is not None else ())],
         env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
              "TEST_BRIDGE_ROOT": str(tmp_path)},
         capture_output=True, text=True, timeout=15, check=False,
@@ -147,7 +148,7 @@ def test_codex_schema_rejection_is_scoped_and_other_failures_preserve_native(
     responses = json.loads((tmp_path / "responses.json").read_text())
     assert [code for code, _ in responses] == [
         500, 503, 200, 200, 200, 200, 200, 200, 200,
-        500, 500, 500, 500, 200, 200, 200, 500, 200,
+        500, 500, 500, 500, 200, 200, 200, 500, 200, 400,
     ]
     assert "exited with status 1" in responses[12][1]["error"]["message"]
     assert responses[1][1]["error"]["code"] == "subagent_timeout"
@@ -168,3 +169,136 @@ def test_codex_schema_rejection_is_scoped_and_other_failures_preserve_native(
     assert metrics[0]["status"].startswith("error: ")
     assert metrics[1]["timeout_reason"] == "mono_timeout"
     assert metrics[6]["status"] == "raw_passthrough"
+    assert metrics[-1]["status"] == "context_length_exceeded"
+    assert metrics[-1]["backend"] == "codex" and metrics[-1]["codex_model"] is None
+
+
+@pytest.fixture
+def launch_codex_book(tmp_path: Path):
+    fixture = SKILL / "tests" / "bridge_book_fixture.py"
+    _executable(tmp_path / "codex", fixture.read_text(encoding="utf-8"))
+    args_file = tmp_path / "book-args.json"
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    defaults = {
+        "work_dir": str(tmp_path / "work"),
+        "epub_path": str(SKILL.parents[2] / "tests/fixtures/epub/synthetic_story.epub"),
+        "book_id": "models-regression",
+        "port": port,
+        "auto_accept_glossary": False,
+        "correction_mode": "off",
+    }
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+           "BRIDGE_FIXTURE_CALLS": str(tmp_path / "calls.jsonl")}
+
+    def launch(*options: str, **overrides):
+        args_file.write_text(json.dumps({**defaults, **overrides}))
+        return subprocess.run(
+            [sys.executable, str(LAUNCHER), str(args_file), *options],
+            env=env, capture_output=True, text=True, timeout=60, check=False,
+        )
+
+    return launch
+
+
+def test_codex_book_keeps_model_assignments_across_review_and_export(
+    tmp_path: Path, launch_codex_book,
+) -> None:
+    def completed(result):
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    work = tmp_path / "work"
+    sidecar = work / "codex_models.json"
+    metrics_path = work / "bridge_metrics.json"
+    calls_path = tmp_path / "calls.jsonl"
+
+    assert completed(launch_codex_book("--flash-model", "light", "--pro-model", "quality"))["status"] == (
+        "awaiting_glossary_review"
+    )
+    initial = json.loads(sidecar.read_text())
+    assert initial == {
+        "version": 1, "book_id": "models-regression", "flash_model": "light", "pro_model": "quality",
+    }
+    analysis_calls = [json.loads(line) for line in calls_path.read_text().splitlines()]
+    assert {call["model"] for call in analysis_calls} == {"light", "quality"}
+    before = json.loads(metrics_path.read_text())
+    assert {metric["codex_model"] for metric in before} == {"light", "quality"}
+    assert all(metric["backend"] == "codex" for metric in before)
+
+    exported = completed(launch_codex_book(resume_from="process"))
+    assert exported["status"] == "completed"
+    assert exported["epubcheck"]["fatals"] == exported["epubcheck"]["errors"] == 0
+    assert Path(exported["exported_epub"]).is_file()
+    after = json.loads(metrics_path.read_text())
+    assert after == [json.loads(line) for line in metrics_path.with_suffix(".jsonl").read_text().splitlines()]
+    assert after[:len(before)] == before
+    assert {metric["codex_model"] for metric in after[len(before):]} == {"quality"}
+    calls_after = [json.loads(line) for line in calls_path.read_text().splitlines()]
+    assert calls_after[:len(analysis_calls)] == analysis_calls
+    assert {call["model"] for call in calls_after[len(analysis_calls):]} == {"quality"}
+
+    invalid = launch_codex_book("--flash-model", "")
+    assert invalid.returncode != 0 and "flash" in invalid.stderr
+    assert json.loads(sidecar.read_text()) == initial
+
+    if os.geteuid() != 0:
+        previous_metrics = metrics_path.read_bytes()
+        previous_models = sidecar.read_bytes()
+        work.chmod(0o500)
+        try:
+            failed_write = launch_codex_book("--flash-model", "not-saved", resume_from="worker")
+        finally:
+            work.chmod(0o700)
+        assert failed_write.returncode != 0 and "Cannot save Codex model assignments" in failed_write.stderr
+        assert metrics_path.read_bytes() == previous_metrics
+        assert sidecar.read_bytes() == previous_models
+        assert len(calls_path.read_text().splitlines()) == len(calls_after)
+
+    # A model-capable resume saves one explicit override even if the worker has no queued task.
+    override = launch_codex_book("--flash-model", "lighter", resume_from="worker")
+    assert completed(override)["status"] == "completed"
+    assert "lighter" in override.stderr
+    assert json.loads(sidecar.read_text()) == {**initial, "flash_model": "lighter"}
+
+    previous_config = (work / "linguary_bridge.toml").read_bytes()
+    for damage in ("invalid JSON", json.dumps({**initial, "version": 2}),
+                   json.dumps({**initial, "book_id": "some-other-book"})):
+        sidecar.write_text(damage)
+        error = launch_codex_book(resume_from="process")
+        assert error.returncode != 0 and str(sidecar) in error.stderr
+        assert sidecar.read_text() == damage
+        assert (work / "linguary_bridge.toml").read_bytes() == previous_config
+        assert len(calls_path.read_text().splitlines()) == len(calls_after)
+
+    assert completed(launch_codex_book(resume_from="export"))["status"] == "completed"
+    assert json.loads(sidecar.read_text())["book_id"] == "some-other-book"
+    assert len(calls_path.read_text().splitlines()) == len(calls_after)
+    assert completed(launch_codex_book(smoke_test=True, port=0))["status"] == "smoke_ok"
+    assert json.loads(sidecar.read_text())["book_id"] == "some-other-book"
+    assert json.loads(calls_path.read_text().splitlines()[-1])["model"] is None
+
+    sidecar.unlink()
+    legacy = launch_codex_book("--pro-model", "quality", resume_from="worker")
+    assert completed(legacy)["status"] == "completed"
+    assert "unavailable" in legacy.stderr
+    assert json.loads(sidecar.read_text()) == {**initial, "flash_model": None}
+
+    assert completed(launch_codex_book("--pro-model", "fresh"))["status"] == "awaiting_glossary_review"
+    assert json.loads(sidecar.read_text()) == {**initial, "flash_model": None, "pro_model": "fresh"}
+    fresh_metrics = json.loads(metrics_path.read_text())
+    assert {metric["codex_model"] for metric in fresh_metrics} == {None, "fresh"}
+
+
+@pytest.mark.parametrize("as_parent", [False, True])
+def test_codex_reserves_model_state_path_before_creating_it(
+    tmp_path: Path, launch_codex_book, as_parent: bool,
+) -> None:
+    work = tmp_path / "work"
+    sidecar = work / "codex_models.json"
+    output = sidecar / "managed.epub" if as_parent else sidecar
+    result = launch_codex_book(output_epub=str(output))
+    assert result.returncode != 0 and "Conflicting export paths" in result.stderr
+    assert not sidecar.exists()
+    assert not (tmp_path / "calls.jsonl").exists()

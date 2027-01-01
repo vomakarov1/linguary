@@ -15,6 +15,8 @@ from typing import Any
 
 import pytest
 
+from bridge_book_fixture import synthetic_book_reply
+
 SKILL_DIR = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = SKILL_DIR / "scripts"
 BRIDGE_CORE_PATH = SCRIPTS_DIR / "bridge_core.py"
@@ -824,6 +826,9 @@ async def test_auto_accept_glossary_false_stops_after_analyze(tmp_path: Path) ->
     epub = tmp_path / "sample.epub"
     epub.write_bytes(b"fake-epub")
     work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    old_codex_models = work_dir / "codex_models.json"
+    old_codex_models.write_text('{"version": 1, "book_id": "sample-book"}')
     commands: list[tuple[str, list[str]]] = []
 
     async def fake_run_cmd(cmd, label, *, cwd, log_fn, check=True):
@@ -846,6 +851,7 @@ async def test_auto_accept_glossary_false_stops_after_analyze(tmp_path: Path) ->
     )
 
     assert result["status"] == "awaiting_glossary_review"
+    assert not old_codex_models.exists()
     assert "--config" in result["inspect_command"]
     assert "glossary list sample-book --pending-only" in result["inspect_command"]
     assert "glossary list sample-book --full" in result["inspect_full_command"]
@@ -6839,47 +6845,6 @@ async def test_bridge_authenticates_known_routes_before_reading_body(tmp_path: P
         await server.stop()
 
 
-def _synthetic_book_reply(prompt: str, properties: dict[str, Any]) -> dict[str, Any]:
-    import re
-
-    aliases = list(dict.fromkeys(re.findall(r"(?m)^\[(b\d+)\](?:$| режим )", prompt)))
-    assert aliases, prompt[:500]
-    if "chapter_summary" in properties:
-        return {
-            "translation_instructions": "Сохранить нейтральное повествование.",
-            "chapter_summary": "The scene continues.",
-            "glossary_candidates": [], "context_facts": [],
-            "scenes": [{
-                "start_block_id": aliases[0], "end_block_id": aliases[-1],
-                "summary": "Действие продолжается.", "location": None, "participants": [],
-                "visual_facts": [], "visual_assumptions": [], "continues_previous_scene": False,
-            }],
-        }
-    if "treatment_plan" in properties:
-        result = {
-            "treatment_plan": [
-                {"source_block_id": alias, "treatment": "TRANSLATE", "segments": []}
-                for alias in aliases
-            ],
-            "before_you_read": [], "difficulties": [],
-        }
-        if "reader_chapter_summary" in properties:
-            result["reader_chapter_summary"] = "The story continued."
-        return result
-    assert "blocks" in properties
-    block_props = properties["blocks"]["items"]["properties"]
-    block_results = [
-        {"source_block_id": alias, "treatment": "TRANSLATE", "segments": [],
-         "translated_text": "Действие продолжается.", "glossary_hints": []}
-        for alias in aliases
-    ]
-    return {
-        "blocks": [{k: v for k, v in block.items() if k in block_props} for block in block_results],
-        "language_notes": [],
-        **({"fragment_assistances": []} if "fragment_assistances" in properties else {}),
-    }
-
-
 @pytest.mark.asyncio
 async def test_real_worker_resumes_with_stored_key_and_rejects_a_different_endpoint(
     tmp_path: Path, monkeypatch,
@@ -6924,7 +6889,7 @@ async def test_real_worker_resumes_with_stored_key_and_rejects_a_different_endpo
 
         async def answer(prompt, *, schema):
             models.append(model)
-            return _synthetic_book_reply(prompt, schema["properties"])
+            return synthetic_book_reply(prompt, schema["properties"])
         return answer
 
     async def workflow(stage: str) -> dict[str, Any]:
