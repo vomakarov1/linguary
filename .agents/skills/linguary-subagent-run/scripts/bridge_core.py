@@ -1468,13 +1468,15 @@ class CodexModels:
             return
         except OSError as exc:
             raise RuntimeError(f"Cannot open Codex model assignments in {path}: {exc.strerror}") from exc
-        with os.fdopen(fd, encoding="utf-8") as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                raise ValueError(f"Codex model assignments must be a regular file: {path}")
-            try:
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("expected a regular file")
+            with os.fdopen(fd, encoding="utf-8", closefd=False) as handle:
                 stored = json.load(handle)
-            except (OSError, ValueError) as exc:
-                raise RuntimeError(f"Cannot read Codex model assignments in {path}: {exc}") from exc
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"Cannot read Codex model assignments in {path}: {exc}") from exc
+        finally:
+            os.close(fd)
         if not isinstance(stored, dict) or type(stored.get("version")) is not int or stored["version"] != 1:
             raise ValueError(f"Unsupported Codex model assignments version in {path}")
         if stored.get("book_id") != book_id:

@@ -309,7 +309,7 @@ def test_codex_reserves_model_state_path_before_creating_it(
     assert not (tmp_path / "calls.jsonl").exists()
 
 
-@pytest.mark.parametrize("file_type", ["symlink", "fifo"])
+@pytest.mark.parametrize("file_type", ["symlink", "fifo", "directory"])
 def test_model_resume_rejects_nonregular_saved_state(
     tmp_path: Path, launch_codex_book, file_type: str,
 ) -> None:
@@ -318,8 +318,10 @@ def test_model_resume_rejects_nonregular_saved_state(
     sidecar = work / "codex_models.json"
     if file_type == "symlink":
         sidecar.symlink_to(work / "missing.json")
-    else:
+    elif file_type == "fifo":
         os.mkfifo(sidecar)
+    else:
+        sidecar.mkdir()
     result = launch_codex_book(resume_from="process")
     assert result.returncode != 0 and str(sidecar) in result.stderr
     assert not (tmp_path / "calls.jsonl").exists()
