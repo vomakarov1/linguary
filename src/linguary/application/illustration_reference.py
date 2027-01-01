@@ -226,7 +226,7 @@ _VISUAL_SLOT_ORDER: tuple[VisualSlot, ...] = (
 )
 _EXTRACT_RULES_VERSION = 5
 _DESIGN_CARD_RULES_VERSION = 3
-_DESIGN_BATCH_MAX_CARDS = 6
+_DESIGN_BATCH_MAX_CARDS = 8
 _DESIGN_REUSE_HISTORY_LIMIT = 10
 _QUOTED_SPEECH_RE = re.compile(
     r'"[^"]*"|“[^”]*”|«[^»]*»|‘(?:[^’]|(?<=\w)’(?=\w))*’|(?<!\w)\'(?:[^\']|(?<=\w)\'(?=\w))*\'(?!\w)'
@@ -536,9 +536,9 @@ _MAX_EXTRACT_TARGET_BYTES = 12_288
 _MAX_EXTRACT_BLOCKS_PER_PAGE = 16
 _MAX_EXTRACT_SCENE_UNITS_PER_PAGE = 2
 _MAX_EXTRACT_BLOCK_UNITS_PER_PAGE = 16
-_MAX_V2_EXTRACT_BLOCKS_PER_PAGE = 64
-_MAX_V2_EXTRACT_SCENE_UNITS_PER_PAGE = 12
-_MAX_V2_EXTRACT_BLOCK_UNITS_PER_PAGE = 64
+_MAX_V2_EXTRACT_BLOCKS_PER_PAGE = 128
+_MAX_V2_EXTRACT_SCENE_UNITS_PER_PAGE = 24
+_MAX_V2_EXTRACT_BLOCK_UNITS_PER_PAGE = 128
 
 
 def _pack_extract_section_units(
@@ -4120,19 +4120,13 @@ class IllustrationReference:
                     policy=policy,
                 )
 
-            # Respect both identity_candidate_page_size and exact wire byte cap!
-            chunked: list[tuple[dict[str, Any], ...]] = []
-            page_size = policy.identity_candidate_page_size
-            for start in range(0, len(pair_entries), page_size):
-                sub = pair_entries[start : start + page_size]
-                chunked.extend(
-                    pack_items_by_wire_budget(
-                        sub,
-                        build_request=_build_alias_req,
-                        sizer=sizer,
-                        target_bytes=policy.initial_target_bytes,
-                    )
-                )
+            chunked = pack_items_by_wire_budget(
+                pair_entries,
+                build_request=_build_alias_req,
+                sizer=sizer,
+                target_bytes=policy.initial_target_bytes,
+                max_items=policy.identity_candidate_page_size,
+            )
 
             specs: list[IllustrationScopeSpec] = []
             for idx, batch in enumerate(chunked):

@@ -466,7 +466,7 @@ def test_position_key_numeric_order_ch10_after_ch2_and_bounds_bool_validation() 
 
 
 async def test_huge_single_fact_fails_before_http(tmp_path: Path) -> None:
-    huge_text = "Alice wore a vast cloak " + ("with golden embroidery " * 1400)
+    huge_text = "Alice wore a vast cloak " + ("with golden embroidery " * 2000)
     harness = _seed_book_with_narrative(
         tmp_path,
         sections_blocks=[("sec-1", "Chapter 1", [("b-huge", huge_text)])],
@@ -497,7 +497,7 @@ def test_repair_turn_fits_wire_byte_cap_on_maximally_packed_page_without_raw_ech
             "source_unit_id": f"sec-1:scene:{i}",
             "blocks": [{"block_id": f"b-{i}", "text": f"Paragraph {i}: " + ("word " * 120)}],
         }
-        for i in range(40)
+        for i in range(70)
     ]
 
     def _build(page: Any) -> LLMRequest[Any]:
@@ -819,7 +819,7 @@ async def test_no_unbounded_final_merge(tmp_path: Path) -> None:
         + [LLMResponseKind.ILLUSTRATION_DESIGN]
     )
     sizer = _real_sizer()
-    assert all(sizer.measure(r).size_bytes <= 24576 for r in harness.client.requests)
+    assert all(sizer.measure(r).size_bytes <= IllustrationPolicy().max_request_bytes for r in harness.client.requests)
     with harness.uow.transaction() as tx:
         gen = tx.illustrations.get_generation(harness.book_id, gen_id)
         assert gen is not None and gen.registry_sha256 is not None
@@ -2639,11 +2639,14 @@ async def test_extract_composite_split_preserves_canonical_uuids_and_realiases_c
         assert {f.raw_payload()["block_id"] for f in facts_reg} == {uuid_b1, uuid_b2}
 
 
-async def test_alias_blocking_batches_over_16_on_12_same_name_mentions(tmp_path: Path) -> None:
-    # 12 mentions named "John" -> star + chain = 2*12 - 3 = 21 pairs -> 1 batch under default page size 40.
+async def test_alias_wire_packing_avoids_remainder_at_previous_page_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 24 homonyms produce 45 pairs (star and chain). Model a wire fit of 35 pairs.
+    policy = IllustrationPolicy(identity_candidate_page_size=40)
     sections = [
         (f"sec-{i}", f"Chapter {i}", [(f"b-{i}", f"John number {i} spoke quietly.")])
-        for i in range(12)
+        for i in range(24)
     ]
     alias_batch_sizes: list[int] = []
 
@@ -2685,18 +2688,33 @@ async def test_alias_blocking_batches_over_16_on_12_same_name_mentions(tmp_path:
         raise AssertionError(f"unexpected {req.kind}")
 
     harness = _seed_book_with_narrative(
-        tmp_path, sections_blocks=sections, handler=_handler, book_id="book-12-johns"
+        tmp_path, sections_blocks=sections, handler=_handler, policy=policy, book_id="book-24-johns"
     )
+    real_sizer_for = harness.runtime.sizer_for
+
+    class AliasSizer:
+        def measure(self, req: LLMRequest[Any]) -> RequestWireSnapshot:
+            count = len(json.loads(req.input_text)["pairs"])
+            return RequestWireSnapshot(
+                sha256=sha256(req.input_text.encode()).hexdigest(),
+                size_bytes=policy.initial_target_bytes + (count - 35) * 200,
+            )
+
+    def sizer_for(revision, stage, scope_stage=None):
+        if scope_stage is IllustrationScopeStage.ALIAS:
+            return AliasSizer()
+        return real_sizer_for(revision, stage, scope_stage)
+
+    monkeypatch.setattr(harness.runtime, "sizer_for", sizer_for)
     ref, gen_id = _create_and_plan(harness)
     await _drain_ref_tasks(harness, ref)
 
-    assert alias_batch_sizes == [21]
-    assert sum(alias_batch_sizes) == 21
+    assert alias_batch_sizes == [35, 10]
     with harness.uow.transaction() as tx:
         entities, total = tx.illustrations.query_registry_items(
             gen_id, kind=IllustrationRegistryKind.ENTITY
         )
-        assert total == 12 and len(entities) == 12
+        assert total == 24 and len(entities) == 24
 
 
 def test_build_alias_candidate_pairs_linear_star_chain_homonym_hint_and_anon_dedup() -> None:
@@ -3335,7 +3353,7 @@ async def test_v2_design_planning(tmp_path: Path, tight_budget: bool) -> None:
 
 
 async def test_v2_extract_packing_and_deterministic_glossary_person_merge(tmp_path: Path) -> None:
-    """MR 3a / MR 1A: v2 packs up to 12 scenes / 64 blocks / 23KB, skips locations in ALIAS, and merges glossary exact names."""
+    """MR 3a / MR 1A: v2 packs up to 24 scenes, skips locations in ALIAS, and merges glossary exact names."""
     from dataclasses import replace
     from linguary.domain.glossary import ConceptType, TermConcept, TermStatus, TermVariant
 
@@ -3412,10 +3430,13 @@ async def test_v2_extract_packing_and_deterministic_glossary_person_merge(tmp_pa
             )
         raise AssertionError(req.kind)
 
-    # 13 scenes in ch0 (should pack into 2 EXTRACT pages: 12 scenes + 1 scene) + ch1 with anonymous "the boy".
+    # 25 scenes in ch0 (should pack into 2 EXTRACT pages: 24 scenes + 1 scene) + ch1 with anonymous "the boy".
     ch0_blocks = [
         (f"c0-b{i}", f"Harry Potter walked past Privet Drive as Mr Dursley and Mrs Dursley watched John in scene {i}.")
         for i in range(13)
+    ] + [
+        (f"c0-b{i}", f"Rain fell quietly in scene {i}.")
+        for i in range(13, 25)
     ]
     ch1_blocks = [
         ("c1-b0", "Harry Potter stepped inside while the boy held a lantern near John on Privet Drive."),
@@ -3427,7 +3448,7 @@ async def test_v2_extract_packing_and_deterministic_glossary_person_merge(tmp_pa
         policy=IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY),
         book_id="book-mr3a-ref",
     )
-    # Replace ch0 narrative scenes with 7 distinct scenes and add approved glossary concepts.
+    # Replace ch0 narrative scenes with 25 distinct scenes and add approved glossary concepts.
     with harness.uow.transaction() as tx:
         p0 = next(
             p for p in tx.analyses.list_passes_for_book(harness.book_id, pass_kind=AnalysisPassKind.NARRATIVE, scope_key="")
@@ -3436,13 +3457,13 @@ async def test_v2_extract_packing_and_deterministic_glossary_person_merge(tmp_pa
         enc0 = encode_pass(
             NarrativeAnalysisResponse(
                 translation_instructions="Ровный стиль.",
-                chapter_summary="Seven scenes.",
+                chapter_summary="Rain fell over the neighborhood.",
                 scenes=tuple(
                     QuotedSceneResponse(
                         start_block_id=f"c0-b{i}", end_block_id=f"c0-b{i}",
                         summary=f"Сцена {i}", location="Privet Drive", participants=("Harry Potter",),
                     )
-                    for i in range(13)
+                    for i in range(25)
                 ),
             )
         )
@@ -3465,10 +3486,10 @@ async def test_v2_extract_packing_and_deterministic_glossary_person_merge(tmp_pa
     ref, gen_id = _create_and_plan(harness)
     await _drain_ref_tasks(harness, ref)
 
-    # 1. EXTRACT packed ch0's 13 scenes into 2 pages ([12, 1]) + ch1 (1 page) = 3 EXTRACT calls total!
+    # 1. EXTRACT packed ch0's 25 scenes into 2 pages ([24, 1]) + ch1 (1 page) = 3 EXTRACT calls total!
     extract_reqs = [r for r in harness.client.requests if r.kind is LLMResponseKind.ILLUSTRATION_EXTRACT]
     ch0_unit_counts = [len(json.loads(r.input_text)["units"]) for r in extract_reqs if "c0-b" in r.input_text]
-    assert ch0_unit_counts == [12, 1]
+    assert ch0_unit_counts == [24, 1]
 
     # 2. ALIAS skipped all locations, exact-name glossary intra-group pairs, and polar Mr vs Mrs conflicts,
     #    while keeping non-glossary John homonyms and cross-chapter anonymous "the boy"!
@@ -4944,9 +4965,9 @@ def test_mr2_before_after_measurement_on_fixed_multi_chapter_fixture_with_real_s
     from linguary.domain.glossary import ConceptType, TermConcept, TermStatus, TermVariant
 
     policy = IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY)
-    assert policy.max_request_bytes == 24_576
+    assert policy.max_request_bytes == 40_960
     assert policy.repair_reserve_bytes == 1_200
-    assert policy.identity_candidate_page_size == 40
+    assert policy.identity_candidate_page_size == 64
     sizer = _real_sizer()
 
     mentions: list[dict[str, Any]] = []
@@ -5047,16 +5068,14 @@ def test_mr2_before_after_measurement_on_fixed_multi_chapter_fixture_with_real_s
             }
             for a, b in pairs
         ]
-        pages: list[tuple[dict[str, Any], ...]] = []
-        for start in range(0, len(entries_p), policy.identity_candidate_page_size):
-            pages.extend(pack_items_by_wire_budget(
-                entries_p[start : start + policy.identity_candidate_page_size],
-                build_request=lambda batch: IllustrationContext.build_for_kind(
-                    kind=LLMResponseKind.ILLUSTRATION_ALIAS, stage=IllustrationScopeStage.ALIAS,
-                    input_payload={"pairs": list(batch)}, book_id="b1", conditions_id=None, policy=policy,
-                ),
-                sizer=sizer, target_bytes=policy.initial_target_bytes,
-            ))
+        pages = pack_items_by_wire_budget(
+            entries_p,
+            build_request=lambda batch: IllustrationContext.build_for_kind(
+                kind=LLMResponseKind.ILLUSTRATION_ALIAS, stage=IllustrationScopeStage.ALIAS,
+                input_payload={"pairs": list(batch)}, book_id="b1", conditions_id=None, policy=policy,
+            ),
+            sizer=sizer, target_bytes=policy.initial_target_bytes, max_items=policy.identity_candidate_page_size,
+        )
         return len(pages)
 
     # Pre-MR2 baseline
@@ -6171,16 +6190,16 @@ def test_mr25_regression_named_animal_title_surnames_kinship_conflicts_and_forei
     assert same_surname_anc["m1"] == same_surname_anc["m2"]
 
 
-async def test_mr3_design_batch_packing_6_card_cap_singleton_fallback_and_wire_budget(tmp_path: Path) -> None:
-    """MR 3: packs up to 6 cards in 23 376 B (incl. 0-fact persons), falls back to single v2 for 1 leftover card, and maps cN_fM back to canonical fact_id."""
+async def test_mr3_design_batch_packing_8_card_cap_singleton_fallback_and_wire_budget(tmp_path: Path) -> None:
+    """MR 3: packs up to 8 cards in 39 760 B (incl. 0-fact persons), falls back to single v2 for 1 leftover card, and maps cN_fM back to canonical fact_id."""
     design_batches_seen: list[tuple[int, dict[str, Any]]] = []
-    # 7 recurring heroes: heroes 1..5 have 1 permanent fact, heroes 6..7 have 0 facts (must NOT be dropped!).
+    # 9 recurring heroes: heroes 1..7 have 1 permanent fact, heroes 8..9 have 0 facts (must NOT be dropped!).
     sections = [
         (
             f"sec-{i}", f"Chapter {i}",
             [(f"b-{i}", f"Hero{i:02d}, a tall figure with dark hair, walked. Hero{i:02d} turned.")],
         )
-        for i in range(1, 8)
+        for i in range(1, 10)
     ]
 
     def _handler(req: LLMRequest[Any], _n: int) -> Any:
@@ -6195,7 +6214,7 @@ async def test_mr3_design_batch_packing_6_card_cap_singleton_fallback_and_wire_b
                     f"f{hero_idx}", "m1", "permanent", "Тёмные волосы", "Dark hair",
                     ("hair",), "set", _evidence(blk, "dark hair"),
                 ),)
-                if hero_idx <= 5 else ()
+                if hero_idx <= 7 else ()
             )
             return IllustrationExtractV2Response(
                 mentions=(
@@ -6233,15 +6252,15 @@ async def test_mr3_design_batch_packing_6_card_cap_singleton_fallback_and_wire_b
         parts.append(IllustrationVisualPartDTO(("silhouette",), "Upright silhouette", "design_assumption", (), "Силуэт"))
         return IllustrationDesignV2Response(data["form_key"], tuple(parts))
 
-    seven_dir = tmp_path / "seven"
-    seven_dir.mkdir()
-    harness = _seed_book_with_narrative(seven_dir, sections_blocks=sections, handler=_handler, book_id="book-mr3-pack7")
+    nine_dir = tmp_path / "nine"
+    nine_dir.mkdir()
+    harness = _seed_book_with_narrative(nine_dir, sections_blocks=sections, handler=_handler, book_id="book-mr3-pack9")
     ref, gen_id = _create_and_plan(harness)
     await _drain_ref_tasks(harness, ref)
 
-    # 7 cards -> 1 batch of 6 (contract_version=3) + 1 singleton (contract_version=2) = 2 calls!
+    # 9 cards -> 1 batch of 8 (contract_version=3) + 1 singleton (contract_version=2) = 2 calls!
     assert len(design_batches_seen) == 2
-    assert design_batches_seen[0][0] == 3 and [c["card_id"] for c in design_batches_seen[0][1]["cards"]] == [f"c{i}" for i in range(1, 7)]
+    assert design_batches_seen[0][0] == 3 and [c["card_id"] for c in design_batches_seen[0][1]["cards"]] == [f"c{i}" for i in range(1, 9)]
     assert design_batches_seen[1][0] == 2 and "cards" not in design_batches_seen[1][1]
 
     with harness.uow.read_transaction() as tx:
@@ -6250,7 +6269,7 @@ async def test_mr3_design_batch_packing_6_card_cap_singleton_fallback_and_wire_b
         cards, total_cards = tx.illustrations.query_registry_items(gen_id, kind=IllustrationRegistryKind.DESIGN)
         facts, _ = tx.illustrations.query_registry_items(gen_id, kind=IllustrationRegistryKind.FACT)
         canonical_fact_ids = {f.item_key for f in facts}
-        assert total_cards == 7 and len(cards) == 7
+        assert total_cards == 9 and len(cards) == 9
         source_fact_parts = 0
         for card in cards:
             pay = card.raw_payload()
@@ -6261,7 +6280,7 @@ async def test_mr3_design_batch_packing_6_card_cap_singleton_fallback_and_wire_b
                     source_fact_parts += 1
                     # Local cN_fM MUST be reverse-mapped back to canonical extract fact_id!
                     assert all(fid in canonical_fact_ids for fid in part["fact_ids"])
-        assert source_fact_parts == 5  # 5 factful heroes + 2 zero-fact heroes kept!
+        assert source_fact_parts == 7  # 7 factful heroes + 2 zero-fact heroes kept!
 
     # Tight wire budget (computed dynamically between 2-card and 4-card batch sizes) forces multiple pages <= initial_target_bytes.
     from linguary.application.illustration_context import IllustrationContext

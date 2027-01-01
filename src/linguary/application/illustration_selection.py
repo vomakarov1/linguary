@@ -94,7 +94,7 @@ from linguary.domain.illustrations import (
 from linguary.domain.llm_log import LLMCallStage
 
 _MAX_SHORTLIST = 24
-_MAX_CANDIDATE_BLOCKS_PER_CHUNK = 64
+_MAX_CANDIDATE_BLOCKS_PER_CHUNK = 128
 _MAX_V2_CANDIDATE_SCENES_PER_BATCH = 8
 _MAX_KNOWN_ENTITIES_PER_KIND = 40
 _DEFAULT_ZERO_REASON_RU = "В этой главе не нашлось выразительных визуальных моментов для иллюстрации."
@@ -2768,18 +2768,13 @@ class IllustrationSelection:
                 policy=policy,
             )
 
-        raw_groups: list[tuple[SelectedMomentCard, ...]] = []
-        fan_in = policy.selection_fan_in
-        for start in range(0, len(cards), fan_in):
-            chunk = cards[start : start + fan_in]
-            raw_groups.extend(
-                pack_items_by_wire_budget(
-                    chunk,
-                    build_request=_build_group_req,
-                    sizer=sizer,
-                    target_bytes=policy.initial_target_bytes,
-                )
-            )
+        raw_groups = pack_items_by_wire_budget(
+            cards,
+            build_request=_build_group_req,
+            sizer=sizer,
+            target_bytes=policy.initial_target_bytes,
+            max_items=policy.selection_fan_in,
+        )
 
         if is_final_gate:
             # Final gate for 1..max_per_chapter cards: must fit in 1 group (or fail atomic_input_too_large).

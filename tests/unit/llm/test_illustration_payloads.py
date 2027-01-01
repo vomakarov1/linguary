@@ -653,6 +653,19 @@ def test_selection_candidates_and_prompt_strict_schema_descriptions_and_depicted
         parse_payload(LLMResponseKind.ILLUSTRATION_PROMPT, json.dumps(missing_depicted))
 
 
+def test_selection_schema_accepts_up_to_64_rejection_reasons() -> None:
+    kind = LLMResponseKind.ILLUSTRATION_SELECTION
+    payload = _valid_json_for(kind)
+    payload["rejected_reasons_ru"] = [
+        {"candidate_id": f"rejected-{i}", "reason_ru": "Слабый кадр"} for i in range(64)
+    ]
+    assert len(parse_payload(kind, json.dumps(payload)).rejected_reasons_ru) == 64
+
+    payload["rejected_reasons_ru"].append({"candidate_id": "extra", "reason_ru": "Слабый кадр"})
+    with pytest.raises(LLMResponseFormatError):
+        parse_payload(kind, json.dumps(payload))
+
+
 def test_illustration_prompt_used_fact_ids_cap_128_and_required_in_strict_schema() -> None:
     prompt_strict = strict_json_schema(
         schema_for(LLMResponseKind.ILLUSTRATION_PROMPT, contract_version=1)
@@ -816,7 +829,7 @@ def test_v2_rejects_bad_nested_evidence_and_unattributed_parts() -> None:
 
 def test_v2_schema_hints_for_length_pattern_and_static_value_errors() -> None:
     """MR 1: _schema_hints surfaces safe hints for string_too_long, too_long, \\S pattern, and all 4 v2 ValueErrors."""
-    assert IllustrationPolicy().selection_fan_in == 16
+    assert IllustrationPolicy().selection_fan_in == 40
     assert IllustrationPolicy.from_payload({}).selection_fan_in == 8
     assert IllustrationPolicy.from_payload(None).selection_fan_in == 8
     assert IllustrationPolicy.from_payload({"selection_fan_in": 16}).selection_fan_in == 16
@@ -927,8 +940,8 @@ def test_v2_schema_hints_for_length_pattern_and_static_value_errors() -> None:
 
 
 def test_mr1a_raised_alias_extract_caps_and_prompt_caption_en_schema() -> None:
-    # 1. IllustrationPolicy defaults to 40, while legacy payloads without the key keep 16.
-    assert IllustrationPolicy().identity_candidate_page_size == 40
+    # 1. IllustrationPolicy defaults to 64, while legacy payloads without the key keep 16.
+    assert IllustrationPolicy().identity_candidate_page_size == 64
     assert IllustrationPolicy.from_payload({}).identity_candidate_page_size == 16
     assert IllustrationPolicy.from_payload({"identity_candidate_page_size": 40}).identity_candidate_page_size == 40
 

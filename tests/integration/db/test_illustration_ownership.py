@@ -322,7 +322,7 @@ async def test_task_runner_retry_end_to_end_preserves_failed_task_dispatches_a2_
 
 
 async def test_call_reservation_release_before_send_and_consume_after_send(tmp_path: Path) -> None:
-    huge = "Alice walked " + ("down the stone hallway " * 1400)
+    huge = "Alice walked " + ("down the stone hallway " * 2000)
     client = _AsyncScriptedClient(
         lambda _r, _n: (_ for _ in ()).throw(AssertionError("HTTP must not be called"))
     )

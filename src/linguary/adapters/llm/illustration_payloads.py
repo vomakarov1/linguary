@@ -54,6 +54,7 @@ _MAX_COVERED_IDS = 256
 _MAX_PROMPT_USED_FACT_IDS = 128
 _MAX_ANCHORS = 16
 _MAX_ALIAS_PAIRS = 64
+_MAX_SELECTION_REJECTED = 64
 _MAX_DESIGN_BATCH_CARDS = 8
 
 
@@ -341,7 +342,7 @@ class IllustrationSelectionSchema(_VersionedIllustrationBase):
         ),
     )
     rejected_reasons_ru: list[IllustrationSelectionReasonSchema] = Field(
-        max_length=_MAX_LIST,
+        max_length=_MAX_SELECTION_REJECTED,
         description="Краткие причины отклонения невыбранных кандидатов {candidate_id, reason_ru} на русском.",
     )
     zero_reason_ru: str | None = Field(

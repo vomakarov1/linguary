@@ -600,7 +600,7 @@ async def test_tournament_bounded_and_resumable(tmp_path: Path) -> None:
 
 
 async def test_tournament_byte_split_guarantees_strict_progress(tmp_path: Path) -> None:
-    # Tight wire cap forces byte splitting of 4 candidates into [2] + [2];
+    # A fan-in of 3 and a wire fit of 2 pack 4 candidates into [2] + [2].
     # with max_per_chapter=3, group_cap MUST be min(3, 2-1) = 1 -> strictly 4 -> 2!
     observed_caps: list[tuple[int, int]] = []
 
@@ -651,12 +651,12 @@ async def test_tournament_byte_split_guarantees_strict_progress(tmp_path: Path) 
         scenes_spec=scenes,
         handler=_handler,
         max_per_chapter=3,
-        policy=IllustrationPolicy(max_request_bytes=12000, repair_reserve_bytes=1200),
+        policy=IllustrationPolicy(max_request_bytes=12000, repair_reserve_bytes=1200, selection_fan_in=3),
     )
     await _drain_selection_tasks(harness)
 
     # Every group of size 2 got group_cap == 1, guaranteeing termination!
-    assert any(size == 2 and cap == 1 for size, cap in observed_caps)
+    assert observed_caps == [(2, 1), (2, 1)]
     selected = harness.selection.selected_moments(harness.generation_id, harness.section_id)
     assert 1 <= len(selected.winners) <= 3
 
@@ -1020,7 +1020,7 @@ async def test_huge_scene_splits_by_blocks_and_atomic_block_fails(tmp_path: Path
         raise AssertionError(req.kind)
 
     big_blocks = [
-        (f"b-{i}", f"Block {i}: " + ("dramatic candlelight over ancient books " * 140))
+        (f"b-{i}", f"Block {i}: " + ("dramatic candlelight over ancient books " * 200))
         for i in range(6)
     ]
     h1 = _setup_chapter(
@@ -1036,7 +1036,7 @@ async def test_huge_scene_splits_by_blocks_and_atomic_block_fails(tmp_path: Path
     assert flattened_ids == [f"b-{i}" for i in range(6)]
 
     # 2. Single atomic huge block fails atomic_input_too_large before HTTP!
-    huge_single = "Alice stood in the hall " + ("holding a glowing lantern " * 1400)
+    huge_single = "Alice stood in the hall " + ("holding a glowing lantern " * 2000)
     h2 = _setup_chapter(
         tmp_path,
         scenes_spec=[("Огромный абзац", [("b-huge", huge_single)])],
@@ -1871,7 +1871,7 @@ def test_moments_conflict_diversity_min_block_gap() -> None:
     assert [w.candidate_id for w in winners_legacy] == ["c-b2", "c-b3"]
 
 
-async def test_candidates_known_entities_scoped_to_chunk_end_pos_and_block_limit_64(
+async def test_candidates_known_entities_scoped_to_chunk_end_pos_and_block_limit_128(
     tmp_path: Path,
 ) -> None:
     from linguary.application.illustration_selection import (
@@ -1884,7 +1884,7 @@ async def test_candidates_known_entities_scoped_to_chunk_end_pos_and_block_limit
         RegistryItem,
     )
 
-    assert _MAX_CANDIDATE_BLOCKS_PER_CHUNK == 64
+    assert _MAX_CANDIDATE_BLOCKS_PER_CHUNK == 128
 
     seen_chunks: list[dict[str, Any]] = []
 
@@ -1901,11 +1901,11 @@ async def test_candidates_known_entities_scoped_to_chunk_end_pos_and_block_limit
             )
         raise AssertionError(req.kind)
 
-    # 70 blocks in one scene -> splits into 2 chunks: blocks 0..63 (chunk 0) and blocks 64..69 (chunk 1).
-    blocks_70 = [(f"b-{i}", f"Paragraph {i} in the quiet hall.") for i in range(70)]
+    # 135 blocks in one scene -> splits into 2 chunks: blocks 0..127 (chunk 0) and blocks 128..134 (chunk 1).
+    blocks_135 = [(f"b-{i}", f"Paragraph {i} in the quiet hall.") for i in range(135)]
     harness = _setup_chapter(
         tmp_path,
-        scenes_spec=[("Большая сцена", blocks_70)],
+        scenes_spec=[("Большая сцена", blocks_135)],
         handler=_handler,
         book_id="book-chunk-end-pos",
     )
@@ -1937,7 +1937,7 @@ async def test_candidates_known_entities_scoped_to_chunk_end_pos_and_block_limit
             "aliases": ["the stranger"],
             "alias_first_positions": {
                 "the stranger": format_position_key(0, 2, 0),
-                "Hagrid": format_position_key(0, 66, 0),
+                "Hagrid": format_position_key(0, 130, 0),
             },
             "section_orders": [0],
             "mention_count": 2,
@@ -1948,10 +1948,10 @@ async def test_candidates_known_entities_scoped_to_chunk_end_pos_and_block_limit
             "entity_kind": "person",
             "canonical_name": "Latecomer",
             "aliases": [],
-            "alias_first_positions": {"Latecomer": format_position_key(0, 66, 0)},
+            "alias_first_positions": {"Latecomer": format_position_key(0, 130, 0)},
             "section_orders": [0],
             "mention_count": 1,
-            "first_position_key": format_position_key(0, 66, 0),
+            "first_position_key": format_position_key(0, 130, 0),
         }
         tx.illustrations.upsert_registry_items(
             gen2.id,
@@ -1984,7 +1984,7 @@ async def test_candidates_known_entities_scoped_to_chunk_end_pos_and_block_limit
         )
         new_gen_id = gen2.id
 
-        # Direct unit check: max_position_key at block 10 excludes Latecomer (same chapter, block 66)
+        # Direct unit check: max_position_key at block 10 excludes Latecomer (same chapter, block 130)
         # and displays "the stranger" (not "Hagrid") with no future alias leak!
         kc_early, _kl_early, aliases_early = _known_entities_context_for_chapter(
             tx,
@@ -2001,8 +2001,8 @@ async def test_candidates_known_entities_scoped_to_chunk_end_pos_and_block_limit
     await _drain_selection_tasks(harness)
 
     wire_chunks = sorted(seen_chunks, key=lambda c: c["blocks"][0]["block_order"])
-    assert [len(chunk["blocks"]) for chunk in wire_chunks] == [64, 6]
-    assert [b["block_order"] for chunk in wire_chunks for b in chunk["blocks"]] == list(range(70))
+    assert [len(chunk["blocks"]) for chunk in wire_chunks] == [128, 7]
+    assert [b["block_order"] for chunk in wire_chunks for b in chunk["blocks"]] == list(range(135))
     assert "the stranger" in wire_chunks[0]["known_characters"]
     assert "Latecomer" not in wire_chunks[0]["known_characters"]
     assert "Hagrid" not in wire_chunks[0]["known_characters"]
@@ -2150,11 +2150,11 @@ async def test_v2_candidates_scene_batching_split_and_selection_glossary_wire_bu
 async def test_batch_max_candidates_decoupled_from_selection_fan_in_and_default_fan_in_single_round(
     tmp_path: Path,
 ) -> None:
-    """MR 1: _batch_max_candidates stays capped at 8 while default selection_fan_in=16 runs 12 cards in 1 round."""
+    """Evaluate 35 cards in round one while keeping the candidate batch cap at eight."""
     from linguary.application.illustration_selection import _batch_max_candidates
 
     default_policy = IllustrationPolicy()
-    assert default_policy.selection_fan_in == 16
+    assert default_policy.selection_fan_in == 40
     assert _batch_max_candidates(1, default_policy) == 2
     assert _batch_max_candidates(4, default_policy) == 8
     assert _batch_max_candidates(8, default_policy) == 8
@@ -2195,26 +2195,36 @@ async def test_batch_max_candidates_decoupled_from_selection_fan_in_and_default_
                 selection_reasons_ru=tuple(
                     IllustrationSelectionReasonDTO(cid, "Сильный кадр") for cid in chosen
                 ),
+                rejected_reasons_ru=tuple(
+                    IllustrationSelectionReasonDTO(card["candidate_id"], "Слабый кадр")
+                    for card in cands if card["candidate_id"] not in chosen
+                ),
             )
         raise AssertionError(req.kind)
 
     scenes = [
         (f"Сцена {i}", [(f"b-{i}", f"Scene {i} opened across the courtyard.")])
-        for i in range(12)
+        for i in range(35)
     ]
     harness = _setup_chapter(
         tmp_path,
         scenes_spec=scenes,
         handler=_handler,
         max_per_chapter=3,
-        book_id="book-fanin-16",
+        book_id="book-fanin-40",
     )
     await _drain_selection_tasks(harness)
 
-    # 8-scene batch + 4-scene batch -> both capped at max_candidates=8 (not 16)!
-    assert cand_max_values == [8, 8]
-    # All 12 candidates evaluated in ONE single SELECTION round under default selection_fan_in=16!
-    assert sel_rounds == [(1, 12)]
+    assert cand_max_values == [8, 8, 8, 8, 6]
+    assert sel_rounds == [(1, 35)]
+    with harness.uow.read_transaction() as tx:
+        scopes = tx.illustrations.list_scopes(
+            harness.generation_id, stage=IllustrationScopeStage.SELECTION,
+        )
+        round_scope, = [scope for scope in scopes if ":r" in scope.scope_key]
+        assert round_scope.state is IllustrationScopeState.ACCEPTED
+        assert round_scope.payload is not None
+        assert len(round_scope.payload["rejected_reasons_ru"]) == 32
     selected = harness.selection.selected_moments(harness.generation_id, harness.section_id)
     assert len(selected.winners) == 3
 
