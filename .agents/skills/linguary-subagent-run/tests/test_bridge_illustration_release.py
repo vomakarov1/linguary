@@ -8,6 +8,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from test_bridge_illustrations import PNG_1X1, _create_epub3_and_book_db, bridge_core
 
@@ -28,8 +29,11 @@ def release(tmp_path: Path):
         with sqlite3.connect(db) as con:
             con.execute("UPDATE books SET status=?", (status,))
 
-    async def command(argv, label, **_kwargs):
+    async def command(argv, label, **kwargs):
         calls.append(label)
+        if label == "illustration-files-decode":
+            state["staging"] = argv[-1]
+            return await bridge_core.run_cmd(argv, label, **kwargs)
         fault = state["fault"]
         if label == "worker-analyze":
             book_status("READY_TO_PROCESS")
@@ -87,6 +91,8 @@ def release(tmp_path: Path):
             state["generation"] = "gen-2"
         if label == "export":
             output.write_bytes(source.read_bytes())
+            if fault == "manifest_removed":
+                (work / "illustrations" / "illustrations_manifest.json").unlink()
         if label == "epubcheck-post-illustrations":
             assert "--failonwarnings" in argv
             assert argv[1] == str(output)
@@ -240,9 +246,10 @@ async def test_zero_moment_release_checks_fresh_epub(release, report, expected):
     ("embedded", "foreign", "unexpected illustration pair sec-2/foreign"),
     ("embedded", "duplicate", "duplicate illustration pair sec-1/m2"),
     ("embedded", "failed", "Embedding problem"),
+    ("removed", "manifest_removed", "did not embed"),
 ])
 async def test_release_checks_actual_pairs_and_embedding_failures(release, monkeypatch, target, fault, reason):
-    run, _state, _calls, _work, _source, _book_status = release
+    run, state, _calls, _work, _source, _book_status = release
     prepared = await run(
         resume_from="illustrations", require_complete_illustrations=True, illustration_source="local_files",
         illustration_files=complete_files(), run_epubcheck=False,
@@ -260,6 +267,8 @@ async def test_release_checks_actual_pairs_and_embedding_failures(release, monke
         manifest = json.loads(path.read_text())
         damage(manifest["moments"])
         path.write_text(json.dumps(manifest), encoding="utf-8")
+    elif target == "removed":
+        state["fault"] = fault
     else:
         renderer = bridge_core._bridge_illustrations._load_embed_illustrations_module()
         original_embed = renderer.embed_illustrations_into_epub
@@ -276,4 +285,51 @@ async def test_release_checks_actual_pairs_and_embedding_failures(release, monke
     blocked = await run(resume_from="export", export_html=True)
     assert blocked["status"] == "illustrations_incomplete" and reason in blocked["reason"]
     assert "exported_epub" not in blocked and "html_index_path" not in blocked
-    assert ("intermediate_epub" in blocked) == (target == "embedded")
+    assert ("intermediate_epub" in blocked) == (target != "manifest")
+
+
+async def test_external_files_validate_pixel_data_and_snapshot_cached_sources(release):
+    run, state, calls, work, _source, _book_status = release
+    other = work / "other.png"
+    with Image.new("RGB", (4, 4), "red") as image:
+        image.save(other)
+    files = complete_files()
+    files["files"][1]["path"] = other.name
+    prepared = await run(
+        resume_from="illustrations", require_complete_illustrations=True, illustration_source="local_files",
+        illustration_files=files, run_epubcheck=False,
+    )
+    assert prepared["status"] == "completed"
+    manifest_path = Path(prepared["illustrations_summary"]["manifest_path"])
+    manifest_before = manifest_path.read_bytes()
+    first, second = [Path(moment["image_path"]) for moment in json.loads(manifest_before)["moments"][:2]]
+    first_bytes, second_bytes = first.read_bytes(), second.read_bytes()
+
+    truncated = work / "truncated.png"
+    truncated.write_bytes(other.read_bytes()[:42])
+    with Image.open(truncated) as image, pytest.raises(OSError, match="truncated"):
+        image.load()
+    calls.clear()
+    rejected = await run(
+        resume_from="illustrations", export_html=True,
+        illustration_files={"generation_id": "gen-1", "files": [
+            {"section_id": "sec-1", "moment_id": "m2", "path": "drawing.png"},
+            {"section_id": "sec-1", "moment_id": "m1", "path": truncated.name},
+        ]},
+    )
+    assert rejected["status"] == "illustrations_incomplete" and "Chapter 1, sec-1/m1" in rejected["reason"]
+    assert "export" not in calls and "html_index_path" not in rejected
+    assert not Path(state["staging"]).exists()
+    assert manifest_path.read_bytes() == manifest_before
+    assert (first.read_bytes(), second.read_bytes()) == (first_bytes, second_bytes)
+
+    swapped = await run(
+        resume_from="illustrations",
+        illustration_files={"generation_id": "gen-1", "files": [
+            {"section_id": "sec-1", "moment_id": "m1", "path": str(second)},
+            {"section_id": "sec-1", "moment_id": "m2", "path": str(first)},
+        ]},
+    )
+    assert swapped["status"] == "completed"
+    assert not Path(state["staging"]).exists()
+    assert (first.read_bytes(), second.read_bytes()) == (second_bytes, first_bytes)

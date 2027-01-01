@@ -981,9 +981,27 @@ def _check_illustration_pairs(expected: set[tuple[str, str]], items: Sequence[Ma
         raise RuntimeError(f"{label}: missing illustrations {missing}")
 
 
-def _external_illustration_files(
+_DECODE_EXTERNAL_IMAGES = """\
+import sys
+from pathlib import Path
+from PIL import Image, ImageSequence
+
+for path in sorted(Path(sys.argv[1]).iterdir(), key=lambda entry: int(entry.stem)):
+    try:
+        with Image.open(path, formats=("PNG", "JPEG", "WEBP")) as image:
+            for frame in ImageSequence.Iterator(image):
+                frame.load()
+    except Exception as exc:
+        print(path.stem, str(exc), sep="\\n")
+        raise SystemExit(1) from None
+"""
+
+
+async def _external_illustration_files(
     payload: Any, planned: Sequence[Mapping[str, Any]], work_dir: Path,
     allowed_roots: Sequence[str | Path] | None,
+    staging_dir: Path,
+    exec_cmd: Callable[..., Awaitable[tuple[int, str, str]]],
 ) -> dict[tuple[str, str], tuple[Path, str, str]]:
     entries = payload.get("files")
     if not isinstance(entries, list):
@@ -1000,11 +1018,29 @@ def _external_illustration_files(
             path = entry.get("path")
             if not isinstance(path, str) or Path(path).suffix.lower() not in _ILLUSTRATION_IMAGE_SUFFIXES:
                 raise ValueError("expected a PNG, JPEG or WebP path")
-            files[key] = _extract_and_validate_image_path(
+            source, ext, _ = _extract_and_validate_image_path(
                 {"path": str(work_dir / path)}, work_dir=work_dir, allowed_image_roots=allowed_roots,
+            )
+            # Preserve the entire batch before replacing any cache files used as sources.
+            snapshot = staging_dir / f"{len(files)}{ext}"
+            _copy_file_atomic(source, snapshot)
+            files[key] = _extract_and_validate_image_path(
+                {"path": str(snapshot)}, allowed_image_roots=[staging_dir],
             )
         except (ValueError, OSError) as exc:
             raise ValueError(f"Illustration file for {chapters.get(key, key[0])}, {key[0]}/{key[1]}: {exc}") from exc
+    if files:
+        rc, out, err = await exec_cmd(
+            ["uv", "run", "python", "-c", _DECODE_EXTERNAL_IMAGES, str(staging_dir)],
+            "illustration-files-decode",
+            check=False,
+        )
+        if rc:
+            index, _, detail = out.partition("\n")
+            if index.isdecimal() and int(index) < len(files):
+                section, moment = list(files)[int(index)]
+                raise ValueError(f"Illustration file for {chapters[section, moment]}, {section}/{moment} could not decode pixels: {detail.strip()}")
+            raise RuntimeError(f"Could not validate external illustration files: {(err or out).strip()}")
     return files
 
 
@@ -1524,6 +1560,7 @@ async def _run_illustrations_phase(
             except TimeoutError:
                 pass
 
+    staged_inputs = contextlib.ExitStack()
     try:
         if (
             not settings_changed
@@ -1667,7 +1704,10 @@ async def _run_illustrations_phase(
             if final_eval["generation_state"] not in {"ready", "skipped"}:
                 raise RuntimeError(f"Illustration generation {running_gen_id} is {final_eval['generation_state']}")
             if illustration_files is not None:
-                supplied = _external_illustration_files(illustration_files, planned_moments, work_dir, allowed_image_roots)
+                staging_dir = Path(staged_inputs.enter_context(tempfile.TemporaryDirectory(prefix="linguary-illustrations-")))
+                supplied = await _external_illustration_files(
+                    illustration_files, planned_moments, work_dir, allowed_image_roots, staging_dir, exec_cmd,
+                )
             await _fetch_illustrations_status(exec_cmd, base_cmd, book_id, running_gen_id, first_page_only=True)
             if not cache_meta_ready:
                 reuse_local_cache = _prepare_illustration_cache(
@@ -1784,6 +1824,8 @@ async def _run_illustrations_phase(
         if cleanup:
             await asyncio.gather(*cleanup, return_exceptions=True)
         raise
+    finally:
+        staged_inputs.close()
 
     if pin_generation:
         await _fetch_illustrations_status(exec_cmd, base_cmd, book_id, running_gen_id, first_page_only=True)

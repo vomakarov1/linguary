@@ -2512,6 +2512,8 @@ async def _run_locked_workflow(
             if generate_illustrations
             else False
         )
+        if expected_pairs and not embedded_illustrations:
+            _bridge_illustrations._check_illustration_pairs(expected_pairs, (), "EPUB did not embed the planned illustrations")
 
         epubcheck_summary: EpubCheckSummary | None = None
         if run_epubcheck:
