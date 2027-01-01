@@ -12,7 +12,12 @@ from typing import Any
 from uuid import uuid4
 
 from linguary.application.context_builder import source_text_for_model, textual_blocks
-from linguary.application.illustration_anchors import canonical_occurrences, occurrence_key, resolve_text_evidence
+from linguary.application.illustration_anchors import (
+    canonical_occurrences,
+    occurrence_key,
+    resolve_text_evidence,
+    text_evidence_repair_reason,
+)
 from linguary.application.illustration_context import (
     IllustrationContext,
     _collect_book_glossary_terms_ru,
@@ -3099,6 +3104,11 @@ class IllustrationReference:
             sec_order, blk_order, blk = block_lookup[block_id]
             if isinstance(m, IllustrationMentionV2DTO):
                 res = resolve_text_evidence(blk, m.evidence, section_order=sec_order, block_order=blk_order)
+                if res.status != "resolved":
+                    return _ValidationResult(
+                        ok=False,
+                        repair_reason=text_evidence_repair_reason(res, m.evidence, subject=f"Упоминание {m.mention_id}"),
+                    )
             else:
                 res = resolve_quote_anchor(blk, m.quote, section_order=sec_order, block_order=blk_order)
             if res.status == "ambiguous":
@@ -3136,7 +3146,12 @@ class IllustrationReference:
                     section, order, block = block_lookup[form_block]
                     proof = resolve_text_evidence(block, m.form.evidence, section_order=section, block_order=order)
                     if proof.anchor is None or proof.known_at_position_key is None:
-                        return _ValidationResult(ok=False, repair_reason=f"не найдена опора облика {m.mention_id}")
+                        return _ValidationResult(
+                            ok=False,
+                            repair_reason=text_evidence_repair_reason(
+                                proof, m.form.evidence, subject=f"Облик упоминания {m.mention_id}",
+                            ),
+                        )
                     form_class = m.form.form_class_en.strip()
                     if not form_class or has_cyrillic(form_class):
                         return _ValidationResult(ok=False, repair_reason="для облика нужен общий класс на английском")
@@ -3181,6 +3196,11 @@ class IllustrationReference:
             sec_order, blk_order, blk = block_lookup[block_id]
             if isinstance(f, IllustrationFactV2DTO):
                 res = resolve_text_evidence(blk, f.evidence, section_order=sec_order, block_order=blk_order)
+                if res.status != "resolved":
+                    return _ValidationResult(
+                        ok=False,
+                        repair_reason=text_evidence_repair_reason(res, f.evidence, subject=f"Факт {f.fact_id}"),
+                    )
             else:
                 res = resolve_quote_anchor(blk, f.quote, section_order=sec_order, block_order=blk_order)
             if res.status == "ambiguous":

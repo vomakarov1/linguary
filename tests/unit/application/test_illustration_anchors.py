@@ -34,7 +34,8 @@ def test_evidence_selects_numbered_span_in_visible_quote_and_keeps_source_offset
     assert result.known_at_position_key == format_position_key(2, 4, end)
 
     missing = replace(evidence, evidence_occurrence=3)
-    assert resolve_text_evidence(block, missing, section_order=2, block_order=4).status == "missing"
+    out_of_range = resolve_text_evidence(block, missing, section_order=2, block_order=4)
+    assert (out_of_range.status, out_of_range.evidence_match_count) == ("missing", 2)
     ambiguous = replace(evidence, quote="tall keeper", evidence_occurrence=1)
     assert resolve_text_evidence(block, ambiguous, section_order=2, block_order=4).status == "ambiguous"
 
@@ -50,3 +51,4 @@ def test_exact_evidence_is_not_shadowed_by_earlier_typography_variant() -> None:
     assert result.anchor is not None
     assert result.anchor.start == block.text.index("Alice’s")
     assert result.anchor.quote == evidence.evidence_text
+    assert result.evidence_match_count == 1

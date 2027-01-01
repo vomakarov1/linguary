@@ -67,10 +67,18 @@ _STAGE_INSTRUCTIONS: Mapping[IllustrationScopeStage, str] = {
     ),
 }
 
+_TEXT_EVIDENCE_INSTRUCTIONS = (
+    "quote — уникальная цитата из видимого текста блока block_id. evidence_text — точный фрагмент внутри quote. "
+    "evidence_occurrence — номер совпадения evidence_text внутри quote, отсчёт с 1. "
+    'В блоке "Mira opened the door. Then Mira waved." для quote="Then Mira waved." '
+    'и evidence_text="Mira" укажи evidence_occurrence=1. '
+)
+
 _V2_STAGE_INSTRUCTIONS: Mapping[IllustrationScopeStage, str] = {
     IllustrationScopeStage.EXTRACT: (
         'Упоминания (entity_kind="person") и визуальные факты. '
-        "evidence: block_id, quote, evidence_text, вхождение с 1. name из evidence_text; alias_of_hint по тексту. "
+        f"Укажи evidence для упоминаний, обликов и фактов. {_TEXT_EVIDENCE_INSTRUCTIONS}"
+        "name из evidence_text; alias_of_hint по тексту. "
         "form: evidence, family, класс без имени, age_band (взрослая роль и при малом росте; "
         "титул сверяй с контекстом — взрослый/ребёнок; скачок лет не-взрослого без возраста → "
         'family=null, form_class_en="time jump", age_band=null); иначе null. '
@@ -87,8 +95,8 @@ _V2_STAGE_INSTRUCTIONS: Mapping[IllustrationScopeStage, str] = {
     IllustrationScopeStage.CANDIDATES: (
         "Выбери выразительные действия из blocks с учётом scene_summary, location, scenes и "
         "known_characters (при нескольких сценах — из разных сцен). Для action и видимых "
-        "participants дай точные опоры: block_id, уникальную quote, минимальный evidence_text "
-        "и evidence_occurrence (с 1). В participants — только имена, прозвища или титулы из "
+        f"participants дай точные опоры с минимальным evidence_text. {_TEXT_EVIDENCE_INSTRUCTIONS}"
+        "В participants — только имена, прозвища или титулы из "
         "known_characters (запрещены голые местоимения He/She/They и животные/предметы вне "
         "known_characters). Опора каждого участника — не позже конца action (расширь "
         "action.quote и action.evidence_text в пределах предложения до имени участника; при "

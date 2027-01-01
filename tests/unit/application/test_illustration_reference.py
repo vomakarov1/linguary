@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -1591,6 +1591,138 @@ async def test_plan_scopes_packs_extract_strictly_per_section(tmp_path: Path) ->
         scopes = tx.illustrations.list_scopes(gen_id, stage=IllustrationScopeStage.EXTRACT)
     assert [s.scope_key for s in scopes] == ["extract:p0000", "extract:p0001"]
     assert [s.section_id for s in scopes] == ["sec-1", "sec-2"]
+
+
+@pytest.mark.parametrize(
+    ("target", "problem"),
+    [(target, problem) for target in ("mention", "action", "participant")
+     for problem in ("missing-quote", "ambiguous-quote", "missing-text", "index")]
+    + [("form", "index"), ("fact", "index"), ("mixed", "index")],
+)
+async def test_v2_text_evidence_reports_the_problem_and_repairs_the_same_scope(
+    tmp_path: Path, target: str, problem: str,
+) -> None:
+    book_text = "Mira opened the door. Then Mira waved. She waved again. The tall woman had dark hair."
+    quote = "Then Mira waved."
+    extract_kind = LLMResponseKind.ILLUSTRATION_EXTRACT
+    candidates_kind = LLMResponseKind.ILLUSTRATION_CANDIDATES
+    extract_target = target in {"mention", "form", "fact"}
+    target_kind = extract_kind if extract_target else candidates_kind
+    event_id = "e4-" + "я" * 180 if target == "mixed" else "e4"
+
+    def handler(req: LLMRequest[Any], _n: int) -> Any:
+        data = json.loads(req.input_text)
+
+        def evidence(field: str, excerpt: str, *, within: str = quote) -> TextEvidenceDTO:
+            valid = TextEvidenceDTO(block["block_id"], within, excerpt, 1)
+            if field != target or req.repair_turns:
+                return valid
+            match problem:
+                case "missing-quote":
+                    return replace(valid, quote="Mira danced.")
+                case "ambiguous-quote":
+                    return replace(valid, quote="Mira")
+                case "missing-text":
+                    return replace(valid, evidence_text="opened")
+                case "index" if field == "action":
+                    return replace(valid, quote=book_text, evidence_occurrence=3)
+                case "index":
+                    return replace(valid, evidence_occurrence=2)
+            raise AssertionError(problem)
+
+        if req.kind is extract_kind:
+            unit, = data["units"]
+            block, = unit["blocks"]
+            description = "The tall woman had dark hair."
+            form = IllustrationFormEvidenceDTO(
+                "human", "woman", "adult", evidence("form", "tall woman", within=description),
+            ) if target == "form" else None
+            facts = (IllustrationFactV2DTO(
+                "f1", "m1", "permanent", "Тёмные волосы", "Dark hair", ("hair",), "set",
+                evidence("fact", "dark hair", within=description),
+            ),) if target == "fact" else ()
+            mention = IllustrationMentionV2DTO("m1", "Mira", "person", None, evidence("mention", "Mira"), form)
+            return IllustrationExtractV2Response((mention,), facts, (unit["source_unit_id"],), True)
+        if req.kind is candidates_kind:
+            block, = data["blocks"]
+            event = IllustrationCandidateEventV2DTO(
+                event_id, "Взмах рукой", "Мира машет рукой", "Приветствие", "action", evidence("action", "waved"),
+                (evidence("mixed" if target == "mixed" else "participant", "Mira"),), (), block["block_id"],
+            )
+            events = (event,)
+            if target == "mixed":
+                valid = replace(event, event_id="e1", title_ru="Приветствие", participants=(evidence("participant", "Mira"),))
+                events = (valid, event)
+            return IllustrationCandidatesV2Response(data["scene_id"], events, None, (block["source_unit_id"],), True)
+        if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
+            cid = data["candidates"][0]["candidate_id"]
+            return IllustrationSelectionResponse((cid,), (IllustrationSelectionReasonDTO(cid, "Приветствие"),))
+        if req.kind is LLMResponseKind.ILLUSTRATION_PROMPT:
+            return IllustrationPromptV2Response("Subject 1 waves", "In the foreground", "Indoors", "Eye level", "Soft shadows")
+        raise AssertionError(req.kind)
+
+    harness = _seed_book_with_narrative(
+        tmp_path, sections_blocks=[("sec-1", "Chapter 1", [("b-1", book_text)])], handler=handler,
+    )
+    chapter = IllustrationChapter(harness.uow, source=harness.source, runtime=harness.runtime)
+    ref, generation_id = _create_and_plan(harness, chapter=chapter)
+    await _drain_ref_tasks(harness, ref, chapter=chapter)
+
+    stage = IllustrationScopeStage.EXTRACT if extract_target else IllustrationScopeStage.CANDIDATES
+    requests = [r for r in harness.client.requests if r.kind is target_kind]
+    with harness.uow.read_transaction() as tx:
+        scope, = tx.illustrations.list_scopes(generation_id, stage=stage)
+        extract, = tx.illustrations.list_scopes(generation_id, stage=IllustrationScopeStage.EXTRACT)
+        gen = tx.illustrations.get_generation(harness.book_id, generation_id)
+    assert scope.state is IllustrationScopeState.ACCEPTED and scope.payload is not None
+    assert scope.parent_scope_id is None
+    assert gen is not None and gen.calls_reserved == 0
+    assert extract.payload is not None
+    mention, = extract.payload["mentions"]
+    assert (mention["char_start"], mention["char_end"], mention["quote"]) == (27, 31, "Mira")
+    if not extract_target:
+        card, = scope.payload["cards"]
+        anchor, = card["anchors"]
+        assert (anchor["start"], anchor["end"], anchor["quote"]) == (32, 37, "waved")
+        assert tuple(card["participant_names"]) == ("Mira",)
+    if target == "mixed":
+        initial, = requests
+        dropped, = scope.payload["dropped_events"]
+        assert card["title_ru"] == "Приветствие"
+        assert dropped["event_id"] == event_id
+        assert dropped["reason_code"] == IllustrationReasonCode.MODEL_OUTPUT_INVALID.value
+        detail = dropped["detail"]
+        assert len(detail.encode("utf-8")) <= 256 and detail.endswith("...")
+    else:
+        initial, repair = requests
+        assert repair.scope_id == scope.id
+        assert repair.input_text == initial.input_text
+        _, detail = repair.repair_turns[0]
+    assert initial.scope_id == scope.id and not initial.repair_turns
+    assert initial.contract_version == 2
+    assert all(_real_sizer().measure(r).size_bytes <= (40_960 if r.repair_turns else 39_760) for r in requests)
+    expected_label = {
+        "mention": "Упоминание m1", "form": "Облик упоминания m1", "fact": "Факт f1",
+        "action": "Действие события e4", "participant": "Участник события e4", "mixed": "Участник события e4",
+    }[target]
+    assert expected_label in detail
+    if problem == "index":
+        field, bounds = (
+            ("evidence_occurrence=3", "допустимы индексы от 1 до 2")
+            if target == "action" else ("evidence_occurrence=2", "допустим индекс 1")
+        )
+        assert f"{field}. Внутри quote {bounds}." in detail
+        assert detail.index(field) < detail.index(expected_label)
+    else:
+        assert {
+            "missing-quote": "quote не найдена в блоке",
+            "ambiguous-quote": "quote повторяется в блоке",
+            "missing-text": "evidence_text не найден внутри quote",
+        }[problem] in detail
+    assert 'Mira opened the door. Then Mira waved.' in initial.instructions
+    assert 'quote="Then Mira waved."' in initial.instructions
+    assert 'evidence_text="Mira"' in initial.instructions
+    assert 'evidence_occurrence=1' in initial.instructions
 
 
 async def test_composite_extract_auto_splits_after_validation_repairs_exhausted(
@@ -3241,7 +3373,7 @@ async def test_v2_reference_counts_text_occurrences_and_designs_anonymous_forms(
     ("form_block_id", "proof", "form_class", "repair_detail"),
     [
         ("foreign-block", "a woman", "woman", "недопустимый блок облика"),
-        ("b-1", "a tall woman", "woman", "не найдена опора облика"),
+        ("b-1", "a tall woman", "woman", "evidence_text не найден внутри quote. Облик упоминания m"),
         ("b-1", "a woman", "женщина", "общий класс на английском"),
     ],
 )
@@ -3319,7 +3451,8 @@ async def test_v2_design_planning(tmp_path: Path, tight_budget: bool) -> None:
     policy = (
         IllustrationPolicy(
             policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY,
-            max_request_bytes=5600, repair_reserve_bytes=3400,
+            # Leave room for the EXTRACT instructions while keeping the 2200-byte DESIGN target.
+            max_request_bytes=6100, repair_reserve_bytes=3900,
         )
         if tight_budget else IllustrationPolicy(policy_version=ILLUSTRATION_CHARACTER_ANCHORS_POLICY)
     )
@@ -6341,7 +6474,8 @@ async def test_mr3_design_batch_packing_8_card_cap_singleton_fallback_and_wire_b
     size_2, size_3 = _probe_batch_bytes(2), _probe_batch_bytes(3)
     assert size_2 < size_3
     tight_target = size_2 + 20
-    tight_policy = IllustrationPolicy(max_request_bytes=tight_target + 1200, repair_reserve_bytes=1200)
+    # EXTRACT uses the full limit; DESIGN packs to tight_target.
+    tight_policy = IllustrationPolicy(max_request_bytes=tight_target + 1600, repair_reserve_bytes=1600)
     tight_dir = tmp_path / "tight"
     tight_dir.mkdir()
     h_tight = _seed_book_with_narrative(
