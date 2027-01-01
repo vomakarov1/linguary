@@ -486,6 +486,9 @@ def test_pronunciation_projection_carries_gloss_from_primary_or_first_nonempty_i
 @pytest.mark.parametrize(("glosses", "expected"), [
     (("отбил", "постучал", "постучал"), "постучал"),
     (("пропал", "ушёл", "утёк"), "ушёл"),
+    (("ценный", "очень", "очень"), "ценный"),
+    (("очень", "прямо"), None),
+    (("редкий", "«ценный».", "ценный"), "ценный"),
 ])
 def test_modal_gloss_overrides_primary(glosses, expected):
     blocks = [block(str(i), i) for i in range(len(glosses))]

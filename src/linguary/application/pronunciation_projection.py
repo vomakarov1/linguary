@@ -8,6 +8,7 @@ from linguary.application.validators.pronunciation import (
     group_pronunciations,
     is_complete_pronunciation_form,
     pronunciation_identity,
+    sanitize_pronunciation_gloss,
 )
 from linguary.domain import BlockProcessingResult, DocumentBlock
 from linguary.domain.errors import DomainError
@@ -148,7 +149,7 @@ def project_pronunciations(
             seen_cognates.append((group.primary.form, primary_display_ipa, variant, hint_id))
         gloss_counts = Counter(
             cleaned for item in group.occurrences
-            if isinstance(item.gloss, str) and (cleaned := item.gloss.strip())
+            if (cleaned := sanitize_pronunciation_gloss(item.gloss, item.form, item.anchor.quote))
         )
         group_gloss = min(gloss_counts, key=lambda gloss: (-gloss_counts[gloss], len(gloss)), default=None)
         for item in group.occurrences:
