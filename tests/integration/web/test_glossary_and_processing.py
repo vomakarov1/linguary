@@ -672,3 +672,17 @@ def test_glossary_ipa_form_set_keep_clear(client, application, clear):
     assert client.post(url, data={"action": "lock"}).json()["pronunciation_ipa"] == ipa
     assert client.post(url, data={"action": "skip", "pronunciation_ipa": clear}).status_code == 422
     assert client.post(url, data={"action": "correct", "text": "Беннет", "pronunciation_ipa": clear}).json()["pronunciation_ipa"] is None
+
+def test_correct_form_preserves_prepopulated_legacy_ipa(client, application):
+    candidate = glossary_candidate(source_text="Bennet")
+    book = store_book(application, glossary_candidates={0: (candidate,)})
+    url = f"/books/{book.book_id}/glossary/{candidate.id}"
+    assert client.post(url, data={"action": "accept"}).status_code == 200
+    with application.unit_of_work.transaction() as tx:
+        concept, = tx.glossary.list_for_book(book.book_id)
+        tx.glossary.save(replace(concept, pronunciation_ipa="/bɛnɪt/"))
+    page = client.get(f"/books/{book.book_id}/glossary", headers={"accept": "text/html"})
+    assert 'name="pronunciation_ipa" value="/bɛnɪt/"' in page.text
+    result = client.post(url, data={"action": "correct", "text": "Беннет", "pronunciation_ipa": "/bɛnɪt/"})
+    assert result.json()["pronunciation_ipa"] == "/bɛnɪt/"
+    assert result.json()["translation"] == "Беннет"

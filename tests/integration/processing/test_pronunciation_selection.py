@@ -949,7 +949,8 @@ async def test_verify_candidates_sanitizes_gloss_without_dropping_candidate_and_
     ("Albus Dumbledore", "/ˈælbəs ˈdʌmbəldɔː/", "Albus Dumbledore.", [("Albus", "ˈælbəs"), ("Dumbledore", "ˈdʌmbəldɔː")]),
     ("Diagon Alley", "/daɪˈæɡən/", "Diagon Alley.", [("Diagon", "daɪˈæɡən")]),
     ("Sirius Black", "/ˈsɪriəs blæk/", "Sirius Black.", [("Sirius", "ˈsɪriəs")]),
-    ("Black Forest", "/blæk/", "Black Forest.", [("Black", "blæk")]),
+    ("Black Forest", "/blæk/", "Black birds flew over the Black Forest.", [("Black", "blæk")]),
+    ("Wagga Wagga", "/ˈwɒɡə ˈwæɡə/", "Wagga Wagga.", [("Wagga", "ˈwɒɡə"), ("Wagga", "ˈwæɡə")]),
     ("Bennet", "/bɛnɪt/", "Bennet.", [("Bennet", "bɛnɪt")]),  # Legacy IPA without stress.
 ])
 def test_manual_glossary_ipa_anchors(source, ipa, text, pairs):
@@ -962,3 +963,20 @@ def test_manual_glossary_ipa_anchors(source, ipa, text, pairs):
                                           variant="uk", scope_id="run")
     assert [(item.anchor.quote, item.ipa) for item in items] == pairs
     assert all(text[item.anchor.start:item.anchor.end] == item.anchor.quote for item in items)
+    if source == "Black Forest":
+        assert items[0].anchor.start == text.index("Black Forest")
+
+def test_manual_shared_name_uses_the_matching_phrase():
+    from linguary.application.validators.pronunciation import match_glossary_pronunciations
+    from linguary.domain import ConceptType, GlossarySnapshot, GlossarySnapshotEntry, TermStatus
+
+    entries = tuple(
+        GlossarySnapshotEntry(source_text=name, translation=name + " перевод", type=ConceptType.PLACE,
+                              status=TermStatus.APPROVED, pronunciation_ipa=ipa)
+        for name, ipa in [("Wagga Hill", "/ˈwɒɡə/"), ("Wagga Park", "/ˈwæɡə/")]
+    )
+    text = "Wagga. Wagga Park. Wagga Hill."
+    items = match_glossary_pronunciations(GlossarySnapshot(entries), texts={"b": text}, variant="uk", scope_id="run")
+    assert [(item.anchor.start, item.ipa) for item in items] == [
+        (text.index("Wagga Park"), "ˈwæɡə"), (text.index("Wagga Hill"), "ˈwɒɡə"),
+    ]

@@ -882,10 +882,12 @@ def _decision_pronunciation_ipa(
                 f"действие skip по элементу {item.source_text!r} не принимает транскрипцию IPA"
             )
         return None
-    if command.pronunciation_ipa is None:
-        if item.decision is not None and item.decision.status.is_user_decision:
-            return item.decision.pronunciation_ipa
-        return None
+    approved_ipa = (
+        item.decision.pronunciation_ipa
+        if item.decision is not None and item.decision.status.is_user_decision else None
+    )
+    if command.pronunciation_ipa is None or command.pronunciation_ipa == approved_ipa:
+        return approved_ipa
     if command.pronunciation_ipa.strip() == "":
         return None
     return validate_phrase_learner_ipa(item.source_text, command.pronunciation_ipa, variant=variant)

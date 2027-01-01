@@ -553,9 +553,10 @@ def validate_phrase_learner_ipa(source_text: str, ipa: str, *, variant: str) -> 
     return "/" + " ".join(readings) + "/"
 
 
-def distinctive_phrase_readings(source_text: str, ipa: str, *, variant: str) -> tuple[tuple[str, str], ...]:
+def distinctive_phrase_readings(source_text: str, ipa: str, *, variant: str) -> tuple[tuple[int, str, str], ...]:
+    """Pair each distinctive source position and form with its aligned reading."""
     words, distinctive, readings = _phrase_ipa_parts(source_text, ipa, variant)
-    return tuple((words[i], readings[i] if len(readings) > 1 else readings[0]) for i in distinctive)
+    return tuple((i, words[i], readings[i] if len(readings) > 1 else readings[0]) for i in distinctive)
 
 
 def normalize_display_ipa(
