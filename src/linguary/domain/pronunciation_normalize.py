@@ -16,6 +16,9 @@ _UK_PALATAL_YOD_RE = re.compile(r"(tʃ|dʒ|ʃ)j([ˈˌ]?(?:uː|ɔː))")
 _UK_DRESS_E_RE = re.compile(r"e(?![ɪə])")
 _STRESS_INSIDE_CLUSTER_RE = re.compile(r"tˈʃ|dˈʒ|tʃˈj|dʒˈj")
 _UK_PALATAL_YOD_ISSUE_RE = re.compile(r"(?:tʃ|dʒ|ʃ)j(?:uː|ɔː)")
+_POSTOBSTRUENT_L_RE = re.compile(r"(?<=[bcdfɡkpstvzðθʃʒ])l(?=[dz]?$)")
+_POSTVOCALIC_R_RE = re.compile(r"r(?![ˈˌ]?[ɪieɛæʌɒɑɔʊuəɜao])")
+_UK_DISALLOWED_VOWEL_RE = re.compile(r"ɝ|ɚ|oʊ|ɑ(?!ː)|ɔ(?![ːɪ])|ɜ(?!ː)|e(?!ɪ|ə)")
 _UK_ING_HARD_G_RE = re.compile(r"ɪŋɡ$")
 _VOICELESS_VOICED_END_RE = re.compile(r"(?:[pkfsθʃ]|tʃ)d$|(?:[pkftθsʃ]|tʃ)z$")
 _UK_NONFINAL_TENSE_I_RE = re.compile(
@@ -352,7 +355,7 @@ _LEARNER_IPA_ASCII_CONSONANTS: frozenset[str] = frozenset("bdfhklmnprstvz")
 _IPA_SUPRASEGMENTALS: frozenset[str] = frozenset("ˈˌː")
 
 
-def validate_learner_ipa(ipa: str, *, variant: str = "uk") -> str:
+def validate_learner_ipa(ipa: str, *, variant: str = "uk", strict: bool = False) -> str:
     """Validate and canonicalize a single-word learner IPA transcription to `/.../`.
 
     Accepts `/məˈɡɒnəɡəl/` or `məˈɡɒnəɡəl`. Rejects empty/whitespace strings, internal
@@ -400,6 +403,13 @@ def validate_learner_ipa(ipa: str, *, variant: str = "uk") -> str:
         )
 
     canonical = f"/{body}/"
+    if strict:
+        if is_missing_polysyllabic_stress(body):
+            raise DomainError("в многосложном слове требуется основное ударение")
+        if normalized_variant == "uk" and (_POSTVOCALIC_R_RE.search(body) or _UK_DISALLOWED_VOWEL_RE.search(body)):
+            raise DomainError("недопустимый звук для британского произношения")
+        if normalized_variant == "us" and ("ɒ" in body or "əʊ" in body):
+            raise DomainError("недопустимый звук для американского произношения")
     issues = ipa_sanity_issues(canonical, variant=normalized_variant)
     if issues:
         raise DomainError(
@@ -471,6 +481,10 @@ def _normalize_token(token: str, *, variant: str, form: str | None) -> str:
     if variant == "uk":
         text = text.replace("mˈʌnk", "mˈʌŋk").replace("mʌnk", "mʌŋk")
         text = _UK_PALATAL_YOD_RE.sub(r"\1\2", text)
+        if _POSTOBSTRUENT_L_RE.search(text):
+            text = _POSTOBSTRUENT_L_RE.sub("əl", text)
+            if "ˈ" not in text and "ˌ" not in text:
+                text = "ˈ" + text
         text = _UK_DRESS_E_RE.sub("ɛ", text)
         text = _UK_ING_HARD_G_RE.sub("ɪŋ", text)
         if "ˈ" in text and text.rfind("ˌ") > text.rfind("ˈ"):

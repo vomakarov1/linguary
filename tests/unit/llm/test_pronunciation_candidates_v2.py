@@ -373,3 +373,17 @@ def test_v2_and_v1_gloss_empty_string_coerced_to_none_without_dropping_candidate
     assert "english_help" in v2_rule
     v1_rule = pronunciation_candidates_rule("a2")
     assert "gloss" in v1_rule and "english_help" in v1_rule
+
+
+def test_dictionary_gloss_and_english_to_russian_homograph_rule():
+    from linguary.application.prompts.shared import note_discipline_rules
+    from linguary.application.validators.pronunciation import sanitize_pronunciation_gloss
+
+    for rule in (pronunciation_candidates_rule, pronunciation_candidates_compact_rule):
+        assert "базовое словарное значение в начальной форме" in rule("a2")
+    for src, tgt in (("en", "ru"), ("ru", "en"), ("en", "de")):
+        notes = note_discipline_rules("b1", source_language=src, target_language=tgt)
+        assert ("произносится как «red»" in notes) == (src == "en" and tgt == "ru")
+    for word, gloss in (("straight", "прямо"), ("plain", "просто"), ("utter", "совсем")):
+        assert sanitize_pronunciation_gloss(f"— «{gloss}».", word) == gloss
+        assert sanitize_pronunciation_gloss(gloss, "precious") is None

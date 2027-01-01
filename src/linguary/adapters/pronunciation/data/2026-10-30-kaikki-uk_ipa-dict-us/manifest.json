@@ -22,11 +22,11 @@
       },
       "compression": "gzip",
       "format": "tsv3",
-      "bytes": 873077,
-      "uncompressed_bytes": 3479771,
+      "bytes": 873076,
+      "uncompressed_bytes": 3482817,
       "lines": 130794,
-      "sha256": "e7bdb3eeadc7e1ce221d706c6518971a3612c36f1a2d7f39fdefdbd094255276",
-      "uncompressed_sha256": "2d678a0f9975234bcb73e1d00187159dca39f753bf77982616e04fc5ab6005a5"
+      "sha256": "11947426ef2b79040383da86933030ea5ad08a5b5995bb8c71724c2690a129cc",
+      "uncompressed_sha256": "6c157a54c8f6cb2bddfe24e6fca157b95294de50b9741ba5f1824749d3af94cf"
     },
     "en_US.txt.gz": {
       "variant": "us",
