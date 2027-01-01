@@ -21,7 +21,7 @@ from linguary.domain.pronunciation import (
     canonical_pronunciation_form,
     canonicalize_pronunciation_apostrophes,
 )
-from linguary.domain.pronunciation_normalize import has_opaque_spelling, validate_learner_ipa
+from linguary.domain.pronunciation_normalize import distinctive_phrase_readings, has_opaque_spelling, validate_learner_ipa
 
 
 @dataclass(frozen=True, slots=True)
@@ -831,6 +831,9 @@ def _plural_s_ipa(bare_ipa: str) -> str:
     return f"{bare_ipa}z"
 
 
+type _GlossaryReading = tuple[str, str, bool, str | None]
+
+
 def match_glossary_pronunciations(
     glossary: GlossarySnapshot | None,
     *,
@@ -841,12 +844,33 @@ def match_glossary_pronunciations(
     """Deterministically match user-approved glossary IPA entries on whole-word spans."""
     if glossary is None or not glossary.entries or variant not in {'uk', 'us'}:
         return ()
-    by_folded: dict[str, list[tuple[str, str, bool, str | None]]] = {}
-    plural_by_folded: dict[str, list[tuple[str, str, bool, str | None]]] = {}
+    by_folded: dict[str, list[_GlossaryReading]] = {}
+    phrase_by_folded: dict[str, list[_GlossaryReading]] = {}
+    plural_by_folded: dict[str, list[_GlossaryReading]] = {}
+    phrases: list[tuple[re.Pattern[str], list[tuple[int, _GlossaryReading]]]] = []
     for entry in glossary.entries:
         if not entry.status.is_user_decision or entry.pronunciation_ipa is None:
             continue
         canonical_form = canonicalize_pronunciation_apostrophes(entry.source_text.strip())
+        if len(canonical_form.split()) > 1:
+            try:
+                readings = distinctive_phrase_readings(canonical_form, entry.pronunciation_ipa, variant=variant)
+            except DomainError:
+                continue
+            has_nontrivial = any(not is_trivial_a1_hint(word.casefold()) for _, word, _ in readings)
+            gloss = sanitize_pronunciation_gloss(entry.translation, canonical_form)
+            positioned = []
+            for index, word, reading in readings:
+                if has_nontrivial and is_trivial_a1_hint(word.casefold()):
+                    continue
+                require_capital = entry.type in _CAPITAL_SENSITIVE_GLOSSARY_TYPES and word[:1].isupper()
+                spec = (word, reading, require_capital, gloss)
+                positioned.append((index, spec))
+                if has_nontrivial:
+                    phrase_by_folded.setdefault(canonical_pronunciation_form(word), []).append(spec)
+            pattern = r"\s+".join(f"({re.escape(part)})" for part in canonical_form.split())
+            phrases.append((re.compile(rf"(?<!\w){pattern}(?!\w)", re.IGNORECASE), positioned))
+            continue
         if not valid_lookup_form(canonical_form):
             continue
         try:
@@ -874,18 +898,29 @@ def match_glossary_pronunciations(
             plural_by_folded.setdefault(f"{folded_form}s", []).append(
                 (plural_form, plural_ipa, require_capital, plural_gloss)
             )
-    if not by_folded:
+    if not by_folded and not phrases:
         return ()
 
+    unambiguous = {key: specs for key, specs in phrase_by_folded.items() if len(set(specs)) == 1}
     matched: list[PronunciationAssistance] = []
     for block_id, text in texts.items():
+        contextual: dict[tuple[int, int], list[_GlossaryReading]] = {}
+        canonical_text = canonicalize_pronunciation_apostrophes(text)
+        for pattern, positioned in phrases:
+            for match in pattern.finditer(canonical_text):
+                if _is_word_boundary(canonical_text, *match.span()):
+                    for index, spec in positioned:
+                        contextual.setdefault(match.span(index + 1), []).append(spec)
+
         for start, end in _iter_pronunciation_word_spans(text):
             quote = text[start:end]
             folded_quote = canonical_pronunciation_form(quote)
             canonical_quote = canonicalize_pronunciation_apostrophes(quote)
             chosen: tuple[str, str, bool, str | None] | None = None
-            for lookup in (by_folded, plural_by_folded):
-                specs = lookup.get(folded_quote)
+            for specs in (
+                by_folded.get(folded_quote), plural_by_folded.get(folded_quote),
+                contextual.get((start, end)), unambiguous.get(folded_quote),
+            ):
                 if not specs:
                     continue
                 eligible = [

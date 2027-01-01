@@ -44,7 +44,6 @@ from linguary.application.glossary_review import (
 from linguary.application.correction_dto import CorrectionSnapshot, CorrectionSnapshotV2, parse_correction_snapshot
 from linguary.application.mention_counter import mention_counter
 from linguary.application.ports.persistence import BookRecord, UnitOfWork
-from linguary.application.ports.pronunciation import valid_lookup_form
 from linguary.domain import (
     BookEvent,
     BookStatus,
@@ -61,8 +60,7 @@ from linguary.domain import (
     glossary_key,
 )
 from linguary.domain.name_translation import NameTranslationPolicy
-from linguary.domain.pronunciation import canonicalize_pronunciation_apostrophes
-from linguary.domain.pronunciation_normalize import validate_learner_ipa
+from linguary.domain.pronunciation_normalize import validate_phrase_learner_ipa
 
 #: Factory for IDs of persisted glossary records and processing runs.
 type IdFactory = Callable[[], str]
@@ -884,19 +882,15 @@ def _decision_pronunciation_ipa(
                 f"действие skip по элементу {item.source_text!r} не принимает транскрипцию IPA"
             )
         return None
-    if command.pronunciation_ipa is None:
-        if item.decision is not None and item.decision.status.is_user_decision:
-            return item.decision.pronunciation_ipa
+    approved_ipa = (
+        item.decision.pronunciation_ipa
+        if item.decision is not None and item.decision.status.is_user_decision else None
+    )
+    if command.pronunciation_ipa is None or command.pronunciation_ipa == approved_ipa:
+        return approved_ipa
+    if command.pronunciation_ipa.strip() == "":
         return None
-    if command.pronunciation_ipa == "":
-        return None
-    canonical_form = canonicalize_pronunciation_apostrophes(item.source_text.strip())
-    if not valid_lookup_form(canonical_form):
-        raise GlossaryReviewError(
-            f"транскрипция IPA поддерживается только для однословных терминов "
-            f"без пробелов и знаков препинания: {item.source_text!r}"
-        )
-    return validate_learner_ipa(command.pronunciation_ipa, variant=variant)
+    return validate_phrase_learner_ipa(item.source_text, command.pronunciation_ipa, variant=variant)
 
 
 def _decision_note(item: GlossaryReviewItem, command: GlossaryDecisionCommand) -> str:

@@ -1802,7 +1802,7 @@ def test_glossary_decision_pronunciation_ipa_lifecycle_and_strict_suggested_guar
     service = approve(uow)
 
     # 1. Invalid IPA (foreign char, stressed_schwa, whitespace) is rejected.
-    for bad_ipa in ("/bɑːx/", "/əˈhəm/", "   ", "/mə ɡɒnəɡəl/"):
+    for bad_ipa in ("/bɑːx/", "/əˈhəm/", "/mə ɡɒnəɡəl/"):
         with pytest.raises(DomainError):
             service(
                 GlossaryDecisionCommand(
@@ -1949,11 +1949,14 @@ def test_glossary_decision_ipa_uses_book_conditions_variant_and_batch_rolls_back
     assert saved.pronunciation_ipa == "/tʃjuːd/"
 
 
-@pytest.mark.parametrize("source_text", ["Diagon Alley", "Professor McGonagall", "Mr. Bennet"])
-def test_glossary_decision_rejects_nonempty_ipa_for_multiword_or_punctuated_terms(
-    source_text: str,
+@pytest.mark.parametrize(("source_text", "ipa"), [
+    ("Diagon Alley", "/daɪˈæɡən/"), ("Professor McGonagall", "/məˈɡɒnəɡəl/"),
+    ("Mr. Bennet", "/ˈbɛnɪt/"), ("Albus Dumbledore", "/ˈælbəs ˈdʌmbəldɔː/"),
+])
+def test_glossary_decision_accepts_phrase_ipa(
+    source_text: str, ipa: str,
 ) -> None:
-    """MR 5b blocker 2: reject saving dead IPA on multi-word/punctuated terms while keeping clear/None/skip."""
+    """The approved phrase reading is stored in the glossary."""
     uow = glossary_book(
         make_analysis_candidate(
             source_text=source_text,
@@ -1963,32 +1966,17 @@ def test_glossary_decision_rejects_nonempty_ipa_for_multiword_or_punctuated_term
     )
     service = approve(uow)
 
-    with pytest.raises(GlossaryReviewError, match="однословных"):
-        service(
-            GlossaryDecisionCommand(
-                book_id=BOOK_ID,
-                source_text=source_text,
-                decision=GlossaryDecision.ACCEPT,
-                pronunciation_ipa="/məˈɡɒnəɡəl/",
-            )
-        )
-    assert uow.glossary.list_for_book(BOOK_ID) == ()
-
-    # Omitting IPA (`None`), clearing (`""`), and skipping remain allowed on multi-word terms.
-    accepted = service(
-        GlossaryDecisionCommand(
-            book_id=BOOK_ID,
-            source_text=source_text,
-            decision=GlossaryDecision.ACCEPT,
-        )
-    )
-    assert accepted.pronunciation_ipa is None
+    accepted = service(GlossaryDecisionCommand(
+        book_id=BOOK_ID, source_text=source_text, decision=GlossaryDecision.ACCEPT,
+        pronunciation_ipa=ipa,
+    ))
+    assert accepted.pronunciation_ipa == ipa
     cleared = service(
         GlossaryDecisionCommand(
             book_id=BOOK_ID,
             source_text=source_text,
             decision=GlossaryDecision.ACCEPT,
-            pronunciation_ipa="",
+            pronunciation_ipa="   ",
         )
     )
     assert cleared.pronunciation_ipa is None

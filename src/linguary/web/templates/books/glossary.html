@@ -40,6 +40,7 @@
   </form>
   <form class="actions" method="post" action="/books/{{ book_id }}/glossary/{{ item.concept_id }}">
     <input name="text" value="{{ item.translation or item.suggested_translation }}" placeholder="Исправленный вариант" aria-label="Исправленный вариант">
+    <input name="pronunciation_ipa" value="{{ item.pronunciation_ipa or '' }}" placeholder="Транскрипция IPA" aria-label="Транскрипция IPA">
     <select name="type" aria-label="Тип понятия">
       {% for value, label in concept_types %}<option value="{{ value }}"{% if value == item.type %} selected{% endif %}>{{ label }}</option>{% endfor %}
     </select>
@@ -70,6 +71,7 @@
         {% if item.has_decision_conflict %}
           <p class="task-state">По разным написаниям раньше были приняты разные решения. Действует показанное; примите решение заново, чтобы оставить одно.</p>
         {% endif %}
+        {% if item.pronunciation_ipa %}<p>Транскрипция IPA: {{ item.pronunciation_ipa }}</p>{% endif %}
         {% if item.note %}
           <p class="task-state">Указание переводчику: {{ item.note }}{% if not item.is_decided %} (предложено моделью; при пропуске элемента не передаётся){% endif %}</p>
         {% endif %}
