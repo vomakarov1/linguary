@@ -16,17 +16,8 @@ Full parameter reference, `resume_from`/`BookConditions` rules, `slice_epub.py`,
 
 ## Run in Codex
 
-Run from the repository root with a current Codex CLI on `PATH`. Check authentication with `codex login status`.
-
-For a smoke test, save `{"smoke_test":true,"port":0,"work_dir":"/abs/path/to/scratch"}` to a JSON file in a temporary directory. For a book run or resume, save the same workflow arguments used by [Antigravity](#3-run-full-pipeline) to a JSON file. Keep `work_dir` and `book_id` when resuming.
-
-```sh
-uv run python .agents/skills/linguary-subagent-run/scripts/codex_bridge_workflow.py /abs/path/to/args.json
-```
-
-The launcher prints the final JSON to stdout and progress to stderr. Smoke-test success is `status: "smoke_ok"`. By default all tiers use the CLI's default OpenAI model. Pass `--flash-model MODEL` for `flash` and `flash_lite` or `--pro-model MODEL` for `pro` to select models available to your Codex account. `inherit` uses the CLI default.
-
-Use Antigravity to generate illustrations. The Codex launcher can export EPUBs with illustrations already generated in the same `work_dir` via `resume_from="export"` and `generate_illustrations=true`.
+From the repository root, run `uv run python .agents/skills/linguary-subagent-run/scripts/codex_bridge_workflow.py /abs/path/to/args.json`.
+See [Run in Codex](references/reference.md#run-in-codex) for authentication, smoke tests and model selection.
 
 ## Antigravity prerequisites
 
@@ -56,15 +47,6 @@ All presets set `max_correction_request_bytes = 95000`, `extract_scene_visual_fa
 - **Warning (`extract_scene_visual_facts=true` + `narrative_tier="pro"`):** Expensive and slow per chapter; not required for `generate_illustrations=true`.
 - **`generate_illustrations` (`false`):** Opt-in local 4:3 landscape illustrations via Linguary prompts + `image-generator` + `linguary illustrations embed` / `scripts/embed_illustrations.py` shim (`resume_from="illustrations"`, `illustrations_per_chapter=1..5`, `illustration_style` `"monochrome_ink"`/`"ink_watercolor"`, `illustration_alias_tier`/`illustration_selection_tier`, `regenerate_moments`/`moment_prompt_hints`, Pillow JPEG, post-embed EPUBCheck). Stops on failure/mismatch unless `allow_missing_illustrations=true`.
 - **`export_html` (`false`) & `scripts/export_html.py`:** Opt-in static HTML shim over `linguary export-html` (`<work_dir>/html/index.html` or `html_output_dir`) with `localStorage` toggle state.
-
-### Expected Antigravity Wall-Time (HP1 Scale: 17 chapters, ~3,300 blocks, A2)
-
-| Mode | Key Settings | Expected Wall-Time |
-| --- | --- | --- |
-| **`turbo`** | `concurrency=12`, `smart_processing_tier=true`, `26/6500`, `flagged_only` | ~25–40 min |
-| **`fast_parallel`** | `concurrency=10`, `ped=flash`, `rev=flash`, `38/9500`, `flagged_only` | ~55–80 min post-WS-5 (~90–115 min pre-WS-5) |
-| **`balanced`** | `concurrency=6`, `ped=pro`, `rev=pro`, `36/8000`, `flagged_only` | ~1.5–2.2 h |
-| **`max_quality`** | `concurrency=6`, `ped=pro`, `rev=pro`, `28/8000`, `full` | ~3.5–5 h |
 
 ## Run in Antigravity
 

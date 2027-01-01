@@ -597,6 +597,7 @@ async def test_bridge_timeout_and_graceful_shutdown_cancels_active_tasks(tmp_pat
         agent_fn=agent_fn_timeout,
         log_fn=timeout_logs.append,
         metrics_path=timeout_metrics_path,
+        wake_grace_seconds=0,
         timeout_seconds=0.1,
     )
     port = await server.start(0)
@@ -621,6 +622,7 @@ async def test_bridge_timeout_and_graceful_shutdown_cancels_active_tasks(tmp_pat
     timeout_metrics = json.loads(timeout_metrics_path.read_text(encoding="utf-8"))
     assert len(timeout_metrics) == 1
     assert timeout_metrics[0]["status"] == "timeout"
+    assert timeout_metrics[0]["timeout_reason"] == "mono_timeout"
 
     # 2. Shutdown cancels an in-flight client request cleanly without hanging
     started.clear()
@@ -6426,3 +6428,109 @@ async def test_mr_s1_pause_on_awaiting_human_defaults_persistence_and_full_lifec
 
 
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rescue", [False, True])
+async def test_wall_timeout_after_suspend(tmp_path, rescue):
+    loop = asyncio.get_running_loop()
+    gap = 0
+    released = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def worker(prompt):
+        nonlocal gap
+        gap = 3780
+        if rescue:
+            loop.call_later(.01, released.set)
+        try:
+            await released.wait()
+            return "awake"
+        finally:
+            finished.set()
+
+    agent, _, _ = _make_fake_agent([worker])
+    server = bridge_core.SubagentBridgeServer(
+        agent_fn=agent, log_fn=lambda line: None, metrics_path=tmp_path / "metrics.json",
+        timeout_seconds=30, mono_clock=loop.time, wall_clock=lambda: loop.time() + gap,
+        wake_grace_seconds=.05, poll_interval=.001,
+    )
+    port = await server.start(0)
+    try:
+        code, body = await _raw_http_exchange(port, _http_post_json(
+            "/v1/chat/completions", {"messages": [{"role": "user", "content": "ping"}]},
+        ))
+        assert code == (200 if rescue else 503)
+        assert finished.is_set()
+        assert not server.in_flight_calls
+        assert server.metrics[0]["wall_elapsed_seconds"] >= 3780
+        if not rescue:
+            assert body["error"]["code"] == "subagent_timeout"
+            assert server.metrics[0]["timeout_reason"] == "wall_clock_timeout"
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_exhausted_wall_budget_closes_coroutine():
+    http = bridge_core._bridge_http
+    pending = asyncio.sleep(10)
+    with pytest.raises(http.WallClockTimeoutError):
+        await http.await_with_wall_clock_timeout(
+            pending, mono_timeout=10, wall_timeout=0, wake_grace=60,
+            mono_clock=lambda: 0, wall_clock=lambda: 0,
+        )
+    assert pending.cr_frame is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("snapshot", [None, "process:running=1"])
+async def test_progress_detects_first_tick_sleep(monkeypatch, tmp_path, snapshot):
+    stop = asyncio.Event()
+    reads = 0
+    wall = 0
+
+    def read(*args, **kwargs):
+        nonlocal reads, wall
+        reads += 1
+        if reads == 1:
+            wall = 3780
+        return snapshot
+
+    class Process:
+        async def communicate(self):
+            await stop.wait()
+            self.returncode = 0
+            return b"", b""
+
+    async def spawn(*args, **kwargs):
+        return Process()
+
+    lines = []
+
+    def log(line):
+        lines.append(line)
+        if "suspension gap" in line:
+            stop.set()
+
+    monkeypatch.setattr(bridge_core, "_read_progress_snapshot", read)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    async with asyncio.timeout(.4):
+        await bridge_core.run_cmd(["worker"], "worker", cwd=tmp_path, db_path=tmp_path / "db",
+                                  log_fn=log, mono_clock=lambda: 0, wall_clock=lambda: wall,
+                                  poll_interval=.001)
+    assert any("gap of +3780s" in line for line in lines)
+    assert any("oldest_in_flight=none" in line for line in lines) == bool(snapshot)
+
+
+@pytest.mark.asyncio
+async def test_wall_timeout_carries_gap_from_previous_stage():
+    http = bridge_core._bridge_http
+    released = asyncio.Event()
+    clock = asyncio.get_running_loop().time
+    async with asyncio.timeout(.4):
+        with pytest.raises(http.WallClockTimeoutError):
+            await http.await_with_wall_clock_timeout(
+                released.wait(), mono_timeout=500, wall_timeout=.01, wake_grace=0,
+                mono_clock=clock, wall_clock=clock, poll_interval=.001,
+            )

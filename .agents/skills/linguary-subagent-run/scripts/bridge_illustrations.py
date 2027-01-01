@@ -1004,6 +1004,10 @@ async def _run_illustrations_phase(
     illustration_prompt_tier: str | None = None,
     db_path: Path | None = None,
     allowed_image_roots: Sequence[str | Path] | None = None,
+    mono_clock: Callable[[], float] = time.monotonic,
+    wall_clock: Callable[[], float] = _bridge_http.continuous_monotonic,
+    wake_grace_seconds: float | None = None,
+    poll_interval: float | None = None,
     illustration_poll_interval_seconds: float | None = None,
     retry_wave_delays: Sequence[float] = (30.0, 90.0),
     allow_missing_illustrations: bool = False,
@@ -1018,7 +1022,7 @@ async def _run_illustrations_phase(
     phase_fn("Generate Illustrations")
     style = parse_illustration_style(illustration_style, DEFAULT_ILLUSTRATION_STYLE)
     effective_db_path = db_path if db_path is not None else (work_dir / "linguary_data" / "linguary.db")
-    poll_interval = (
+    registry_poll_interval = (
         ILLUSTRATION_POLL_INTERVAL_SECONDS
         if illustration_poll_interval_seconds is None
         else max(0.01, float(illustration_poll_interval_seconds))
@@ -1218,16 +1222,19 @@ async def _run_illustrations_phase(
 
         async with active_sem:
             started_at = datetime.now(timezone.utc).isoformat()
-            t0 = time.monotonic()
+            t0 = mono_clock()
+            t0_wall = wall_clock()
             try:
-                raw_reply = await asyncio.wait_for(
+                raw_reply = await _bridge_http.await_with_wall_clock_timeout(
                     agent_fn(
                         prompt=img_prompt,
                         schema={"type": "string"},
                         role=f"Illustration: {title_ru[:40]}",
                         type_name="image-generator",
                     ),
-                    timeout=timeout_seconds,
+                    mono_timeout=timeout_seconds, wall_timeout=timeout_seconds,
+                    wake_grace=min(60.0, timeout_seconds * .25) if wake_grace_seconds is None else wake_grace_seconds,
+                    mono_clock=mono_clock, wall_clock=wall_clock, poll_interval=poll_interval,
                 )
                 src_path, ext, media_type = _extract_and_validate_image_path(
                     raw_reply,
@@ -1244,7 +1251,7 @@ async def _run_illustrations_phase(
                         unique_stem=unique_stem,
                         legacy_stem=legacy_stem if allow_legacy_stem else None,
                     )
-                elapsed = round(time.monotonic() - t0, 2)
+                elapsed = round(mono_clock() - t0, 2)
                 output_bytes = dest_path.stat().st_size if dest_path.is_file() else 0
                 image_generation_calls.append(
                     {
@@ -1254,6 +1261,7 @@ async def _run_illustrations_phase(
                         "started_at": started_at,
                         "completed_at": datetime.now(timezone.utc).isoformat(),
                         "elapsed_seconds": elapsed,
+                        "wall_elapsed_seconds": round(wall_clock() - t0_wall, 2),
                         "status": "ok",
                         "error_kind": None,
                         "media_type": media_type,
@@ -1278,7 +1286,7 @@ async def _run_illustrations_phase(
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                elapsed = round(time.monotonic() - t0, 2)
+                elapsed = round(mono_clock() - t0, 2)
                 err_msg = str(exc).strip() or f"{type(exc).__name__} (no message)"
                 error_kind = _classify_illustration_error(exc)
                 status = (
@@ -1294,6 +1302,7 @@ async def _run_illustrations_phase(
                         "started_at": started_at,
                         "completed_at": datetime.now(timezone.utc).isoformat(),
                         "elapsed_seconds": elapsed,
+                        "wall_elapsed_seconds": round(wall_clock() - t0_wall, 2),
                         "status": status,
                         "error_kind": error_kind,
                         "media_type": None,
@@ -1372,7 +1381,7 @@ async def _run_illustrations_phase(
                         "accepted chapter(s) while worker-illustrations runs."
                     )
             try:
-                await asyncio.wait_for(stop_poll_event.wait(), timeout=poll_interval)
+                await asyncio.wait_for(stop_poll_event.wait(), timeout=registry_poll_interval)
             except TimeoutError:
                 pass
 

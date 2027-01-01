@@ -5152,6 +5152,7 @@ async def test_mr_e5_image_generation_telemetry_0644_and_bridge_metrics_list(
 
     src_img = tmp_path / "gen_ok.png"
     src_img.write_bytes(PNG_1X1)
+    gap = 0.0
     attempts: dict[str, int] = {"m1": 0, "m2": 0}
 
     async def fake_cmd(cmd, label, *, cwd=None, log_fn=None, check=True):
@@ -5210,10 +5211,12 @@ async def test_mr_e5_image_generation_telemetry_0644_and_bridge_metrics_list(
         prompt = str(kwargs.get("prompt") or "")
 
         async def _run():
+            nonlocal gap
             if "Scene two prompt" in prompt:
                 attempts["m2"] += 1
                 if attempts["m2"] == 1:
-                    raise RuntimeError("HTTP 503 Service Unavailable")
+                    gap += 3780
+                    await asyncio.Event().wait()
                 return str(src_img)
             attempts["m1"] += 1
             return str(src_img)
@@ -5231,6 +5234,9 @@ async def test_mr_e5_image_generation_telemetry_0644_and_bridge_metrics_list(
         illustration_concurrency=2,
         illustration_style="ink_watercolor",
         timeout_seconds=30.0,
+        wall_clock=lambda: asyncio.get_running_loop().time() + gap,
+        poll_interval=.001,
+        wake_grace_seconds=0,
         agent_fn=fake_agent,
         log_fn=lambda _m: None,
         phase_fn=lambda _p: None,
@@ -5240,6 +5246,9 @@ async def test_mr_e5_image_generation_telemetry_0644_and_bridge_metrics_list(
     assert summary["images_generated"] == 2
     assert summary["failed_moments"] == []
     assert len(summary["image_generation_calls"]) == 3  # m1 ok + m2 wave 0 error + m2 wave 1 ok
+    timeout_call, = (call for call in summary["image_generation_calls"] if call["status"] == "timeout")
+    assert timeout_call["wall_elapsed_seconds"] >= 3780
+    assert timeout_call["error_kind"] == "transient_capacity_error"
     gen_sum = summary["image_generation_summary"]
     assert gen_sum["calls"] == 3
     assert gen_sum["ok"] == 2
