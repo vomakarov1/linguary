@@ -1264,6 +1264,45 @@ def adverb_dedup_key(original: str) -> str:
     return " ".join(_fold_safe_adverb_word(token) for token in tokens)
 
 
+def _normalize_uk_us_term_word(word: str) -> str:
+    """Fold UK `-ise`/`-yse`/`-isation` spellings (and inflections) onto `-ize`/`-yze`/`-ization`."""
+    if len(word) < 5 or word.startswith("pris"):
+        return word
+    if word.endswith("iz") and not word.endswith(("quiz", "whiz", "biz")):
+        return f"{word}e"
+    if word.endswith("yz"):
+        return f"{word}e"
+    if len(word) < 6:
+        return word
+    for uk_suffix, us_suffix in (
+        ("isations", "izations"),
+        ("isation", "ization"),
+        ("ising", "izing"),
+        ("ised", "ized"),
+        ("ises", "izes"),
+        ("ise", "ize"),
+        ("ysing", "yzing"),
+        ("ysed", "yzed"),
+        ("yses", "yzes"),
+        ("yse", "yze"),
+    ):
+        if word.endswith(uk_suffix):
+            return f"{word[:-len(uk_suffix)]}{us_suffix}"
+    return word
+
+
+def fold_uk_us_vocab_key(text: str) -> str:
+    """Compute `adverb_dedup_key` with UK/US `-ise`/`-ize` spelling normalization."""
+    words = expression_words(text)
+    if not words:
+        return ""
+    pre_folded = " ".join(_normalize_uk_us_term_word(word) for word in words)
+    base_key = adverb_dedup_key(pre_folded)
+    if not base_key:
+        return ""
+    return " ".join(_normalize_uk_us_term_word(token) for token in base_key.split())
+
+
 def _canonical_vocab_word(word: str) -> str:
     if word in _IRREGULAR_VERB_FORMS:
         return word
@@ -2224,7 +2263,8 @@ _RU_INFLECTION_SUFFIXES: tuple[str, ...] = (
     "ешься", "ишься", "ается", "яется", "аются", "яются",
     "аями", "ьями", "аете", "яете", "аешь", "яешь",
     "ются", "ятся", "атся", "утся", "ется", "ится", "тесь", "ться",
-    "лась", "лось", "лись",
+    *(vowel + ending for vowel in "аяиеуоы" for ending in ("лся", "лась", "лось", "лись")),
+    "лся", "лась", "лось", "лись",
     "ами", "ями", "ыми", "ими", "ого", "его", "ому", "ему",
     "аях", "ьев", "ьям", "ьях", "ать", "ять", "ить", "еть", "уть", "оть", "ыть",
     "ает", "яет", "ают", "яют", "аем", "яем", "ешь", "ишь", "ете", "ите",

@@ -345,10 +345,10 @@ def test_speech_style_and_dialect_decoding_protected_from_modal_perfect() -> Non
     assert _notes_for(layout, "c7", b7_real_mp.id) == ()
 
 
-def test_grammar_rules_twelve_keys_tag_question_and_causative_make_caps_and_non_matches() -> None:
-    """`_GRAMMAR_PATTERN_RULES` has 12 rules: `tag_question` (cap=2, gap=2) and `causative_make` (cap=1) enforce caps without false positives."""
-    assert len(_GRAMMAR_PATTERN_RULES) == 12
-    assert _grammar_note_rule.__doc__ is not None and "12" in _grammar_note_rule.__doc__
+def test_grammar_rules_thirteen_keys_tag_question_and_causative_make_caps_and_non_matches() -> None:
+    """`_GRAMMAR_PATTERN_RULES` has 13 rules: `tag_question` (cap=2, gap=2) and `causative_make` (cap=1) enforce caps without false positives."""
+    assert len(_GRAMMAR_PATTERN_RULES) == 13
+    assert _grammar_note_rule.__doc__ is not None and "13" in _grammar_note_rule.__doc__
 
     # Positive matches & negative non-matches for `tag_question` and `causative_make`.
     assert _grammar_note_rule(
@@ -370,11 +370,16 @@ def test_grammar_rules_twelve_keys_tag_question_and_causative_make_caps_and_non_
     assert _grammar_note_rule(
         LanguageNote("cm-3", "b", "make someone do", "Конструкция make + объект + V1: заставить сделать.")
     ) == ("causative_make", 1, 2)
+    assert _grammar_note_rule(LanguageNote("let", "b", "let him go", "Инфинитив без to.")) == ("causative_let", 1, 2)
+    assert _grammar_note_rule(LanguageNote("let", "b", "let the children go", "Разрешение.")) == ("causative_let", 1, 2)
+    assert _grammar_note_rule(
+        LanguageNote("let", "b", "let him finish", "После let используется инфинитив без частицы «to»")
+    ) == ("causative_let", 1, 2)
     for non_causative in (
         LanguageNote("nc-1", "b", "make out", "Фразовый глагол make out здесь значит «разобрать»."),
         LanguageNote("nc-2", "b", "make up", "Фразовый глагол make up — помириться."),
         LanguageNote("nc-3", "b", "make sure", "Оборот make sure — убедиться."),
-        LanguageNote("nc-4", "b", "let him go", "После let ставится инфинитив без «to»."),
+        *(LanguageNote("let", "b", phrase, "Фразовый глагол.") for phrase in ("let out", "let down", "let up", "let him alone", "let him past")),
     ):
         assert _grammar_note_rule(non_causative) is None, non_causative
 
