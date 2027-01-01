@@ -813,6 +813,17 @@ async def test_real_glossary_backfill_preserves_dictionary_case_and_blocks_commo
     assert [(item.form, item.evidence.dictionary_form) for item in selection.accepted] == [
         ("Hogwarts", "Hogwarts"), ("Muggle", "muggle"), ("Galleon", "galleon"), ("Sickle", "sickle"),
     ]
+    from dataclasses import replace
+
+    from linguary.domain.errors import DomainError
+    from linguary.domain.pronunciation import APPROVED_TERM_HINT_PREFIX
+
+    term = selection.accepted[1]
+    assert term.hint_id.startswith(APPROVED_TERM_HINT_PREFIX)
+    assert not selection.accepted[0].hint_id.startswith(APPROVED_TERM_HINT_PREFIX)
+    for malformed in ("ph-" + "0" * 64, APPROVED_TERM_HINT_PREFIX, APPROVED_TERM_HINT_PREFIX + "z" * 64):
+        with pytest.raises(DomainError):
+            replace(term, hint_id=malformed)
     assert _decode_pronunciation(_encode_pronunciation(selection.accepted)) == selection.accepted
 
 

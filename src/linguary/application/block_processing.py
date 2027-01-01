@@ -80,6 +80,7 @@ from linguary.domain.errors import DomainError
 from linguary.domain.inline_markup import strip_inline_italics
 from linguary.domain.llm_log import Violation
 from linguary.domain.pronunciation import (
+    APPROVED_TERM_HINT_PREFIX,
     PronunciationAssistance,
     canonical_pronunciation_form,
     canonicalize_pronunciation_apostrophes,
@@ -443,9 +444,10 @@ async def _backfill_opaque_proper_name_pronunciations(
                 continue
             try:
                 anchor.validate(texts)
+                prefix = APPROVED_TERM_HINT_PREFIX if term and term != entry.form else "ph-"
                 assistance = PronunciationAssistance(
                     anchor, term or entry.form, entry.ipa, entry.variant,
-                    "ph-" + canonical_sha((scope_id, pronunciation_identity(entry))), entry.evidence,
+                    prefix + canonical_sha((scope_id, pronunciation_identity(entry))), entry.evidence,
                 )
             except DomainError:
                 continue
