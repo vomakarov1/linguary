@@ -6,7 +6,7 @@ Full parameter reference, resume semantics, EPUB slicing helper, bridge contract
 
 | Arg | Default | Notes |
 | --- | --- | --- |
-| `smoke_test` | `false` | Runs a bridge probe without a book and returns `status: "smoke_ok"`. Use an isolated `work_dir` for fresh runs and `port: 0` for a free port. |
+| `smoke_test` | `false` | Validates one authenticated response against the nested greeting schema and returns `status: "smoke_ok"` on success. Use `port: 0` for a free port. Book files and metrics are preserved. |
 | `preset` | `"balanced"` | `"balanced"`, `"fast_parallel"`, `"turbo"`, `"max_quality"`, or `"debug"`; persisted in `bridge_options.json` for `resume_from`; any explicit arg below overrides the preset |
 | `epub_path` | required (fresh) | Optional on `resume_from` if `book_id` & DB already exist |
 | `output_epub` | `<work_dir>/<book_id>-<level>-adapted.epub` | Export target; persisted as normalized absolute path in `bridge_options.json` and restored on `resume_from` regardless of explicit `preset` |
@@ -153,6 +153,8 @@ uv run python .agents/skills/linguary-subagent-run/scripts/export_html.py \
 
 ## Bridge Contracts & Telemetry
 
+- **Work directory ownership.** Each launcher locks `<work_dir>/.linguary-bridge.lock` on macOS and Linux, including for a smoke probe. A competing run fails before opening its port or writing book files. Export paths are checked before startup. A normal stop or review pause releases the lock after stopping active commands and the bridge. The lock file stays in place. After a forced parent termination, stop any remaining worker before resuming.
+- **Loopback authentication.** The models and completions routes require the current run's bearer token. The launcher passes it through the environment to `worker --once` and the smoke client. The worker applies it after loading SQLite settings and requires the configured loopback endpoint to match. The TOML retains its placeholder so review and export commands can use the same file.
 - **No streaming:** `stream: true` returns `400`. Non-`json_schema` calls return plain text.
 - **High-concurrency HTTP server:** Uses `asyncio.start_server(..., limit=256 * 1024)` and tracks live `in_flight` / peak `max_in_flight` across concurrent requests (`concurrency=6..12`).
 - **Native JSON Schema (`native_schema=true`):** Inlines `$defs`/`$ref` (with cycle detection), converts `const` → `enum`, strips schema-node `title`/`description` while preserving payload keys inside `properties`, and passes the schema directly to `agent(..., schema=...)`. On runtime schema rejection (excluding timeouts/cancellations/context limits), adds `schema_name` to `_disabled_native_schemas`, destroys the old worker, rebuilds the prompt with the embedded compacted schema, re-checks `hard_prompt_limit_bytes`, updates `native_schema_used=false`, and retries with remaining deadline inside a single metric record.

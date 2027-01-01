@@ -25,6 +25,7 @@ EPUB parsing and SQLite operations block the event loop and cannot run directly 
 from __future__ import annotations
 
 import asyncio
+import re
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field, replace
@@ -316,6 +317,7 @@ def build_application(
     content_plan_profile: str = "content-plan-v3",
     quality_routes=None,
     pronunciation_source: PronunciationSource | None = None,
+    bridge_api_key: str | None = None,
 ) -> Application:
     """Assembles application from local configuration.
 
@@ -349,6 +351,18 @@ def build_application(
     except Exception:
         engine.dispose()
         raise SettingsError("Сохранённые настройки приложения недопустимы") from None
+    if bridge_api_key is not None:
+        expected_url = initial_settings.llm.base_url.rstrip("/")
+        if (
+            not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+/v1", expected_url)
+            or app_settings.llm.base_url.rstrip("/") != expected_url
+        ):
+            engine.dispose()
+            raise SettingsError("Адрес LLM не совпадает с адресом локального моста")
+        app_settings = replace(
+            app_settings,
+            llm=replace(app_settings.llm, api_key=bridge_api_key, proxy_mode="direct", proxy_url=None),
+        )
     if worker_settings is not None:
         app_settings = replace(
             app_settings,
