@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -841,6 +841,16 @@ def test_compose_monochrome_prompt_uses_name_en_and_avoids_cyrillic() -> None:
     assert "hooded figure standing by the gate" in prompt
     assert not has_cyrillic(prompt)
 
+    verbatim_prompt = compose_monochrome_prompt(
+        "Figures wait by the gate.",
+        [
+            replace(app_en, description_en="  wearing a travelling cloak  "),
+            replace(app_cyr_only, description_en="  hooded figure!  ").to_dict(),
+        ],
+        verbatim_appearances=True,
+    )
+    assert "Visual details: Subject 1: wearing a travelling cloak. Subject 2: hooded figure! Style:" in verbatim_prompt
+
     # _select_english_name prefers non-Cyrillic canonical_name or alias
     assert _select_english_name({"canonical_name": "Алиса", "aliases": ["Алиса", "Alice"]}) == "Alice"
     assert _select_english_name({"canonical_name": "Незнакомец", "aliases": ["Путник"]}) is None
@@ -884,13 +894,13 @@ def test_validate_render_response_rejects_cyrillic_and_color_in_prompt(
     assert expected_fragment in res.repair_reason
 
     good = IllustrationPromptV2Response(
-        "The door opens", "Near the steps", "On a porch", "Wide view", "Soft shadows",
+        "The door opens!", "Near the steps...", "On a porch", "Wide view?", "Soft shadows.",
         caption_en="The front door opens onto the porch",
     )
     accepted = chapter._validate_render_response(prompt_scope, good, rev)
     assert accepted.ok and accepted.payload is not None
     assert accepted.payload["schema_version"] == 2
-    assert accepted.payload["scene_composition_en"] == "The door opens. Near the steps. On a porch. Wide view. Soft shadows."
+    assert accepted.payload["scene_composition_en"] == "The door opens! Near the steps. On a porch. Wide view? Soft shadows."
     assert accepted.payload["caption_en"] == "The front door opens onto the porch"
 
 

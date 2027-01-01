@@ -87,6 +87,7 @@ from linguary.domain.illustration_appearance import (
     TIME_JUMP_FORM_KEY,
     FormFamily,
     build_form_key,
+    compose_visual_anchor_en,
     is_underfootwear_only,
 )
 from linguary.domain.illustrations import (
@@ -3431,13 +3432,15 @@ class IllustrationReference:
         if not required_facts <= seen_facts:
             return _ValidationResult(ok=False, repair_reason="включи все переданные описания исходных фактов")
         parts = sorted(card_dto.parts, key=lambda part: min(_VISUAL_SLOT_ORDER.index(slot) for slot in part.slots))
-        anchor = ", ".join(part.description_en.strip() for part in parts)
-        if anchor and anchor[-1] not in ".!?":
-            anchor += "."
+        anchor = compose_visual_anchor_en(part.description_en for part in parts)
         if not anchor or len(anchor) > 600:
             return _ValidationResult(ok=False, repair_reason="полный якорь должен занимать от 1 до 600 символов")
         if persisted_payload is not None and persisted_payload.get("visual_anchor_en") != anchor:
-            return _ValidationResult(ok=False, repair_reason="якорь сохранённой карточки не совпадает с частями")
+            legacy_anchor = ", ".join(part.description_en.strip() for part in parts)
+            if legacy_anchor and legacy_anchor[-1] not in ".!?":
+                legacy_anchor += "."
+            if persisted_payload.get("visual_anchor_en") != legacy_anchor:
+                return _ValidationResult(ok=False, repair_reason="якорь сохранённой карточки не совпадает с частями")
         return _ValidationResult(ok=True, payload={
             "schema_version": 2, "entity_id": summary["entity_id"], "form_key": card_dto.form_key,
             "family": request["family"], "age_band": request["age_band"], "form_class_en": request["form_class_en"],

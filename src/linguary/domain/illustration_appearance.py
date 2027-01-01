@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 import re
 from typing import Literal
@@ -19,7 +19,7 @@ type AgeBand = Literal["infant", "child", "adolescent", "adult"]
 type TemporalScope = Literal["permanent", "state_change", "episodic"]
 type FactOperation = Literal["set", "clear"]
 
-APPEARANCE_RULES_VERSION = 7
+APPEARANCE_RULES_VERSION = 8
 FORM_KEY_RULES_VERSION = 2
 VISUAL_SLOT_ORDER = (
     "silhouette", "hair", "face", "upper", "lower", "footwear",
@@ -544,8 +544,14 @@ class ResolvedAppearance:
 
     @property
     def visual_anchor_en(self) -> str:
-        anchor = ", ".join(part.description_en for part in self.parts if part.description_en)
-        return anchor + "." if anchor and anchor[-1] not in ".!?" else anchor
+        return compose_visual_anchor_en(part.description_en for part in self.parts)
+
+
+def compose_visual_anchor_en(descriptions: Iterable[str]) -> str:
+    """Join visual descriptions without carrying list-ending punctuation into each part."""
+    parts = (description.strip().rstrip(".,; ") for description in descriptions)
+    anchor = ", ".join(part for part in parts if part)
+    return anchor + "." if anchor and anchor[-1] not in ".!?" else anchor
 
 
 def _infer_post_jump_age_band(pre_age: AgeBand, delta_years: int) -> AgeBand | None:

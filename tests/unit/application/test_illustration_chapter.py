@@ -4410,6 +4410,53 @@ async def test_v2_prompt_local_context_blocks_and_wire_budget_degradation(
     assert "local_context_blocks" not in tight_wire_inputs[0]
 
 
+def test_speech_bubble_predicates_after_negative_lists_remain_disallowed() -> None:
+    from linguary.application.illustration_validation import find_speech_bubble_term
+
+    for composition in (
+        "No logos, empty courtyard, shadowed stone arches, speech bubbles float over the gate.",
+        "No logos, empty courtyard, shadowed stone arches, speech bubbles are floating over the gate.",
+        "No lettering, clean stone corridor, arch featuring speech bubbles.",
+        "No lettering, clean stone corridor, arch featuring bright speech bubbles.",
+    ):
+        assert find_speech_bubble_term(composition) == "speech bubbles", composition
+
+    for composition in (
+        "No logos, captions, or speech bubbles appear.",
+        "No lettering, hanging banners, or speech bubbles.",
+        "No hanging speech bubbles.",
+        "Without brightly painted signs, hovering drones, speech bubbles.",
+    ):
+        assert find_speech_bubble_term(composition) is None, composition
+
+
+def test_dynamic_wear_distinguishes_clothing_from_expressions_and_phrasal_verbs() -> None:
+    from linguary.application.illustration_chapter import find_disallowed_appearance_in_composition
+
+    for composition, expected in (
+        ("Subject 2 wears a calm expression and a heavy coat.", "wears"),
+        ("Both subjects wear thin scarves.", "wear"),
+        ("Subject 2 wears on her head a broad-brimmed hat.", "wears"),
+        ("Subject 2 wears on her wrists a pair of silk gloves.", "wears"),
+        ("Subject 2 wears on her head a crown.", "wears"),
+        ("Subject 2 wears on her neck a silver necklace.", "wears"),
+        ("The lining wears thin where boots rub.", None),
+        ("The patches wear thin because uniforms rub.", None),
+        ("The fabric wears thin from boots.", None),
+        ("Subject 2 wears a calm expression and nods.", None),
+        ("The marks are wearing off slowly.", None),
+        ("The excitement wears off almost immediately.", None),
+        ("The fabric wears away unevenly.", None),
+        ("The evening wears on well past midnight.", None),
+        ("Subject 2 wears a calm expression and pulls off boots.", None),
+        ("Subject 2 wears off-white boots.", "wears"),
+        ("Subject 2 wears off white boots.", "wears"),
+        ("Subject 2 wears lovely boots.", "wears"),
+        ("Subject 2 wears thin lovely boots.", "wears"),
+    ):
+        assert find_disallowed_appearance_in_composition(composition) == expected, composition
+
+
 def test_mr1a_speech_bubble_negation_dynamic_eyes_and_per_field_prompt_diagnostics() -> None:
     """MR 1A.2: speech bubble negation window, dynamic eye expressions, and per-field PROMPT v2 diagnostics."""
     from linguary.application.illustration_chapter import find_disallowed_appearance_in_composition
@@ -4420,7 +4467,7 @@ def test_mr1a_speech_bubble_negation_dynamic_eyes_and_per_field_prompt_diagnosti
         IllustrationSettingsRevision,
     )
 
-    # 1. Negated speech-bubble mentions within 6 words in same clause are allowed.
+    # 1. Direct negations and negative enumerations are allowed.
     for allowed in (
         "Clean ink scene, no speech bubbles.",
         "Pure illustration without any speech bubbles or text boxes.",
@@ -4429,10 +4476,29 @@ def test_mr1a_speech_bubble_negation_dynamic_eyes_and_per_field_prompt_diagnosti
         "Avoid speech balloons.",
         "Zero text boxes in the corner.",
         "Neither speech bubbles nor thought bubbles appear.",
+        "Frame the scene, free of any decorative edges, captions, text, watermarks, or speech bubbles.",
+        "Free of decorative frames, captions, text, watermarks, or speech bubbles.",
+        "No text, watermarks, captions, speech bubbles.",
+        "No decorative frames, captions, text, watermarks, or speech bubbles.",
+        "Neither captions nor visible full-width outlined overhead comic speech bubbles.",
+        "Without a speech bubble.",
+        "Avoid a speech bubble.",
+        "Never draw a speech bubble.",
     ):
         assert find_speech_bubble_term(allowed) is None, allowed
 
-    # Clause boundary or >6-word distance resets negation.
+    # Positive depictions remain forbidden after a clause boundary or an unrelated negation.
+    for forbidden in (
+        "No dialogue, tall stone arches surround a bright speech bubble.",
+        "No signs, and a speech bubble floats above.",
+        "No signs, tall arches frame cloud or speech bubble",
+        "No signs, a speech bubble floats above.",
+        "No decorative lettering anywhere above the bright wide speech bubble.",
+        "Without text, a speech bubble floats above.",
+        "Without an extremely large ornate speech bubble.",
+    ):
+        assert find_speech_bubble_term(forbidden) == "speech bubble", forbidden
+
     assert find_speech_bubble_term("No dialogue. A speech bubble floats above.") == "speech bubble"
     assert find_speech_bubble_term("No labels; thought bubble hovers.") == "thought bubble"
     assert find_speech_bubble_term("No signs:\nA comic caption sits below.") == "comic caption"
@@ -4460,7 +4526,31 @@ def test_mr1a_speech_bubble_negation_dynamic_eyes_and_per_field_prompt_diagnosti
     assert find_disallowed_appearance_in_composition("A beetle-eyed figure glares.") == "beetle-eyed"
     assert find_disallowed_appearance_in_composition("A golden-eyed watcher waits.") == "golden-eyed"
     assert find_disallowed_appearance_in_composition("Subject 1 looks with bright green eyes.") == "with bright green eyes"
-    assert find_disallowed_appearance_in_composition("Subject 1 is wearing a coat.") == "wearing"
+    for allowed_comp in (
+        "while Subject 2 wears a calm, resolute expression.",
+        "Both subjects wear calm, resolute expressions.",
+        "wearing a tight-lipped smile",
+        "wearing a calm and resolute grin",
+        "The excitement wears off.",
+        "Her patience is wearing thin.",
+        "As the hours wear on, the door creaks.",
+        "The marks wear away.",
+        "Patience wears thin as the coats pile up.",
+    ):
+        assert find_disallowed_appearance_in_composition(allowed_comp) is None, allowed_comp
+
+    for forbidden, wear in (
+        ("Subject 1 is wearing a coat.", "wearing"),
+        ("Subject 2 wears a travelling cloak.", "wears"),
+        ("Both subjects wear dark cloaks and calm expressions.", "wear"),
+        ("Both subjects wear school uniforms and eager expressions.", "wear"),
+        ("Subject 2 wears a wool gown and pale expression.", "wears"),
+        ("Subject 2 wears a white dress and pale expression.", "wears"),
+        ("Both subjects wear thin wool cloaks.", "wear"),
+        ("Subject 2 wears a jacket with a pale expression.", "wears"),
+        ("Subject 2 wears her the pale expression.", "wears"),
+    ):
+        assert find_disallowed_appearance_in_composition(forbidden) == wear, forbidden
 
     # 3. Per-field diagnostics in _validate_render_response v2 PROMPT + caption_en checks.
     chapter = IllustrationChapter.__new__(IllustrationChapter)

@@ -4176,7 +4176,7 @@ def test_validate_card_unblocks_persisted_descriptionless_set_fact_while_guardin
         IllustrationDesignV2Response(
             "fk-infant",
             (
-                IllustrationVisualPartDTO(("silhouette",), "Small boy proportions", "design_assumption", (), "Пропорции младенца"),
+                IllustrationVisualPartDTO(("silhouette",), "Small boy proportions.", "design_assumption", (), "Пропорции младенца"),
                 eye_part,
             ),
         ),
@@ -4250,9 +4250,17 @@ def test_validate_card_unblocks_persisted_descriptionless_set_fact_while_guardin
         parts = (bad_part,) if bad_part.slots == ("face",) else (eye_part, bad_part)
         assert not ref._validate_card(scope, IllustrationDesignV2Response("fk-infant", parts)).ok
 
-    # Persisted DB card payload dict passes the exact same contract.
+    # Both clean and legacy anchors remain reusable, with the clean anchor returned.
     persisted = dict(res_assumption.payload)
+    clean_anchor = "Small boy proportions, Bright green eyes."
+    assert persisted["visual_anchor_en"] == clean_anchor
     assert ref._validate_card(scope, persisted).ok
+    reused = ref._validate_card(
+        scope, {**persisted, "visual_anchor_en": "Small boy proportions., Bright green eyes."},
+    )
+    assert reused.ok and reused.payload is not None
+    assert reused.payload["visual_anchor_en"] == clean_anchor
+    assert reused.payload["parts"] == persisted["parts"]
     assert not ref._validate_card(scope, {**persisted, "schema_version": 2.0}).ok
     bad_persisted_empty_fids = {
         **persisted,
@@ -6497,9 +6505,12 @@ async def test_mr3_design_batch_split_to_singleton_without_seal_deadlock(tmp_pat
         assert thaw(split3[1].summary["cards"][0])["card_key"] == three_entries[1]["card_key"]
 
 
-async def test_mr3_design_batch_per_card_cache_reuse_full_partial_and_legacy_single_retry(tmp_path: Path) -> None:
+async def test_mr3_design_batch_per_card_cache_reuse_full_partial_and_legacy_single_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """MR 3: warm full cache (0 LLM calls), partial cache (3 cached -> immediate RegistryItem + 1 single v2), and legacy single v2 retry."""
     from linguary.adapters.db.illustration_models import IllustrationScopeRow
+    from linguary.application import illustration_reference
     from linguary.application.illustrations import revoke_active_in_transaction
     from linguary.domain.glossary import ConceptType, TermConcept, TermStatus, TermVariant
 
@@ -6530,13 +6541,15 @@ async def test_mr3_design_batch_per_card_cache_reuse_full_partial_and_legacy_sin
             design_calls.append((req.contract_version, len(data["cards"])))
             return IllustrationDesignBatchV2Response(tuple(
                 IllustrationDesignBatchItemDTO(c["card_id"], c["form_key"], (
-                    IllustrationVisualPartDTO(("silhouette",), f"Steady build {c['form_class_en']}", "design_assumption", (), "Силуэт"),
+                    IllustrationVisualPartDTO(("silhouette",), f"Steady build {c['form_class_en']}.", "design_assumption", (), "Силуэт"),
+                    IllustrationVisualPartDTO(("hair",), "Neat hair", "design_assumption", (), "Волосы"),
                 ))
                 for c in data["cards"]
             ))
         design_calls.append((req.contract_version, 1))
         return IllustrationDesignV2Response(data["form_key"], (
-            IllustrationVisualPartDTO(("silhouette",), f"Steady build {data['form_class_en']}", "design_assumption", (), "Силуэт"),
+            IllustrationVisualPartDTO(("silhouette",), f"Steady build {data['form_class_en']}.", "design_assumption", (), "Силуэт"),
+            IllustrationVisualPartDTO(("hair",), "Neat hair", "design_assumption", (), "Волосы"),
         ))
 
     cache_dir = tmp_path / "cache"
@@ -6548,7 +6561,10 @@ async def test_mr3_design_batch_per_card_cache_reuse_full_partial_and_legacy_sin
             status=TermStatus.APPROVED, variants=(TermVariant("c-p4", "ru", "Персона4", status=TermStatus.APPROVED),),
         ))
     ref, gen1_id = _create_and_plan(harness)
-    await _drain_ref_tasks(harness, ref)
+    with monkeypatch.context() as legacy:
+        # Seed SQLite using the previous formatting and normal registry sealing.
+        legacy.setattr(illustration_reference, "compose_visual_anchor_en", lambda parts: ", ".join(parts) + ".")
+        await _drain_ref_tasks(harness, ref)
     assert design_calls == [(3, 4)]
 
     with harness.uow.read_transaction() as tx:
@@ -6556,6 +6572,10 @@ async def test_mr3_design_batch_per_card_cache_reuse_full_partial_and_legacy_sin
         assert gen1 is not None and gen1.registry_sha256 is not None
         gen1_reg_sha = gen1.registry_sha256
         gen1_batch_scope = tx.illustrations.list_scopes(gen1_id, stage=IllustrationScopeStage.DESIGN)[0]
+        cards1, _ = tx.illustrations.query_registry_items(gen1_id, kind=IllustrationRegistryKind.DESIGN)
+        legacy_cards = {card.item_key: (card.payload_sha256, card.raw_payload()) for card in cards1}
+        assert len(legacy_cards) == 4
+        assert all("., Neat hair." in payload["visual_anchor_en"] for _, payload in legacy_cards.values())
 
     def _start_next_gen(req_key: str) -> str:
         with harness.uow.transaction() as tx:
@@ -6581,6 +6601,8 @@ async def test_mr3_design_batch_per_card_cache_reuse_full_partial_and_legacy_sin
         assert gen2 is not None and gen2.registry_sha256 == gen1_reg_sha
         g2_scopes = tx.illustrations.list_scopes(gen2_id, stage=IllustrationScopeStage.DESIGN)
         assert len(g2_scopes) == 4 and all(s.summary.get("reused_from_scope_id") == gen1_batch_scope.id for s in g2_scopes)
+        cards2, _ = tx.illustrations.query_registry_items(gen2_id, kind=IllustrationRegistryKind.DESIGN)
+        assert {card.item_key: (card.payload_sha256, card.raw_payload()) for card in cards2} == legacy_cards
 
     # 2. Partial cache (3 cached + 1 invalidated via changed glossary forbidden_names) -> 3 immediately persisted as RegistryItem, 1 sent as single v2!
     with harness.uow.transaction() as tx:
@@ -6602,6 +6624,9 @@ async def test_mr3_design_batch_per_card_cache_reuse_full_partial_and_legacy_sin
         assert gen3 is not None and gen3.registry_sha256 is not None
         cards3, total3 = tx.illustrations.query_registry_items(gen3_id, kind=IllustrationRegistryKind.DESIGN)
         assert total3 == 4 and len(cards3) == 4
+        fresh, = [card for card in cards3 if card.payload_sha256 != legacy_cards[card.item_key][0]]
+        anchor = fresh.raw_payload()["visual_anchor_en"]
+        assert anchor.endswith(", Neat hair.") and ".," not in anchor
 
     # 3. Legacy single contract_version=2 DESIGN scope (failed) retries cleanly without SQLite migration!
     with harness.uow.transaction() as tx:

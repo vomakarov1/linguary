@@ -59,6 +59,32 @@ _SPEECH_BUBBLE_NEGATION_RE = re.compile(
     re.IGNORECASE,
 )
 _WORD_TOKEN_RE = re.compile(r"\w+(?:['-]\w+)*")
+_SPEECH_BUBBLE_CLAUSE_RE = re.compile(r"\b(?:and|but|while|where|when|yet)\b", re.IGNORECASE)
+_SPEECH_BUBBLE_ARTICLE_RE = re.compile(r"\b(?:a|an)\b", re.IGNORECASE)
+_SPEECH_BUBBLE_LIST_SEPARATOR_RE = re.compile(r",|\b(?:or|nor)\b", re.IGNORECASE)
+_SPEECH_BUBBLE_PREDICATE_PATTERN = (
+    r"(?:surround(?:s|ing|ed)?|float(?:s|ing|ed)?|hover(?:s|ing|ed)?|sit(?:s|ting)?|"
+    r"appear(?:s|ing|ed)?|contain(?:s|ing|ed)?|featur(?:e[sd]?|ing)|ris(?:es?|ing)|rose|"
+    r"hang(?:s|ing)?|hung|hold(?:s|ing)?|held|carr(?:y|ies|ying|ied)|emit(?:s|ting|ted)?|"
+    r"depict(?:s|ing|ed)?)"
+)
+_SPEECH_BUBBLE_AMBIGUOUS_PREDICATE_PATTERN = r"(?:fram(?:es?|ed|ing)|show(?:s|ing|ed)?|display(?:s|ing|ed)?)"
+_SPEECH_BUBBLE_PREDICATE_RE = re.compile(
+    r"\b(?:surrounds?|floats?|hovers?|sits?|appears?|contains?|features?|rises?|hangs?|holds?|"
+    r"carr(?:y|ies)|emits?|depicts?)\b",
+    re.IGNORECASE,
+)
+_SPEECH_BUBBLE_TRANSITIVE_PARTICIPLE_RE = re.compile(
+    r"\b(?:featuring|containing|depicting|displaying|emitting|showing)\b", re.IGNORECASE
+)
+_SPEECH_BUBBLE_AMBIGUOUS_PREDICATE_RE = re.compile(
+    rf"\b{_SPEECH_BUBBLE_AMBIGUOUS_PREDICATE_PATTERN}\b", re.IGNORECASE
+)
+_SPEECH_BUBBLE_SUBJECT_PREDICATE_RE = re.compile(
+    r"\s+(?:(?:is|are|was|were|can|will)\s+)?"
+    rf"(?:{_SPEECH_BUBBLE_PREDICATE_PATTERN}|{_SPEECH_BUBBLE_AMBIGUOUS_PREDICATE_PATTERN})\b",
+    re.IGNORECASE,
+)
 _MONOCHROME_COLOR_EN_RE = re.compile(
     r"\b(red|crimson|scarlet|green|emerald|blue|azure|cobalt|yellow|amber|gold|golden|"
     r"orange|purple|violet|pink|magenta|teal|turquoise|beige|brown|chestnut|auburn|"
@@ -172,6 +198,55 @@ def find_daylight_contradiction_in_night_scene(text: str) -> str | None:
     return match.group(0) if match is not None else None
 
 
+def _is_negated_speech_bubble(clause_left: str, text: str, term_end: int) -> bool:
+    tokens = list(_WORD_TOKEN_RE.finditer(clause_left))[-16:]
+    if not tokens:
+        return False
+
+    window = clause_left[tokens[0].start():]
+    negations = list(_SPEECH_BUBBLE_NEGATION_RE.finditer(window))
+    if not negations:
+        return False
+
+    negation = negations[-1]
+    negation_word = negation.group().casefold()
+    tail = window[negation.end():]
+    tail_word_count = len(_WORD_TOKEN_RE.findall(tail))
+    if _SPEECH_BUBBLE_CLAUSE_RE.search(tail):
+        return False
+    if _SPEECH_BUBBLE_ARTICLE_RE.search(tail) and (
+        "," in tail or tail_word_count > 3 or negation_word not in {"without", "never", "avoid"}
+    ):
+        return False
+
+    # A comma may introduce a new clause with the bubble term as its subject.
+    last_comma = tail.rfind(",")
+    if last_comma != -1 and not _SPEECH_BUBBLE_LIST_SEPARATOR_RE.search(tail, last_comma + 1):
+        if _SPEECH_BUBBLE_SUBJECT_PREDICATE_RE.match(text, term_end):
+            return False
+
+    items = _SPEECH_BUBBLE_LIST_SEPARATOR_RE.split(tail)
+    if tail_word_count > 5 and len(items) == 1 and negation_word != "nor":
+        return False
+    for index, item in enumerate(items):
+        words = list(_WORD_TOKEN_RE.finditer(item))
+        if len(words) > 5 or _SPEECH_BUBBLE_PREDICATE_RE.search(item):
+            return False
+        # In the open item, a participle after the subject can introduce the bubble as its object.
+        if (
+            index == len(items) - 1
+            and len(words) > 1
+            and _SPEECH_BUBBLE_TRANSITIVE_PARTICIPLE_RE.search(item, words[1].start())
+        ):
+            return False
+        # A final word like "frames" can be a noun before a list separator.
+        if words and index < len(items) - 1:
+            item = item[:words[-1].start()]
+        if _SPEECH_BUBBLE_AMBIGUOUS_PREDICATE_RE.search(item):
+            return False
+    return True
+
+
 def find_speech_bubble_term(text: str) -> str | None:
     """Return the first disallowed comic speech/thought bubble term in `text`, or None."""
     if not text or not text.strip():
@@ -180,8 +255,7 @@ def find_speech_bubble_term(text: str) -> str | None:
         prefix = text[: match.start()]
         last_sep = max((prefix.rfind(sep) for sep in ".;!?:\n"), default=-1)
         clause_left = prefix[last_sep + 1 :]
-        window = " ".join(_WORD_TOKEN_RE.findall(clause_left)[-6:])
-        if _SPEECH_BUBBLE_NEGATION_RE.search(window):
+        if _is_negated_speech_bubble(clause_left, text, match.end()):
             continue
         return match.group(0)
     return None
@@ -658,8 +732,8 @@ def _strip_bare_knees_detail(text: str) -> str:
 
 
 def _rendered_appearance_description(item: IllustrationAppearance | Mapping[str, Any]) -> str:
-    desc_en = item.description_en if isinstance(item, IllustrationAppearance) else str(item.get("description_en", "")).strip()
-    if not desc_en.strip():
+    desc_en = (item.description_en if isinstance(item, IllustrationAppearance) else str(item.get("description_en", ""))).strip()
+    if not desc_en:
         return desc_en
     if _has_covered_lower_slot(item):
         return _strip_bare_knees_detail(desc_en)
@@ -700,12 +774,14 @@ def compose_monochrome_prompt(
         desc_en = _rendered_appearance_description(item)
         name = str(raw_name).strip()
         if verbatim_appearances:
-            if not desc_en.strip():
+            if not desc_en:
                 raise IllustrationValidationError(
                     IllustrationReasonCode.MODEL_OUTPUT_INVALID, "пустое обязательное описание",
                 )
             form_prefix = _verbatim_form_prefix(raw_form_label, style_profile=style_profile)
             subject_label = f"Subject {index} ({form_prefix})" if form_prefix else f"Subject {index}"
+            if desc_en[-1] not in ".!?":
+                desc_en += "."
             appearance_lines.append(f"{subject_label}: {desc_en}")
             continue
         desc_clean = " ".join(desc_en.split()).strip()
