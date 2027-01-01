@@ -366,6 +366,10 @@ def test_speech_quote_guards_in_difficulty_and_chapter_scans() -> None:
         ("“The phrase 'cause for dogs’ owners', which I had misheard, was odd.”", "'cause", False),
         ("“’Cause he left. They read 'cause and effect'.”", "'cause", True),
         ("“’Course she left. They read 'course of study'.”", "'course", True),
+        ("“’Cause they wrote 'cause and effect', I stayed.”", "'cause", True),
+        ("“They called it 'cause and effect. A primer' and left.”", "'cause", False),
+        ("“’Course they wrote 'course of study', I waited.”", "'course", True),
+        ("“They called it 'course of study. A primer' and left.”", "'course", False),
     )
     background = tuple(_block("ch", index, "“Yeh waitin’ fer me?”") for index in range(4))
     for text, key, expected in cases:

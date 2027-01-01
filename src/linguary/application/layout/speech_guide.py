@@ -542,33 +542,41 @@ def _is_single_quote_close(hit: re.Match[str], text: str) -> bool:
     )
 
 
-def _has_single_quote_close(text: str, start: int) -> bool:
-    for hit in _SINGLE_QUOTE_RE.finditer(text, start):
-        if hit["sentence_end"]:
-            break
+def _has_single_quote_close(text: str, opening: int) -> bool:
+    delimiter = text[opening]
+    closing = "’" if delimiter == "‘" else delimiter
+    prefix = text[:opening].rstrip()
+    # Inline straight quotes can enclose a title or a passage with sentence punctuation.
+    can_span_sentences = delimiter == "‘" or (
+        delimiter == "'" and bool(prefix) and prefix[-1] not in ".!?…"
+    )
+    for hit in _SINGLE_QUOTE_RE.finditer(text, opening + 1):
         if hit["opening"]:
-            if _LEADING_ELISION_RE.match(text, hit.start()) is None:
-                break
-        elif _is_single_quote_close(hit, text):
+            break
+        if hit["sentence_end"]:
+            if can_span_sentences:
+                continue
+            break
+        if hit[0][-1] == closing and _is_single_quote_close(hit, text):
             return True
     return False
 
 
 def _has_unclosed_single_quote(text: str, end: int) -> bool:
-    inside_quote = False
+    closing = None
     for hit in _SINGLE_QUOTE_RE.finditer(text, 0, end):
-        if hit["opening"]:
-            if _LEADING_ELISION_RE.match(text, hit.start()) is None or _has_single_quote_close(text, hit.end()):
-                inside_quote = True
-        elif not hit["sentence_end"] and _is_single_quote_close(hit, text):
-            inside_quote = False
-    return inside_quote
+        opening = hit["opening"]
+        if opening:
+            if _LEADING_ELISION_RE.match(text, hit.start()) is None or _has_single_quote_close(text, hit.start()):
+                closing = "’" if opening == "‘" else "'"
+        elif not hit["sentence_end"] and hit[0][-1] == closing and _is_single_quote_close(hit, text):
+            closing = None
+    return closing is not None
 
 
 def _supplementary_count(key: str, pattern: re.Pattern[str], text: str) -> int:
     if key in {"'cause", "'course"}:
-        # Start after the leading apostrophe, so a closing quote on the same word counts.
-        return sum(not _has_single_quote_close(text, hit.start() + 1) for hit in pattern.finditer(text))
+        return sum(not _has_single_quote_close(text, hit.start()) for hit in pattern.finditer(text))
     if key == "firs'":
         return sum(not _has_unclosed_single_quote(text, hit.start()) for hit in pattern.finditer(text))
     return len(pattern.findall(text))
