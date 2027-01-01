@@ -28,7 +28,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 import re
 
-from linguary.application.chapter_instructions import note_respecting_glossary
+from linguary.application.chapter_instructions import address_note_clauses, note_respecting_glossary
 from linguary.application.context_builder import textual_blocks
 from linguary.application.errors import ApplicationError
 from linguary.application.reader_text import sanitize_glossary_note
@@ -1382,6 +1382,12 @@ def _review_item(
         ),
         "",
     )
+    clauses = dict.fromkeys(
+        clause for candidate in group
+        for clause in address_note_clauses(sanitize_glossary_note(candidate.note))
+        if clause not in suggested_note
+    )
+    suggested_note = " ".join(filter(None, (suggested_note, *clauses)))
     return GlossaryReviewItem(
         concept_id=decision.id if decision is not None else leading.id,
         source_text=spellings[0],

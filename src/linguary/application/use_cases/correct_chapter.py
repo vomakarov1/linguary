@@ -23,6 +23,7 @@ from linguary.application.block_processing import (
     run_note_numbering,
 )
 from linguary.application.chapter_instructions import (
+    explicit_short_form,
     instructions_respecting_glossary,
     note_respecting_glossary,
 )
@@ -164,6 +165,7 @@ _STATIC_CHAPTER_PREFIX_KEYS = (
     'book_conditions',
     'run_glossary',
     'book_translation_rules',
+    'book_lexical_rules',
     'chapter_analysis',
     'chapter_blocks',
 )
@@ -265,6 +267,10 @@ def _filter_llm_run_glossary(glossary: Any, window_text: str) -> Any:
     def _matches(entry: Any) -> bool:
         if not isinstance(entry, Mapping):
             return True
+        if entry.get("type") == "term" and entry.get("status") == "suggested":
+            short = explicit_short_form(entry.get("note", ""))
+            if short and re.search(rf"(?<!\w){re.escape(short[0])}(?!\w)", window_text, re.I):
+                return True
         return matches_glossary_entry_in_text(
             entry,
             window_text,
@@ -430,6 +436,16 @@ def _filtered_chapter_context(
             )
             if book_rules:
                 context['book_translation_rules'] = list(book_rules)
+    corrected = getattr(inputs, 'prompt_address_rules', None)
+    if corrected is not None:
+        book_rules = corrected
+        if corrected:
+            context['book_translation_rules'] = list(corrected)
+        else:
+            context.pop('book_translation_rules', None)
+    lexical = getattr(inputs, 'book_lexical_rules', ())
+    if lexical:
+        context['book_lexical_rules'] = list(lexical)
     if 'chapter_analysis' in context:
         block_order: dict[str, int] = {
             b.id: idx for idx, b in enumerate(ordered_blocks) if hasattr(b, 'id')
@@ -442,6 +458,8 @@ def _filtered_chapter_context(
             mandatory_glossary=mandatory_glossary,
             chapter_candidates=chapter_candidates,
             book_translation_rules=book_rules,
+            book_lexical_rules=lexical,
+            suggested_terms=tuple(e for e in getattr(run_glossary_snapshot, "entries", ()) if e not in mandatory_glossary),
         )
     return context
 
@@ -1087,6 +1105,8 @@ def _llm_chapter_analysis(
     mandatory_glossary: Sequence[Any] = (),
     chapter_candidates: Sequence[Any] = (),
     book_translation_rules: Sequence[str] = (),
+    book_lexical_rules: Sequence[str] = (),
+    suggested_terms: Sequence[Any] = (),
 ) -> dict[str, Any] | None:
     if analysis is None:
         return None
@@ -1110,7 +1130,7 @@ def _llm_chapter_analysis(
     }
     raw_instructions = out.get('translation_instructions')
     if isinstance(raw_instructions, str) and raw_instructions.strip() and (
-        mandatory_glossary or book_translation_rules
+        mandatory_glossary or book_translation_rules or book_lexical_rules or suggested_terms
     ):
         candidates = tuple(chapter_candidates)
         if not candidates and isinstance(analysis.get('glossary_candidates'), (list, tuple)):
@@ -1129,6 +1149,8 @@ def _llm_chapter_analysis(
             decisions=cast(Any, mandatory_glossary),
             chapter_candidates=cast(Any, candidates),
             prior_address_rules=book_translation_rules,
+            prior_lexical_rules=book_lexical_rules,
+            suggested_terms=suggested_terms,
         )
     treatment_plan = out.get('treatment_plan')
     if isinstance(treatment_plan, Mapping):
