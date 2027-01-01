@@ -34,13 +34,14 @@ def resolve_text_evidence(
     quoted = visible[left:right]
     excerpt = evidence.evidence_text
     if not excerpt.strip():
-        return QuoteResolutionResult(status="missing")
+        return QuoteResolutionResult(status="missing", evidence_match_count=0)
     matches = [(start, start + len(excerpt)) for start in _all_occurrences(quoted, excerpt)]
     if not matches:
         matches = _normalized_occurrences(quoted, excerpt)
+    match_count = len(matches)
     index = evidence.evidence_occurrence - 1
-    if not 0 <= index < len(matches):
-        return QuoteResolutionResult(status="missing")
+    if not 0 <= index < match_count:
+        return QuoteResolutionResult(status="missing", evidence_match_count=match_count)
     start, end = matches[index]
     start, end = origins[left + start], origins[left + end - 1] + 1
     return QuoteResolutionResult(
@@ -48,7 +49,26 @@ def resolve_text_evidence(
         anchor=SourceAnchor(block_id=block.id, start=start, end=end, quote=block.text[start:end]),
         position_key=format_position_key(section_order, block_order, start),
         known_at_position_key=format_position_key(section_order, block_order, end),
+        evidence_match_count=match_count,
     )
+
+
+def text_evidence_repair_reason(
+    result: QuoteResolutionResult, evidence: TextEvidenceDTO, *, subject: str,
+) -> str:
+    """Describe a failed V2 evidence lookup without echoing the submitted text."""
+    match_count = result.evidence_match_count
+    if result.status == "ambiguous":
+        return f"quote повторяется в блоке {evidence.block_id}. {subject}. Дай более длинную уникальную цитату."
+    if match_count is None:
+        return f"quote не найдена в блоке {evidence.block_id}. {subject}."
+    if match_count == 0:
+        return f"evidence_text не найден внутри quote. {subject}."
+    allowed = "допустим индекс 1" if match_count == 1 else f"допустимы индексы от 1 до {match_count}"
+    # Leave room for the range and the evidence kind within the dropped-event diagnostic limit.
+    digits = str(evidence.evidence_occurrence)
+    requested = f"{digits[:64]}…" if len(digits) > 64 else f"{digits}."
+    return f"evidence_occurrence={requested} Внутри quote {allowed}. {subject}."
 
 
 def occurrence_key(anchor: SourceAnchor, entity_kind: str) -> str:

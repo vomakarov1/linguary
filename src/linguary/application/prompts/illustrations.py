@@ -67,28 +67,34 @@ _STAGE_INSTRUCTIONS: Mapping[IllustrationScopeStage, str] = {
     ),
 }
 
+_TEXT_EVIDENCE_INSTRUCTIONS = (
+    "quote: unique excerpt from visible block_id text. evidence_text: from quote. "
+    "evidence_occurrence: its 1-based match number in quote. "
+    'Mira opened the door. Then Mira waved. → quote="Then Mira waved.", evidence_text="Mira", evidence_occurrence=1. '
+)
+
 _V2_STAGE_INSTRUCTIONS: Mapping[IllustrationScopeStage, str] = {
     IllustrationScopeStage.EXTRACT: (
-        'Упоминания (entity_kind="person") и визуальные факты. '
-        "evidence: block_id, quote, evidence_text, вхождение с 1. name из evidence_text; alias_of_hint по тексту. "
-        "form: evidence, family, класс без имени, age_band (взрослая роль и при малом росте; "
-        "титул сверяй с контекстом — взрослый/ребёнок; скачок лет не-взрослого без возраста → "
-        'family=null, form_class_en="time jump", age_band=null); иначе null. '
+        f"evidence в mentions, form и facts. {_TEXT_EVIDENCE_INSTRUCTIONS}"
+        'entity_kind="person"; name из evidence_text; alias_of_hint по тексту. '
+        "form: family, класс без имени, age_band. Взрослая роль → adult и при малом росте; "
+        "титул сверяй по тексту (adult/child). "
+        'Скачок лет не-взрослого без возраста: family=null, form_class_en="time jump", age_band=null. Без облика → form=null. '
         "Факт (subject_mention_id): видимая внешность без имён, сюжета, деталей под одеждой или волосами, "
-        "метафорических сравнений и ярлыков (boy, man, giant → form); description_en кратко, реальные цвета. "
-        '0–1 слот (2 лишь ["upper", "lower"]); волосы/борода → "hair"; '
-        '"accessory" — носимое (очки, шарф), не реквизит в руках (палочка, письмо, книга). '
-        'temporal_scope: "permanent" — анатомия, телосложение, волосы/глаза, постоянные accessory, '
-        'стойкий шрам/headwear (коллективное описание не переноси в "permanent"); '
-        'смена одежды/headwear → "state_change"; примерка формы, парадный костюм, ночная одежда/пижама/носки/босиком, '
-        'родовое описание школьной/рабочей формы, разовый headwear, временная невидимость и травма на сцену → "episodic". '
+        "метафорических сравнений и ярлыков. boy/man/giant → form; description_en кратко, реальные цвета. "
+        '0–1 слот (или ["upper", "lower"]); волосы/борода → hair. '
+        "accessory — носимое (glasses, scarf), не реквизит в руках (wand, letter, book). "
+        "temporal_scope: permanent — анатомия, телосложение, волосы/глаза, стойкие шрамы/accessory/headwear "
+        "(исключи коллективное описание); смена одежды/headwear → state_change. "
+        "episodic: примерка формы, парадный костюм, ночная одежда/пижама/носки/босиком, "
+        "родовое описание школьной/рабочей формы, разовый headwear, временная невидимость, травма на сцену. "
         "Нет детали → operation=clear + slots; complete=true → все source_unit_id."
     ),
     IllustrationScopeStage.CANDIDATES: (
         "Выбери выразительные действия из blocks с учётом scene_summary, location, scenes и "
         "known_characters (при нескольких сценах — из разных сцен). Для action и видимых "
-        "participants дай точные опоры: block_id, уникальную quote, минимальный evidence_text "
-        "и evidence_occurrence (с 1). В participants — только имена, прозвища или титулы из "
+        f"participants дай точные опоры с минимальным evidence_text. {_TEXT_EVIDENCE_INSTRUCTIONS}"
+        "В participants — только имена, прозвища или титулы из "
         "known_characters (запрещены голые местоимения He/She/They и животные/предметы вне "
         "known_characters). Опора каждого участника — не позже конца action (расширь "
         "action.quote и action.evidence_text в пределах предложения до имени участника; при "

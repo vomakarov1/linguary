@@ -9,7 +9,11 @@ from typing import Any
 from uuid import uuid4
 
 from linguary.application.context_builder import source_text_for_model, textual_blocks
-from linguary.application.illustration_anchors import occurrence_key, resolve_text_evidence
+from linguary.application.illustration_anchors import (
+    occurrence_key,
+    resolve_text_evidence,
+    text_evidence_repair_reason,
+)
 from linguary.application.illustration_context import (
     IllustrationContext,
     _collect_book_glossary_terms_ru,
@@ -2124,6 +2128,11 @@ class IllustrationSelection:
                     res = resolve_text_evidence(
                         blk, ev.action, section_order=sec_order, block_order=blk_order,
                     )
+                    if res.status != "resolved":
+                        return None, (
+                            IllustrationReasonCode.MODEL_OUTPUT_INVALID.value,
+                            text_evidence_repair_reason(res, ev.action, subject=f"Действие события {ev.event_id}"),
+                        )
                 else:
                     res = resolve_quote_anchor(
                         blk, qa.quote, section_order=sec_order, block_order=blk_order,
@@ -2165,11 +2174,12 @@ class IllustrationSelection:
                     hit = resolve_text_evidence(
                         blk, evidence, section_order=sec_order, block_order=blk_order,
                     )
-                    if (
-                        hit.anchor is None
-                        or hit.known_at_position_key is None
-                        or hit.known_at_position_key > event_pos
-                    ):
+                    if hit.anchor is None or hit.known_at_position_key is None:
+                        return None, (
+                            IllustrationReasonCode.MODEL_OUTPUT_INVALID.value,
+                            text_evidence_repair_reason(hit, evidence, subject=f"Участник события {ev.event_id}"),
+                        )
+                    if hit.known_at_position_key > event_pos:
                         return None, (
                             IllustrationReasonCode.MODEL_OUTPUT_INVALID.value,
                             "нужна точная опора участника до конца действия",

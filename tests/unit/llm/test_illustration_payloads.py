@@ -807,7 +807,9 @@ def test_v2_rejects_bad_nested_evidence_and_unattributed_parts() -> None:
     extract_kind, extract, _ = _V2_REPLIES[0]
     mention = extract["mentions"][0]
     for evidence in (
+        {key: value for key, value in _EVIDENCE.items() if key != "evidence_occurrence"},
         {**_EVIDENCE, "evidence_occurrence": 0},
+        {**_EVIDENCE, "evidence_occurrence": -1},
         {**_EVIDENCE, "evidence_occurrence": True},
         {**_EVIDENCE, "unexpected": "field"},
     ):

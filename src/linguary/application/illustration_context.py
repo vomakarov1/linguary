@@ -259,6 +259,8 @@ class QuoteResolutionResult:
     anchor: SourceAnchor | None = None
     position_key: str | None = None
     known_at_position_key: str | None = None
+    # Number of matches inside a uniquely resolved quote, if checking text evidence.
+    evidence_match_count: int | None = None
 
 
 def _all_occurrences(haystack: str, needle: str) -> list[int]:
