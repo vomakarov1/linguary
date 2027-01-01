@@ -1174,6 +1174,18 @@ def task_matches_inputs(tx, task, payload, inputs):
     return True
 
 
+def _correction_sections(document):
+    is_non_story = getattr(
+        document,
+        "is_non_story_section",
+        getattr(document, "is_front_matter", lambda _s: False),
+    )
+    return tuple(
+        section for section in document.ordered_sections
+        if not is_non_story(section) and not section.is_notes_only
+    )
+
+
 def correction_coverage_complete(
     tx,
     book_id,
@@ -1199,15 +1211,7 @@ def correction_coverage_complete(
         document = tx.documents.get(book_id)
     if document is None:
         return False
-    is_non_story = getattr(
-        document,
-        "is_non_story_section",
-        getattr(document, "is_front_matter", lambda _s: False),
-    )
-    sections = tuple(
-        section for section in document.ordered_sections
-        if not is_non_story(section) and not section.is_notes_only
-    )
+    sections = _correction_sections(document)
     if not sections:
         return True
     shared = _load_book_correction_inputs_state(
@@ -1275,6 +1279,53 @@ def _reset_book_readiness(tx, book_id):
         books.save(replace(book, status=BookStatus.PROCESSING, export_validation_status=None))
 
 
+def _correction_task_is_current(tx, task, inputs):
+    binding = tx.work.get_binding('task', task.id)
+    payload = {} if binding is None else binding['payload_json']
+    book_id, run_id, section_id = inputs.document.id, inputs.run.id, inputs.section.id
+    return (binding is not None and binding['book_id'] == book_id
+        and binding['conditions_id'] == inputs.conditions.id
+        and payload.get('run_id') == run_id and payload.get('section_id') == section_id
+        and bool(payload.get('input_generation')) and task_matches_inputs(tx, task, payload, inputs)
+        and task.identity == correction_task_identity(book_id=book_id, run_id=run_id,
+            section_id=section_id, input_generation=payload['input_generation'],
+            policy_version=inputs.snapshot.policy_version))
+
+
+def can_reconcile_correction_section(tx, book_id: str, section_id: str) -> bool:
+    """Use a local reconciliation only when other chapters have the work they need."""
+    run = tx.runs.active_for_book(book_id)
+    binding = None if run is None else tx.work.get_binding('run', run.id)
+    policy = correction_policy({} if binding is None else binding['payload_json'])
+    document = tx.documents.get(book_id)
+    if policy is None or document is None or _correction_mode_from_binding(binding) == 'off':
+        return False
+    sections = _correction_sections(document)
+    if section_id not in {section.id for section in sections}:
+        return False
+    shared = _load_book_correction_inputs_state(tx, book_id, run=run, binding=binding, policy=policy)
+    if not isinstance(shared['snapshot'], CorrectionSnapshotV2):
+        return False
+    tasks = tuple(task for task in tx.tasks.list_for_book(book_id)
+        if task.task_type is TaskType.CHAPTER_CORRECTION
+        and task.status not in {TaskStatus.SUCCEEDED, TaskStatus.SUPERSEDED})
+    for section in sections:
+        if section.id == section_id:
+            continue
+        inputs = _section_correction_inputs(tx, document=document, section=section, **shared)
+        if not inputs.translated or not inputs.checksums.keys() <= inputs.input_generations.keys():
+            return False
+        unfinished = tuple(task for task in tasks if task.scope_id == section.id)
+        needs_task = bool(model_correction_blocks(tx, inputs))
+        if needs_task != bool(unfinished) or any(
+            not _correction_task_is_current(tx, task, inputs) for task in unfinished
+        ):
+            return False
+        if not needs_task and current_correction_candidates(tx, inputs, states={'awaiting_review'}):
+            return False
+    return True
+
+
 def reconcile_corrections(tx, book_id, *, section_id: str | None = None):
     """ALG-03: restore tasks from run policy, preserving explicit retries of FAILED work."""
     effective_section_id = (
@@ -1290,15 +1341,7 @@ def reconcile_corrections(tx, book_id, *, section_id: str | None = None):
     document = tx.documents.get(book_id)
     if document is None:
         return ()
-    is_non_story = getattr(
-        document,
-        "is_non_story_section",
-        getattr(document, "is_front_matter", lambda _s: False),
-    )
-    sections = tuple(
-        section for section in document.ordered_sections
-        if not is_non_story(section) and not section.is_notes_only
-    )
+    sections = _correction_sections(document)
     if effective_section_id is not None:
         matched = tuple(section for section in sections if section.id == effective_section_id)
         if not matched:
@@ -1335,15 +1378,7 @@ def reconcile_corrections(tx, book_id, *, section_id: str | None = None):
         for task in tasks:
             if task.task_type is not TaskType.CHAPTER_CORRECTION or task.scope_id != section.id:
                 continue
-            task_binding = tx.work.get_binding('task', task.id)
-            payload = {} if task_binding is None else task_binding['payload_json']
-            current = (task_binding is not None and task_binding['book_id'] == book_id
-                and task_binding['conditions_id'] == inputs.conditions.id
-                and payload.get('run_id') == run.id and payload.get('section_id') == section.id
-                and bool(payload.get('input_generation')) and task_matches_inputs(tx, task, payload, inputs)
-                and task.identity == correction_task_identity(book_id=book_id, run_id=run.id,
-                    section_id=section.id, input_generation=payload['input_generation'],
-                    policy_version=inputs.snapshot.policy_version))
+            current = _correction_task_is_current(tx, task, inputs)
             if current and task.status is not TaskStatus.SUPERSEDED:
                 matching = task
             elif task.status is not TaskStatus.SUPERSEDED:

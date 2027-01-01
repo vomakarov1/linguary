@@ -1544,12 +1544,20 @@ def complete_processing(
             finished_task_id=finished_task_id, task_types=task_types)
 
 
-def complete_processing_in_transaction(transaction, *, book_id, finished_task_id, task_types):
+def complete_processing_in_transaction(
+    transaction, *, book_id, finished_task_id, task_types, correction_section_id=None,
+):
     """Recompute mandatory coverage and readiness within the caller's transaction."""
     finished_task = _record_success(transaction, finished_task_id)
-    from linguary.application.correction import reconcile_corrections, correction_coverage_complete
+    from linguary.application.correction import (
+        can_reconcile_correction_section, correction_coverage_complete, reconcile_corrections,
+    )
     section_id = finished_task.scope_id if finished_task is not None and finished_task.scope_id else None
-    if section_id is not None:
+    if correction_section_id is not None and can_reconcile_correction_section(
+        transaction, book_id, correction_section_id,
+    ):
+        reconcile_corrections(transaction, book_id, section_id=correction_section_id)
+    elif section_id is not None:
         try:
             reconcile_corrections(transaction, book_id, section_id=section_id)
         except TypeError:

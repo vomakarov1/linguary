@@ -6324,6 +6324,7 @@ async def test_mr_s1_pause_on_awaiting_human_defaults_persistence_and_full_lifec
     quoted_cfg_exp = shlex.quote(str(work_exp / "linguary_bridge.toml"))
     assert f"--config {quoted_cfg_exp} corrections list book-pause-exp --awaiting-only" in res_pause_exp["inspect_command"]
     assert "corrections list" in res_pause_exp["next_step"]
+    assert f"--config {quoted_cfg_exp} corrections apply book-pause-exp --file PATH" in res_pause_exp["next_step"]
     assert "corrections resolve" in res_pause_exp["next_step"]
     assert "[--full]" in res_pause_exp["next_step"]
     assert "[--json]" in res_pause_exp["next_step"]

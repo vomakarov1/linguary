@@ -89,6 +89,7 @@ _ILLUSTRATION_TASK_STATUS_ORDER: tuple[str, ...] = (
     TaskStatus.SUCCEEDED.value, TaskStatus.SUPERSEDED.value,
 )
 _MAX_STATUS_WARNING_LINES = 5
+_CLI_CORRECTION_REASON = "Решено через CLI"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -459,6 +460,14 @@ def _parser() -> argparse.ArgumentParser:
     corrections_resolve.add_argument("--input-sha256", default=None)
     corrections_resolve.add_argument("--json", dest="json_output", action="store_true")
     corrections_resolve.set_defaults(handler=_corrections_resolve)
+
+    corrections_apply = corrections_actions.add_parser(
+        "apply", parents=[common_parent], help="apply a JSON batch of correction decisions"
+    )
+    corrections_apply.add_argument("book_id")
+    corrections_apply.add_argument("--file", required=True, help="JSON file or - for standard input")
+    corrections_apply.add_argument("--json", dest="json_output", action="store_true")
+    corrections_apply.set_defaults(handler=_corrections_apply)
     diagnostics = subparsers.add_parser(
         "diagnostics",
         parents=[common_parent],
@@ -1895,7 +1904,7 @@ def _corrections_resolve(args: argparse.Namespace) -> int:
         resolver = application.resolve_correction_candidate
         if resolver is None:
             raise ApplicationError("разрешение предложений исправлений недоступно")
-        reason = (args.reason if args.reason is not None else "Решено через CLI").strip()
+        reason = (args.reason if args.reason is not None else _CLI_CORRECTION_REASON).strip()
         if not reason:
             raise ApplicationError("причина решения не должна быть пустой")
         proposal_sha256 = args.proposal_sha256
@@ -1937,6 +1946,65 @@ def _corrections_resolve(args: argparse.Namespace) -> int:
         print(f"Candidate: {args.candidate_id}")
         print(f"Block: {block_id}")
         print(f"Action: {args.action}")
+        return 0
+    finally:
+        asyncio.run(application.aclose())
+
+
+def _read_correction_batch(args: argparse.Namespace) -> list[ResolveCorrectionCommand]:
+    try:
+        raw = sys.stdin.read() if args.file == "-" else Path(args.file).expanduser().read_text(encoding="utf-8")
+        items = json.loads(raw)
+    except (ValueError, RecursionError) as error:
+        raise ApplicationError(f"не удалось прочитать пакет JSON ({error})") from error
+    if not isinstance(items, list) or not items:
+        raise ApplicationError("ожидается непустой массив решений JSON")
+    commands = []
+    seen = set()
+    required_fields = ("candidate_id", "proposal_sha256", "input_sha256", "action")
+    for index, item in enumerate(items, start=1):
+        if not isinstance(item, dict):
+            raise ApplicationError(f"элемент {index} должен быть объектом JSON")
+        for field in required_fields:
+            if not isinstance(item.get(field), str) or not item[field].strip():
+                raise ApplicationError(f"элемент {index} требует непустое строковое поле {field}")
+        candidate_id = item["candidate_id"]
+        if candidate_id in seen:
+            raise ApplicationError(f"элемент {index} повторяет candidate_id {candidate_id}")
+        if item["action"] not in {"accept", "keep"}:
+            raise ApplicationError(f"элемент {index} ({candidate_id}) требует действие accept или keep")
+        reason = item.get("reason", _CLI_CORRECTION_REASON)
+        if not isinstance(reason, str) or not reason.strip():
+            raise ApplicationError(f"элемент {index} ({candidate_id}) требует непустую строку reason")
+        commands.append(ResolveCorrectionCommand(
+            args.book_id, candidate_id, item["proposal_sha256"], item["input_sha256"], item["action"], reason.strip(),
+        ))
+        seen.add(candidate_id)
+    return commands
+
+
+def _corrections_apply(args: argparse.Namespace) -> int:
+    commands = _read_correction_batch(args)
+    application = _application(args)
+    try:
+        resolver = application.resolve_correction_candidate
+        if resolver is None:
+            raise ApplicationError("разрешение предложений исправлений недоступно")
+        applied, waiting = resolver.apply_batch(args.book_id, commands)
+        count = sum(applied)
+        if args.json_output:
+            print(json.dumps({
+                "book_id": args.book_id, "applied": count, "already_applied": len(applied) - count,
+                "awaiting_human": waiting, "items": [
+                    {"candidate_id": command.candidate_id, "action": command.action, "applied": recorded}
+                    for command, recorded in zip(commands, applied, strict=True)
+                ],
+            }, ensure_ascii=False))
+        else:
+            print(f"Book: {args.book_id}")
+            print(f"Applied: {count}")
+            print(f"Already applied: {len(applied) - count}")
+            print(f"Awaiting human: {waiting}")
         return 0
     finally:
         asyncio.run(application.aclose())

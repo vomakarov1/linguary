@@ -1229,6 +1229,7 @@ def _awaiting_correction_payload(
         f"uv run python -m linguary.cli --config {quoted_cfg} "
         f"corrections resolve {quoted_book} <candidate_id> --action {{accept|keep}}"
     )
+    apply_cmd = f"uv run python -m linguary.cli --config {quoted_cfg} corrections apply {quoted_book} --file PATH"
     next_resume = "illustrations" if generate_illustrations else "export"
     return {
         "status": "awaiting_correction_review",
@@ -1245,8 +1246,9 @@ def _awaiting_correction_payload(
         "inspect_command": inspect_cmd,
         "next_step": (
             f"Inspect awaiting correction candidates with `{inspect_cmd} [--full] [--json]`, "
-            "resolve them "
-            f"(e.g. `{resolve_cmd}`), "
+            "prepare a JSON array with candidate_id, proposal_sha256, input_sha256 and action, "
+            f"apply it with `{apply_cmd}` "
+            f"or resolve them individually with `{resolve_cmd}`, "
             f'then continue the workflow with `resume_from="{next_resume}"`.'
         ),
     }
