@@ -4410,6 +4410,35 @@ async def test_v2_prompt_local_context_blocks_and_wire_budget_degradation(
     assert "local_context_blocks" not in tight_wire_inputs[0]
 
 
+def test_speech_bubble_predicates_after_negative_lists_remain_disallowed() -> None:
+    from linguary.application.illustration_validation import find_speech_bubble_term
+
+    for composition in (
+        "No logos, empty courtyard, shadowed stone arches, speech bubbles float over the gate.",
+        "No logos, empty courtyard, shadowed stone arches, speech bubbles are floating over the gate.",
+        "No lettering, clean stone corridor, arch featuring speech bubbles.",
+    ):
+        assert find_speech_bubble_term(composition) == "speech bubbles", composition
+
+    assert find_speech_bubble_term("No logos, captions, or speech bubbles appear.") is None
+
+
+def test_dynamic_wear_distinguishes_clothing_from_expressions_and_phrasal_verbs() -> None:
+    from linguary.application.illustration_chapter import find_disallowed_appearance_in_composition
+
+    for composition, expected in (
+        ("Subject 2 wears a calm expression and a heavy coat.", "wears"),
+        ("Both subjects wear thin scarves.", "wear"),
+        ("Subject 2 wears on her head a broad-brimmed hat.", "wears"),
+        ("The lining wears thin where boots rub.", None),
+        ("The patches wear thin because uniforms rub.", None),
+        ("The fabric wears thin from boots.", None),
+        ("Subject 2 wears a calm expression and nods.", None),
+        ("The marks are wearing off slowly.", None),
+    ):
+        assert find_disallowed_appearance_in_composition(composition) == expected, composition
+
+
 def test_mr1a_speech_bubble_negation_dynamic_eyes_and_per_field_prompt_diagnostics() -> None:
     """MR 1A.2: speech bubble negation window, dynamic eye expressions, and per-field PROMPT v2 diagnostics."""
     from linguary.application.illustration_chapter import find_disallowed_appearance_in_composition

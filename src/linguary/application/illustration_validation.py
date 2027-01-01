@@ -62,12 +62,22 @@ _WORD_TOKEN_RE = re.compile(r"\w+(?:['-]\w+)*")
 _SPEECH_BUBBLE_CLAUSE_RE = re.compile(r"\b(?:and|but|while|where|when|yet)\b", re.IGNORECASE)
 _SPEECH_BUBBLE_ARTICLE_RE = re.compile(r"\b(?:a|an)\b", re.IGNORECASE)
 _SPEECH_BUBBLE_LIST_SEPARATOR_RE = re.compile(r",|\b(?:or|nor)\b", re.IGNORECASE)
-_SPEECH_BUBBLE_PREDICATE_RE = re.compile(
-    r"\b(?:surrounds?|floats?|hovers?|sits?|appears?|contains?|features?|rises?|hangs?|holds?|"
-    r"carr(?:y|ies)|emits?|depicts?)\b",
+_SPEECH_BUBBLE_PREDICATE_PATTERN = (
+    r"(?:surround(?:s|ing|ed)?|float(?:s|ing|ed)?|hover(?:s|ing|ed)?|sit(?:s|ting)?|"
+    r"appear(?:s|ing|ed)?|contain(?:s|ing|ed)?|featur(?:e[sd]?|ing)|ris(?:es?|ing)|rose|"
+    r"hang(?:s|ing)?|hung|hold(?:s|ing)?|held|carr(?:y|ies|ying|ied)|emit(?:s|ting|ted)?|"
+    r"depict(?:s|ing|ed)?)"
+)
+_SPEECH_BUBBLE_AMBIGUOUS_PREDICATE_PATTERN = r"(?:fram(?:es?|ed|ing)|show(?:s|ing|ed)?|display(?:s|ing|ed)?)"
+_SPEECH_BUBBLE_PREDICATE_RE = re.compile(rf"\b{_SPEECH_BUBBLE_PREDICATE_PATTERN}\b", re.IGNORECASE)
+_SPEECH_BUBBLE_AMBIGUOUS_PREDICATE_RE = re.compile(
+    rf"\b{_SPEECH_BUBBLE_AMBIGUOUS_PREDICATE_PATTERN}\b", re.IGNORECASE
+)
+_SPEECH_BUBBLE_SUBJECT_PREDICATE_RE = re.compile(
+    r"\s+(?:(?:is|are|was|were|can|will)\s+)?"
+    rf"(?:{_SPEECH_BUBBLE_PREDICATE_PATTERN}|{_SPEECH_BUBBLE_AMBIGUOUS_PREDICATE_PATTERN})\b",
     re.IGNORECASE,
 )
-_SPEECH_BUBBLE_AMBIGUOUS_PREDICATE_RE = re.compile(r"\b(?:frames?|shows?|displays?)\b", re.IGNORECASE)
 _MONOCHROME_COLOR_EN_RE = re.compile(
     r"\b(red|crimson|scarlet|green|emerald|blue|azure|cobalt|yellow|amber|gold|golden|"
     r"orange|purple|violet|pink|magenta|teal|turquoise|beige|brown|chestnut|auburn|"
@@ -181,7 +191,7 @@ def find_daylight_contradiction_in_night_scene(text: str) -> str | None:
     return match.group(0) if match is not None else None
 
 
-def _is_negated_speech_bubble(clause_left: str) -> bool:
+def _is_negated_speech_bubble(clause_left: str, text: str, term_end: int) -> bool:
     tokens = list(_WORD_TOKEN_RE.finditer(clause_left))[-16:]
     if not tokens:
         return False
@@ -201,6 +211,12 @@ def _is_negated_speech_bubble(clause_left: str) -> bool:
         "," in tail or tail_word_count > 3 or negation_word not in {"without", "never", "avoid"}
     ):
         return False
+
+    # A comma may introduce a new clause with the bubble term as its subject.
+    last_comma = tail.rfind(",")
+    if last_comma != -1 and not _SPEECH_BUBBLE_LIST_SEPARATOR_RE.search(tail, last_comma + 1):
+        if _SPEECH_BUBBLE_SUBJECT_PREDICATE_RE.match(text, term_end):
+            return False
 
     items = _SPEECH_BUBBLE_LIST_SEPARATOR_RE.split(tail)
     if tail_word_count > 5 and len(items) == 1 and negation_word != "nor":
@@ -225,7 +241,7 @@ def find_speech_bubble_term(text: str) -> str | None:
         prefix = text[: match.start()]
         last_sep = max((prefix.rfind(sep) for sep in ".;!?:\n"), default=-1)
         clause_left = prefix[last_sep + 1 :]
-        if _is_negated_speech_bubble(clause_left):
+        if _is_negated_speech_bubble(clause_left, text, match.end()):
             continue
         return match.group(0)
     return None

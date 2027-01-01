@@ -147,7 +147,8 @@ _TRANSIENT_STATE_CHANGE_SLOTS = frozenset({"accessory", "face", "surface"})
 _CLOTHING_EXTRACT_RULES_VERSION = 2
 _CLOTHING_NOUNS_PATTERN = (
     r"(?:robes?|cloaks?|coats?|jackets?|shirts?|trousers|pants|dress(?:es)?|gowns?|uniforms?|suits?|"
-    r"pyjamas|pajamas|boots?|shoes?|tunics?|sweaters?|jumpers?|capes?|vests?)"
+    r"pyjamas|pajamas|boots?|shoes?|tunics?|sweaters?|jumpers?|capes?|vests?|"
+    r"scar(?:f|fs|ves)|hats?|caps?|gloves?|mittens?|socks?|stockings?|sandals?|belts?|clothes|clothing)"
 )
 _APPEARANCE_IN_COMPOSITION_RE = re.compile(
     r"\b(?:wears?|wearing|dressed in|clad in|clothed in|attired in|garbed in|haired"
@@ -168,14 +169,21 @@ _DYNAMIC_EYE_EXPRESSION_RE = re.compile(
 _WEAR_DETERMINERS_PATTERN = r"(?:a|an|the|his|her|their)"
 _DYNAMIC_WEAR_EXPRESSION_RE = re.compile(
     r"\b(?:wears?|wearing)\s+(?:"
-    r"(?:on|off|away)\b|"
-    rf"thin\b(?!\s+(?:(?!(?:and|or|as|after|when|while|with|in|over|under)\b)[\w-]+\s+){{0,3}}"
-    rf"{_CLOTHING_NOUNS_PATTERN}\b)|"
+    r"(?:on|off|away|thin)\b(?=\s*(?:$|[,.!?;:])|"
+    r"\s+(?:and|or|but|as|after|before|when|while|where|because|until|from|under|through|"
+    r"with|over|at|in|into|towards?|by|slowly|quickly|gradually|eventually|completely)\b)|"
     rf"(?:{_WEAR_DETERMINERS_PATTERN}\s+)?"
     rf"(?:(?!(?:{_WEAR_DETERMINERS_PATTERN}|{_CLOTHING_NOUNS_PATTERN}|with|in|over|under|and)\b)"
     r"[\w-]+(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s+)){0,4}"
     r"(?:expressions?|smiles?|grins?|frowns?|scowls?|smirks?|looks?|grimaces?|"
     r"sneers?|glares?|stares?|gazes?|air|demeanou?r)\b)",
+    re.IGNORECASE,
+)
+_WEAR_CLOTHING_CONTINUATION_RE = re.compile(
+    r"(?:\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+)"
+    rf"(?:{_WEAR_DETERMINERS_PATTERN}\s+)?"
+    rf"(?:(?!(?:{_WEAR_DETERMINERS_PATTERN}|then|while|when|where|with|in|over|under|and|or)\b)[\w-]+\s+){{0,4}}"
+    rf"{_CLOTHING_NOUNS_PATTERN}\b",
     re.IGNORECASE,
 )
 _DIRECT_SPEECH_START_RE = re.compile(r'^(?:["\u201c\u2018\'\u00ab]|[\u2014\u2013]\s*\w)')
@@ -293,7 +301,10 @@ def find_disallowed_appearance_in_composition(text: str) -> str | None:
         return None
     for match in _APPEARANCE_IN_COMPOSITION_RE.finditer(text):
         matched = match.group(0)
-        if _DYNAMIC_EYE_EXPRESSION_RE.fullmatch(matched) or _DYNAMIC_WEAR_EXPRESSION_RE.match(text, match.start()):
+        if _DYNAMIC_EYE_EXPRESSION_RE.fullmatch(matched):
+            continue
+        expression = _DYNAMIC_WEAR_EXPRESSION_RE.match(text, match.start())
+        if expression is not None and not _WEAR_CLOTHING_CONTINUATION_RE.match(text, expression.end()):
             continue
         return matched
     return None
