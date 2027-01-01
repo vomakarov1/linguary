@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -16,6 +16,7 @@ from linguary.adapters.config import AppSettings, CheckSettings, LLMSettings, Re
 from linguary.adapters.db.engine import create_database_engine
 from linguary.adapters.db.unit_of_work import SqlAlchemyUnitOfWork
 from linguary.adapters.llm.openai_compatible import serialize_request
+from linguary.adapters.llm.payloads import parse_payload
 from linguary.adapters.validation import Py3LangidDetector
 from linguary.application.analysis_pass_cache import encode_pass
 from linguary.application.context_builder import ContextBuilder, source_text_for_model
@@ -1597,7 +1598,8 @@ async def test_plan_scopes_packs_extract_strictly_per_section(tmp_path: Path) ->
     ("target", "problem"),
     [(target, problem) for target in ("mention", "action", "participant")
      for problem in ("missing-quote", "ambiguous-quote", "missing-text", "index")]
-    + [("form", "index"), ("fact", "index"), ("mixed", "index")],
+    + [("form", "index"), ("fact", "index"), ("mixed", "index"),
+       ("mixed", "long-index"), ("action", "long-index")],
 )
 async def test_v2_text_evidence_reports_the_problem_and_repairs_the_same_scope(
     tmp_path: Path, target: str, problem: str,
@@ -1609,6 +1611,7 @@ async def test_v2_text_evidence_reports_the_problem_and_repairs_the_same_scope(
     extract_target = target in {"mention", "form", "fact"}
     target_kind = extract_kind if extract_target else candidates_kind
     event_id = "e4-" + "я" * 180 if target == "mixed" else "e4"
+    long_index = "1234567890" * (24 if target == "mixed" else 100)
 
     def handler(req: LLMRequest[Any], _n: int) -> Any:
         data = json.loads(req.input_text)
@@ -1624,6 +1627,8 @@ async def test_v2_text_evidence_reports_the_problem_and_repairs_the_same_scope(
                     return replace(valid, quote="Mira")
                 case "missing-text":
                     return replace(valid, evidence_text="opened")
+                case "long-index":
+                    return replace(valid, quote=book_text, evidence_occurrence=int(long_index))
                 case "index" if field == "action":
                     return replace(valid, quote=book_text, evidence_occurrence=3)
                 case "index":
@@ -1653,7 +1658,8 @@ async def test_v2_text_evidence_reports_the_problem_and_repairs_the_same_scope(
             if target == "mixed":
                 valid = replace(event, event_id="e1", title_ru="Приветствие", participants=(evidence("participant", "Mira"),))
                 events = (valid, event)
-            return IllustrationCandidatesV2Response(data["scene_id"], events, None, (block["source_unit_id"],), True)
+            payload = IllustrationCandidatesV2Response(data["scene_id"], events, None, (block["source_unit_id"],), True)
+            return parse_payload(req.kind, json.dumps(asdict(payload)), contract_version=req.contract_version)
         if req.kind is LLMResponseKind.ILLUSTRATION_SELECTION:
             cid = data["candidates"][0]["candidate_id"]
             return IllustrationSelectionResponse((cid,), (IllustrationSelectionReasonDTO(cid, "Приветствие"),))
@@ -1705,8 +1711,11 @@ async def test_v2_text_evidence_reports_the_problem_and_repairs_the_same_scope(
         "mention": "Упоминание m1", "form": "Облик упоминания m1", "fact": "Факт f1",
         "action": "Действие события e4", "participant": "Участник события e4", "mixed": "Участник события e4",
     }[target]
-    assert expected_label in detail
-    if problem == "index":
+    if problem == "long-index":
+        assert "Внутри quote допустимы индексы от 1 до 2." in detail
+        requested = detail.split("evidence_occurrence=", 1)[1].split(" Внутри quote", 1)[0]
+        assert requested.endswith("…") and len(requested) > 1 and long_index.startswith(requested[:-1])
+    elif problem == "index":
         field, bounds = (
             ("evidence_occurrence=3", "допустимы индексы от 1 до 2")
             if target == "action" else ("evidence_occurrence=2", "допустим индекс 1")
@@ -1719,6 +1728,7 @@ async def test_v2_text_evidence_reports_the_problem_and_repairs_the_same_scope(
             "ambiguous-quote": "quote повторяется в блоке",
             "missing-text": "evidence_text не найден внутри quote",
         }[problem] in detail
+    assert expected_label in detail
     assert 'Mira opened the door. Then Mira waved.' in initial.instructions
     assert 'quote="Then Mira waved."' in initial.instructions
     assert 'evidence_text="Mira"' in initial.instructions

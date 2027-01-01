@@ -65,7 +65,10 @@ def text_evidence_repair_reason(
     if match_count == 0:
         return f"evidence_text не найден внутри quote. {subject}."
     allowed = "допустим индекс 1" if match_count == 1 else f"допустимы индексы от 1 до {match_count}"
-    return f"evidence_occurrence={evidence.evidence_occurrence}. Внутри quote {allowed}. {subject}."
+    # Leave room for the range and the evidence kind within the dropped-event diagnostic limit.
+    digits = str(evidence.evidence_occurrence)
+    requested = f"{digits[:64]}…" if len(digits) > 64 else f"{digits}."
+    return f"evidence_occurrence={requested} Внутри quote {allowed}. {subject}."
 
 
 def occurrence_key(anchor: SourceAnchor, entity_kind: str) -> str:
