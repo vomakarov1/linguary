@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 from lxml import etree
+import pytest
 
 from linguary.adapters.epub.writer import (
     _STYLESHEET,
@@ -2040,13 +2041,16 @@ def test_standalone_ipa_renders_without_inline_markers_while_regular_notes_stay_
     assert "".join(ipa_group.itertext()) == "mysterious /mɪˈstɪərɪəs/ (UK)"
 
 
-def test_render_verse_stanza_renumbers_regular_notes_and_keeps_ipa_unmarked() -> None:
+@pytest.mark.parametrize("block_type", [BlockType.POEM, BlockType.QUOTE])
+def test_render_verse_stanza_renumbers_regular_notes_and_keeps_ipa_unmarked(
+    block_type: BlockType,
+) -> None:
     """2-line verse chunk with regular + standalone IPA renumbers regular `1, 2` and groups IPA cleanly without markers."""
     from linguary.adapters.epub.layout_render import render_verse_stanza
     from linguary.adapters.epub.writer import _SectionState
 
-    line1 = _block("Colonel stood by the gate,", block_id="l1", block_type=BlockType.POEM, order=0)
-    line2 = _block("Queueing long and staying late.", block_id="l2", block_type=BlockType.POEM, order=1)
+    line1 = _block("Colonel stood by the gate,", block_id="l1", block_type=block_type, order=0)
+    line2 = _block("Queueing long and staying late.", block_id="l2", block_type=block_type, order=1)
     section = DocumentSection(
         id="sec-1",
         document_id="book-1",
@@ -2134,6 +2138,10 @@ def test_render_verse_stanza_renumbers_regular_notes_and_keeps_ipa_unmarked() ->
         target_language="ru",
         show_ipa_variant=False,
     )
+    classes = _classes(host[0])
+    assert {"lg-unit", "lg-poem", "lg-poem-stanza"} <= classes
+    assert ("lg-quote" in classes) is (block_type is BlockType.QUOTE)
+    assert len(_elements(host, "br")) == 2
     src = next(el for el in _elements(host, "p") if "lg-src" in _classes(el))
     refs = [el for el in _elements(src, "a") if "lg-ref" in _classes(el)]
     assert [_elements(ref, "sup")[0].text for ref in refs] == ["1", "2"]
@@ -2146,6 +2154,7 @@ def test_render_verse_stanza_renumbers_regular_notes_and_keeps_ipa_unmarked() ->
         for li in items[:2]
     ]
     assert regular_nums == ["1", "2"]
+    assert "lg-ipa-group" in _classes(items[2])
     ipa_items = [el for el in _elements(items[2], "span") if "lg-ipa-item" in _classes(el)]
     assert len(ipa_items) == 2
     assert all(

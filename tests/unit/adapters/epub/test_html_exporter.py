@@ -918,6 +918,18 @@ const noTrCode = """
   // 5. Poem group with 0 translations (must NOT receive a button)
   const emptyPoemGroup = sec.appendChild(new FakeEl("div", { cls: "lg-poem-group" }));
   emptyPoemGroup.appendChild(new FakeEl("div", { cls: "lg-unit lg-poem" }));
+  const stanzaGroup = sec.appendChild(new FakeEl("div", { cls: "lg-stanza-group" }));
+  const stanzas = [stanzaGroup, stanzaGroup, sec].map((host) => {
+    const unit = host.appendChild(new FakeEl("div", { cls: "lg-unit lg-poem lg-poem-stanza" }));
+    const source = unit.appendChild(new FakeEl("p", { cls: "lg-src" }));
+    const tr = unit.appendChild(new FakeEl("p", { cls: "lg-tr" }));
+    const notes = unit.appendChild(new FakeEl("ol", { cls: "lg-notes" }));
+    return { unit, source, tr, notes };
+  });
+  const legend = main.appendChild(new FakeEl("section", { cls: "lg-html-section lg-html-ref-section" }));
+  const legendPoem = legend.appendChild(new FakeEl("div", { cls: "lg-poem-group" }));
+  legendPoem.appendChild(new FakeEl("p", { cls: "lg-tr" }));
+  legend.appendChild(new FakeEl("p", { cls: "lg-tr" }));
   // Existing id collision guard
   sec.appendChild(new FakeEl("div", { id: "lg-tr-0" }));
 
@@ -954,8 +966,9 @@ const noTrCode = """
   assert.strictEqual(globalBtn.textContent, "Показать переводы");
 
   const allBtns = root.querySelectorAll(".lg-tr-toggle");
-  // 3 individual (heading, prose, standalone) + 1 poem group = 4 buttons total (0 for emptyPoemGroup, 0 per-line in poemGroup)
-  assert.strictEqual(allBtns.length, 4);
+  // Heading, prose, standalone translation, legacy poem group, two stanzas, and one ungrouped poem.
+  assert.strictEqual(legend.querySelectorAll(".lg-tr-toggle").length, 0);
+  assert.strictEqual(allBtns.length, 7);
   // ZERO per-button click listeners (all handled by 1 delegated listener on <main>)
   allBtns.forEach((b) => assert.strictEqual((b.listeners.click || []).length, 0));
 
@@ -1003,6 +1016,24 @@ const noTrCode = """
   fnLink.click();
   assert.strictEqual(trProse.classList.contains("lg-tr-revealed"), true);
 
+  const stanzaBtns = stanzas.map(({ unit, source, tr, notes }, idx) => {
+    const btn = unit.querySelector(".lg-tr-toggle");
+    const suffix = idx < 2 ? "куплета" : "стиха";
+    assert.ok(btn.classList.contains(idx < 2 ? "lg-stanza-tr-toggle" : "lg-single-poem-tr-toggle"));
+    assert.deepStrictEqual(unit.children, [source, btn, tr, notes]);
+    assert.strictEqual(btn.getAttribute("aria-controls"), tr.id);
+    assert.strictEqual(btn.textContent, `Показать перевод ${suffix}`);
+    btn.click();
+    assert.strictEqual(tr.classList.contains("lg-tr-revealed"), true);
+    assert.strictEqual(btn.getAttribute("aria-expanded"), "true");
+    assert.strictEqual(btn.textContent, `Скрыть перевод ${suffix}`);
+    if (idx === 0) assert.strictEqual(stanzas[1].tr.classList.contains("lg-tr-revealed"), false);
+    return btn;
+  });
+  stanzaBtns[1].click();
+  assert.strictEqual(stanzas[0].tr.classList.contains("lg-tr-revealed"), true);
+  assert.strictEqual(stanzas[1].tr.classList.contains("lg-tr-revealed"), false);
+
   // Global OFF clears data-hide-tr and resets revealed state; second global ON does NOT duplicate buttons!
   globalBtn.click();
   assert.strictEqual(root.dataset.hideTr, undefined);
@@ -1014,7 +1045,12 @@ const noTrCode = """
 
   globalBtn.click();
   assert.strictEqual(root.dataset.hideTr, "1");
-  assert.strictEqual(root.querySelectorAll(".lg-tr-toggle").length, 4);
+  assert.strictEqual(root.querySelectorAll(".lg-tr-toggle").length, 7);
+  stanzaBtns.forEach((btn, idx) => {
+    assert.strictEqual(stanzas[idx].tr.classList.contains("lg-tr-revealed"), false);
+    assert.strictEqual(btn.getAttribute("aria-expanded"), "false");
+    assert.strictEqual(btn.textContent, idx < 2 ? "Показать перевод куплета" : "Показать перевод стиха");
+  });
 }
 
 // Part B: TOC autoclose & "← Вернуться" button on a book WITH has_translations=False (no .lg-tr!)
@@ -1765,3 +1801,80 @@ def test_export_epub_to_html_blocks_css_crlf_bad_string_and_quoted_paren_bypasse
     assert f'style="background: url(data:image/png;base64,{png_b64})"' in content
 
 
+
+
+@pytest.mark.parametrize("in_linguary_folder", [True, False])
+def test_export_epub_to_html_legend_only_translation_has_no_global_toggle(
+    tmp_path: Path, in_linguary_folder: bool
+) -> None:
+    from lxml import html
+
+    files = _sample_epub_files()
+    legend = files.pop("OEBPS/linguary/legend.xhtml").replace(
+        b"<body>",
+        b'<body><section class="lg-sec"><p>Translation example</p></section>'
+        b'<div class="lg-unit"><p class="lg-tr">Visible legend translation</p></div>',
+    )
+    legend_path = "linguary/legend.xhtml" if in_linguary_folder else "Text/legend.xhtml"
+    files[f"OEBPS/{legend_path}"] = legend
+    files["OEBPS/content.opf"] = files["OEBPS/content.opf"].replace(
+        b"linguary/legend.xhtml", legend_path.encode()
+    )
+    files["OEBPS/Text/ch1.xhtml"] = files["OEBPS/Text/ch1.xhtml"].replace(
+        b"lg-tr", b"source-only"
+    )
+    epub = tmp_path / "legend_only.epub"
+    _write_epub(epub, files)
+
+    result = export_epub_to_html(epub, tmp_path / "legend_only_html")
+    tree = html.parse(result["index_path"])
+    example = tree.xpath('//p[@class="lg-tr"]')
+    assert len(example) == 1
+    assert example[0].text == "Visible legend translation"
+    assert example[0].xpath('ancestor::section[@id="sec-0" and contains(@class, "lg-html-ref-section")]')
+    assert not tree.xpath('//*[@class="lg-html-tr-toggle"]')
+
+
+def test_export_epub_to_html_preserves_mixed_stanzas_legacy_and_legend_without_js(
+    tmp_path: Path,
+) -> None:
+    from lxml import html
+
+    files = _sample_epub_files()
+    files["OEBPS/linguary/legend.xhtml"] = files["OEBPS/linguary/legend.xhtml"].replace(
+        b"</body>", b'<p class="lg-tr" id="legend-example">Visible legend translation</p></body>'
+    )
+    units = []
+    for name in ("legacy1", "legacy2", "stanza1", "stanza2", "break", "single"):
+        if name == "break":
+            units.append("<p>Prose break.</p>")
+            continue
+        stanza_class = "" if name.startswith("legacy") else " lg-poem-stanza"
+        units.append(
+            f'<div class="lg-unit lg-poem{stanza_class}" id="{name}">'
+            f'<p class="lg-src">Water rises<a href="#{name}-note">1</a><br/>By the shore.</p>'
+            f'<p class="lg-tr">{name} translation</p>'
+            f'<ol class="lg-notes"><li id="{name}-note">A note.</li></ol></div>'
+        )
+    files["OEBPS/Text/ch1.xhtml"] = files["OEBPS/Text/ch1.xhtml"].replace(
+        b"</section>", f"<blockquote>{''.join(units)}</blockquote></section>".encode()
+    )
+    epub = tmp_path / "mixed_stanzas.epub"
+    _write_epub(epub, files)
+
+    result = export_epub_to_html(epub, tmp_path / "mixed_stanzas_html")
+    tree = html.parse(result["index_path"])
+    chapter_quote = tree.xpath('//section[@id="sec-1"]//blockquote')[0]
+    assert [child.get("class") for child in chapter_quote] == [
+        "lg-poem-group", "lg-stanza-group", None, "lg-unit lg-poem lg-poem-stanza"
+    ]
+    assert [el.text for el in chapter_quote.xpath('.//p[@class="lg-tr"]')] == [
+        f"{name} translation" for name in ("legacy1", "legacy2", "stanza1", "stanza2", "single")
+    ]
+    for link in chapter_quote.xpath('.//a'):
+        assert len(tree.xpath('//*[@id=$target]', target=link.get("href").removeprefix("#"))) == 1
+    assert tree.xpath('//*[@id="sec-0--legend-example"]/ancestor::section[contains(@class, "lg-html-ref-section")]')
+    assert not tree.xpath('//button[not(ancestor::template)]')
+    assert tree.xpath('//template/button[@class="lg-html-tr-toggle"]')
+    style = "".join(tree.xpath("//style/text()"))
+    assert 'html[data-hide-tr="1"] .lg-html-ref-section .lg-tr { display: block; }' in style

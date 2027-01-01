@@ -10,6 +10,7 @@ from __future__ import annotations
 import zipfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 #: Package directory inside the archive: manifest and documents are relative to it.
 PACKAGE_DIRECTORY = "OEBPS"
@@ -40,6 +41,7 @@ def build_epub(
     toc: Sequence[tuple[str, str]] | None = None,
     title: str = "Test Book",
     language: str = "en",
+    identifier: str = "urn:uuid:test-book",
     extra_files: Mapping[str, bytes] | None = None,
     archive_files: Mapping[str, bytes] | None = None,
     include_container: bool = True,
@@ -73,6 +75,7 @@ def build_epub(
                     toc=toc,
                     title=title,
                     language=language,
+                    identifier=identifier,
                     extra_files=extra_files or {},
                     omit_from_manifest=omit_from_manifest,
                 ),
@@ -111,6 +114,7 @@ def _package(
     toc: Sequence[tuple[str, str]] | None,
     title: str,
     language: str,
+    identifier: str,
     extra_files: Mapping[str, bytes],
     omit_from_manifest: Sequence[str] = (),
 ) -> str:
@@ -133,7 +137,7 @@ def _package(
         '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" '
         'unique-identifier="book-id">\n'
         '  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">\n'
-        '    <dc:identifier id="book-id">urn:uuid:test-book</dc:identifier>\n'
+        f'    <dc:identifier id="book-id">{escape(identifier)}</dc:identifier>\n'
         f"    <dc:title>{title}</dc:title>\n"
         f"    <dc:language>{language}</dc:language>\n"
         "  </metadata>\n"
