@@ -3833,7 +3833,7 @@ def _strip_duplicate_kind_prefixes(
     body: tuple[str, ...],
     labels: tuple[str, ...],
 ) -> tuple[str, ...]:
-    """Remove leading `KIND_LABELS` prefix duplicated inside note body (`Речь персонажа: ...`)."""
+    """Strip prefixes that repeat displayed labels from every body fragment."""
     if not body or not labels:
         return body
     base_stems = tuple(
@@ -3852,32 +3852,28 @@ def _strip_duplicate_kind_prefixes(
         match_stems.append(stem)
     stems = tuple(dict.fromkeys(match_stems))
     cleaned_pieces: list[str] = []
-    for index, raw in enumerate(body):
-        text = raw
-        if index in (0, 1):
-            changed = True
-            while changed:
-                changed = False
-                stripped = text.lstrip()
-                folded = stripped.casefold()
-                for stem in stems:
-                    if not folded.startswith(stem):
-                        continue
-                    after = stripped[len(stem) :]
-                    rest: str | None = None
-                    if after.startswith((":", ".")):
-                        rest = after[1:].lstrip()
-                    else:
-                        after_ws = after.lstrip()
-                        if after_ws.startswith(_DASHES):
-                            rest = after_ws[1:].lstrip()
-                    if rest:
-                        if "а" <= rest[0] <= "я" or rest[0] == "ё":
-                            rest = rest[0].upper() + rest[1:]
-                        text = rest
-                        changed = True
-                        break
-        cleaned_pieces.append(text)
+    for piece in body:
+        while piece:
+            stripped = piece.lstrip()
+            folded = stripped.casefold()
+            for stem in stems:
+                if not folded.startswith(stem):
+                    continue
+                after = stripped[len(stem) :]
+                if after.startswith((":", ".")):
+                    rest = after[1:].lstrip()
+                elif (after_ws := after.lstrip()).startswith(_DASHES):
+                    rest = after_ws[1:].lstrip()
+                else:
+                    continue
+                if rest and ("а" <= rest[0] <= "я" or rest[0] == "ё"):
+                    rest = rest[0].upper() + rest[1:]
+                piece = rest
+                break
+            else:
+                break
+        if piece:
+            cleaned_pieces.append(piece)
     return tuple(cleaned_pieces)
 
 
@@ -3912,15 +3908,8 @@ def _note_from(
     label_ids = [item_id for draft in drafts for item_id in draft.label_ids]
     kind_ids = [item_id for draft in drafts for item_id in draft.kind_ids]
     labels, kinds = _project(label_ids, kind_ids, plan)
-    extra_labels = tuple(
-        dict.fromkeys(
-            label
-            for draft in drafts
-            for label in draft.explicit_labels
-            if label not in labels
-        )
-    )
-    all_labels = (*labels, *extra_labels)
+    explicit_labels = (label for draft in drafts for label in draft.explicit_labels)
+    all_labels = tuple(dict.fromkeys((*labels, *explicit_labels)))
     raw_body = tuple(piece for draft in drafts for piece in draft.body)
     body_language = _first(draft.body_language for draft in drafts)
     effective_source = source_language or "en"

@@ -2481,6 +2481,43 @@ def test_leading_kind_labels_promoted_from_note_body_into_labels() -> None:
         assert notes[0].body == (expected_body,)
 
 
+def test_merged_note_removes_repeated_prefixes_from_later_fragments() -> None:
+    block = _block("Actually, I ain't sure.")
+    shared = _anchor(block, "Actually, I ain't")
+    speech = _difficulty(block.id, (shared,), "speech_style")
+    false_friend = _difficulty(block.id, (shared,), "false_friend")
+    grammar = _difficulty(block.id, (shared,), "grammar")
+    repeated_speech = _difficulty(block.id, (shared,), "speech_style", difficulty_id="d-speech-repeat")
+    quoted = "«Речь персонажа: образец» — название рубрики."
+    kind = "russian_explanation"
+    assistances = (
+        _assistance(speech, "Речь персонажа: разговорное ain't.", kind=kind),
+        _assistance(false_friend, "Ложный друг переводчика: actually означает «на самом деле».", kind=kind),
+        _assistance(grammar, f"речь персонажа — Ложный друг переводчика: {quoted}", kind=kind),
+        _assistance(repeated_speech, "Речь персонажа.", kind=kind),
+    )
+    plan = _plan(speech, false_friend, grammar, repeated_speech)
+
+    (note,) = block_notes(block, _result(block, assistances=assistances), plan, ())
+
+    assert note.labels == ("Ложный друг.", "Речь персонажа.")
+    assert note.body == ("Разговорное ain't.", "actually означает «на самом деле».", quoted)
+    assert note.marker_end == shared.end
+
+
+def test_legacy_notes_keep_one_label_and_preserve_unlabelled_text() -> None:
+    block = _block("She spoke after the alarm.")
+    legacy = LanguageNote("speech", block.id, "spoke", "Речь персонажа. Речь персонажа: сбивчивая фраза.")
+    unlabelled = LanguageNote("alarm", block.id, "alarm", "Речь персонажа сбивчива из-за ложной тревоги.")
+
+    speech, alarm = block_notes(block, _result(block, notes=(legacy, unlabelled)), None, ())
+
+    assert speech.labels == ("Речь персонажа.",)
+    assert speech.body == ("Сбивчивая фраза.",)
+    assert alarm.labels == ()
+    assert alarm.body == (unlabelled.note,)
+
+
 def test_collect_block_notes_and_standalone_candidates_separates_base_and_unmatched() -> None:
     """`collect_block_notes_and_standalone_candidates` splits base notes and non-overlapping standalone IPA."""
     from linguary.application.layout.notes import (
