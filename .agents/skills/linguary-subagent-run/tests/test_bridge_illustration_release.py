@@ -349,7 +349,11 @@ async def test_long_quota_skips_retry_waves_and_resumes_release(release, monkeyp
     original = work / "drawing.png"
     replacement = work / "replacement.png"
     Image.new("RGB", (4, 4), "purple").save(replacement)
-    quota = "HTTP 429 RESOURCE_EXHAUSTED " + "details " * 40 + "Your quota will reset after 4h36m24s."
+    reset = "4h36m24s" if replace_existing else "4 hours, 36 minutes and 24 seconds"
+    quota = (
+        "HTTP 429 RESOURCE_EXHAUSTED. Workspace quota resets after 1h15m. "
+        + "details " * 40 + f"Project quota will be reset in {reset}."
+    )
     exhausted = not replace_existing
 
     async def agent(*, prompt, type_name, **_kwargs):
@@ -402,8 +406,8 @@ async def test_long_quota_skips_retry_waves_and_resumes_release(release, monkeyp
     manifest = json.loads(manifest_path.read_text())
     failure, = manifest["failed_moments"]
     assert (failure["moment_id"], failure["error_kind"]) == ("m9", "quota_exhausted")
-    assert "4h36m24s" in failure["error"]
-    assert any("quota_exhausted" in line and "4h36m24s" in line for line in logs)
+    assert reset in failure["error"]
+    assert any("quota_exhausted" in line and reset in line for line in logs)
     assert attempts[9] == 1
     assert Path(partial["html_index_path"]).is_file()
     if replace_existing:

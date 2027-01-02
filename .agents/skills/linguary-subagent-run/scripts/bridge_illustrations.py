@@ -123,16 +123,16 @@ _TRANSIENT_CAPACITY_ERROR_RE = re.compile(
 
 
 _QUOTA_RESET_RE = re.compile(
-    r"\bquota\s+(?:will\s+)?resets?\s+(?:after|in)\s+"
-    r"((\d{1,4})\s*h(?:ours?)?(?:\s*\d+\s*m(?:in(?:utes?)?)?)?"
-    r"(?:\s*\d+\s*s(?:ec(?:onds?)?)?)?)\b",
+    r"\bquota\s+(?:will\s+)?(?:be\s+)?resets?\s+(?:after|in)\s+"
+    r"((\d{1,4})\s*h(?:ours?)?"
+    r"(?:\s*,?\s*(?:and\s+)?\d+\s*m(?:in(?:utes?)?)?)?"
+    r"(?:\s*,?\s*(?:and\s+)?\d+\s*s(?:ec(?:onds?)?)?)?)\b",
     re.IGNORECASE,
 )
 
 
 def _long_quota_reset(response: Any) -> str | None:
-    match = _QUOTA_RESET_RE.search(str(response))
-    return match[1] if match and int(match[2]) >= 2 else None
+    return next((match[1] for match in _QUOTA_RESET_RE.finditer(str(response)) if int(match[2]) >= 2), None)
 
 
 def _quota_reply_error(reset: str) -> ImageReplyError:
