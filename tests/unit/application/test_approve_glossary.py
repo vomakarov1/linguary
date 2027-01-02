@@ -1545,13 +1545,13 @@ def test_start_processing_validates_route_atomically_and_aligns_correction_route
     assert binding["payload"]["correction"]["route"] == pinned_route
 
 
-def test_start_processing_auto_promotes_exempt_key_entities_with_empty_note_and_respects_skip() -> None:
-    """WP4: StartProcessing freezes exempt key entities as APPROVED with note='' while honoring SKIP."""
+def test_start_processing_auto_promotes_exempt_key_entities_with_unverified_note_and_respects_skip() -> None:
+    """WP4: StartProcessing Freezes the merged note as unverified while honoring SKIP."""
     alice = replace(
         make_analysis_candidate(
             source_text="Alice",
             suggested_translation="Элис",
-            note="мужской род",
+            note="мужской род. С Бобом на «ты».",
         ),
         name_translation_evidence=NameTranslationEvidence(
             1,
@@ -1590,6 +1590,17 @@ def test_start_processing_auto_promotes_exempt_key_entities_with_empty_note_and_
         ),
     )
     unit_of_work = glossary_book(alice, bob)
+    other_chapter_alice = replace(
+        alice, id="alice-chapter-2", analysis_id="analysis-2", confidence=0.87,
+        note='с Бобом на "ты". С гостями на «вы».',
+    )
+    unit_of_work.analyses.save(BOOK_ID, make_chapter_analysis(
+        id="analysis-2", section_id="section-2", candidates=(other_chapter_alice,),
+    ))
+    document = unit_of_work.documents.get(BOOK_ID)
+    assert document is not None
+    other_section = make_analysis_section(section_id="section-2", order=1, texts=("Alice came back.",))
+    unit_of_work.documents.save(replace(document, sections=(*document.sections, other_section)))
     conditions = SimpleNamespace(
         id="conditions-1",
         payload={
@@ -1611,7 +1622,7 @@ def test_start_processing_auto_promotes_exempt_key_entities_with_empty_note_and_
 
     assert entries["Alice"].status is TermStatus.APPROVED
     assert entries["Alice"].translation == "Элис"
-    assert entries["Alice"].note == "мужской род"
+    assert entries["Alice"].note == "мужской род. С Бобом на «ты». С гостями на «вы»."
     assert entries["Alice"].note_verified is False
     assert entries["Bob"].status is TermStatus.SUGGESTED
     assert tuple(e.source_text for e in run.glossary_snapshot.mandatory_entries) == ("Alice",)
