@@ -3833,43 +3833,61 @@ def _strip_duplicate_kind_prefixes(
     body: tuple[str, ...],
     labels: tuple[str, ...],
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Strip repeated prefixes, keeping one as body text if the note would be empty."""
+    """Remove repeated prefixes and retain one body fragment if all are labels."""
     if not body or not labels:
         return body, labels
-    labels_by_stem = {
-        label.strip().rstrip(".:").casefold(): label for label in labels if label.strip()
-    }
-    if "ложный друг" in labels_by_stem:
-        labels_by_stem["ложный друг переводчика"] = labels_by_stem["ложный друг"]
+    base_stems = tuple(
+        dict.fromkeys(
+            label.strip().rstrip(".:").casefold()
+            for label in labels
+            if label and label.strip()
+        )
+    )
+    if not base_stems:
+        return body, labels
+    match_stems: list[str] = []
+    for stem in base_stems:
+        if stem == "ложный друг":
+            match_stems.append("ложный друг переводчика")
+        match_stems.append(stem)
+    stems = tuple(dict.fromkeys(match_stems))
     cleaned_pieces: list[str] = []
     fallback: tuple[str, str] | None = None
-    for piece in body:
-        while piece:
-            stripped = piece.lstrip()
+    for text in body:
+        changed = True
+        while changed:
+            changed = False
+            stripped = text.lstrip()
             folded = stripped.casefold()
-            for stem, label in labels_by_stem.items():
+            for stem in stems:
                 if not folded.startswith(stem):
                     continue
                 after = stripped[len(stem) :]
+                rest: str | None = None
                 if after.startswith((":", ".")):
                     rest = after[1:].lstrip()
-                elif (after_ws := after.lstrip()).startswith(_DASHES):
-                    rest = after_ws[1:].lstrip()
                 else:
-                    continue
-                if not rest and fallback is None:
-                    fallback = stripped.rstrip(), label
-                elif rest and ("а" <= rest[0] <= "я" or rest[0] == "ё"):
-                    rest = rest[0].upper() + rest[1:]
-                piece = rest
-                break
-            else:
-                break
-        if piece:
-            cleaned_pieces.append(piece)
+                    after_ws = after.lstrip()
+                    if after_ws.startswith(_DASHES):
+                        rest = after_ws[1:].lstrip()
+                if rest is not None:
+                    if not rest and fallback is None:
+                        fallback = stripped.rstrip(), stem
+                    elif rest and ("а" <= rest[0] <= "я" or rest[0] == "ё"):
+                        rest = rest[0].upper() + rest[1:]
+                    text = rest
+                    changed = True
+                    break
+        if text:
+            cleaned_pieces.append(text)
     if not cleaned_pieces and fallback is not None:
-        retained_piece, retained_label = fallback
-        return (retained_piece,), tuple(label for label in labels if label != retained_label)
+        retained_text, retained_stem = fallback
+        if retained_stem == "ложный друг переводчика":
+            retained_stem = "ложный друг"
+        remaining_labels = tuple(
+            label for label in labels if label.strip().rstrip(".:").casefold() != retained_stem
+        )
+        return (retained_text,), remaining_labels
     return tuple(cleaned_pieces), labels
 
 
@@ -3904,8 +3922,15 @@ def _note_from(
     label_ids = [item_id for draft in drafts for item_id in draft.label_ids]
     kind_ids = [item_id for draft in drafts for item_id in draft.kind_ids]
     labels, kinds = _project(label_ids, kind_ids, plan)
-    explicit_labels = (label for draft in drafts for label in draft.explicit_labels)
-    all_labels = tuple(dict.fromkeys((*labels, *explicit_labels)))
+    extra_labels = tuple(
+        dict.fromkeys(
+            label
+            for draft in drafts
+            for label in draft.explicit_labels
+            if label not in labels
+        )
+    )
+    all_labels = (*labels, *extra_labels)
     raw_body = tuple(piece for draft in drafts for piece in draft.body)
     body_language = _first(draft.body_language for draft in drafts)
     effective_source = source_language or "en"
