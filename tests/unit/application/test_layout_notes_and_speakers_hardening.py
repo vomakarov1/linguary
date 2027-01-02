@@ -262,17 +262,18 @@ def test_russian_past_to_infinitive_blocks_noun_phrases_prepositions_and_false_p
 
 def test_strip_duplicate_kind_prefixes_handles_body_index_1_and_false_friend_translator() -> None:
     """Duplicate kind prefixes are stripped in body[0] and body[1], including «Ложный друг переводчика» and dashes."""
+    labels = ("Ложный друг.",)
     assert _strip_duplicate_kind_prefixes(
         ("на самом деле", "Ложный друг переводчика: означает «на деле», а не «актуально»."),
-        ("Ложный друг.",),
-    ) == ("на самом деле", "Означает «на деле», а не «актуально».")
+        labels,
+    ) == (("на самом деле", "Означает «на деле», а не «актуально»."), labels)
 
     for sep in (" — ", " – ", " - ", ". ", ": "):
         cleaned = _strip_duplicate_kind_prefixes(
             ("на самом деле", f"Ложный друг переводчика{sep}означает «на деле»."),
-            ("Ложный друг.",),
+            labels,
         )
-        assert cleaned == ("на самом деле", "Означает «на деле»."), sep
+        assert cleaned == (("на самом деле", "Означает «на деле»."), labels), sep
 
     blk = _block("He was actually quite calm.")
     hint = GlossaryHint(

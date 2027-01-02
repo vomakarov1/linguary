@@ -2518,6 +2518,46 @@ def test_legacy_notes_keep_one_label_and_preserve_unlabelled_text() -> None:
     assert alarm.body == (unlabelled.note,)
 
 
+def test_glossary_translation_matching_a_label_stays_in_the_body() -> None:
+    block = _block("It was a pun.")
+    anchor = _anchor(block, "pun")
+    difficulty = _difficulty(block.id, (anchor,), "wordplay")
+    plan = _plan(difficulty)
+    hint = GlossaryHint("pun", "Игра слов.")
+    artifact = "glossary_hint.translation"
+    evidence = HelpEvidence(
+        difficulty.id,
+        difficulty.required_points[0].id,
+        artifact,
+        block.id,
+        _hint_key(artifact, hint, block.id),
+        hint.translation,
+    )
+    result = _result(
+        block,
+        treatment=BlockTreatment.GLOSSARY_ONLY,
+        hints=(hint,),
+        evidence=ContentEvidence(plan.sha256, (evidence,)),
+    )
+
+    (note,) = block_notes(block, result, plan, ())
+
+    assert note.body == (hint.translation,)
+    assert note.labels == ()
+    assert note.marker_end == anchor.end
+
+
+def test_legacy_note_with_only_repeated_label_keeps_one_body_fragment() -> None:
+    block = _block("It was a pun.")
+    legacy = LanguageNote("wordplay", block.id, "pun", "Игра слов. Игра слов.")
+
+    (note,) = block_notes(block, _result(block, notes=(legacy,)), None, ())
+
+    assert note.body == ("Игра слов.",)
+    assert note.labels == ()
+    assert note.marker_end == _end(block.text, "pun")
+
+
 def test_collect_block_notes_and_standalone_candidates_separates_base_and_unmatched() -> None:
     """`collect_block_notes_and_standalone_candidates` splits base notes and non-overlapping standalone IPA."""
     from linguary.application.layout.notes import (
