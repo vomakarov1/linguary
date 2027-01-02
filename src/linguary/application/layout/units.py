@@ -275,7 +275,7 @@ def block_units(
     elif len(part_pairs) > 1:
         part_pairs = _merge_unbalanced_quote_parts(part_pairs)
     effective_parts = tuple(part for part, _ in part_pairs)
-    note_buckets = _notes_by_part(effective_parts, normalized_notes)
+    note_buckets = _notes_by_part(effective_parts, normalized_notes, block.text)
     speaker_names = _speakers_by_part(effective_parts, speakers)
     last = len(part_pairs) - 1
     units: list[LayoutUnit] = []
@@ -553,9 +553,58 @@ def _part_translation(
     return None
 
 
+_REJECTED_GLOSS = (
+    r"(?:,\s*(?:а\s+)?не\b|[,;]?\s*(?:теряя\s+значение|не\s+(?:в\s+значении|означает)))"
+    r"\s*(?:[«\"“„'](?P<quoted>[^»\"”’']+)[»\"”’']|(?P<plain>[^.!?;,:]+))"
+    r"(?=\s*(?:[.!?]|$))"
+)
+
+
+def _without_conflicting_gloss(
+    ipa: LayoutNote, bucket: Sequence[LayoutNote], part: LayoutPart, text: str,
+) -> LayoutNote:
+    if not ipa.is_standalone_ipa or not ipa.body or not ipa.term or ipa.source_span is None:
+        return ipa
+    start, end = ipa.source_span
+    word = rf"(?<!\w){re.escape(ipa.term)}(?!\w)"
+    gloss = " ".join(ipa.body[0].strip(" «»\"“”„'’").casefold().split())
+    rejection = re.compile(
+        r"(?:^|(?<=[.!?;]))\s*"
+        r"(?:(?:устойчивое\s+)?(?:выражение|оборот|фраза)\s+[«\"“](?P<expression>[^»\"”]+)[»\"”]"
+        r"\s+(?:означает|значит)\s+[^.!?;:]+:\s*)?"
+        r"(?:(?:здесь|в (?:этом|данном) контексте)\s+)?"
+        r"(?:(?:слово|глагол|существительное|прилагательное|наречие)\s+)?"
+        rf"[«\"“„']?{word}[»\"”’']?\s+(?:(?:здесь|в данном контексте)\s+)?"
+        r"(?:означает|значит|выражает|переда[её]т|усиливает|обозначает)\s+[^.!?;]+?"
+        + _REJECTED_GLOSS,
+        re.IGNORECASE,
+    )
+    for note in bucket:
+        if note.is_standalone_ipa or note.source_span is None:
+            continue
+        left, right = note.source_span
+        if not part.start <= left <= start < end <= right <= part.end:
+            continue
+        occurrences = list(re.compile(word, re.IGNORECASE).finditer(text, left, right))
+        if len(occurrences) != 1 or occurrences[0].span() != (start, end):
+            continue
+        for piece in note.body:
+            match = rejection.search(piece)
+            if match is None or " ".join((match["quoted"] or match["plain"]).casefold().split()) != gloss:
+                continue
+            if expression := match["expression"]:
+                words = r"\s+".join(map(re.escape, expression.split()))
+                matches = re.compile(rf"(?<!\w){words}(?!\w)", re.IGNORECASE).finditer(text, left, right)
+                if not any(found.start() <= start and end <= found.end() for found in matches):
+                    continue
+            return replace(ipa, body=())
+    return ipa
+
+
 def _notes_by_part(
     parts: Sequence[LayoutPart],
     notes: Sequence[LayoutNote],
+    text: str,
 ) -> list[list[NumberedNote]]:
     """Bucket notes by owning part and number marked notes from 1 in each part."""
     raw_buckets: list[list[LayoutNote]] = [[] for _ in parts]
@@ -564,8 +613,8 @@ def _notes_by_part(
     for note in notes:
         raw_buckets[_part_index(parts, note.marker_end)].append(note)
     buckets: list[list[NumberedNote]] = []
-    for bucket in raw_buckets:
-        numbered = list(_numbered(bucket))
+    for part, bucket in zip(parts, raw_buckets, strict=True):
+        numbered = list(_numbered(tuple(_without_conflicting_gloss(note, bucket, part, text) for note in bucket)))
         numbered.sort(key=_note_order)
         buckets.append(numbered)
     return buckets

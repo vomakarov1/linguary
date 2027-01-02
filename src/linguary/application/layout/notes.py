@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from linguary.application.analysis_merge import find_quote_span
 from linguary.application.explained_expressions import _same_word, expression_words
@@ -955,6 +955,7 @@ class LayoutNote:
     ipa_form: str | None = None
     is_standalone_ipa: bool = False
     body_language: str | None = None
+    source_span: tuple[int, int] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -974,6 +975,7 @@ class _Draft:
     explicit_labels: tuple[str, ...] = ()
     is_standalone_ipa: bool = False
     body_language: str | None = None
+    source_span: tuple[int, int] | None = None
 
 
 @dataclass(slots=True)
@@ -2000,6 +2002,30 @@ def _note_covers_hint_translation(note_text: str, hint: GlossaryHint) -> bool:
     return False
 
 
+def _exact_note_span(
+    text: str, quote: str, block_id: str, anchors: Sequence[SourceAnchor],
+) -> tuple[int, int] | None:
+    words = quote.strip().translate(_APOSTROPHE_CHARS).split()
+    if not words:
+        return None
+    pattern = r"\s+".join(map(re.escape, words))
+    matches = [
+        match.span(1)
+        for match in re.finditer(rf"(?<!\w)(?=({pattern})(?!\w))", text.translate(_APOSTROPHE_CHARS), re.IGNORECASE)
+    ]
+    anchor_spans = {
+        (a.start, a.end) for a in anchors
+        if a.block_id == block_id and text[a.start:a.end] == a.quote
+    }
+    anchored = [
+        (start, end) for start, end in matches
+        if any(start <= left < right <= end or left <= start < end <= right for left, right in anchor_spans)
+    ]
+    if anchored:
+        return anchored[0] if len(anchored) == 1 else None
+    return matches[0] if not anchor_spans and len(matches) == 1 else None
+
+
 def _note_span_in_block(
     note: LanguageNote,
     text: str,
@@ -2050,18 +2076,13 @@ def _suppress_hints_covered_by_notes(
 
     active_notes: list[tuple[tuple[int, int], int, int, frozenset[str], str]] = []
     for note in visible_notes:
-        if not _body(note.note):
-            continue
-        raw_note_ids = _ids_for(evidences, {_note_evidence_key(note)})
-        note_ids = frozenset(
-            item_id for item_id in raw_note_ids if item_id not in dropped_difficulty_ids
+        draft, span = _note_draft_with_span(
+            note, block.text, evidences, known, dropped_difficulty_ids=dropped_difficulty_ids,
         )
-        span = _note_span_in_block(note, block.text, result.block_id, tuple(note_ids), known)
-        if span is None:
+        if span is None or draft.marker_end is None or not draft.body:
             continue
-        marker = _trim_terminal_punctuation(block.text, span[0], span[1])
         word_count = len(expression_words(note.original_excerpt))
-        active_notes.append((span, marker, word_count, note_ids, note.note))
+        active_notes.append((span, draft.marker_end, word_count, frozenset(draft.kind_ids), note.note))
 
     active_assistances = [
         (a_span, a.difficulty_id, a.text or "")
@@ -2486,6 +2507,7 @@ def _hint_draft_with_span(
         ipa_form = pronunciation.quote.strip() or None
     else:
         ipa_form = _mismatching_ipa_form(term, pronunciation.quote)
+    anchors = _shared_anchors(ids, known)
     return (
         _Draft(
             label_ids=ids,
@@ -2496,8 +2518,9 @@ def _hint_draft_with_span(
             body=_body(*parts),
             marker_end=marker_end,
             origin="glossary_hint",
-            anchors=_shared_anchors(ids, known),
+            anchors=anchors,
             ipa_form=ipa_form,
+            source_span=_exact_note_span(text, hint.original, block_id, anchors or ()),
         ),
         span,
     )
@@ -2587,7 +2610,9 @@ def _note_draft_with_span(
     """A language note paired with its resolved block span."""
     raw_ids = _ids_for(evidences, {_note_evidence_key(note)})
     ids = tuple(item_id for item_id in raw_ids if item_id not in dropped_difficulty_ids)
-    span = _note_span_in_block(note, text, note.block_id, ids, known)
+    anchors = _shared_anchors(ids, known)
+    exact_span = _exact_note_span(text, note.original_excerpt, note.block_id, anchors or ())
+    span = exact_span or _note_span_in_block(note, text, note.block_id, ids, known)
     marker_end = (
         None if span is None else _trim_terminal_punctuation(text, span[0], span[1])
     )
@@ -2601,7 +2626,8 @@ def _note_draft_with_span(
             body=_body(note.note),
             marker_end=marker_end,
             origin="language_note",
-            anchors=_shared_anchors(ids, known),
+            anchors=anchors,
+            source_span=exact_span,
         ),
         span,
     )
@@ -2654,6 +2680,10 @@ def _assistance_draft(
         body_language = target_language or "ru"
     else:
         body_language = target_language
+    anchor = assistance.anchors[0] if len(assistance.anchors) == 1 else None
+    source_span = None
+    if anchor and anchor.block_id == block_id and block_text and block_text[anchor.start:anchor.end] == anchor.quote:
+        source_span = (anchor.start, anchor.end)
     return _Draft(
         label_ids=() if hide_label else linked,
         kind_ids=linked,
@@ -2665,6 +2695,7 @@ def _assistance_draft(
         origin="assistance",
         anchors=None if difficulty is None else difficulty.anchors,
         body_language=body_language,
+        source_span=source_span,
     )
 
 
@@ -2701,6 +2732,7 @@ def _pronunciation_draft(
         anchors=None,
         explicit_labels=(STANDALONE_IPA_LABEL,),
         is_standalone_ipa=True,
+        source_span=(item.start, item.end),
     )
 
 
@@ -3335,8 +3367,11 @@ _DECLENSION_TRAILING_SENTENCE = re.compile(
 )
 
 
-def _strip_leading_headword(text: str, headword: str) -> str:
-    """Drop a redundant `headword — ` prefix inside `hint.translation`.
+_HEADWORD_QUOTES = (("«", "»"), ('"', '"'), ("“", "”"), ("„", "“"), ("'", "'"))
+
+
+def _strip_leading_headword(text: str, headword: str, *, exact: bool = False) -> str:
+    """Drop a redundant headword and its separator.
 
     Plain `-` requires surrounding spaces so hyphenated compounds (`mini-юбка`,
     `Wi-Fi`) are preserved. Regex matching keeps slice indices exact under Unicode.
@@ -3345,10 +3380,12 @@ def _strip_leading_headword(text: str, headword: str) -> str:
     if not stripped or not headword.strip():
         return stripped
     norm_text = stripped.translate(_APOSTROPHE_CHARS)
-    for head in _headwords(headword):
+    for head in (headword.strip(),) if exact else _headwords(headword):
         norm_head = head.translate(_APOSTROPHE_CHARS)
+        escaped = re.escape(norm_head)
+        variants = "|".join(f"{left}{escaped}{right}" for left, right in _HEADWORD_QUOTES)
         match = re.match(
-            rf"{re.escape(norm_head)}(?:\s+[—–-]\s+|\s*[—–]\s*)",
+            rf"(?:{escaped}|{variants})(?:\s+[—–-]\s+|\s*[—–:]\s*)",
             norm_text,
             re.IGNORECASE,
         )
@@ -3911,6 +3948,15 @@ def _normalize_secondary_body_casing(body: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(normalized) if changed else body
 
 
+def _deduplicate_headword_body(term: str, body: tuple[str, ...]) -> tuple[str, ...]:
+    cleaned = tuple(_strip_leading_headword(piece, term, exact=True) for piece in body)
+    if len(cleaned) >= 2 and cleaned[1] != body[1]:
+        gloss = re.escape(cleaned[0].strip().rstrip("."))
+        if re.match(rf"(?:это\s+)?[«\"“„']?{gloss}(?=[\s»\"”’',;:.!?]|$)", cleaned[1], re.IGNORECASE):
+            return cleaned[1:]
+    return cleaned
+
+
 def _note_from(
     drafts: Sequence[_Draft],
     plan: ContentPlan | None,
@@ -3951,9 +3997,13 @@ def _note_from(
     )
     cleaned_body, cleaned_labels = _strip_duplicate_kind_prefixes(promoted_body, promoted_labels)
     ipa_owner = next((draft for draft in drafts if draft.ipa is not None), None)
+    term = _first(draft.term for draft in drafts)
+    source_spans = {draft.source_span for draft in drafts if draft.body}
+    if term is not None and not drafts[0].is_standalone_ipa:
+        cleaned_body = _deduplicate_headword_body(term, cleaned_body)
     return LayoutNote(
         labels=cleaned_labels,
-        term=_first(draft.term for draft in drafts),
+        term=term,
         ipa=None if ipa_owner is None else ipa_owner.ipa,
         variant=None if ipa_owner is None else ipa_owner.variant,
         body=_normalize_secondary_body_casing(cleaned_body),
@@ -3963,6 +4013,7 @@ def _note_from(
         ipa_form=None if ipa_owner is None else ipa_owner.ipa_form,
         is_standalone_ipa=any(draft.is_standalone_ipa for draft in drafts),
         body_language=body_language,
+        source_span=source_spans.pop() if len(source_spans) == 1 else None,
     )
 
 
