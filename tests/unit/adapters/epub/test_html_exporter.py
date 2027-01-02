@@ -723,6 +723,8 @@ def test_export_epub_to_html_reading_controls_css_lazy_images_theme_caption_and_
         in content
     )
 
+    assert content.count('>Chapter One <span lang="ru">Глава первая</span></a>') == 2
+
     # Chapter <h1> demoted to <h2> with lang preserved
     assert '<h2 lang="en">Chapter One</h2>' in content
     assert len(re.findall(r"<h1\b", content)) == 1
@@ -838,6 +840,7 @@ class FakeEl {
     return false;
   }
   matches(sel) {
+    if (sel.includes(",")) return sel.split(",").some(s => this.matches(s.trim()));
     if (sel === "a[href]") return this.tagName === "A" && Boolean(this.getAttribute("href"));
     if (sel === "button.lg-tr-toggle") return this.tagName === "BUTTON" && this.classList.contains("lg-tr-toggle");
     if (sel === 'button.lg-tr-toggle[aria-expanded="true"]') {
@@ -1076,18 +1079,31 @@ const noTrCode = """
   const nav = root.appendChild(new FakeEl("nav", { cls: "lg-html-nav" }));
   const navRefLink = nav.appendChild(new FakeEl("a", { attrs: { href: "#sec-0", "data-lg-ref-target": "1" } }));
   const outside = root.appendChild(new FakeEl("main"));
+  const chapter = outside.appendChild(new FakeEl("section", { cls: "lg-html-section", id: "sec-2" }));
+  const ipa = outside.appendChild(new FakeEl("section", { cls: "lg-html-section lg-html-ref-section", id: "sec-1" }));
+  const legend = outside.appendChild(new FakeEl("section", { cls: ipa.className, id: "sec-0" }));
+  const intro = legend.appendChild(new FakeEl("h2", { id: "sec-0--intro" }));
+  const introLink = ipa.appendChild(new FakeEl("a", { attrs: { href: "#sec-0--intro" } }));
+  header.getBoundingClientRect = () => ({ bottom: 60 });
+  chapter.getBoundingClientRect = () => ({ top: 0, bottom: 900 });
   const docListeners = {};
 
+  const location = { hash: "#sec-2" };
   let scrollY = 1250;
   const scrollCalls = [];
   global.window = {
     get scrollY() { return scrollY; },
+    innerHeight: 700,
+    location,
+    history: { replaceState: (_, __, hash) => { location.hash = hash; } },
+    addEventListener: (ev, fn) => { (docListeners[ev] ||= []).push(fn); },
     scrollTo: (x, y) => { scrollCalls.push([x, y]); scrollY = y; },
   };
   global.document = {
     documentElement: root,
     querySelector: (sel) => root.querySelector(sel),
     querySelectorAll: (sel) => root.querySelectorAll(sel),
+    getElementById: id => [chapter, ipa, legend, intro].find(el => el.id === id),
     addEventListener: (ev, fn) => { (docListeners[ev] ||= []).push(fn); },
   };
   const emitDoc = (ev, eventObj) => (docListeners[ev] || []).forEach((fn) => fn(eventObj));
@@ -1151,6 +1167,38 @@ const noTrCode = """
   emitDoc("keydown", { key: "Escape" });
   assert.strictEqual(tocMenu.open, false);
   assert.strictEqual(summary.focused, true);
+
+  // A change of layout moves the original unit up by 500px. Keep its viewport offset.
+  const block = chapter.appendChild(new FakeEl("div", { cls: "lg-unit" }));
+  let blockY = 1800;
+  block.getBoundingClientRect = () => ({ top: blockY - scrollY, bottom: blockY + 100 - scrollY, height: 100 });
+  scrollY = 1720;
+  refIpaLink.click();
+  assert.ok(ipa.focused);
+  window.location.hash = "#sec-1";
+  emitDoc("hashchange");
+  blockY -= 500;
+  scrollY = 125;
+  emitDoc("click", { target: introLink });
+  window.location.hash = "#sec-0--intro";
+  emitDoc("popstate");
+  returnBtn.click();
+  assert.strictEqual(scrollY, 1220);
+  assert.strictEqual(window.location.hash, "#sec-2");
+  assert.ok(block.focused && returnBtn.hidden);
+
+  const inlineRef = chapter.appendChild(new FakeEl("a", { attrs: { href: "#sec-1" } }));
+  emitDoc("click", { target: inlineRef, ctrlKey: true });
+  assert.ok(returnBtn.hidden);
+  emitDoc("click", { target: inlineRef });
+  assert.ok(!returnBtn.hidden);
+  window.location.hash = "#top";
+  emitDoc("hashchange");
+  assert.ok(returnBtn.hidden);
+  refIpaLink.click();
+  window.location.hash = "#sec-2--note";
+  emitDoc("popstate");
+  assert.ok(returnBtn.hidden);
 
   // 7. Safe when global.window is undefined
   delete global.window;
@@ -1833,6 +1881,7 @@ def test_export_epub_to_html_legend_only_translation_has_no_global_toggle(
     assert example[0].text == "Visible legend translation"
     assert example[0].xpath('ancestor::section[@id="sec-0" and contains(@class, "lg-html-ref-section")]')
     assert not tree.xpath('//*[@class="lg-html-tr-toggle"]')
+    assert tree.xpath('//section[@id="sec-0"][@data-lg-legend]')
 
 
 def test_export_epub_to_html_preserves_mixed_stanzas_legacy_and_legend_without_js(
@@ -1878,3 +1927,31 @@ def test_export_epub_to_html_preserves_mixed_stanzas_legacy_and_legend_without_j
     assert tree.xpath('//template/button[@class="lg-html-tr-toggle"]')
     style = "".join(tree.xpath("//style/text()"))
     assert 'html[data-hide-tr="1"] .lg-html-ref-section .lg-tr { display: block; }' in style
+    print_css = style.split("@media print")[-1]
+    assert '.lg-html-nav' in print_css and '.lg-tr-toggle { display: none !important;' in print_css
+    assert 'content-visibility: visible' in print_css and '.lg-tr { display: block;' in print_css
+
+
+@pytest.mark.parametrize("translation", ["", "  The Owl  ", "La <em>chouette</em>"])
+def test_html_toc_uses_only_main_heading_translation(tmp_path: Path, translation: str) -> None:
+    from lxml import html
+
+    files = _sample_epub_files()
+    files["OEBPS/Text/ch1.xhtml"] = (
+        '<html lang="en"><body>'
+        '<div class="lg-unit"><h4>One</h4><p class="lg-heading-tr">Un</p></div>'
+        '<div class="lg-unit"><h1>The Owl</h1>'
+        f'<p class="lg-heading-tr" xml:lang="fr">{translation}</p></div>'
+        '<div class="lg-unit"><h2>More</h2><p class="lg-heading-tr">Suite</p></div>'
+        '</body></html>'
+    ).encode()
+    epub = tmp_path / "chapter.epub"
+    _write_epub(epub, files)
+    tree = html.parse(export_epub_to_html(epub, tmp_path)["index_path"])
+    links = tree.xpath('//nav//a[@href="#sec-1"] | //header//a[@href="#sec-1"]')
+    assert len(links) == 2
+    for link in links:
+        assert link.text.strip() == "The Owl"
+        assert [(el.get("lang"), el.text) for el in link] == (
+            [("fr", "La chouette")] if translation.startswith("La") else []
+        )

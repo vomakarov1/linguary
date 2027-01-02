@@ -148,6 +148,9 @@ _WRAPPER_CSS = (
     ".lg-html-nav h1 { margin: 0 0 0.6rem; font-size: 1.35rem; }\n"
     ".lg-html-nav ol { margin: 0; padding-left: 1.4rem; }\n"
     ".lg-html-nav li { margin: 0.25rem 0; }\n"
+    ".lg-html-nav a > span, .lg-html-toc-menu a > span { display: block; color: var(--lg-muted); }\n"
+    ".lg-html-section:focus-visible, .lg-html-section [tabindex]:focus-visible { "
+    "outline: 2px solid currentColor; outline-offset: 3px; }\n"
     ".lg-html-section { margin: 2.5rem 0; padding-top: 1.5rem; "
     "border-top: 1px solid color-mix(in srgb, currentColor 15%, transparent); "
     "content-visibility: auto; contain-intrinsic-size: auto 1200px; "
@@ -156,6 +159,10 @@ _WRAPPER_CSS = (
     ".lg-html-section [id], .lg-tr-toggle { scroll-margin-top: 5.5rem; }\n"
     "@media (max-width: 40rem) { "
     ".lg-html-section, .lg-html-section [id], .lg-tr-toggle { scroll-margin-top: 7rem; } }\n"
+    "@media print { "
+    ".lg-html-topbar, .lg-html-nav, .lg-html-hint, .lg-tr-toggle { display: none !important; } "
+    ".lg-html-section { content-visibility: visible; } "
+    'html[data-hide-tr="1"] .lg-tr { display: block; } }\n'
 )
 _NAV_JS = (
     "  const activateButton = (selector) => {\n"
@@ -172,29 +179,82 @@ _NAV_JS = (
     "      ? node.parentElement.closest(selector)\n"
     "      : null;\n"
     "  };\n"
-    '  const findTocLink = (node) => findClosest(node, "a[href]") || (node && node.tagName === "A" ? node : null);\n'
+    '  const clickedLink = (e) => e.defaultPrevented || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey\n'
+    '    ? null : findClosest(e.target, "a[href]");\n'
     '  const tocMenu = document.querySelector(".lg-html-toc-menu");\n'
     '  const navEl = document.querySelector(".lg-html-nav");\n'
     '  const returnBtn = activateButton(".lg-html-return-btn");\n'
-    "  let savedScrollY = null;\n"
-    '  const getScrollY = () => (typeof window !== "undefined" && typeof window.scrollY === "number" ? window.scrollY : 0);\n'
-    '  const hideReturn = () => { savedScrollY = null; if (returnBtn) returnBtn.hidden = true; };\n'
-    "  const handleTocLink = (link) => {\n"
-    "    if (!link || !returnBtn) return;\n"
-    '    if (link.getAttribute("data-lg-ref-target") === "1") {\n'
-    "      if (savedScrollY === null) savedScrollY = getScrollY();\n"
-    "      returnBtn.hidden = false;\n"
-    "    } else hideReturn();\n"
-    "  };\n"
-    '  if (returnBtn && typeof returnBtn.addEventListener === "function") {\n'
+    '  const win = globalThis.window;\n'
+    '  const header = document.querySelector(".lg-html-topbar");\n'
+    '  const focusReading = (el) => {\n'
+    '    if (!el) return;\n'
+    '    if (el.tabIndex < 0) el.setAttribute("tabindex", "-1");\n'
+    '    el.focus({ preventScroll: true });\n'
+    '  };\n'
+    '  const readingPoint = () => {\n'
+    '    const top = header.getBoundingClientRect().bottom;\n'
+    '    // Ignore a clipped tail above the next block, but keep a tall block filling the viewport.\n'
+    '    const visible = (el) => {\n'
+    '      const rect = el.getBoundingClientRect();\n'
+    '      return rect.top < win.innerHeight && rect.bottom > top\n'
+    '        && (rect.top >= top || rect.bottom > (top + win.innerHeight) / 2);\n'
+    '    };\n'
+    '    const byHash = document.getElementById(win.location.hash.slice(1));\n'
+    '    const section = Array.from(document.querySelectorAll(".lg-html-section")).find(visible)\n'
+    '      || findClosest(byHash, ".lg-html-section");\n'
+    '    if (!section || section.classList.contains("lg-html-ref-section")) return null;\n'
+    '    const blocks = section.querySelectorAll(".lg-unit, figure, p:not(.lg-tr), h2, li");\n'
+    '    const block = Array.from(blocks).find(visible);\n'
+    '    return { section, block, offset: block?.getBoundingClientRect().top, y: win.scrollY };\n'
+    '  };\n'
+    '  let saved = null;\n'
+    '  const hideReturn = () => { saved = null; returnBtn.hidden = true; };\n'
+    '  const handleLink = (link) => {\n'
+    '    if (!link || !returnBtn) return;\n'
+    '    const hash = link.getAttribute("href");\n'
+    '    if (!hash.startsWith("#")) return;\n'
+    '    const target = document.getElementById(hash.slice(1));\n'
+    '    const isRef = link.getAttribute("data-lg-ref-target") === "1" || findClosest(target, ".lg-html-ref-section");\n'
+    '    if (!isRef && findClosest(link, "main")) return;\n'
+    '    if (isRef) {\n'
+    '      saved ??= readingPoint();\n'
+    '      if (saved) {\n'
+    '        saved.destination = hash;\n'
+    '        returnBtn.hidden = false;\n'
+    '      }\n'
+    '    } else hideReturn();\n'
+    '    focusReading(target);\n'
+    '  };\n'
+    '  if (returnBtn) {\n'
+    '    const checkDestination = () => {\n'
+    '      if (saved && win.location.hash !== saved.destination) hideReturn();\n'
+    '    };\n'
+    '    win.addEventListener("hashchange", checkDestination);\n'
+    '    win.addEventListener("popstate", checkDestination);\n'
+    '    document.querySelector(".lg-html-top-link")?.addEventListener("click", hideReturn);\n'
     '    returnBtn.addEventListener("click", () => {\n'
-    "      const y = savedScrollY;\n"
-    "      hideReturn();\n"
-    '      if (y !== null && typeof window !== "undefined" && typeof window.scrollTo === "function") window.scrollTo(0, y);\n'
-    "    });\n"
-    "  }\n"
+    '      if (!saved) return;\n'
+    '      const { section, block, offset, y } = saved;\n'
+    '      hideReturn();\n'
+    '      win.history.replaceState(win.history.state, "", "#" + section.id);\n'
+    '      focusReading(block || section);\n'
+    '      if (!block) return win.scrollTo(0, y);\n'
+    '      const rect = block.getBoundingClientRect();\n'
+    '      const bar = header.getBoundingClientRect().bottom;\n'
+    '      const top = offset + rect.height > bar ? offset : bar;\n'
+    '      win.scrollTo(0, win.scrollY + rect.top - top);\n'
+    '    });\n'
+    '  }\n'
+    '  const legend = document.querySelector("[data-lg-legend] h2");\n'
+    '  const hint = legend && document.createElement("p");\n'
+    '  if (hint) {\n'
+    '    hint.lang = "ru";\n'
+    '    hint.className = "lg-html-hint";\n'
+    '    hint.textContent = "Если вы открыли справку из главы, нажмите «← Вернуться», чтобы продолжить с того же места.";\n'
+    '    legend.after(hint);\n'
+    '  }\n'
     '  if (navEl && typeof navEl.addEventListener === "function") {\n'
-    '    navEl.addEventListener("click", (e) => { const link = findTocLink(e && e.target); if (link) handleTocLink(link); });\n'
+    '    navEl.addEventListener("click", (e) => { const link = clickedLink(e); if (link) handleLink(link); });\n'
     "  }\n"
     "  if (tocMenu) {\n"
     "    const closeToc = () => {\n"
@@ -203,12 +263,14 @@ _NAV_JS = (
     "    };\n"
     '    if (typeof tocMenu.addEventListener === "function") {\n'
     '      tocMenu.addEventListener("click", (e) => {\n'
-    "        const link = findTocLink(e && e.target);\n"
-    "        if (link) { handleTocLink(link); closeToc(); }\n"
+    "        const link = clickedLink(e);\n"
+    "        if (link) { handleLink(link); closeToc(); }\n"
     "      });\n"
     "    }\n"
     '    if (typeof document.addEventListener === "function") {\n'
     '      document.addEventListener("click", (e) => {\n'
+    '        const link = clickedLink(e);\n'
+    '        if (findClosest(link, "main")) handleLink(link);\n'
     "        if (!tocMenu.open) return;\n"
     "        const t = e && e.target;\n"
     '        if (t === tocMenu || (t && typeof tocMenu.contains === "function" && tocMenu.contains(t))) return;\n'
@@ -227,6 +289,7 @@ _TR_TOGGLE_JS = (
     "  const STORAGE_KEY = __STORAGE_KEY__;\n"
     '  const globalBtn = activateButton(".lg-html-tr-toggle");\n'
     "  if (!globalBtn) return;\n"
+    '  if (hint) hint.textContent += " Нажмите «Скрыть переводы», чтобы открывать их по одному, или «Показать переводы», чтобы читать всё сразу.";\n'
     "  let buttonsReady = false;\n"
     "  let seq = 0;\n"
     "  const ensureTrId = (tr) => {\n"
@@ -1119,16 +1182,41 @@ def _rewrite_section(
     is_ref = _is_reference_section(zpath, body)
     if is_ref:
         body.attrib["class"] += " lg-html-ref-section"
+        if (
+            posixpath.basename(zpath).lower() == "legend.xhtml"
+            or body.find(f".//*[@id='sec-{idx}--legend']") is not None
+        ):
+            body.set("data-lg-legend", "1")
         has_translations = False
     _normalize_chapter_kickers(body)
     _group_poem_units(body)
     return body, has_translations, is_ref
 
 
-def _toc_item_html(idx: int, title: str, link_lang: str, is_ref: bool) -> str:
+def _heading_translation(section: ET.Element, title: str) -> str:
+    heading = next((el for el in _iter_chapter_flow(section) if el.tag == "h2"), None)
+    if heading is None:
+        return ""
+    parent = next(el for el in section.iter() if heading in el)
+    siblings = list(parent)
+    idx = siblings.index(heading) + 1
+    if idx == len(siblings) or "lg-heading-tr" not in siblings[idx].get("class", "").split():
+        return ""
+    translation = siblings[idx]
+    text = _clean("".join(translation.itertext()))
+    original = _clean("".join(heading.itertext()))
+    if not text or text.casefold() in {title.casefold(), original.casefold()}:
+        return ""
+    lang = translation.get("lang") or parent.get("lang") or section.get("lang")
+    lang_attr = f' lang="{html.escape(lang)}"' if lang else ""
+    return f' <span{lang_attr}>{html.escape(text)}</span>'
+
+
+def _toc_item_html(idx: int, title: str, link_lang: str, is_ref: bool, section: ET.Element) -> str:
     lang_attr = f' lang="{html.escape(link_lang, quote=True)}"' if link_lang else ""
     ref_attr = ' data-lg-ref-target="1"' if is_ref else ""
-    return f'<li><a href="#sec-{idx}"{lang_attr}{ref_attr}>{html.escape(title)}</a></li>'
+    translation = "" if is_ref else _heading_translation(section, title)
+    return f'<li><a href="#sec-{idx}"{lang_attr}{ref_attr}>{html.escape(title)}{translation}</a></li>'
 
 
 def export_epub_to_html(epub_path: str | Path, output_dir: str | Path) -> dict[str, Any]:
@@ -1312,7 +1400,8 @@ def export_epub_to_html(epub_path: str | Path, output_dir: str | Path) -> dict[s
             embedded_assets.add(css_zp)
             inlined_css_blocks.append(f"  <style>\n{css_text}\n  </style>\n")
 
-        rendered: list[tuple[int, str, str, bool, str]] = []
+        rendered: list[str] = []
+        toc_items: list[str] = []
         has_translations = False
         for idx, zp, title, doc_lang, body in parsed:
             sec_el, sec_has_tr, is_ref = _rewrite_section(
@@ -1325,24 +1414,13 @@ def export_epub_to_html(epub_path: str | Path, output_dir: str | Path) -> dict[s
                 inline_asset=_inline_asset,
             )
             has_translations = has_translations or sec_has_tr
-            rendered.append(
-                (
-                    idx,
-                    title,
-                    doc_lang or book_lang,
-                    is_ref,
-                    ET.tostring(sec_el, encoding="unicode", method="html"),
-                )
-            )
+            toc_items.append(_toc_item_html(idx, title, doc_lang or book_lang, is_ref, sec_el))
+            rendered.append(ET.tostring(sec_el, encoding="unicode", method="html"))
 
     css_block = "".join(inlined_css_blocks)
-    nav_tags = "\n".join(
-        f"      {_toc_item_html(i, t, lang, is_ref)}" for i, t, lang, is_ref, _ in rendered
-    )
-    topbar_nav_tags = "\n".join(
-        f"        {_toc_item_html(i, t, lang, is_ref)}" for i, t, lang, is_ref, _ in rendered
-    )
-    sections_html = "\n".join(body_html for _, _, _, _, body_html in rendered)
+    nav_tags = "\n".join(f"      {item}" for item in toc_items)
+    topbar_nav_tags = "\n".join(f"        {item}" for item in toc_items)
+    sections_html = "\n".join(rendered)
     escaped_title = html.escape(book_title)
     escaped_lang = html.escape(book_lang, quote=True)
     tr_toggle_html = (
