@@ -2319,14 +2319,14 @@ def _attributed_short_name(text: str, anchor: SourceAnchor, name: str) -> bool:
     if text[anchor.start:anchor.end] != anchor.quote:
         return False
     narrative = mask_dialogue_quotes(text)
-    pattern = re.compile(rf"(?<![\w'’\-]){re.escape(name)}(?![\w'’\-])")
+    quotes = dialogue_quote_spans(text)
+    pattern = re.compile(rf"(?<![\w'’‐‑-]){re.escape(name)}(?![\w'’‐‑-])")
     for match in pattern.finditer(narrative, anchor.start):
         if match.end() > anchor.end:
             break
-        before = narrative[:match.start()].rstrip()
+        before = narrative[:match.start()]
         after = narrative[match.end():]
-        previous = re.search(r"\b([A-Za-z]+)$", before)
-        following = re.match(r"\s*([A-Za-z]+)", after)
+        following = re.match(r"\s+(?:[a-z]+ly\s+)?([a-z]+)\b", after, re.IGNORECASE)
         verb = following[1].casefold() if following else ""
         inflected = verb.endswith(("ed", "es")) or (verb.endswith("s") and not verb.endswith("ss"))
         if following and verb in _REMARK_VERBS and (inflected or verb in {"said", "told", "spat"}):
@@ -2334,15 +2334,21 @@ def _attributed_short_name(text: str, anchor: SourceAnchor, name: str) -> bool:
             if any(
                 start >= verb_end and re.fullmatch(
                     r"(?:\s+(?:[a-z]+ly|to (?:himself|herself|themself|themselves)))?[ ,:\t\n]*",
-                    narrative[verb_end:start],
+                    text[verb_end:start],
                     re.IGNORECASE,
                 )
-                for start, _ in dialogue_quote_spans(text)
+                for start, _ in quotes
             ):
                 return True
+        previous = re.search(r"\b([A-Za-z]+)\s+$", before)
         if previous and previous[1].casefold() in _REMARK_VERBS:
-            lead = before[:previous.start()].rstrip(" \t\n,")
-            if (not lead or lead[-1] in ".!?…") and (not following or not following[1][0].isupper()):
+            next_char = text[match.end():].lstrip()[:1]
+            if next_char.isupper() or next_char.isdigit():
+                continue
+            if any(
+                end <= previous.start() and re.fullmatch(r"[\s,–—]*", text[end:previous.start()])
+                for _, end in quotes
+            ):
                 return True
     return False
 
@@ -2847,6 +2853,22 @@ def _dialogue_addresses_speaker(
     return False
 
 
+def _speaker_turn_name(value: str, index: _SpeakerIndex | None) -> str:
+    """Use the full display name to track a turn when an evidenced alias becomes available."""
+    if index is None:
+        return value
+    key = glossary_key(value)
+    if key in index.user_by_key or key in index.candidate_by_key:
+        return value
+    canonical_key = _canonical_speaker_key(value, index)
+    spec = index.short_name_by_key.get(canonical_key)
+    if spec is None or spec.available_from is None or value != spec.short_ru:
+        return value
+    if any(other.short_ru == value and other.canonical_en != spec.canonical_en for other in index.short_name_by_key.values()):
+        return value
+    return index.user_by_key.get(canonical_key) or index.candidate_by_key.get(canonical_key) or value
+
+
 @dataclass(slots=True)
 class SpeakerTurnTracker:
     """Track dialogue turns in a section to suppress same-speaker and alternating roll-call labels."""
@@ -2883,17 +2905,18 @@ class SpeakerTurnTracker:
             if not isinstance(sole, str):
                 self.reset()
                 return speakers
+            name = _speaker_turn_name(sole, speaker_index)
             vocative_matches_other = False
-            if self.pair is not None and sole in self.pair:
-                other_in_pair = self.pair[1] if self.pair[0] == sole else self.pair[0]
+            if self.pair is not None and name in self.pair:
+                other_in_pair = self.pair[1] if self.pair[0] == name else self.pair[0]
                 target_speakers = {
-                    name
-                    for name in (self.last_speaker, other_in_pair)
-                    if name is not None and name != sole
+                    speaker
+                    for speaker in (self.last_speaker, other_in_pair)
+                    if speaker is not None and speaker != name
                 }
                 vocative_matches_other = _dialogue_addresses_speaker(
                     block.text,
-                    current_speaker=sole,
+                    current_speaker=name,
                     target_speakers=target_speakers,
                     concepts=concepts,
                     analyses=analyses,
@@ -2904,28 +2927,28 @@ class SpeakerTurnTracker:
                     speaker_index=speaker_index,
                 )
             if not _is_short_unattributed_dialogue(block.text):
-                self.last_speaker = sole
+                self.last_speaker = name
                 self.pair = None
                 self.pair_turns = 0
                 return {} if vocative_matches_other else speakers
-            if sole == self.last_speaker:
+            if name == self.last_speaker:
                 self.pair = None
                 self.pair_turns = 1
                 return {}
-            if self.pair is not None and sole in self.pair:
+            if self.pair is not None and name in self.pair:
                 self.pair_turns += 1
-                self.last_speaker = sole
+                self.last_speaker = name
                 if self.pair_turns >= 4 or vocative_matches_other:
                     return {}
                 return speakers
             if self.last_speaker is not None and self.pair_turns == 1:
-                self.pair = (self.last_speaker, sole)
+                self.pair = (self.last_speaker, name)
                 self.pair_turns = 2
-                self.last_speaker = sole
+                self.last_speaker = name
                 return speakers
             self.pair = None
             self.pair_turns = 1
-            self.last_speaker = sole
+            self.last_speaker = name
             return speakers
 
         if _block_has_dialogue(block.text):
@@ -2962,7 +2985,7 @@ class SpeakerTurnTracker:
                     speaker_index=speaker_index,
                 )
             if len(resolved_names) == 1:
-                only_speaker = next(iter(resolved_names))
+                only_speaker = _speaker_turn_name(next(iter(resolved_names)), speaker_index)
                 if only_speaker == self.last_speaker or _strip_quoted_speech(block.text).strip():
                     self.last_speaker = only_speaker
                     self.pair = None
