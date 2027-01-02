@@ -526,10 +526,16 @@ def test_suggested_note_of_the_chapter_reaches_the_review() -> None:
     assert item.note == "женский род"
 
 
-def test_glossary_merges_whole_address_clauses_before_approval() -> None:
+@pytest.mark.parametrize("repeated_clause", (
+    'с Гарри  на "ты".',
+    '• с Гарри  на "ты".',
+    '(с Гарри  на "ты").',
+    '«с Гарри  на „ты“.».',
+))
+def test_glossary_merges_whole_address_clauses_before_approval(repeated_clause: str) -> None:
     notes = (
         "Герой книги. С Гарри на «ты»",
-        'с Гарри  на "ты". С Роном на «ты».',
+        f"{repeated_clause} С Роном на «ты».",
         "С РОНОМ на „ты“. К Гарри на «вы» только при посторонних.",
         "Гарри обращается к нему на «вы».",
     )

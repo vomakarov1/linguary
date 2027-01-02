@@ -27,6 +27,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 import re
+from unicodedata import category
 
 from linguary.application.chapter_instructions import address_note_clauses, note_respecting_glossary
 from linguary.application.context_builder import textual_blocks
@@ -1219,7 +1220,12 @@ _CLAUSE_QUOTES = str.maketrans(dict.fromkeys("«»„“”‟‹›‘’'", '"
 
 def _address_clause_key(clause: str) -> str:
     folded = " ".join(clause.casefold().translate(_CLAUSE_QUOTES).split())
-    return folded.strip(" .!?…;,:—–-")
+    start, end = 0, len(folded)
+    while start < end and (folded[start] == " " or category(folded[start]).startswith("P")):
+        start += 1
+    while end > start and (folded[end - 1] == " " or category(folded[end - 1]).startswith("P")):
+        end -= 1
+    return folded[start:end]
 
 
 def _review_item(
