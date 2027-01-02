@@ -1084,6 +1084,9 @@ const noTrCode = """
   const legend = outside.appendChild(new FakeEl("section", { cls: ipa.className, id: "sec-0" }));
   const intro = legend.appendChild(new FakeEl("h2", { id: "sec-0--intro" }));
   const introLink = ipa.appendChild(new FakeEl("a", { attrs: { href: "#sec-0--intro" } }));
+  const next = outside.appendChild(new FakeEl("section", { cls: "lg-html-section", id: "sec-3" }));
+  next.getBoundingClientRect = () => ({ top: 1000, bottom: 2000 });
+  legend.getBoundingClientRect = ipa.getBoundingClientRect = () => ({ top: -900, bottom: -100 });
   header.getBoundingClientRect = () => ({ bottom: 60 });
   chapter.getBoundingClientRect = () => ({ top: 0, bottom: 900 });
   const docListeners = {};
@@ -1199,6 +1202,22 @@ const noTrCode = """
   window.location.hash = "#sec-2--note";
   emitDoc("popstate");
   assert.ok(returnBtn.hidden);
+
+  // The last paragraph starts just below the header, but the next chapter fills most of the screen.
+  chapter.getBoundingClientRect = () => ({ top: -1200, bottom: 190 });
+  next.getBoundingClientRect = () => ({ top: 230, bottom: 1400 });
+  next.appendChild(new FakeEl("h2")).getBoundingClientRect = () => ({ top: 250, bottom: 300 });
+  scrollY = blockY - 90;
+  location.hash = "#sec-2";
+  block.focused = false;
+  refIpaLink.click();
+  location.hash = "#sec-1";
+  scrollY = 50;
+  blockY -= 200;
+  returnBtn.click();
+  assert.strictEqual(location.hash, "#sec-2");
+  assert.ok(block.focused);
+  assert.strictEqual(block.getBoundingClientRect().top, 90);
 
   // 7. Safe when global.window is undefined
   delete global.window;
@@ -1940,8 +1959,8 @@ def test_html_toc_uses_only_main_heading_translation(tmp_path: Path, translation
     files["OEBPS/Text/ch1.xhtml"] = (
         '<html lang="en"><body>'
         '<div class="lg-unit"><h4>One</h4><p class="lg-heading-tr">Un</p></div>'
-        '<div class="lg-unit"><h1>The Owl</h1>'
-        f'<p class="lg-heading-tr" xml:lang="fr">{translation}</p></div>'
+        '<section xml:lang="fr"><div class="lg-unit"><h1 lang="en">The Owl</h1>'
+        f'<p class="lg-heading-tr">{translation}</p></div></section>'
         '<div class="lg-unit"><h2>More</h2><p class="lg-heading-tr">Suite</p></div>'
         '</body></html>'
     ).encode()

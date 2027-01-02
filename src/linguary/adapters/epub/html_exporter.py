@@ -149,8 +149,7 @@ _WRAPPER_CSS = (
     ".lg-html-nav ol { margin: 0; padding-left: 1.4rem; }\n"
     ".lg-html-nav li { margin: 0.25rem 0; }\n"
     ".lg-html-nav a > span, .lg-html-toc-menu a > span { display: block; color: var(--lg-muted); }\n"
-    ".lg-html-section:focus-visible, .lg-html-section [tabindex]:focus-visible { "
-    "outline: 2px solid currentColor; outline-offset: 3px; }\n"
+    ".lg-html-section:focus-visible, .lg-html-section [tabindex]:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }\n"
     ".lg-html-section { margin: 2.5rem 0; padding-top: 1.5rem; "
     "border-top: 1px solid color-mix(in srgb, currentColor 15%, transparent); "
     "content-visibility: auto; contain-intrinsic-size: auto 1200px; "
@@ -193,18 +192,22 @@ _NAV_JS = (
     '  };\n'
     '  const readingPoint = () => {\n'
     '    const top = header.getBoundingClientRect().bottom;\n'
+    '    const intersects = (rect) => rect.top < win.innerHeight && rect.bottom > top;\n'
     '    // Ignore a clipped tail above the next block, but keep a tall block filling the viewport.\n'
-    '    const visible = (el) => {\n'
+    '    const visibleBlock = (el) => {\n'
     '      const rect = el.getBoundingClientRect();\n'
-    '      return rect.top < win.innerHeight && rect.bottom > top\n'
-    '        && (rect.top >= top || rect.bottom > (top + win.innerHeight) / 2);\n'
+    '      return intersects(rect) && (rect.top >= top || rect.bottom > (top + win.innerHeight) / 2);\n'
     '    };\n'
-    '    const byHash = document.getElementById(win.location.hash.slice(1));\n'
-    '    const section = Array.from(document.querySelectorAll(".lg-html-section")).find(visible)\n'
-    '      || findClosest(byHash, ".lg-html-section");\n'
+    '    let section, block;\n'
+    '    for (const candidate of document.querySelectorAll(".lg-html-section")) {\n'
+    '      if (!intersects(candidate.getBoundingClientRect())) continue;\n'
+    '      section ??= candidate;\n'
+    '      const blocks = candidate.querySelectorAll(".lg-unit, figure, p:not(.lg-tr), h2, li");\n'
+    '      block = Array.from(blocks).find(visibleBlock);\n'
+    '      if (block) { section = candidate; break; }\n'
+    '    }\n'
+    '    section ??= findClosest(document.getElementById(win.location.hash.slice(1)), ".lg-html-section");\n'
     '    if (!section || section.classList.contains("lg-html-ref-section")) return null;\n'
-    '    const blocks = section.querySelectorAll(".lg-unit, figure, p:not(.lg-tr), h2, li");\n'
-    '    const block = Array.from(blocks).find(visible);\n'
     '    return { section, block, offset: block?.getBoundingClientRect().top, y: win.scrollY };\n'
     '  };\n'
     '  let saved = null;\n'
@@ -1197,8 +1200,8 @@ def _heading_translation(section: ET.Element, title: str) -> str:
     heading = next((el for el in _iter_chapter_flow(section) if el.tag == "h2"), None)
     if heading is None:
         return ""
-    parent = next(el for el in section.iter() if heading in el)
-    siblings = list(parent)
+    parents = {child: parent for parent in section.iter() for child in parent}
+    siblings = list(parents[heading])
     idx = siblings.index(heading) + 1
     if idx == len(siblings) or "lg-heading-tr" not in siblings[idx].get("class", "").split():
         return ""
@@ -1207,8 +1210,9 @@ def _heading_translation(section: ET.Element, title: str) -> str:
     original = _clean("".join(heading.itertext()))
     if not text or text.casefold() in {title.casefold(), original.casefold()}:
         return ""
-    lang = translation.get("lang") or parent.get("lang") or section.get("lang")
-    lang_attr = f' lang="{html.escape(lang)}"' if lang else ""
+    while "lang" not in translation.attrib and translation in parents:
+        translation = parents[translation]
+    lang_attr = f' lang="{html.escape(lang)}"' if (lang := translation.get("lang")) else ""
     return f' <span{lang_attr}>{html.escape(text)}</span>'
 
 
