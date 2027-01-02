@@ -39,9 +39,10 @@ contradiction does not discard the entire instruction block.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import cache
 from itertools import pairwise
 
 from linguary.domain import (
@@ -685,14 +686,17 @@ def _contradicts(
     gender_only: bool = False,
 ) -> bool:
     clauses = _split_sentence_clauses(item)
-    if not gender_only and _contradicts_address(clauses, decisions, own_entry=own_entry, skip_scoped_address=skip_scoped_address):
+    mention_ranges = cache(_mention_token_ranges)
+    if not gender_only and _contradicts_address(
+        clauses, decisions, mention_ranges, own_entry=own_entry, skip_scoped_address=skip_scoped_address,
+    ):
         return True
     topic: list[_Decision] = []
     for clause in clauses:
         clause_words = _words(clause)
         mentioned = [
             d for d in decisions
-            if _clause_mentions_decision(clause_words, d, all_decisions=decisions, own_entry=own_entry)
+            if _clause_mentions_decision(clause_words, d, mention_ranges, decisions, own_entry)
         ]
         if mentioned:
             topic = mentioned
@@ -722,33 +726,42 @@ def _contradicts(
 
 
 def _mention_token_ranges(words: Sequence[str], mentions: Sequence[tuple[str, ...]]) -> list[tuple[int, int]]:
-    return [
-        (start, start + len(m))
-        for m in mentions
-        for start in range(len(words) - len(m) + 1)
-        if all(_same_word(w, exp) for w, exp in zip(words[start : start + len(m)], m, strict=True))
-    ]
+    ranges: list[tuple[int, int]] = []
+    for mention in mentions:
+        length = len(mention)
+        if length == 1:
+            ranges.extend((i, i + 1) for i, word in enumerate(words) if _same_word(word, mention[0]))
+            continue
+        ranges.extend(
+            (start, start + length)
+            for start in range(len(words) - length + 1)
+            if all(_same_word(w, exp) for w, exp in zip(words[start : start + length], mention, strict=True))
+        )
+    return ranges
+
+
+_MentionRanges = Callable[[tuple[str, ...], tuple[tuple[str, ...], ...]], list[tuple[int, int]]]
 
 
 def _clause_mentions_decision(
-    clause_words: Sequence[str],
+    clause_words: tuple[str, ...],
     decision: _Decision,
-    *,
-    all_decisions: Sequence[_Decision] = (),
-    own_entry: _OwnEntry | None = None,
+    mention_ranges: _MentionRanges,
+    all_decisions: Sequence[_Decision],
+    own_entry: _OwnEntry | None,
 ) -> bool:
-    ranges = _mention_token_ranges(clause_words, decision.mentions)
+    ranges = mention_ranges(clause_words, decision.mentions)
     if not ranges:
         return False
     shadowing = [
         (s, e)
         for other in all_decisions
         if other is not decision and other.source_key != decision.source_key
-        for s, e in _mention_token_ranges(clause_words, other.mentions)
+        for s, e in mention_ranges(clause_words, other.mentions)
         if e - s >= 2
     ]
     if own_entry is not None:
-        shadowing.extend((s, e) for s, e in _mention_token_ranges(clause_words, own_entry.mentions) if e - s >= 2)
+        shadowing.extend((s, e) for s, e in mention_ranges(clause_words, own_entry.mentions) if e - s >= 2)
     unshadowed = [
         (s, e) for s, e in ranges if e - s >= 2 or not any(ss <= s and e <= se for ss, se in shadowing)
     ]
@@ -1113,6 +1126,7 @@ def _targets_overlap(a: frozenset[str], b: frozenset[str]) -> bool:
 def _contradicts_address(
     sentence_clauses: Sequence[str],
     decisions: Sequence[_Decision],
+    mention_ranges: _MentionRanges,
     *,
     own_entry: _OwnEntry | None = None,
     skip_scoped_address: bool = False,
@@ -1131,24 +1145,35 @@ def _contradicts_address(
             has_anaphor_subject = False
             if arrow := _split_arrow_sides(sub):
                 lhs, rhs, is_mutual = arrow
-                explicit = [d for d in decisions if _clause_mentions_decision(_words(lhs), d, all_decisions=decisions, own_entry=own_entry)]
-                addressees = [d for d in decisions if _clause_mentions_decision(_words(rhs), d, all_decisions=decisions, own_entry=own_entry)]
+                left_words, right_words = _words(lhs), _words(rhs)
+                explicit = [
+                    d for d in decisions
+                    if _clause_mentions_decision(left_words, d, mention_ranges, decisions, own_entry)
+                ]
+                addressees = [
+                    d for d in decisions
+                    if _clause_mentions_decision(right_words, d, mention_ranges, decisions, own_entry)
+                ]
                 extra_spk, l_univ, _ = _extract_side_entities(lhs)
                 prep_stems, r_univ, has_to_pron = _extract_side_entities(
                     rhs, allow_dative_pronouns=True
                 )
-                has_anaphor_subject = bool(set(_words(lhs)) & _ANAPHOR_SUBJECTS)
+                has_anaphor_subject = bool(set(left_words) & _ANAPHOR_SUBJECTS)
                 is_universal = l_univ or r_univ
             else:
-                cw = _words(sub)
+                tokens = list(_WORD.finditer(sub))
+                cw = tuple(m.group().casefold().replace("’", "'") for m in tokens)
                 prep_spans, to_pron_start = _extract_prepositional_targets(sub, decisions)
                 has_to_pron = to_pron_start is not None
                 is_mutual = _MUTUAL_ADDRESS_RE.search(sub) is not None
                 explicit, addressees = [], []
                 for d in decisions:
-                    if not _clause_mentions_decision(cw, d, all_decisions=decisions, own_entry=own_entry):
+                    if not _clause_mentions_decision(cw, d, mention_ranges, decisions, own_entry):
                         continue
-                    if any(not any(ps <= ms and me <= pe for _, ps, pe, _ in prep_spans) for ms, me in _decision_mention_spans(sub, d)):
+                    if any(
+                        not any(ps <= tokens[s].start() and tokens[e - 1].end() <= pe for _, ps, pe, _ in prep_spans)
+                        for s, e in mention_ranges(cw, d.mentions)
+                    ):
                         explicit.append(d)
                     else:
                         addressees.append(d)
