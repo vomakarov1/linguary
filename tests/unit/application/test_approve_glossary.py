@@ -21,6 +21,7 @@ from linguary.application.glossary_review import (
     GlossaryNotFoundError,
     GlossaryReviewError,
     GlossaryReviewIncompleteError,
+    glossary_snapshot,
 )
 from linguary.application.correction_dto import CorrectionSnapshot, CORRECTION_VERSIONS
 from linguary.application.use_cases.approve_glossary import (
@@ -522,6 +523,39 @@ def test_suggested_note_of_the_chapter_reaches_the_review() -> None:
 
     assert item is not None
     assert item.note == "женский род"
+
+
+def test_glossary_merges_whole_address_clauses_before_approval() -> None:
+    notes = (
+        "Герой книги. С Гарри на «ты»",
+        'с Гарри  на "ты". С Роном на «ты».',
+        "С РОНОМ на „ты“. К Гарри на «вы» только при посторонних.",
+        "Гарри обращается к нему на «вы».",
+    )
+    analyses = tuple(
+        make_chapter_analysis(
+            id=f"analysis-{i}",
+            section_id=f"section-{i}",
+            candidates=(make_analysis_candidate(
+                analysis_id=f"analysis-{i}", confidence=0.99 - i / 20, note=note,
+            ),),
+        )
+        for i, note in enumerate(notes, 1)
+    )
+    use_case = approve(make_glossary_book(analyses))
+    review = use_case.review(BOOK_ID)
+    item = review.item_for("Mr. Bennet")
+    expected = (
+        "Герой книги. С Гарри на «ты». С Роном на «ты». "
+        "К Гарри на «вы» только при посторонних. Гарри обращается к нему на «вы»."
+    )
+    assert item is not None and item.suggested_note == expected
+    assert glossary_snapshot(review, language="ru").entries[0].note == expected
+    accepted = use_case(command(GlossaryDecision.ACCEPT))
+    assert accepted.note == expected
+    manual = use_case.set_note(GlossaryNoteCommand(book_id=BOOK_ID, concept_id=accepted.id, note=""))
+    assert manual.note == ""
+    assert glossary_snapshot(use_case.review(BOOK_ID), language="ru").entries[0].note == ""
 
 
 def test_decision_keeps_the_note_of_the_chapter() -> None:

@@ -797,20 +797,21 @@ async def test_chapter_analysis_sequence_auto_approve_glossary_success() -> None
     )
     unit_of_work.work = SimpleNamespace(latest_conditions=lambda _: conditions)  # type: ignore[attr-defined]
     queue = FakeTaskQueue()
-    reply = analysis_reply(
-        aliases=("b1",),
-        candidates=[
-            {
-                "source_text": "Duskmere",
-                "type": "place",
-                "suggested_translation": "Даскмер",
-                "confidence": 0.9,
-                "model_flagged_review": False,
-                "note": None,
-            }
-        ],
-    )
-    client = FakeLLMClient.always(reply)
+    base_note = "Название города. С незнакомцами на «вы»."
+    client = FakeLLMClient([
+        analysis_reply(aliases=("b1",), candidates=[{
+            "source_text": "Duskmere",
+            "type": "place",
+            "suggested_translation": "Даскмер",
+            "confidence": confidence,
+            "model_flagged_review": False,
+            "note": note,
+        }])
+        for confidence, note in (
+            (0.95, base_note),
+            (0.9, 'с незнакомцами на "вы". С друзьями на «ты».'),
+        )
+    ])
     analyze_chapter, _ = make_analyze_chapter(unit_of_work, client)
     sequence = ChapterAnalysisSequence(
         unit_of_work=unit_of_work,  # type: ignore[arg-type]
@@ -832,6 +833,7 @@ async def test_chapter_analysis_sequence_auto_approve_glossary_success() -> None
     assert len(glossary_items) == 1
     assert glossary_items[0].canonical_source_text == "Duskmere"
     assert glossary_items[0].status == TermStatus.APPROVED
+    assert glossary_items[0].note == base_note + " С друзьями на «ты»."
 
 
 async def test_chapter_analysis_sequence_auto_approve_glossary_skips_conflicts() -> None:

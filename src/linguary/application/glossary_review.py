@@ -1214,6 +1214,14 @@ def _unique_person_extra_tokens(
     return result
 
 
+_CLAUSE_QUOTES = str.maketrans(dict.fromkeys("«»„“”‟‹›‘’'", '"'))
+
+
+def _address_clause_key(clause: str) -> str:
+    folded = " ".join(clause.casefold().translate(_CLAUSE_QUOTES).split())
+    return folded.strip(" .!?…;,:—–-")
+
+
 def _review_item(
     group: Sequence[GlossaryCandidate],
     *,
@@ -1382,12 +1390,18 @@ def _review_item(
         ),
         "",
     )
-    clauses = dict.fromkeys(
-        clause for candidate in group
-        for clause in address_note_clauses(sanitize_glossary_note(candidate.note))
-        if clause not in suggested_note
-    )
-    suggested_note = " ".join(filter(None, (suggested_note, *clauses)))
+    known_clauses = {_address_clause_key(clause) for clause in address_note_clauses(suggested_note)}
+    for candidate in group:
+        for clause in address_note_clauses(sanitize_glossary_note(candidate.note)):
+            key = _address_clause_key(clause)
+            if key in known_clauses:
+                continue
+            known_clauses.add(key)
+            if suggested_note.endswith(("!", "?")):
+                separator = "\n"
+            else:
+                separator = " " if suggested_note.endswith((".", ";")) else ". "
+            suggested_note += separator + clause
     return GlossaryReviewItem(
         concept_id=decision.id if decision is not None else leading.id,
         source_text=spellings[0],
