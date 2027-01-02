@@ -7278,3 +7278,134 @@ def test_false_friend_note_prefers_its_named_term_over_familiar_excerpt_word() -
             result, dropped_difficulty_ids=frozenset(), history=history, chapter_num=chapter, block_seq=chapter,
         )
     assert "term:magazine" in history
+
+
+@pytest.mark.parametrize("hint_first", [False, True])
+@pytest.mark.parametrize("numbering", [
+    "По британской нумерации этажей отсчёт начинается с нуля.",
+    "В Британии этаж на уровне улицы называют «ground floor», а этаж над ним — «first floor».",
+    "В Британии этаж на уровне земли называется «ground floor» и соответствует первому этажу, «third floor» — четвёртому.",
+], ids=["numbering", "street-level", "equivalents"])
+def test_floor_numbering_keeps_first_visible_explanation_across_chapters(hint_first: bool, numbering: str) -> None:
+    from linguary.domain import LanguageNote
+
+    missing = _block("c1", 0, "Take the stairs.")
+    first = _block("c1", 1, "Meet on the ground floor.")
+    later = _block("c2", 0, "She went to the first floor.")
+    plain = _block("c2", 1, "On the second floor he scrubbed the floor.")
+    doc = _document((
+        _section("c1", 0, "Chapter 1", (missing, first)),
+        _section("c2", 1, "Chapter 2", (later, plain)),
+    ))
+    mapping = "Ground floor — 1-й этаж, а first floor — 2-й."
+    results = {
+        missing.id: BlockProcessingResult(
+            missing.id, BlockTreatment.TRANSLATE, "Поднимись по лестнице.",
+            glossary_hints=(GlossaryHint("third floor", "четвёртый этаж", mapping),),
+        ),
+        first.id: BlockProcessingResult(
+            first.id, BlockTreatment.TRANSLATE, "Встретимся на первом этаже.",
+            glossary_hints=(GlossaryHint("ground floor", "первый этаж", numbering),) if hint_first else (),
+            language_notes=() if hint_first else (LanguageNote("n1", first.id, "ground floor", numbering),),
+        ),
+        later.id: BlockProcessingResult(
+            later.id, BlockTreatment.TRANSLATE, "Она пошла на второй этаж.",
+            glossary_hints=() if hint_first else (GlossaryHint("first floor", "второй этаж", mapping),),
+            language_notes=(LanguageNote("n2", later.id, "first floor", mapping),) if hint_first else (),
+        ),
+        plain.id: BlockProcessingResult(
+            plain.id, BlockTreatment.TRANSLATE, "На третьем этаже он вымыл пол.",
+            glossary_hints=(GlossaryHint("second floor", "третий этаж"),),
+            language_notes=(LanguageNote("n3", plain.id, "scrubbed the floor", "Вымыл пол."),),
+        ),
+    }
+    inputs = _inputs(doc, results, reader_level="a2")
+    layout = build_book_layout(inputs)
+    assert not _notes(layout, missing.id)
+    assert any(numbering in n.body for n in _notes(layout, first.id))
+    assert [n.body for n in _notes(layout, later.id)] == ([] if hint_first else [("второй этаж",)])
+    assert [n.body for n in _notes(layout, plain.id)] == [("третий этаж",), ("Вымыл пол.",)]
+    assert build_book_layout(inputs) == layout
+
+
+def test_repeated_floor_explanation_preserves_sole_help_in_untranslated_segment() -> None:
+    from linguary.domain import LanguageNote
+
+    first = _block("c1", 0, "Take the lift from the ground floor to the first floor.")
+    text = "Take the stairs. The second floor has a lift."
+    cut = text.index(" The")
+    mixed = _block("c2", 0, text, segments=(BlockSegment(0, cut, 0), BlockSegment(cut, len(text), 1)))
+    sole = _block("c2", 1, "They left the second floor.")
+    shared = _block("c2", 2, "The attic was on the third floor.")
+    doc = _document((
+        _section("c1", 0, "Chapter 1", (first,)),
+        _section("c2", 1, "Chapter 2", (mixed, sole, shared)),
+    ))
+    explanation = "В Британии этажи нумеруют с нуля."
+    results = {
+        first.id: BlockProcessingResult(
+            first.id, BlockTreatment.TRANSLATE, "Поднимись на лифте с первого этажа на второй.",
+            language_notes=(
+                LanguageNote("n1", first.id, "ground floor", "Ground floor — 1-й этаж, а first floor — 2-й."),
+                LanguageNote("n2", first.id, "lift", "Лифт."),
+            ),
+        ),
+        mixed.id: BlockProcessingResult(
+            mixed.id, BlockTreatment.TRANSLATE, "Поднимись по лестнице.",
+            segment_treatments=(BlockTreatment.TRANSLATE, BlockTreatment.GLOSSARY_ONLY),
+            segment_translations=("Поднимись по лестнице.", None),
+            glossary_hints=(GlossaryHint("stairs", "лестница"),),
+            language_notes=(
+                LanguageNote("n3", mixed.id, "second floor", explanation),
+                LanguageNote("n4", mixed.id, "lift", "Лифт."),
+            ),
+        ),
+        sole.id: BlockProcessingResult(
+            sole.id, BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("second floor", "третий этаж", explanation), GlossaryHint("cellar", "подвал")),
+        ),
+        shared.id: BlockProcessingResult(
+            shared.id, BlockTreatment.GLOSSARY_ONLY,
+            glossary_hints=(GlossaryHint("attic", "чердак"), GlossaryHint("third floor", "четвёртый этаж", explanation)),
+        ),
+    }
+    layout = build_book_layout(_inputs(doc, results, reader_level="a2"))
+    assert [(n.marker_end, n.body) for n in _notes(layout, mixed.id) if n.marker_end > cut] == [
+        (text.index(" has"), (explanation,)),
+    ]
+    assert [n.body for n in _notes(layout, sole.id)] == [("третий этаж", explanation)]
+    assert [n.body for n in _notes(layout, shared.id)] == [("чердак",), ("четвёртый этаж",)]
+
+
+@pytest.mark.parametrize("text", [
+    "Первый этаж британского дома.", "В Британии нумеруют квартиры по порядку.", "В Британии здесь 1 комната.",
+], ids=["house", "flats", "number"])
+def test_floor_numbering_requires_a_comparison_and_uses_reading_order(text: str) -> None:
+    from linguary.domain import LanguageNote
+
+    plain = _block("c1", 0, "Meet on the ground floor.")
+    pair = _block("c1", 1, "From the first floor to the second floor.")
+    last = _block("c1", 2, "The room is on the third floor.")
+    doc = _document((_section("c1", 0, "Chapter 1", (plain, pair, last)),))
+    numbering = "В Британии этажи нумеруют с нуля."
+    mapping = "Ground floor — 1-й этаж, а first floor — 2-й."
+    results = {
+        plain.id: BlockProcessingResult(
+            plain.id, BlockTreatment.TRANSLATE, "Встретимся на первом этаже.",
+            language_notes=(LanguageNote("n1", plain.id, "ground floor", text),),
+        ),
+        pair.id: BlockProcessingResult(
+            pair.id, BlockTreatment.TRANSLATE, "Со второго этажа на третий.",
+            glossary_hints=(
+                GlossaryHint("second floor", "третий этаж", mapping),
+                GlossaryHint("first floor", "второй этаж", numbering),
+            ),
+        ),
+        last.id: BlockProcessingResult(
+            last.id, BlockTreatment.GLOSSARY_ONLY, glossary_hints=(GlossaryHint("stairs", "лестница"),),
+            language_notes=(LanguageNote("n2", last.id, "third floor", mapping),),
+        ),
+    }
+    layout = build_book_layout(_inputs(doc, results, reader_level="a2"))
+    assert [n.body for n in _notes(layout, pair.id)] == [("второй этаж", numbering), ("третий этаж",)]
+    assert [n.body for n in _notes(layout, last.id)] == [(mapping,)]

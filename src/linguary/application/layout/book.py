@@ -49,6 +49,7 @@ from linguary.application.layout.notes import (
     extract_translation_gloss_text,
     finalize_block_notes_with_standalone,
     find_hint_marker_end,
+    hint_grounded_in_text,
     is_pure_translation_gloss_hint,
     note_matches_translation_gloss,
     ru_inflection_stem,
@@ -1495,6 +1496,12 @@ def build_book_layout(inputs: LayoutInputs) -> BookLayout:
                     target_language=document.target_language,
                     attach_hint_ipa_filter=hint_ipa_filter,
                 )
+                # A hint can still disappear during anchoring or be covered by another note.
+                if result.glossary_hints and _FLOOR_NUMBERING not in grammar_history and any(
+                    _explains_floor_numbering(f"{note.term or ''} {piece}")
+                    for note in base_notes if note.origin == "glossary_hint" for piece in note.body
+                ):
+                    grammar_history[_FLOOR_NUMBERING] = _GrammarSeen(1, current_chapter_num, last_block_seq=block_seq)
                 base_notes = _record_attached_note_ipas(
                     base_notes, filtered_block_prons, seen_ipa_entries
                 )
@@ -4816,25 +4823,87 @@ def _deduplicate_glossary_hints(
             history[rescue_key] = state
         _record_shown(state, rescue_key, rescue_norm_expr, rescue_norm_note, rescue_senses, rescue_pos, rescue_single_ru)
     if grammar_history is not None:
+        floor_markers: dict[int, int] = {}
         for index, hint in enumerate(result.glossary_hints):
             if index in suppressed or index in stripped or not hint.note or (only_dropped_by_index[index] and not requires_hints):
                 continue
-            rule = _grammar_text_rule(hint.note)
+            rule = _grammar_text_rule(hint.note, floor_term=hint.original)
             if rule is not None:
                 key = rule[0]
+                if key == _FLOOR_NUMBERING:
+                    marker = find_hint_marker_end(block.text, hint.original)
+                    if not only_dropped_by_index[index] and (
+                        marker is not None or hint_grounded_in_text(block.text, hint.original)
+                    ):
+                        floor_markers[index] = marker or len(block.text)
+                    continue
                 seen = grammar_history.setdefault(key, _GrammarSeen(0, chapter_num))
                 seen.count += 1
                 seen.last_chapter = chapter_num
                 seen.last_block_seq = block_seq
+        if floor_markers and _FLOOR_NUMBERING not in grammar_history:
+            del floor_markers[min(floor_markers, key=floor_markers.__getitem__)]
+        for index in floor_markers:
+            bucket = bucket_by_index.get(index)
+            if (
+                glossary_only_by_index[index]
+                and not any(
+                    hint_grounded_in_text(block.text, result.glossary_hints[other].original)
+                    for other in glossary_only_indices_by_bucket[bucket] - suppressed - {index}
+                )
+                and not _bucket_has_other_visible_help(
+                    block, result, bucket, evidences=evidences, known=known,
+                    dropped_difficulty_ids=dropped_difficulty_ids,
+                    suppressed_note_indices=suppressed_note_indices,
+                )
+            ):
+                continue
+            stripped.add(index)
     return frozenset(suppressed), frozenset(stripped)
 
 
+_FLOOR_NUMBERING = "british_floor_numbering"
+_FLOOR_TERM_RE = re.compile(r"\b(?:ground|first|second|third)[\s-]+floor\b", re.IGNORECASE)
+_BRITISH_RE = re.compile(r"\b(?:британ\w*|великобритании|англии|british|uk)\b", re.IGNORECASE)
+_FLOOR_COUNT_RE = re.compile(
+    r"\b(?:(?:нумер\w*|(?:от)?сч[её]т\w*|считают)\s+этаж\w*|этаж\w*\s+(?:нумеруют|считают)"
+    r"|британск\w*\s+нумераци\w*|floor\s+numbering"
+    r"|на уровне (?:улицы|земли).{0,35}\bground floor\b.{0,60}\bfirst floor)\b",
+    re.IGNORECASE,
+)
+_FLOOR_EQUIVALENTS = tuple(
+    re.compile(
+        rf"\b{term}[\s-]+floor\b[^.!?;]{{0,35}}?\b(?:{ordinal}|{number}(?:-?й|(?=\s+этаж)))\b",
+        re.IGNORECASE,
+    )
+    for number, (term, ordinal) in enumerate((
+        ("ground", "перв(?:ый|ому)"), ("first", "втор(?:ой|ому)"),
+        ("second", "трет(?:ий|ьему)"), ("third", "четв[её]рт(?:ый|ому)"),
+    ), start=1)
+)
+_FLOOR_SYSTEM_RE = re.compile(
+    r"\b(?:у нас|наш|по-нашему|в России|по российской|в (?:Велико)?Британии|в Англии|у британцев)\b", re.IGNORECASE
+)
+
+
+def _explains_floor_numbering(text: str) -> bool:
+    """Require a numbering cue or an explicit comparison, never a single translated floor."""
+    if not _FLOOR_TERM_RE.search(text):
+        return False
+    if _BRITISH_RE.search(text) and _FLOOR_COUNT_RE.search(text):
+        return True
+    pairs = sum(bool(pattern.search(text)) for pattern in _FLOOR_EQUIVALENTS)
+    return pairs >= 2 or (pairs == 1 and _FLOOR_SYSTEM_RE.search(text) is not None)
+
+
 def _grammar_note_rule(note: LanguageNote) -> tuple[str, int, int] | None:
-    """Classify a `LanguageNote` into one of the 13 closed grammar keys, if matched."""
+    """Classify a `LanguageNote` by cultural topic or one of the 13 grammar keys."""
     return _grammar_text_rule(f"{note.original_excerpt or ''} {note.note}")
 
 
-def _grammar_text_rule(text: str) -> tuple[str, int, int] | None:
+def _grammar_text_rule(text: str, *, floor_term: str = "") -> tuple[str, int, int] | None:
+    if _explains_floor_numbering(f"{floor_term} {text}"):
+        return _FLOOR_NUMBERING, _CULTURAL_OR_TERM_CAP, 0
     haystack = text.translate(_SPEECH_STYLE_APOSTROPHES)
     dialect_decoding = _is_dialect_decoding_note(haystack)
     for key, pattern, cap, min_gap in _GRAMMAR_PATTERN_RULES:
@@ -5089,6 +5158,7 @@ def _is_sole_glossary_only_note(
     evidences: Sequence[HelpEvidence],
     known: Mapping[str, Difficulty],
     dropped_difficulty_ids: frozenset[str],
+    require_grounded_hints: bool = False,
 ) -> bool:
     """True when `result.language_notes[note_index]` is the only visible help in a GLOSSARY_ONLY bucket."""
     if block is None:
@@ -5126,6 +5196,8 @@ def _is_sole_glossary_only_note(
             continue
         h_ids = tuple(i for i in _ids_for(evidences, _hint_evidence_keys(hint, result.block_id)) if i not in dropped_difficulty_ids)
         h_marker = find_hint_marker_end(block.text, hint.original, anchor_spans=_hint_anchor_spans(h_ids, known, result.block_id))
+        if require_grounded_hints and h_marker is None and not hint_grounded_in_text(block.text, hint.original):
+            continue
         if _marker_in_bucket(block, bucket, h_marker):
             return False
     return True
@@ -5150,7 +5222,13 @@ def _deduplicate_grammar_notes(
     evidences = _evidences(result)
     known = {} if plan is None else {item.id: item for item in plan.difficulties}
     suppressed: set[int] = set()
-    for index, note in enumerate(result.language_notes):
+    indexed_notes = list(enumerate(result.language_notes))
+    if len(indexed_notes) > 1 and (
+        result.treatment.requires_glossary_hints or BlockTreatment.GLOSSARY_ONLY in result.segment_treatments
+    ):
+        # Decide whether a floor note is the sole help after other notes have been filtered.
+        indexed_notes.sort(key=lambda item: _explains_floor_numbering(f"{item[1].original_excerpt} {item[1].note}"))
+    for index, note in indexed_notes:
         if _note_only_dropped(note, evidences, dropped_difficulty_ids):
             continue
         is_critical = _note_is_critical(note, evidences, known, dropped_difficulty_ids)
@@ -5306,6 +5384,11 @@ def _deduplicate_grammar_notes(
             state.count >= cap
             or (not bypass_gap and (chapter_num - state.last_chapter) < min_gap)
         ):
+            if key == _FLOOR_NUMBERING and _is_sole_glossary_only_note(
+                block, result, index, suppressed, evidences=evidences, known=known,
+                dropped_difficulty_ids=dropped_difficulty_ids, require_grounded_hints=True,
+            ):
+                continue
             suppressed.add(index)
             if is_critical:
                 if critical_suppressed_counter is not None:
