@@ -2967,6 +2967,9 @@ def test_standalone_ipa_draft_two_tier_gloss_and_english_help_suppression() -> N
     ("rare ruby", False, 0, "negated", False, True),
     ("rare ruby", False, 0, "incorrect", False, True),
     ("rare ruby", False, 0, "context_prefix", False, False),
+    ("rare ruby", False, 0, "other_context", False, True),
+    ("rare ruby", False, 0, "other_expression", False, True),
+    ("rare ruby", False, 0, "same_expression", False, False),
     ("rare ruby", True, 0, True, False, True),
     ("rare ruby", "rare", 1, True, False, False),
     ("rare ruby", "rare gem", 0, True, False, True),
@@ -3001,6 +3004,14 @@ def test_standalone_ipa_keeps_gloss_unless_visible_note_rejects_that_occurrence(
         explanation = "Неверное толкование: «rare» означает «необычный», а не «редкий»."
     elif rejects == "context_prefix":
         explanation = "В данном контексте «rare» означает «необычный», а не «редкий»."
+    elif rejects == "other_context":
+        explanation = "«Rare» означает «необычный», а не «редкий» только в сочетании «a rare treat»."
+    elif rejects in {"other_expression", "same_expression"}:
+        expression = "a rare treat" if rejects == "other_expression" else "rare ruby"
+        explanation = (
+            f"Устойчивое выражение «{expression}» означает «необычный подарок»: "
+            "слово «rare» означает «необычный», а не «редкий»."
+        )
     note = LanguageNote("n-rare", block.id, anchor_quote, explanation)
     at = text.rindex("rare") if ipa_position else text.index("rare")
     occurrence = replace(_pron(block, "rare", "/reə/", "uk"), start=at, end=at + 4, gloss=gloss)
@@ -3067,3 +3078,34 @@ def test_ipa_gloss_stays_when_rejecting_note_is_in_another_reading_part():
     assert ipa.note.is_standalone_ipa and ipa.note.body == ("редкий",)
     assert [item.number for item in glossary.notes] == [1, 2]
     assert [item.note.body for item in glossary.notes] == [(note.note,), ("пропавший",)]
+
+def test_note_at_second_occurrence_cannot_replace_the_first_parts_only_hint():
+    first = "A rare ruby. "
+    second = "A rare ruby again."
+    block = replace(_block(first + second), segments=(
+        BlockSegment(0, len(first), 0),
+        BlockSegment(len(first), len(first + second), 1),
+    ))
+    modes = (BlockTreatment.GLOSSARY_ONLY, BlockTreatment.READ_AS_IS)
+    quote = "rare ruby"
+    start = block.text.rindex(quote)
+    anchor = SourceAnchor(block.id, start, start + len(quote), quote)
+    difficulty = _difficulty(block.id, (anchor,), "idiom")
+    plan = _plan(difficulty)
+    note = LanguageNote("second-ruby", block.id, quote, "Необычный рубин.")
+    result = BlockProcessingResult(
+        block.id, BlockTreatment.GLOSSARY_ONLY,
+        glossary_hints=(GlossaryHint("rare", "редкий"),),
+        language_notes=(note,),
+        content_evidence=ContentEvidence(plan.sha256, (
+            HelpEvidence(difficulty.id, difficulty.required_points[0].id, "language_note.note", block.id, _note_key(note), note.note),
+        )),
+        segment_treatments=modes,
+        segment_translations=(None, None),
+    )
+    notes = block_notes(block, result, plan, ())
+
+    first_unit, second_unit = block_units(block, result, modes, notes, {})
+
+    assert [(item.number, item.note.body) for item in first_unit.notes] == [(1, ("редкий",))]
+    assert [(item.number, item.note.body) for item in second_unit.notes] == [(1, (note.note,))]

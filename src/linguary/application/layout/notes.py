@@ -2076,18 +2076,13 @@ def _suppress_hints_covered_by_notes(
 
     active_notes: list[tuple[tuple[int, int], int, int, frozenset[str], str]] = []
     for note in visible_notes:
-        if not _body(note.note):
-            continue
-        raw_note_ids = _ids_for(evidences, {_note_evidence_key(note)})
-        note_ids = frozenset(
-            item_id for item_id in raw_note_ids if item_id not in dropped_difficulty_ids
+        draft, span = _note_draft_with_span(
+            note, block.text, evidences, known, dropped_difficulty_ids=dropped_difficulty_ids,
         )
-        span = _note_span_in_block(note, block.text, result.block_id, tuple(note_ids), known)
-        if span is None:
+        if span is None or draft.marker_end is None or not draft.body:
             continue
-        marker = _trim_terminal_punctuation(block.text, span[0], span[1])
         word_count = len(expression_words(note.original_excerpt))
-        active_notes.append((span, marker, word_count, note_ids, note.note))
+        active_notes.append((span, draft.marker_end, word_count, frozenset(draft.kind_ids), note.note))
 
     active_assistances = [
         (a_span, a.difficulty_id, a.text or "")

@@ -555,7 +555,8 @@ def _part_translation(
 
 _REJECTED_GLOSS = (
     r"(?:,\s*(?:а\s+)?не\b|[,;]?\s*(?:теряя\s+значение|не\s+(?:в\s+значении|означает)))"
-    r"\s*(?:[«\"“„']([^»\"”’']+)[»\"”’']|([^.!?;,:]+))"
+    r"\s*(?:[«\"“„'](?P<quoted>[^»\"”’']+)[»\"”’']|(?P<plain>[^.!?;,:]+))"
+    r"(?=\s*(?:[.!?]|$))"
 )
 
 
@@ -569,7 +570,7 @@ def _without_conflicting_gloss(
     gloss = " ".join(ipa.body[0].strip(" «»\"“”„'’").casefold().split())
     rejection = re.compile(
         r"(?:^|(?<=[.!?;]))\s*"
-        r"(?:(?:устойчивое\s+)?(?:выражение|оборот|фраза)\s+[«\"“][^»\"”]+[»\"”]"
+        r"(?:(?:устойчивое\s+)?(?:выражение|оборот|фраза)\s+[«\"“](?P<expression>[^»\"”]+)[»\"”]"
         r"\s+(?:означает|значит)\s+[^.!?;:]+:\s*)?"
         r"(?:(?:здесь|в (?:этом|данном) контексте)\s+)?"
         r"(?:(?:слово|глагол|существительное|прилагательное|наречие)\s+)?"
@@ -588,8 +589,15 @@ def _without_conflicting_gloss(
         if len(occurrences) != 1 or occurrences[0].span() != (start, end):
             continue
         for piece in note.body:
-            if (match := rejection.search(piece)) and " ".join((match[1] or match[2]).casefold().split()) == gloss:
-                return replace(ipa, body=())
+            match = rejection.search(piece)
+            if match is None or " ".join((match["quoted"] or match["plain"]).casefold().split()) != gloss:
+                continue
+            if expression := match["expression"]:
+                words = r"\s+".join(map(re.escape, expression.split()))
+                matches = re.compile(rf"(?<!\w){words}(?!\w)", re.IGNORECASE).finditer(text, left, right)
+                if not any(found.start() <= start and end <= found.end() for found in matches):
+                    continue
+            return replace(ipa, body=())
     return ipa
 
 
