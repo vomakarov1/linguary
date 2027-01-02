@@ -1397,11 +1397,11 @@ def _review_item(
             if key in known_clauses:
                 continue
             known_clauses.add(key)
-            if suggested_note.endswith(("!", "?")):
-                separator = "\n"
-            else:
-                separator = " " if suggested_note.endswith((".", ";")) else ". "
-            suggested_note += separator + clause
+            if not suggested_note.endswith((".", ";", "!", "?")):
+                suggested_note += "."
+            joined = f"{suggested_note} {clause}"
+            parsed = tuple(address_note_clauses(joined))
+            suggested_note = joined if parsed and parsed[-1] == clause else f"{suggested_note}\n{clause}"
     return GlossaryReviewItem(
         concept_id=decision.id if decision is not None else leading.id,
         source_text=spellings[0],

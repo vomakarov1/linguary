@@ -17,6 +17,7 @@ from analysis_fakes import (
     sequential_ids,
 )
 
+from linguary.application.chapter_instructions import address_note_clauses
 from linguary.application.glossary_review import (
     GlossaryNotFoundError,
     GlossaryReviewError,
@@ -556,6 +557,21 @@ def test_glossary_merges_whole_address_clauses_before_approval() -> None:
     manual = use_case.set_note(GlossaryNoteCommand(book_id=BOOK_ID, concept_id=accepted.id, note=""))
     assert manual.note == ""
     assert glossary_snapshot(use_case.review(BOOK_ID), language="ru").entries[0].note == ""
+
+
+def test_glossary_appends_separate_address_clause_after_abbreviation() -> None:
+    base = "С Гарри на «ты» в Англии в 1991 г."
+    addition = "С Роном на «вы»."
+    analyses = tuple(
+        make_chapter_analysis(
+            id=f"analysis-{i}",
+            section_id=f"section-{i}",
+            candidates=(make_analysis_candidate(analysis_id=f"analysis-{i}", note=note),),
+        )
+        for i, note in enumerate((base, addition), 1)
+    )
+    accepted = approve(make_glossary_book(analyses))(command(GlossaryDecision.ACCEPT))
+    assert tuple(address_note_clauses(accepted.note)) == (base, addition)
 
 
 def test_decision_keeps_the_note_of_the_chapter() -> None:
