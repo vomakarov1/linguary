@@ -91,6 +91,15 @@ def test_all_14_prompt_budgets_and_book_neutrality(candidate_version) -> None:
     assert len(mono_a2) <= 14_700, f"mono_a2 exceeded budget: {len(mono_a2)}"
     assert len(mono_a2_frag) <= 14_700, f"mono_a2_frag exceeded budget: {len(mono_a2_frag)}"
 
+    contextual_examples = ("accurate measurements", "novel approach", "intelligent answer")
+    assert all(example in ped_a2.casefold() for example in contextual_examples)
+    for instructions in (
+        ped_b1, ped_b2, ped_c1, ped_eh_a2, mono_a2, mono_a2_frag,
+        pedagogical_prompt("en", "uk", "a2"),
+        pedagogical_prompt("de", "ru", "a2"),
+    ):
+        assert all(example not in instructions.casefold() for example in contextual_examples)
+
     # 11..14: Full translation unit instructions via ContextBuilder with pronunciation enabled
     blk = DocumentBlock(
         "b1",

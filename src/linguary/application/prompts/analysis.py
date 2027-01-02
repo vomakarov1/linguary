@@ -311,6 +311,17 @@ def pedagogical_prompt(
             target_language=target_language,
         )
     level = (reader_level or "b2").strip().lower()
+    contextual_false_friends: tuple[str, ...] = ()
+    if level == "a2" and (
+        base_language_code(source_language), base_language_code(target_language)
+    ) == ("en", "ru"):
+        contextual_false_friends = (
+            '- Для `false_friend` учитывай смысл в этом месте. Например, accurate measurements — '
+            '«точные измерения», а не «аккуратные». Novel approach — «новый подход», '
+            'а intelligent answer — «разумный ответ», а не «интеллигентный». '
+            'Планируй пояснение только при риске неверного понимания из-за сходства слов. '
+            'В required_points объясни контекстный смысл и соблюдай общие правила бюджета и повторов.',
+        )
     byr_body = (
         "- Верни before_you_read: []. Все трудные места планируй для language_notes под абзацем."
         if level == "a2"
@@ -331,6 +342,7 @@ def pedagogical_prompt(
             [
                 "2. difficulties (учебный план трудностей, допустим []):",
                 *_standard_difficulties_bullets(level),
+                *contextual_false_friends,
                 '- При первом в книге пересчёте британских этажей (ground floor → 1-й этаж, first floor → 2-й и далее со сдвигом +1) обязательно запланируй трудность kind="cultural_reference" (help_kind="explanation", вкл. TRANSLATE), чтобы пояснить британскую систему счёта этажей; при повторных упоминаниях этажей заметку не дублируй.',
             ]
         ),
