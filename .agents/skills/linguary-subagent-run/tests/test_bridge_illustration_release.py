@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+from collections import Counter
 import sqlite3
 import zipfile
 from pathlib import Path
@@ -117,7 +119,8 @@ def release(tmp_path: Path):
     async def run(**options):
         return await bridge_core.run_workflow_main(
             args={"work_dir": str(work), "book_id": "book", "output_epub": str(output), "port": 19650, **options},
-            agent_fn=agent, log_fn=lambda _message: None, phase_fn=lambda _phase: None, workspaces=[tmp_path],
+            agent_fn=state.get("agent", agent), log_fn=state.get("log", lambda _message: None),
+            phase_fn=lambda _phase: None, workspaces=[tmp_path],
             run_cmd_fn=command, supports_image_generation=state["fault"] == "antigravity",
             which_fn=lambda name: "/test/epubcheck" if name == "epubcheck" and state["report"] != "absent" else None,
         )
@@ -333,3 +336,101 @@ async def test_external_files_validate_pixel_data_and_snapshot_cached_sources(re
     assert swapped["status"] == "completed"
     assert not Path(state["staging"]).exists()
     assert (first.read_bytes(), second.read_bytes()) == (second_bytes, first_bytes)
+
+
+@pytest.mark.parametrize("replace_existing", [False, True])
+async def test_long_quota_skips_retry_waves_and_resumes_release(release, monkeypatch, replace_existing):
+    run, state, commands, work, _, _ = release
+    state["fault"] = "antigravity"
+    attempts = Counter()
+    hints_seen = []
+    logs = []
+    state["log"] = logs.append
+    original = work / "drawing.png"
+    replacement = work / "replacement.png"
+    Image.new("RGB", (4, 4), "purple").save(replacement)
+    quota = "HTTP 429 RESOURCE_EXHAUSTED " + "details " * 40 + "Your quota will reset after 4h36m24s."
+    exhausted = not replace_existing
+
+    async def agent(*, prompt, type_name, **_kwargs):
+        assert type_name == "image-generator"
+        match = re.search(r"Scene number (\d+)", prompt)
+        assert match is not None
+        scene = int(match[1])
+        attempts[scene] += 1
+        if scene == 9:
+            hints_seen.append("Use purple." in prompt)
+            if exhausted:
+                if replace_existing:
+                    return quota
+                return {"path": str(work / "missing.png"), "message": quota}
+            return str(replacement if "Use purple." in prompt or not replace_existing else original)
+        if exhausted and not replace_existing and scene == 7 and attempts[scene] <= 2:
+            return "HTTP 503 Service Unavailable"
+        if exhausted and not replace_existing and scene == 8 and attempts[scene] == 1:
+            return str(work / "missing.png")
+        return {"path": str(original), "message": quota}
+
+    state["agent"] = agent
+    phase = bridge_core._run_illustrations_phase
+
+    async def fast_phase(**kwargs):
+        return await phase(**kwargs, retry_wave_delays=(0.0, 0.0))
+
+    monkeypatch.setattr(bridge_core, "_run_illustrations_phase", fast_phase)
+    options = dict(
+        illustration_source="antigravity", illustrations_per_chapter=5,
+        illustration_style="ink_watercolor", run_epubcheck=False, export_html=True,
+    )
+    regen = dict(regenerate_moments=["m9"], moment_prompt_hints={"m9": "Use purple."})
+    manifest_path = work / "illustrations" / "illustrations_manifest.json"
+    old_image = None
+    if replace_existing:
+        first = await run(resume_from="illustrations", **options)
+        assert first["illustrations_summary"]["images_embedded"] == 9
+        old_image = Path(json.loads(manifest_path.read_text())["moments"][-1]["image_path"])
+        exhausted = True
+        attempts.clear()
+        hints_seen.clear()
+
+    partial = await run(
+        resume_from="illustrations", require_complete_illustrations=False,
+        **options, **(regen if replace_existing else {}),
+    )
+    assert partial["status"] == "completed"
+    assert partial["illustrations_summary"]["images_embedded"] == 8
+    manifest = json.loads(manifest_path.read_text())
+    failure, = manifest["failed_moments"]
+    assert (failure["moment_id"], failure["error_kind"]) == ("m9", "quota_exhausted")
+    assert "4h36m24s" in failure["error"]
+    assert any("quota_exhausted" in line and "4h36m24s" in line for line in logs)
+    assert attempts[9] == 1
+    assert Path(partial["html_index_path"]).is_file()
+    if replace_existing:
+        assert attempts == {9: 1} and hints_seen == [True]
+        assert old_image.read_bytes() == PNG_1X1
+    else:
+        assert attempts == {**dict.fromkeys(range(1, 7), 1), 7: 3, 8: 2, 9: 1}
+
+    attempts.clear()
+    commands.clear()
+    strict = await run(resume_from="export", require_complete_illustrations=True, **options)
+    assert strict["status"] == "illustrations_incomplete" and "export" not in commands
+    if replace_existing:
+        fallback = await run(resume_from="illustrations", require_complete_illustrations=True, **options)
+        assert fallback["illustrations_summary"]["images_embedded"] == 9
+        assert old_image.read_bytes() == PNG_1X1 and not attempts
+    exhausted = False
+    recovered = await run(
+        resume_from="illustrations", require_complete_illustrations=True,
+        **options, **(regen if replace_existing else {}),
+    )
+    assert recovered["status"] == "completed"
+    manifest = json.loads(manifest_path.read_text())
+    assert not manifest["failed_moments"]
+    assert len(manifest["moments"]) == 9 and attempts == {9: 1}
+    assert Path(manifest["moments"][-1]["image_path"]).read_bytes() == replacement.read_bytes()
+    if replace_existing:
+        assert hints_seen == [True, True]
+    await run(resume_from="export", require_complete_illustrations=True, **options)
+    assert attempts == {9: 1}
