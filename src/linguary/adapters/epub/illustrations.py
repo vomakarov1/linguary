@@ -80,6 +80,7 @@ ILLUSTRATION_CSS = """\
 """
 
 _HEADING_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
+_ILLUSTRATION_CONTAINER_TAGS = frozenset({"blockquote", "ol", "ul"})
 _TRAILING_NOTE_CLASSES = frozenset({"lg-notes", "lg-endnotes", "footnotes", "endnotes"})
 _TRAILING_NOTE_EPUB_TYPES = frozenset({"endnotes", "footnotes", "rearnotes"})
 _DOCTYPE_TEXT_RE = re.compile(r"<!DOCTYPE\b[^>]*>", re.IGNORECASE)
@@ -567,6 +568,23 @@ def _match_target_unit(
     return None, "section_end"
 
 
+def _find_illustration_anchor(
+    target_unit: ET.Element, parent_map: Mapping[ET.Element, ET.Element]
+) -> ET.Element:
+    """Use the outermost containing quote or list within the chapter."""
+    anchor = target_unit
+    current = target_unit
+    epub_type_attr = f"{{{EPUB_NS}}}type"
+    while (parent := parent_map.get(current)) is not None:
+        tag = _local_name(parent.tag).lower()
+        if tag == "body" or "chapter" in parent.get(epub_type_attr, "").split():
+            break
+        if tag in _ILLUSTRATION_CONTAINER_TAGS:
+            anchor = parent
+        current = parent
+    return anchor
+
+
 def _is_trailing_notes_element(elem: ET.Element) -> bool:
     classes = set((elem.attrib.get("class") or "").split())
     if classes & _TRAILING_NOTE_CLASSES:
@@ -882,11 +900,11 @@ def embed_illustrations_into_epub(
         used_zip_paths = set(zip_names)
 
         # Cache per-section block lists and per-chapter parsed XHTML trees so multiple moments
-        # targeting the same chapter/block accumulate cleanly in manifest order.
+        # targeting the same placement anchor accumulate cleanly in manifest order.
         section_blocks_cache: dict[str, tuple[str, tuple[IllustrationBlockMapping, ...]]] = {}
         chapter_trees: dict[str, tuple[ET.Element, bytes | None]] = {}
         chapter_parent_maps: dict[str, dict[ET.Element, ET.Element]] = {}
-        chapter_last_inserted: dict[str, dict[int, ET.Element]] = {}
+        chapter_last_inserted: dict[str, dict[ET.Element, ET.Element]] = {}
         modified_chapters: set[str] = set()
 
         for idx, raw_moment in enumerate(moments):
@@ -1004,16 +1022,15 @@ def embed_illustrations_into_epub(
                     ch_root, section_blocks, insert_after_block_id
                 )
                 if target_unit is not None and target_unit in parent_map:
-                    anchor = last_inserted_map.get(id(target_unit), target_unit)
+                    anchor = _find_illustration_anchor(target_unit, parent_map)
+                    previous = last_inserted_map.get(anchor, anchor)
                     parent = parent_map[anchor]
                     siblings = list(parent)
-                    parent.insert(siblings.index(anchor) + 1, figure)
-                    parent_map[figure] = parent
-                    last_inserted_map[id(target_unit)] = figure
+                    parent.insert(siblings.index(previous) + 1, figure)
+                    last_inserted_map[anchor] = figure
                 else:
                     container = _find_main_section_container(ch_root)
                     _insert_at_section_end(container, figure)
-                    parent_map[figure] = container
                     match_strategy = "section_end"
 
                 added_files[image_zip_path] = image_bytes

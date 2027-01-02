@@ -1484,6 +1484,84 @@ def test_embed_illustrations_priority0_data_block_id_and_verse_data_block_ids(
     _assert_epub_valid(epub_out, tmp_path)
 
 
+def test_embed_illustrations_after_outer_quote_and_list_in_manifest_order(
+    tmp_path: Path,
+) -> None:
+    epub_in = tmp_path / "chapter.epub"
+    epub_out = tmp_path / "illustrated.epub"
+    body = (
+        '<section epub:type="chapter" id="sec_ch1">'
+        '<blockquote id="quote">'
+        '<div class="lg-unit lg-poem lg-poem-stanza" data-block-ids="line-a line-b">'
+        '<p class="lg-src">First stanza.</p></div>'
+        '<div class="lg-unit lg-poem lg-poem-stanza">'
+        '<p class="lg-src">Second stanza.</p></div>'
+        '</blockquote><ol id="list"><li><ul><li>'
+        '<div class="lg-unit" data-block-id="nested"><p class="lg-src">Nested item.</p></div>'
+        "</li></ul></li></ol>"
+        '<div class="lg-unit" id="paragraph" data-block-id="plain">'
+        '<p class="lg-src">A paragraph.</p></div>'
+        '<p id="ending">End of chapter.</p>'
+        '<aside class="lg-endnotes" id="notes"><p>Notes.</p></aside>'
+        "</section>"
+    )
+    sections = _create_minimal_epub3_and_sections(
+        epub_in,
+        chapter_body_xhtml=body,
+        blocks=[("line-c", "Poem", 0, "Second stanza.")],
+    )
+    (tmp_path / "image.png").write_bytes(PNG_1X1)
+    moments = [
+        {
+            "moment_id": block,
+            "section_id": "sec-1",
+            "insert_after_block_id": block,
+            "title_ru": "Иллюстрация",
+            "image_path": "missing.png" if block == "missing" else "image.png",
+        }
+        for block in ("line-c", "nested", "line-b", "plain", "missing", "unmatched")
+    ]
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps({"schema_version": 1, "moments": moments}), encoding="utf-8")
+
+    result = embed_illustrations_into_epub(
+        epub_path=epub_in, sections=sections, manifest_path=manifest_path, output_path=epub_out
+    )
+
+    assert [item["match_strategy"] for item in result["embedded"]] == [
+        "exact",
+        "block_id",
+        "block_id",
+        "block_id",
+        "section_end",
+    ]
+    assert [item["moment_id"] for item in result["failed_embeds"]] == ["missing"]
+    assert "missing.png" in result["failed_embeds"][0]["error"]
+    with zipfile.ZipFile(epub_out) as archive:
+        root, _ = _parse_xml(archive.read("OEBPS/Text/ch1.xhtml"))
+    ns = {"x": XHTML_NS}
+    chapter = root.find(".//x:section", ns)
+    assert chapter is not None
+    assert len(chapter.findall(".//x:figure", ns)) == 5
+    assert [
+        img.get("src")
+        if (img := child.find("x:img", ns)) is not None
+        else child.get("id")
+        for child in chapter
+    ] == [
+        "quote",
+        "../images/line-c.png",
+        "../images/line-b.png",
+        "list",
+        "../images/nested.png",
+        "paragraph",
+        "../images/plain.png",
+        "ending",
+        "../images/unmatched.png",
+        "notes",
+    ]
+
+
 def test_embed_illustrations_figcaption_and_lang_xml_lang_by_content(tmp_path: Path) -> None:
     epub_in = tmp_path / "langs.epub"
     epub_out = tmp_path / "langs-out.epub"
