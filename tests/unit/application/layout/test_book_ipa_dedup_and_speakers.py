@@ -28,6 +28,8 @@ from linguary.domain import (
     GlossaryCandidate,
     SourceReference,
     TermConcept,
+    TermStatus,
+    TermVariant,
     TreatmentPlan,
 )
 from linguary.domain.content_plan import (
@@ -955,6 +957,34 @@ def test_ambiguous_first_name_needs_independent_speaker_evidence(
     doc = _document(sections)
 
     layout = build_book_layout(LayoutInputs(doc, {}, analyses, (), reader_level="a2"))
+
+    unit = layout.chapters["ch1"].units[dialogue.id][0]
+    assert unit.speaker == expected
+    assert unit.notes[0].note.body == (f"Говорит {expected}",)
+
+@pytest.mark.parametrize(("name", "target", "note", "narration", "expected"), [
+    (
+        "Thomas Blackwood", "Томас Блэквуд", "",
+        "Thomas Blackwood arrived. Thomas waited. Thomas walked slowly. Thomas knocked.",
+        "Томас",
+    ),
+    (
+        "May Finch", "Мэй Финч", "May (Мэй).",
+        "May Finch arrived. May I? May I stay? May I listen? He may return.",
+        "Мэй",
+    ),
+])
+def test_unambiguous_or_approved_short_name_remains_available(name, target, note, narration, expected):
+    narrative = _block("ch1", 0, narration)
+    dialogue = _block("ch1", 1, "‘The road is closed,’ came a voice from the kitchen.")
+    doc = _document((_section("ch1", 0, "Chapter 1", (narrative, dialogue)),))
+    analyses = (_analysis("a1", "ch1", facts=(_fact("display", dialogue, "‘The road is closed,’", name),)),)
+    concept = TermConcept(
+        "person", _BOOK_ID, ConceptType.PERSON, name, TermStatus.APPROVED,
+        variants=(TermVariant("person", "ru", target, TermStatus.APPROVED),), note=note,
+    )
+
+    layout = build_book_layout(LayoutInputs(doc, {}, analyses, (concept,), reader_level="a2"))
 
     unit = layout.chapters["ch1"].units[dialogue.id][0]
     assert unit.speaker == expected
