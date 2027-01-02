@@ -123,16 +123,31 @@ _TRANSIENT_CAPACITY_ERROR_RE = re.compile(
 
 
 _QUOTA_RESET_RE = re.compile(
-    r"\bquota\s+(?:will\s+)?(?:be\s+)?resets?\s+(?:after|in)\s+"
-    r"((\d{1,4})\s*h(?:ours?)?"
-    r"(?:\s*,?\s*(?:and\s+)?\d+\s*m(?:in(?:utes?)?)?)?"
-    r"(?:\s*,?\s*(?:and\s+)?\d+\s*s(?:ec(?:onds?)?)?)?)\b",
+    r"\bquota\s+(?:(?:will\s+)?(?:be\s+)?resets?|reset\s+is)\s+(?:after|in)\s+"
+    r"(?P<duration>(?P<hours>\d{1,4})\s*(?:hours?|hrs?|h)"
+    r"(?:\s*,?\s*(?:and\s+)?\d+\s*(?:minutes?|mins?|m))?"
+    r"(?:\s*,?\s*(?:and\s+)?\d+\s*(?:seconds?|secs?|s))?)\b",
     re.IGNORECASE,
 )
 
 
 def _long_quota_reset(response: Any) -> str | None:
-    return next((match[1] for match in _QUOTA_RESET_RE.finditer(str(response)) if int(match[2]) >= 2), None)
+    if isinstance(response, str) and response.lstrip().startswith(("{", "[")):
+        with contextlib.suppress(json.JSONDecodeError):
+            response = json.loads(response)
+    if isinstance(response, Mapping):
+        parts = response.values()
+    elif isinstance(response, (list, tuple)):
+        parts = response
+    else:
+        for match in _QUOTA_RESET_RE.finditer(str(response)):
+            if int(match["hours"]) >= 2:
+                return " ".join(match["duration"].split())
+        return None
+    for part in parts:
+        if reset := _long_quota_reset(part):
+            return reset
+    return None
 
 
 def _quota_reply_error(reset: str) -> ImageReplyError:

@@ -338,8 +338,18 @@ async def test_external_files_validate_pixel_data_and_snapshot_cached_sources(re
     assert (first.read_bytes(), second.read_bytes()) == (second_bytes, first_bytes)
 
 
-@pytest.mark.parametrize("replace_existing", [False, True])
-async def test_long_quota_skips_retry_waves_and_resumes_release(release, monkeypatch, replace_existing):
+@pytest.mark.parametrize(
+    ("replace_existing", "quota_phrase", "reset"),
+    [
+        (False, "will be reset in", "4 hours, 36 minutes and 24 seconds"),
+        (True, "will be reset in", "4h36m24s"),
+        (True, "resets in", "4 hours, 36 mins and 24 secs"),
+        (True, "resets in", "4 hr 36 min 24 sec"),
+        (True, "reset is in", "4h36m24s"),
+        (False, "will\nreset after", "4h36m24s"),
+    ],
+)
+async def test_long_quota_skips_retry_waves_and_resumes_release(release, monkeypatch, replace_existing, quota_phrase, reset):
     run, state, commands, work, _, _ = release
     state["fault"] = "antigravity"
     attempts = Counter()
@@ -349,10 +359,9 @@ async def test_long_quota_skips_retry_waves_and_resumes_release(release, monkeyp
     original = work / "drawing.png"
     replacement = work / "replacement.png"
     Image.new("RGB", (4, 4), "purple").save(replacement)
-    reset = "4h36m24s" if replace_existing else "4 hours, 36 minutes and 24 seconds"
     quota = (
         "HTTP 429 RESOURCE_EXHAUSTED. Workspace quota resets after 1h15m. "
-        + "details " * 40 + f"Project quota will be reset in {reset}."
+        + "details " * 40 + f"Project quota {quota_phrase} {reset}."
     )
     exhausted = not replace_existing
 
