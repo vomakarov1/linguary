@@ -93,7 +93,12 @@ from linguary.domain.content_plan import (
     HelpEvidence,
     SourceAnchor,
 )
-from linguary.domain.dialogue_quotes import has_dialogue_quotes, strip_dialogue_quotes
+from linguary.domain.dialogue_quotes import (
+    dialogue_quote_spans,
+    has_dialogue_quotes,
+    mask_dialogue_quotes,
+    strip_dialogue_quotes,
+)
 from linguary.domain.pronunciation import (
     GLOSSARY_PRONUNCIATION_ENTRY_PREFIX,
     canonicalize_pronunciation_apostrophes,
@@ -1767,6 +1772,7 @@ class _ShortNameSpec:
     canonical_en: str
     short_en: str
     short_ru: str
+    available_from: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2309,6 +2315,67 @@ def _build_person_registry(
     return canonical_by_key, person_entries
 
 
+def _attributed_short_name(text: str, anchor: SourceAnchor, name: str) -> bool:
+    if text[anchor.start:anchor.end] != anchor.quote:
+        return False
+    narrative = mask_dialogue_quotes(text)
+    pattern = re.compile(rf"(?<![\w'’\-]){re.escape(name)}(?![\w'’\-])")
+    for match in pattern.finditer(narrative, anchor.start):
+        if match.end() > anchor.end:
+            break
+        before = narrative[:match.start()].rstrip()
+        after = narrative[match.end():]
+        previous = re.search(r"\b([A-Za-z]+)$", before)
+        following = re.match(r"\s*([A-Za-z]+)", after)
+        verb = following[1].casefold() if following else ""
+        inflected = verb.endswith(("ed", "es")) or (verb.endswith("s") and not verb.endswith("ss"))
+        if following and verb in _REMARK_VERBS and (inflected or verb in {"said", "told", "spat"}):
+            verb_end = match.end() + following.end()
+            if any(
+                start >= verb_end and re.fullmatch(
+                    r"(?:\s+(?:[a-z]+ly|to (?:himself|herself|themself|themselves)))?[ ,:\t\n]*",
+                    narrative[verb_end:start],
+                    re.IGNORECASE,
+                )
+                for start, _ in dialogue_quote_spans(text)
+            ):
+                return True
+        if previous and previous[1].casefold() in _REMARK_VERBS:
+            lead = before[:previous.start()].rstrip(" \t\n,")
+            if (not lead or lead[-1] in ".!?…") and (not following or not following[1][0].isupper()):
+                return True
+    return False
+
+
+def _short_name_evidence(
+    document: CanonicalDocument,
+    analyses: Sequence[ChapterAnalysis],
+    canonical_key: str,
+    short_name: str,
+) -> tuple[int, int] | None:
+    sections = {section.id: section for section in document.ordered_sections}
+    blocks = {
+        block.id: (section.order, block.order, block.text)
+        for section in sections.values()
+        if not document.is_non_story_section(section) and not section.is_notes_only
+        for block in section.ordered_blocks
+    }
+    evidence: list[tuple[int, int]] = []
+    for analysis in analyses:
+        for fact in _speaker_facts((analysis,)):
+            if not fact.value or glossary_key(fact.value.partition("(")[0]) != canonical_key:
+                continue
+            anchors = (fact.subject_anchor, *fact.anchors)
+            if any(anchor.block_id not in blocks for anchor in anchors):
+                continue
+            if any(_attributed_short_name(blocks[a.block_id][2], a, short_name) for a in fact.anchors):
+                evidence.append(max(
+                    (sections[analysis.section_id].order, -1),
+                    max(blocks[a.block_id][:2] for a in anchors),
+                ))
+    return min(evidence, default=None)
+
+
 def _register_candidate_short_names(
     concepts: Sequence[TermConcept],
     ordered_analyses: Sequence[ChapterAnalysis],
@@ -2446,6 +2513,7 @@ def _register_candidate_short_names(
             if glossary_key(short_ru) == target_key:
                 continue
             matches.append((short_en, short_ru))
+        available_from = None
         if matches:
             if len(matches) == 1 or document is None:
                 short_en, short_ru = matches[0]
@@ -2489,8 +2557,12 @@ def _register_candidate_short_names(
             standalone_first = max(0, _doc_non_possessive_count(first_en) - canonical_count)
             if standalone_first < 2 or standalone_first <= canonical_count:
                 continue
+            if first_en != first_en.lower() and _doc_count(first_en.lower()):
+                available_from = _short_name_evidence(document, ordered_analyses, canonical_key, first_en)
+                if available_from is None:
+                    continue
             short_en, short_ru = first_en, first_ru
-        spec = _ShortNameSpec(canonical_en, short_en, short_ru)
+        spec = _ShortNameSpec(canonical_en, short_en, short_ru, available_from)
         for spec_key in (canonical_key, target_key):
             if spec_key:
                 short_name_by_key.setdefault(spec_key, spec)
@@ -2504,11 +2576,17 @@ def _resolve_short_speaker_name(
     is_titled_value: bool,
     index: _SpeakerIndex,
     section_order: int | None,
+    block_order: int | None,
 ) -> str:
     """Switch a non-titled person name to its dominant common short form when safe."""
     if not is_titled_value:
         spec = index.short_name_by_key.get(key)
         if spec is not None:
+            if spec.available_from is not None and (
+                section_order is None
+                or (section_order, -1 if block_order is None else block_order) < spec.available_from
+            ):
+                return found
             counts = _counts_at(index, section_order)
             canonical_count = counts.get(spec.canonical_en, 0)
             short_count = counts.get(spec.short_en, 0)
@@ -2530,6 +2608,7 @@ def _speaker_name(
     *,
     document: CanonicalDocument | None = None,
     section_order: int | None = None,
+    block_order: int | None = None,
     _index: _SpeakerIndex | None = None,
 ) -> str | None:
     """Russian (or other target) name for `value`, or none when it stays unresolved.
@@ -2557,6 +2636,7 @@ def _speaker_name(
                 is_titled_value=is_titled_value,
                 index=index,
                 section_order=section_order,
+                block_order=block_order,
             )
     for variant in variants:
         key = glossary_key(variant)
@@ -2568,6 +2648,7 @@ def _speaker_name(
                 is_titled_value=is_titled_value,
                 index=index,
                 section_order=section_order,
+                block_order=block_order,
             )
     if index.language == "ru":
         for variant in variants:
@@ -2627,6 +2708,7 @@ def _explicit_speakers_in_text(
     language: str,
     document: CanonicalDocument,
     section_order: int,
+    block_order: int,
     speaker_index: _SpeakerIndex | None,
 ) -> set[str]:
     """Extract uniquely named explicit speaker display names from a dialogue block's narrative."""
@@ -2651,6 +2733,7 @@ def _explicit_speakers_in_text(
             language,
             document=document,
             section_order=section_order,
+            block_order=block_order,
             _index=speaker_index,
         )
         if display is not None:
@@ -2714,6 +2797,7 @@ def _dialogue_addresses_speaker(
     language: str,
     document: CanonicalDocument,
     section_order: int,
+    block_order: int,
     speaker_index: _SpeakerIndex | None,
 ) -> bool:
     """Whether dialogue in `text` directly addresses one of `target_speakers` (and not `current_speaker`)."""
@@ -2738,6 +2822,7 @@ def _dialogue_addresses_speaker(
             language,
             document=document,
             section_order=section_order,
+            block_order=block_order,
             _index=speaker_index,
         )
         if resolved is None and speaker_index is not None:
@@ -2750,6 +2835,7 @@ def _dialogue_addresses_speaker(
                     language,
                     document=document,
                     section_order=section_order,
+                    block_order=block_order,
                     _index=speaker_index,
                 )
         if resolved is not None and resolved != current_speaker and resolved in target_speakers:
@@ -2814,6 +2900,7 @@ class SpeakerTurnTracker:
                     language=language,
                     document=document,
                     section_order=section_order,
+                    block_order=block.order,
                     speaker_index=speaker_index,
                 )
             if not _is_short_unattributed_dialogue(block.text):
@@ -2857,6 +2944,7 @@ class SpeakerTurnTracker:
                             language,
                             document=document,
                             section_order=section_order,
+                            block_order=block.order,
                             _index=speaker_index,
                         )
                     )
@@ -2870,6 +2958,7 @@ class SpeakerTurnTracker:
                     language=language,
                     document=document,
                     section_order=section_order,
+                    block_order=block.order,
                     speaker_index=speaker_index,
                 )
             if len(resolved_names) == 1:
@@ -3269,6 +3358,7 @@ def _speakers_for_block(
                     language,
                     document=document,
                     section_order=section_order,
+                    block_order=block.order,
                     _index=index,
                 )
                 if name is None:
@@ -3313,6 +3403,7 @@ def _speakers_for_block(
                 language,
                 document=document,
                 section_order=section_order,
+                block_order=block.order,
                 _index=index,
             )
             if name is None:
@@ -5797,6 +5888,7 @@ def _build_book_speech_guides(
             document.target_language,
             document=document,
             section_order=section.order,
+            block_order=section.ordered_blocks[first_block_idx].order,
             _index=speaker_index,
         )
         if not display_name:
