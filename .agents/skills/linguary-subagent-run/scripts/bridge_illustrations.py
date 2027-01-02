@@ -122,10 +122,44 @@ _TRANSIENT_CAPACITY_ERROR_RE = re.compile(
 )
 
 
+_QUOTA_RESET_RE = re.compile(
+    r"\bquota\s+(?:(?:will\s+)?(?:be\s+)?resets?|reset\s+is)\s+(?:after|in)\s+"
+    r"(?P<duration>(?P<hours>\d{1,4})\s*(?:hours?|hrs?|h)"
+    r"(?:\s*,?\s*(?:and\s+)?\d+\s*(?:minutes?|mins?|m))?"
+    r"(?:\s*,?\s*(?:and\s+)?\d+\s*(?:seconds?|secs?|s))?)\b",
+    re.IGNORECASE,
+)
+
+
+def _long_quota_reset(response: Any) -> str | None:
+    if isinstance(response, str) and response.lstrip().startswith(("{", "[")):
+        with contextlib.suppress(json.JSONDecodeError):
+            response = json.loads(response)
+    if isinstance(response, Mapping):
+        parts = response.values()
+    elif isinstance(response, (list, tuple)):
+        parts = response
+    else:
+        for match in _QUOTA_RESET_RE.finditer(str(response)):
+            if int(match["hours"]) >= 2:
+                return " ".join(match["duration"].split())
+        return None
+    for part in parts:
+        if reset := _long_quota_reset(part):
+            return reset
+    return None
+
+
+def _quota_reply_error(reset: str) -> ImageReplyError:
+    return ImageReplyError(f"Image-generator quota resets after {reset}", error_kind="quota_exhausted")
+
+
 def _classify_illustration_error(exc_or_text: Any) -> str:
-    """Classify an illustration failure by kind (`transient_capacity_error`, `missing_output_file`, `invalid_reply_format`, or `generation_error`)."""
+    """Classify a generator failure for diagnostics and retry eligibility."""
     if isinstance(exc_or_text, (ImageReplyError, MissingImageOutputError)):
         return exc_or_text.error_kind
+    if _long_quota_reset(exc_or_text):
+        return "quota_exhausted"
     if isinstance(
         exc_or_text,
         (TimeoutError, asyncio.TimeoutError, SubagentTimeoutError, ConnectionError),
@@ -364,6 +398,8 @@ def _extract_and_validate_image_path(
 
     candidates = _collect_image_path_candidates(raw)
     if not candidates:
+        if reset := _long_quota_reset(raw):
+            raise _quota_reply_error(reset)
         raise ImageReplyError(
             f"No image path found in image-generator reply: {raw!r}",
             error_kind=_classify_illustration_error(raw),
@@ -448,6 +484,8 @@ def _extract_and_validate_image_path(
 
     if security_error is not None:
         raise ValueError(security_error)
+    if reset := _long_quota_reset(raw):
+        raise _quota_reply_error(reset)
     if first_missing_path is not None:
         if _classify_illustration_error(raw) == "transient_capacity_error":
             raise ImageReplyError(
