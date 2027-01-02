@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+import pytest
+
 from linguary.application.layout.book import (
     LayoutInputs,
     _part_explicitly_names_speaker,
@@ -26,6 +28,8 @@ from linguary.domain import (
     GlossaryCandidate,
     SourceReference,
     TermConcept,
+    TermStatus,
+    TermVariant,
     TreatmentPlan,
 )
 from linguary.domain.content_plan import (
@@ -917,3 +921,108 @@ def test_mr5_titled_speaker_names_from_concept_note_and_cumulative_narrative_tur
     assert _speaker_name("Malfoy", (c_draco, c_lucius), (), "ru") is None
 
 
+
+@pytest.mark.parametrize(("evidence_section", "evidence_order", "cue", "subject", "support", "person", "expected"), [
+    ("ch1", 1, "‘Ready,’ said May at last.", "‘Ready,’", "said May", "May Finch", "Мэй"),
+    ("ch1", 1, '"Ready", said May.', '"Ready"', "said May", "May Finch", "Мэй"),
+    ("ch1", 1, "May said softly, ‘Ready.’", "‘Ready.’", "May said softly", "May Finch", "Мэй"),
+    ("ch1", 1, "May quietly said, ‘Ready.’", "‘Ready.’", "May quietly said", "May Finch", "Мэй"),
+    ("ch1", 1, "May whispered to herself, ‘Ready.’", "‘Ready.’", "May whispered", "May Finch", "Мэй"),
+    (
+        "ch1", 1, "Asked May 1 if she had seen the letter, she answered, ‘No one told me.’",
+        "‘No one told me.’", "Asked May 1", "May Finch", "Мэй Финч",
+    ),
+    (
+        "ch1", 1, "“Spring Notes” said May was often rainy. ‘Well, exactly,’ she answered.",
+        "‘Well, exactly,’", "said May", "May Finch", "Мэй Финч",
+    ),
+    (
+        "ch1", 1, "The witness said May, then corrected herself: ‘June.’",
+        "‘June.’", "said May", "May Finch", "Мэй Финч",
+    ),
+    ("ch1", 1, "May confess under pressure. ‘Ready.’", "‘Ready.’", "May confess", "May Finch", "Мэй Финч"),
+    ("ch1", 3, "‘Ready,’ said May.", "‘Ready,’", "said May", "May Finch", "Мэй Финч"),
+    ("ch2", 0, "‘Ready,’ said May.", "‘Ready,’", "said May", "May Finch", "Мэй Финч"),
+    ("ch1", 1, "‘Ready,’ said May.", "‘Ready,’", "said May", "May Lane", "Мэй Финч"),
+    ("ch1", 1, "‘Ready,’ said May Lane.", "‘Ready,’", "said May Lane", "May Finch", "Мэй Финч"),
+    ("ch1", 1, "We waited until May. ‘Ready.’", "‘Ready.’", "until May", "May Finch", "Мэй Финч"),
+    ("ch1", 1, '"May said she was ready," he replied.', '"May said she was ready,"', "May said", "May Finch", "Мэй Финч"),
+    ("ch1", 1, "‘Ready,’ said Maya.", "‘Ready,’", "said Maya", "May Finch", "Мэй Финч"),
+])
+def test_ambiguous_first_name_needs_independent_speaker_evidence(
+    evidence_section, evidence_order, cue, subject, support, person, expected,
+):
+    narrative = _block(
+        "ch1", 0, "May Finch opened the door. May I stay? May I listen? May I speak? He may return.",
+    )
+    dialogue = _block("ch1", 2, "‘The road is closed,’ came a voice from the kitchen.")
+    evidence = _block(evidence_section, evidence_order, cue)
+    sections = [
+        _section("ch1", 0, "Chapter 1", (narrative, dialogue, evidence) if evidence_section == "ch1" else (narrative, dialogue)),
+    ]
+    first = _fact("display", dialogue, "‘The road is closed,’", "May Finch")
+    proof = ContextFact(
+        "proof", "speaker", (_anchor(evidence, support),), _anchor(evidence, subject),
+        value=person, certainty="inferred",
+    )
+    candidate = _candidate("a1", "may-finch", "May Finch", "Мэй Финч")
+    facts = (first, proof) if evidence_section == "ch1" else (first,)
+    analyses = [_analysis("a1", "ch1", candidates=(candidate,), facts=facts)]
+    if evidence_section == "ch2":
+        sections.append(_section("ch2", 1, "Chapter 2", (evidence,)))
+        analyses.append(_analysis("a2", "ch2", facts=(proof,)))
+    doc = _document(sections)
+
+    layout = build_book_layout(LayoutInputs(doc, {}, analyses, (), reader_level="a2"))
+
+    unit = layout.chapters["ch1"].units[dialogue.id][0]
+    assert unit.speaker == expected
+    assert unit.notes[0].note.body == (f"Говорит {expected}",)
+
+
+def test_synthesized_short_name_does_not_repeat_the_same_speaker():
+    narrative = _block("ch1", 0, "May Finch opened the door. May I stay? May I listen? May I speak? He may return.")
+    explicit = _block("ch1", 1, "‘I was going to tell you,’ said May.")
+    dialogue = _block("ch1", 2, "‘The road is closed.’")
+    doc = _document((_section("ch1", 0, "Chapter 1", (narrative, explicit, dialogue)),))
+    fact = ContextFact(
+        "display", "speaker", (_anchor(explicit, "said May"),), _anchor(dialogue, "‘The road is closed.’"),
+        value="May Finch", certainty="inferred",
+    )
+    candidate = _candidate("a1", "may-finch", "May Finch", "Мэй Финч")
+    analyses = (_analysis("a1", "ch1", candidates=(candidate,), facts=(fact,)),)
+
+    layout = build_book_layout(LayoutInputs(doc, {}, analyses, (), reader_level="a2"))
+
+    unit = layout.chapters["ch1"].units[dialogue.id][0]
+    assert unit.speaker is None
+    assert not unit.notes
+
+
+@pytest.mark.parametrize(("name", "target", "note", "narration", "expected"), [
+    (
+        "Thomas Blackwood", "Томас Блэквуд", "",
+        "Thomas Blackwood arrived. Thomas waited. Thomas walked slowly. Thomas knocked.",
+        "Томас",
+    ),
+    (
+        "May Finch", "Мэй Финч", "May (Мэй).",
+        "May Finch arrived. May I? May I stay? May I listen? He may return.",
+        "Мэй",
+    ),
+])
+def test_unambiguous_or_approved_short_name_remains_available(name, target, note, narration, expected):
+    narrative = _block("ch1", 0, narration)
+    dialogue = _block("ch1", 1, "‘The road is closed,’ came a voice from the kitchen.")
+    doc = _document((_section("ch1", 0, "Chapter 1", (narrative, dialogue)),))
+    analyses = (_analysis("a1", "ch1", facts=(_fact("display", dialogue, "‘The road is closed,’", name),)),)
+    concept = TermConcept(
+        "person", _BOOK_ID, ConceptType.PERSON, name, TermStatus.APPROVED,
+        variants=(TermVariant("person", "ru", target, TermStatus.APPROVED),), note=note,
+    )
+
+    layout = build_book_layout(LayoutInputs(doc, {}, analyses, (concept,), reader_level="a2"))
+
+    unit = layout.chapters["ch1"].units[dialogue.id][0]
+    assert unit.speaker == expected
+    assert unit.notes[0].note.body == (f"Говорит {expected}",)
