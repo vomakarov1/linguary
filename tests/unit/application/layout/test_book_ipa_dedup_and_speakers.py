@@ -924,12 +924,17 @@ def test_mr5_titled_speaker_names_from_concept_note_and_cumulative_narrative_tur
 
 @pytest.mark.parametrize(("evidence_section", "evidence_order", "cue", "subject", "support", "person", "expected"), [
     ("ch1", 1, "‘Ready,’ said May at last.", "‘Ready,’", "said May", "May Finch", "Мэй"),
+    ("ch1", 1, '"Ready", said May.', '"Ready"', "said May", "May Finch", "Мэй"),
     ("ch1", 1, "May said softly, ‘Ready.’", "‘Ready.’", "May said softly", "May Finch", "Мэй"),
     ("ch1", 1, "May quietly said, ‘Ready.’", "‘Ready.’", "May quietly said", "May Finch", "Мэй"),
     ("ch1", 1, "May whispered to herself, ‘Ready.’", "‘Ready.’", "May whispered", "May Finch", "Мэй"),
     (
         "ch1", 1, "Asked May 1 if she had seen the letter, she answered, ‘No one told me.’",
         "‘No one told me.’", "Asked May 1", "May Finch", "Мэй Финч",
+    ),
+    (
+        "ch1", 1, "“Spring Notes” said May was often rainy. ‘Well, exactly,’ she answered.",
+        "‘Well, exactly,’", "said May", "May Finch", "Мэй Финч",
     ),
     (
         "ch1", 1, "The witness said May, then corrected herself: ‘June.’",

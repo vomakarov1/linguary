@@ -2345,11 +2345,16 @@ def _attributed_short_name(text: str, anchor: SourceAnchor, name: str) -> bool:
             next_char = text[match.end():].lstrip()[:1]
             if next_char.isupper() or next_char.isdigit():
                 continue
-            if any(
-                end <= previous.start() and re.fullmatch(r"[\s,–—]*", text[end:previous.start()])
-                for _, end in quotes
-            ):
-                return True
+            for _, end in quotes:
+                if end > previous.start():
+                    break
+                gap = text[end:previous.start()]
+                if not re.fullmatch(r"[\s,–—]*", gap):
+                    continue
+                # The punctuation distinguishes a speech tag from a quoted title used as a subject.
+                ending = text[max(0, end - 4):end - 1]
+                if ending.endswith((",", "!", "?", "…", "...")) or re.search(r"[,–—]", gap):
+                    return True
     return False
 
 
