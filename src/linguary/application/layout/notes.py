@@ -3832,10 +3832,10 @@ def _extract_leading_kind_labels(
 def _strip_duplicate_kind_prefixes(
     body: tuple[str, ...],
     labels: tuple[str, ...],
-) -> tuple[str, ...]:
-    """Remove leading `KIND_LABELS` prefix duplicated inside note body (`Речь персонажа: ...`)."""
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Remove repeated prefixes and retain one body fragment if all are labels."""
     if not body or not labels:
-        return body
+        return body, labels
     base_stems = tuple(
         dict.fromkeys(
             label.strip().rstrip(".:").casefold()
@@ -3844,7 +3844,7 @@ def _strip_duplicate_kind_prefixes(
         )
     )
     if not base_stems:
-        return body
+        return body, labels
     match_stems: list[str] = []
     for stem in base_stems:
         if stem == "ложный друг":
@@ -3852,33 +3852,43 @@ def _strip_duplicate_kind_prefixes(
         match_stems.append(stem)
     stems = tuple(dict.fromkeys(match_stems))
     cleaned_pieces: list[str] = []
-    for index, raw in enumerate(body):
-        text = raw
-        if index in (0, 1):
-            changed = True
-            while changed:
-                changed = False
-                stripped = text.lstrip()
-                folded = stripped.casefold()
-                for stem in stems:
-                    if not folded.startswith(stem):
-                        continue
-                    after = stripped[len(stem) :]
-                    rest: str | None = None
-                    if after.startswith((":", ".")):
-                        rest = after[1:].lstrip()
-                    else:
-                        after_ws = after.lstrip()
-                        if after_ws.startswith(_DASHES):
-                            rest = after_ws[1:].lstrip()
-                    if rest:
-                        if "а" <= rest[0] <= "я" or rest[0] == "ё":
-                            rest = rest[0].upper() + rest[1:]
-                        text = rest
-                        changed = True
-                        break
-        cleaned_pieces.append(text)
-    return tuple(cleaned_pieces)
+    fallback: tuple[str, str] | None = None
+    for text in body:
+        changed = True
+        while changed:
+            changed = False
+            stripped = text.lstrip()
+            folded = stripped.casefold()
+            for stem in stems:
+                if not folded.startswith(stem):
+                    continue
+                after = stripped[len(stem) :]
+                rest: str | None = None
+                if after.startswith((":", ".")):
+                    rest = after[1:].lstrip()
+                else:
+                    after_ws = after.lstrip()
+                    if after_ws.startswith(_DASHES):
+                        rest = after_ws[1:].lstrip()
+                if rest is not None:
+                    if not rest and fallback is None:
+                        fallback = stripped.rstrip(), stem
+                    elif rest and ("а" <= rest[0] <= "я" or rest[0] == "ё"):
+                        rest = rest[0].upper() + rest[1:]
+                    text = rest
+                    changed = True
+                    break
+        if text:
+            cleaned_pieces.append(text)
+    if not cleaned_pieces and fallback is not None:
+        retained_text, retained_stem = fallback
+        if retained_stem == "ложный друг переводчика":
+            retained_stem = "ложный друг"
+        remaining_labels = tuple(
+            label for label in labels if label.strip().rstrip(".:").casefold() != retained_stem
+        )
+        return (retained_text,), remaining_labels
+    return tuple(cleaned_pieces), labels
 
 
 def _normalize_secondary_body_casing(body: tuple[str, ...]) -> tuple[str, ...]:
@@ -3939,16 +3949,14 @@ def _note_from(
         all_labels,
         suppress_promoted_labels=suppress_promoted,
     )
-    cleaned_body = _normalize_secondary_body_casing(
-        _strip_duplicate_kind_prefixes(promoted_body, promoted_labels)
-    )
+    cleaned_body, cleaned_labels = _strip_duplicate_kind_prefixes(promoted_body, promoted_labels)
     ipa_owner = next((draft for draft in drafts if draft.ipa is not None), None)
     return LayoutNote(
-        labels=promoted_labels,
+        labels=cleaned_labels,
         term=_first(draft.term for draft in drafts),
         ipa=None if ipa_owner is None else ipa_owner.ipa,
         variant=None if ipa_owner is None else ipa_owner.variant,
-        body=cleaned_body,
+        body=_normalize_secondary_body_casing(cleaned_body),
         marker_end=_earliest(drafts),
         origin=drafts[0].origin,
         difficulty_kinds=kinds,
