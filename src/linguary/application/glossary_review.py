@@ -27,6 +27,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 import re
+from unicodedata import category
 
 from linguary.application.chapter_instructions import address_note_clauses, note_respecting_glossary
 from linguary.application.context_builder import textual_blocks
@@ -1214,6 +1215,19 @@ def _unique_person_extra_tokens(
     return result
 
 
+_CLAUSE_QUOTES = str.maketrans(dict.fromkeys("«»„“”‟‹›‘’'", '"'))
+
+
+def _address_clause_key(clause: str) -> str:
+    folded = " ".join(clause.casefold().translate(_CLAUSE_QUOTES).split())
+    start, end = 0, len(folded)
+    while start < end and (folded[start] == " " or category(folded[start]).startswith("P")):
+        start += 1
+    while end > start and (folded[end - 1] == " " or category(folded[end - 1]).startswith("P")):
+        end -= 1
+    return folded[start:end]
+
+
 def _review_item(
     group: Sequence[GlossaryCandidate],
     *,
@@ -1382,12 +1396,18 @@ def _review_item(
         ),
         "",
     )
-    clauses = dict.fromkeys(
-        clause for candidate in group
-        for clause in address_note_clauses(sanitize_glossary_note(candidate.note))
-        if clause not in suggested_note
-    )
-    suggested_note = " ".join(filter(None, (suggested_note, *clauses)))
+    known_clauses = {_address_clause_key(clause) for clause in address_note_clauses(suggested_note)}
+    for candidate in group:
+        for clause in address_note_clauses(sanitize_glossary_note(candidate.note)):
+            key = _address_clause_key(clause)
+            if key in known_clauses:
+                continue
+            known_clauses.add(key)
+            if not suggested_note.endswith((".", ";", "!", "?")):
+                suggested_note += "."
+            joined = f"{suggested_note} {clause}"
+            parsed = tuple(address_note_clauses(joined))
+            suggested_note = joined if parsed and parsed[-1] == clause else f"{suggested_note}\n{clause}"
     return GlossaryReviewItem(
         concept_id=decision.id if decision is not None else leading.id,
         source_text=spellings[0],

@@ -17,10 +17,12 @@ from analysis_fakes import (
     sequential_ids,
 )
 
+from linguary.application.chapter_instructions import address_note_clauses
 from linguary.application.glossary_review import (
     GlossaryNotFoundError,
     GlossaryReviewError,
     GlossaryReviewIncompleteError,
+    glossary_snapshot,
 )
 from linguary.application.correction_dto import CorrectionSnapshot, CORRECTION_VERSIONS
 from linguary.application.use_cases.approve_glossary import (
@@ -522,6 +524,60 @@ def test_suggested_note_of_the_chapter_reaches_the_review() -> None:
 
     assert item is not None
     assert item.note == "женский род"
+
+
+@pytest.mark.parametrize("repeated_clause", (
+    'с Гарри  на "ты".',
+    '• с Гарри  на "ты".',
+    '(с Гарри  на "ты").',
+    '«с Гарри  на „ты“.».',
+))
+def test_glossary_merges_whole_address_clauses_before_approval(repeated_clause: str) -> None:
+    notes = (
+        "Герой книги. С Гарри на «ты»",
+        f"{repeated_clause} С Роном на «ты».",
+        "С РОНОМ на „ты“. К Гарри на «вы» только при посторонних.",
+        "Гарри обращается к нему на «вы».",
+    )
+    analyses = tuple(
+        make_chapter_analysis(
+            id=f"analysis-{i}",
+            section_id=f"section-{i}",
+            candidates=(make_analysis_candidate(
+                analysis_id=f"analysis-{i}", confidence=0.99 - i / 20, note=note,
+            ),),
+        )
+        for i, note in enumerate(notes, 1)
+    )
+    use_case = approve(make_glossary_book(analyses))
+    review = use_case.review(BOOK_ID)
+    item = review.item_for("Mr. Bennet")
+    expected = (
+        "Герой книги. С Гарри на «ты». С Роном на «ты». "
+        "К Гарри на «вы» только при посторонних. Гарри обращается к нему на «вы»."
+    )
+    assert item is not None and item.suggested_note == expected
+    assert glossary_snapshot(review, language="ru").entries[0].note == expected
+    accepted = use_case(command(GlossaryDecision.ACCEPT))
+    assert accepted.note == expected
+    manual = use_case.set_note(GlossaryNoteCommand(book_id=BOOK_ID, concept_id=accepted.id, note=""))
+    assert manual.note == ""
+    assert glossary_snapshot(use_case.review(BOOK_ID), language="ru").entries[0].note == ""
+
+
+def test_glossary_appends_separate_address_clause_after_abbreviation() -> None:
+    base = "С Гарри на «ты» в Англии в 1991 г."
+    addition = "С Роном на «вы»."
+    analyses = tuple(
+        make_chapter_analysis(
+            id=f"analysis-{i}",
+            section_id=f"section-{i}",
+            candidates=(make_analysis_candidate(analysis_id=f"analysis-{i}", note=note),),
+        )
+        for i, note in enumerate((base, addition), 1)
+    )
+    accepted = approve(make_glossary_book(analyses))(command(GlossaryDecision.ACCEPT))
+    assert tuple(address_note_clauses(accepted.note)) == (base, addition)
 
 
 def test_decision_keeps_the_note_of_the_chapter() -> None:
@@ -1495,13 +1551,13 @@ def test_start_processing_validates_route_atomically_and_aligns_correction_route
     assert binding["payload"]["correction"]["route"] == pinned_route
 
 
-def test_start_processing_auto_promotes_exempt_key_entities_with_empty_note_and_respects_skip() -> None:
-    """WP4: StartProcessing freezes exempt key entities as APPROVED with note='' while honoring SKIP."""
+def test_start_processing_auto_promotes_exempt_key_entities_with_unverified_note_and_respects_skip() -> None:
+    """WP4: StartProcessing Freezes the merged note as unverified while honoring SKIP."""
     alice = replace(
         make_analysis_candidate(
             source_text="Alice",
             suggested_translation="Элис",
-            note="мужской род",
+            note="мужской род. С Бобом на «ты».",
         ),
         name_translation_evidence=NameTranslationEvidence(
             1,
@@ -1540,6 +1596,17 @@ def test_start_processing_auto_promotes_exempt_key_entities_with_empty_note_and_
         ),
     )
     unit_of_work = glossary_book(alice, bob)
+    other_chapter_alice = replace(
+        alice, id="alice-chapter-2", analysis_id="analysis-2", confidence=0.87,
+        note='с Бобом на "ты". С гостями на «вы».',
+    )
+    unit_of_work.analyses.save(BOOK_ID, make_chapter_analysis(
+        id="analysis-2", section_id="section-2", candidates=(other_chapter_alice,),
+    ))
+    document = unit_of_work.documents.get(BOOK_ID)
+    assert document is not None
+    other_section = make_analysis_section(section_id="section-2", order=1, texts=("Alice came back.",))
+    unit_of_work.documents.save(replace(document, sections=(*document.sections, other_section)))
     conditions = SimpleNamespace(
         id="conditions-1",
         payload={
@@ -1561,7 +1628,7 @@ def test_start_processing_auto_promotes_exempt_key_entities_with_empty_note_and_
 
     assert entries["Alice"].status is TermStatus.APPROVED
     assert entries["Alice"].translation == "Элис"
-    assert entries["Alice"].note == "мужской род"
+    assert entries["Alice"].note == "мужской род. С Бобом на «ты». С гостями на «вы»."
     assert entries["Alice"].note_verified is False
     assert entries["Bob"].status is TermStatus.SUGGESTED
     assert tuple(e.source_text for e in run.glossary_snapshot.mandatory_entries) == ("Alice",)
