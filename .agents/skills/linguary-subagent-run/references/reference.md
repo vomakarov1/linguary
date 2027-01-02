@@ -15,7 +15,7 @@ Full parameter reference, resume semantics, EPUB slicing helper, bridge contract
 | `reader_level` | `"a2"` | `a2`, `b1`, `b2`, `c1` |
 | `port` | `18787` | Must stay fixed per `work_dir` (pinned in DB; auto-reused on `resume_from` when omitted) |
 | `concurrency` | `6` (from preset) | `[worker].concurrency` (`6` in `balanced`/`max_quality`, `10` in `fast_parallel`, `12` in `turbo`, `4` in `debug`) |
-| `default_tier`, `narrative_tier`, `pedagogical_tier`, `processing_tier`, `correction_tier` | from preset | Per-stage agent tiers (`balanced`: `pro`, `flash`, `pro`, `pro`, `pro`) |
+| `default_tier`, `narrative_tier`, `pedagogical_tier`, `processing_tier`, `correction_tier` | from preset | `balanced` uses `narrative_tier = "flash"` and sets `default_tier`, `pedagogical_tier`, `processing_tier`, and `correction_tier` to `"pro"` |
 | `correction_review_tier` | from preset | Written to `[llm].correction_review_model` in `linguary_bridge.toml` (and persisted in `bridge_options.json`); `"pro"` in `balanced`/`max_quality`, `"flash"` in `fast_parallel`/`turbo`/`debug`; `SubagentBridgeServer` also retains proxy-level tier routing as a backward-compatible fallback for legacy configs |
 | `route_ipa_only_to_flash` | `true` (`false` in `max_quality`) | Bridge-only: routes pure-`READ_AS_IS` (IPA-only, `difficulties == []`, non-retry) translation units with `pronunciation_candidates` to `flash` (0% effect in bilingual A2; helpful in `english_help`/B2/C1) |
 | `smart_processing_tier` | `false` (`true` in `turbo`) | Bridge-only: routes clean `translation_result` prose to `flash` while keeping retries, poems/verses, complex difficulties, dialect, `>=2` `<i>`, and mixed segments on `pro` |
@@ -246,5 +246,5 @@ Use `illustration_source="local_files"` for [external images](#external-files-an
 | --- | --- | --- |
 | **`turbo`** | `concurrency=12`, `smart_processing_tier=true`, `26/6500`, `flagged_only` | ~25–40 min |
 | **`fast_parallel`** | `concurrency=10`, `ped=flash`, `rev=flash`, `38/9500`, `flagged_only` | ~55–80 min |
-| **`balanced`** | `concurrency=6`, `ped=pro`, `rev=pro`, `36/8000`, `flagged_only` | ~1.5–2.2 h |
+| **`balanced`** | `concurrency=6`, `narr=flash`, `ped=pro`, `rev=pro`, `36/8000`, `flagged_only` | ~1.5–2.2 h |
 | **`max_quality`** | `concurrency=6`, `ped=pro`, `rev=pro`, `28/8000`, `full` | ~3.5–5 h |

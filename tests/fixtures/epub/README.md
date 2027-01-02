@@ -1,13 +1,11 @@
 # Test EPUB set
 
-Fixtures for developing and checking the EPUB importer/exporter (phase 2, PRD § 28.1). Four
-public-domain books from Project Gutenberg (US) and one small synthetic
-book, which the script in this same directory rebuilds.
+Fixtures for developing and checking the EPUB importer and exporter. The set includes four
+full public-domain books from Project Gutenberg (US), a two-chapter Gutenberg excerpt, and
+one small synthetic book that can be rebuilt with `make_synthetic.py`.
 
-All Gutenberg files were downloaded via `curl -L https://www.gutenberg.org/ebooks/{id}.epub...` and
-checked not by the URL name (Gutenberg changes the delivery format), but by the actual contents of
-`content.opf` — the EPUB version and the manifest listing below were confirmed by `inspect_fixtures.py`, not by
-assumption.
+The EPUB version and manifest details below come from the files inside each archive, as reported
+by `inspect_fixtures.py`. The download URL can outlive changes to Gutenberg's delivery format.
 
 ## Contents
 
@@ -16,6 +14,7 @@ assumption.
 | `great_gatsby.epub` | The Great Gatsby | F. Scott Fitzgerald | [64317](https://www.gutenberg.org/ebooks/64317) | Public domain in the USA | ~345 KB |
 | `beowulf.epub` | Beowulf: An Anglo-Saxon Epic Poem (trans. J. Lesslie Hall) | anonymous, trans. J. Lesslie Hall | [16328](https://www.gutenberg.org/ebooks/16328) | Public domain in the USA | ~285 KB |
 | `alice_rackham.epub` | Alice's Adventures in Wonderland, illustrated by Arthur Rackham | Lewis Carroll | [28885](https://www.gutenberg.org/ebooks/28885) | Public domain in the USA | ~1.4 MB |
+| `alice_in_wonderland_ch1_ch2.epub` | Alice's Adventures in Wonderland, chapters 1–2 | Lewis Carroll | [11](https://www.gutenberg.org/ebooks/11) | Public domain in the USA | ~15 KB |
 | `dracula.epub` | Dracula | Bram Stoker | [345](https://www.gutenberg.org/ebooks/345) | Public domain in the USA | ~588 KB |
 | `synthetic_story.epub` | The Lamp at Duskmere (synthetic) | Linguary Test Fixtures | — | synthetic text, no license required | ~5 KB |
 
@@ -24,8 +23,7 @@ and ~15 MB for the set).
 
 ## Which profile each file covers
 
-Profiles come from PRD § 28.1. The figures below are the actual output of `inspect_fixtures.py` at the time the
-set was built (the full output is in the P2.T4 task report).
+The core import profiles come from PRD § 28.1.
 
 ### `great_gatsby.epub` — a plain EPUB3-novel
 - `package/@version = 3.0`.
@@ -37,8 +35,7 @@ set was built (the full output is in the P2.T4 task report).
 - A short novel (~50 thousand words) is a convenient baseline file for the first import runs.
 
 ### `beowulf.epub` — EPUB2 plus footnotes and internal links (+ poetry, a bonus profile)
-- `package/@version = 2.0` — the only file in the set of this exact version; the EPUB2 profile
-  is covered by it.
+- `package/@version = 2.0`.
 - Extensive footnotes following Gutenberg: a pair of links `id="N.FNREF.k"` →
   `href="....xhtml#N.FNDEF.k"` (jump to the footnote) and a return link `href="....xhtml#N.FNREF.k"`
   inside the footnote text (jump back to the quoted place). Note: Gutenberg almost
@@ -53,6 +50,11 @@ set was built (the full output is in the P2.T4 task report).
 - The heaviest file in the set (~1.4 MB): almost all of the weight is images, and the text
   part is small. If the importer must not embed copies of every resource at once, keep
   that in mind on the first runs of this file.
+
+### `alice_in_wonderland_ch1_ch2.epub` — a short EPUB2 for layout tests
+
+- `package/@version = 2.0`, with three spine documents (front matter and two chapters) and no images.
+- The [Alice end-to-end tests](../../e2e/test_learner_layout_alice.py) use this excerpt to check the adapted layout.
 
 ### `dracula.epub` — complex inline formatting (+ dialogue, a bonus profile)
 - 502 elements `<i>/<em>/<b>/<strong>` — italics are used for thoughts, titles of publications,
@@ -104,8 +106,8 @@ through `zipfile.ZipFile.testzip()`.
 uv run python tests/fixtures/epub/inspect_fixtures.py
 ```
 
-The script reads the files directly as zip-based archives (`zipfile` + `lxml`) and does not rely on the project's importer —
-it had not been written yet when this set was assembled.
+The script inspects the ZIP archives with `zipfile` and `lxml`.
 
-The test “every file in the set imports without `FATAL`” (PRD § 28.1) is not part of this package —
-it will be added by the package that implements the importer of EPUB.
+The [import smoke test](../../integration/epub/test_epub_import_structure.py#L315) checks that the four
+full Gutenberg books and the synthetic book produce non-empty models without `FATAL` blocks. The test
+is marked `slow`. The Alice end-to-end tests import the two-chapter excerpt.
