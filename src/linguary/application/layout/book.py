@@ -5222,7 +5222,13 @@ def _deduplicate_grammar_notes(
     evidences = _evidences(result)
     known = {} if plan is None else {item.id: item for item in plan.difficulties}
     suppressed: set[int] = set()
-    for index, note in enumerate(result.language_notes):
+    indexed_notes = list(enumerate(result.language_notes))
+    if len(indexed_notes) > 1 and (
+        result.treatment.requires_glossary_hints or BlockTreatment.GLOSSARY_ONLY in result.segment_treatments
+    ):
+        # Decide whether a floor note is the sole help after other notes have been filtered.
+        indexed_notes.sort(key=lambda item: _explains_floor_numbering(f"{item[1].original_excerpt} {item[1].note}"))
+    for index, note in indexed_notes:
         if _note_only_dropped(note, evidences, dropped_difficulty_ids):
             continue
         is_critical = _note_is_critical(note, evidences, known, dropped_difficulty_ids)

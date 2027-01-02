@@ -7331,25 +7331,34 @@ def test_floor_numbering_keeps_first_visible_explanation_across_chapters(hint_fi
 def test_repeated_floor_explanation_preserves_sole_help_in_untranslated_segment() -> None:
     from linguary.domain import LanguageNote
 
-    first = _block("c1", 0, "Meet on the first floor.")
-    text = "Take the stairs. Wait on the ground floor."
-    cut = text.index(" Wait")
-    mixed = _block("c1", 1, text, segments=(BlockSegment(0, cut, 0), BlockSegment(cut, len(text), 1)))
-    sole = _block("c1", 2, "They left the second floor.")
-    shared = _block("c1", 3, "The attic was on the third floor.")
-    doc = _document((_section("c1", 0, "Chapter 1", (first, mixed, sole, shared)),))
+    first = _block("c1", 0, "Take the lift from the ground floor to the first floor.")
+    text = "Take the stairs. The second floor has a lift."
+    cut = text.index(" The")
+    mixed = _block("c2", 0, text, segments=(BlockSegment(0, cut, 0), BlockSegment(cut, len(text), 1)))
+    sole = _block("c2", 1, "They left the second floor.")
+    shared = _block("c2", 2, "The attic was on the third floor.")
+    doc = _document((
+        _section("c1", 0, "Chapter 1", (first,)),
+        _section("c2", 1, "Chapter 2", (mixed, sole, shared)),
+    ))
     explanation = "В Британии этажи нумеруют с нуля."
     results = {
         first.id: BlockProcessingResult(
-            first.id, BlockTreatment.TRANSLATE, "Встретимся на втором этаже.",
-            glossary_hints=(GlossaryHint("first floor", "второй этаж", explanation),),
+            first.id, BlockTreatment.TRANSLATE, "Поднимись на лифте с первого этажа на второй.",
+            language_notes=(
+                LanguageNote("n1", first.id, "ground floor", "Ground floor — 1-й этаж, а first floor — 2-й."),
+                LanguageNote("n2", first.id, "lift", "Лифт."),
+            ),
         ),
         mixed.id: BlockProcessingResult(
             mixed.id, BlockTreatment.TRANSLATE, "Поднимись по лестнице.",
             segment_treatments=(BlockTreatment.TRANSLATE, BlockTreatment.GLOSSARY_ONLY),
             segment_translations=("Поднимись по лестнице.", None),
             glossary_hints=(GlossaryHint("stairs", "лестница"),),
-            language_notes=(LanguageNote("n", mixed.id, "ground floor", explanation),),
+            language_notes=(
+                LanguageNote("n3", mixed.id, "second floor", explanation),
+                LanguageNote("n4", mixed.id, "lift", "Лифт."),
+            ),
         ),
         sole.id: BlockProcessingResult(
             sole.id, BlockTreatment.GLOSSARY_ONLY,
@@ -7361,7 +7370,9 @@ def test_repeated_floor_explanation_preserves_sole_help_in_untranslated_segment(
         ),
     }
     layout = build_book_layout(_inputs(doc, results, reader_level="a2"))
-    assert [n.body for n in _notes(layout, mixed.id) if n.marker_end > cut] == [(explanation,)]
+    assert [(n.marker_end, n.body) for n in _notes(layout, mixed.id) if n.marker_end > cut] == [
+        (text.index(" has"), (explanation,)),
+    ]
     assert [n.body for n in _notes(layout, sole.id)] == [("третий этаж", explanation)]
     assert [n.body for n in _notes(layout, shared.id)] == [("чердак",), ("четвёртый этаж",)]
 
