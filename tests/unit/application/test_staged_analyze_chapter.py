@@ -117,6 +117,46 @@ async def test_reader_settings_recompute_only_pedagogy(stored_book, level, help,
     assert client.requests[0].contract_version == (2 if level == 'a2' else 1)
 
 
+async def test_contextual_false_friends_refresh_only_pedagogical_pass(stored_book):
+    _, uow, _ = stored_book
+    template_args = dict(
+        source_language="en", target_language="ru", reader_level="a2", profile="content-plan-v3",
+    )
+    templates = dict(snapshot_prompt_templates(**template_args))
+    contextual_guidance = [
+        line for line in templates["pedagogical_analysis"].splitlines() if "accurate" in line
+    ]
+    assert len(contextual_guidance) == 1
+    templates["pedagogical_analysis"] = templates["pedagogical_analysis"].replace(
+        contextual_guidance[0] + "\n", "",
+    )
+    legacy = ContextBuilder(
+        content_plan_profile="content-plan-v3", reader_level="a2",
+        language_notes_per_chapter=8, prompt_templates=templates,
+    )
+    reply = pedagogical(summary="Holmes opened the door.")
+    await scenario(uow, FakeLLMClient([narrative(), reply]), context=legacy)(COMMAND)
+    with uow.read_transaction() as tx:
+        old_pass = tx.analyses.get_pass(BOOK_ID, COMMAND.section_id, AnalysisPassKind.PEDAGOGICAL)
+        assert old_pass is not None
+
+    client = FakeLLMClient([reply])
+    result = await scenario(uow, client, context=builder("a2"))(COMMAND)
+
+    request, = client.requests
+    assert request.stage is PEDAGOGICAL
+    assert contextual_guidance[0] in request.instructions
+    assert result.analysis.is_complete
+    with uow.read_transaction() as tx:
+        new_pass = tx.analyses.get_pass(BOOK_ID, COMMAND.section_id, AnalysisPassKind.PEDAGOGICAL)
+        assert new_pass is not None
+        assert new_pass.input_sha256 != old_pass.input_sha256
+
+    cached = FakeLLMClient()
+    assert (await scenario(uow, cached, context=builder("a2"))(COMMAND)).attempts == 0
+    assert cached.requests == []
+
+
 def test_narrative_context_and_fingerprint_ignore_reader_only_settings(stored_book):
     _, _, document = stored_book
     section = document.sections[0]
